@@ -339,6 +339,42 @@ test('a stage 1 env value changed after v1.0 was seeded: v1.0\'s value stays in 
   assert.equal((await getVersion(db, 'v1.0')).params.edgeBps, 50, 'v1.0 is never rewritten');
 });
 
+// Final-review item 8: a partly written applyRollback (state first, then the versions) can leave the
+// version documents disagreeing with state.strategy.activeId.
+test('at start the version documents are reconciled with state.strategy.activeId: one active, the others retired, each change logged', async () => {
+  const a = await agentFor();
+  await ensureBaseline(db, a.config);
+  const base = baselineParams(a.config);
+  const add = async (edgeBps, status) => {
+    const params = withParam(base, 'edgeBps', edgeBps);
+    const v = await insertCandidate(db, { config: a.config, params, parentId: 'v1.0', cycleId: null, changes: [] });
+    await setVersionStatus(db, v._id, status);
+    return v._id;
+  };
+  // v1.1 and v1.2 both "active" in their documents, v1.0 "retired"; the state says v1.0.
+  const v11 = await add(60, 'active');
+  const v12 = await add(70, 'active');
+  await setVersionStatus(db, 'v1.0', 'retired');
+  await lock(a);
+  await a.agent.tick();
+  const status = async (id) => (await getVersion(db, id)).status;
+  assert.deepEqual([await status('v1.0'), await status(v11), await status(v12)], ['active', 'retired', 'retired']);
+  assert.match((await getVersion(db, v11)).reason, /reconciled at start: v1\.0 is the active version/);
+  const warned = a.log.lines.filter((l) => l.level === 'warn' && /^version /.test(l.message)).map((l) => l.message);
+  assert.deepEqual(warned.sort(), [
+    `version ${v11}: active -> retired at start (state.strategy.activeId is v1.0)`,
+    `version ${v12}: active -> retired at start (state.strategy.activeId is v1.0)`,
+    'version v1.0: retired -> active at start (state.strategy.activeId is v1.0)',
+  ].sort());
+  assert.equal((await db.collection('decisions').findOne()).versionId, 'v1.0');
+
+  // A second start finds nothing to change.
+  const b = await agentFor();
+  await lock(b);
+  await b.agent.tick();
+  assert.deepEqual(b.log.lines.filter((l) => /^version /.test(l.message)), []);
+});
+
 test('a stored v1.0 that fails validation refuses the start: there is no good version to run', async () => {
   const a = await agentFor();
   await ensureBaseline(db, a.config);

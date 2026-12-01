@@ -42,7 +42,7 @@ const { recover } = require('./recover');
 const { runShadow, strategyForVersion } = require('./shadow');
 const { REPEAT_MS, paperBalances, checkProposal, lossEffects, lossTrips, decisionSig } = require('./checkContext');
 const { PARAMS, baselineParams, getParam, validateParams, strategyOf } = require('../strategy/params');
-const { ensureBaseline, baselineRanges, getVersion, strategyStateOf, BASELINE_ID } = require('../strategy/versions');
+const { ensureBaseline, baselineRanges, getVersion, versionsWithStatus, setVersionStatus, strategyStateOf, BASELINE_ID } = require('../strategy/versions');
 const { version: VERSION } = require('../../package.json');
 
 const LEASE_MS = 60_000; // spec 1: a 60 s lease, renewed every tick
@@ -199,6 +199,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     const v1Check = validateParams(v1.params, v1Ranges);
     if (!v1Check.ok) throw new Error(`the stored baseline v1.0 is invalid: ${v1Check.errors.join('; ')}; no good strategy version to run`);
     await patchState(db, { info: { version: VERSION, tradingAddress, pool: publicPool(info) }, ...(state.strategy ? {} : { strategy: strategyStateOf(state) }) });
+    await reconcileVersions(strategyStateOf(state).activeId);
     await clampStoredLimits(state);
     prevSnapshot = await latestSnapshot(db);
     points = await snapshotsSince(db, new Date(now() - DAY_MS), { projection: { _id: 0, at: 1, blockTime: 1, mid: 1 } });
@@ -248,6 +249,26 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     await patchState(db, { kill: { reason, at: new Date(nowMs), by: 'agent' } });
     await emitStatus(db, config, { reason: 'recipient_is_trading' });
     log.error(`killed: ${reason}`);
+  }
+
+  // A strategy write is the state first, then each version (no transaction), and the agent's own
+  // rollback has no saved plan to finish: one cut short leaves version documents that disagree with
+  // state.strategy.activeId, such as two `active` ones (final review item 8). At start the document
+  // of the active id is made the only `active` one: any other `active` becomes `retired` (with the
+  // reason), the active id's becomes `active` if it is not; each change logged. Idempotent, so a
+  // retried init changes nothing more. The state is what the agent trades by, so it decides.
+  async function reconcileVersions(activeId) {
+    const why = `state.strategy.activeId is ${activeId}`;
+    for (const v of await versionsWithStatus(db, ['active'])) {
+      if (v._id === activeId) continue;
+      await setVersionStatus(db, v._id, 'retired', { reason: `reconciled at start: ${activeId} is the active version`, at: new Date(now()) });
+      log.warn(`version ${v._id}: active -> retired at start (${why})`);
+    }
+    const doc = await getVersion(db, activeId);
+    if (doc && doc.status !== 'active') {
+      await setVersionStatus(db, activeId, 'active', { at: new Date(now()) });
+      log.warn(`version ${activeId}: ${doc.status} -> active at start (${why})`);
+    }
   }
 
   // The environment only seeds the runtime limits on the first start. On every start the stored
