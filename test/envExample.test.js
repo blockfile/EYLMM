@@ -10,7 +10,7 @@ const lines = fs.readFileSync(path.join(root, '.env.example'), 'utf8').split(/\r
 const example = Object.fromEntries(lines.map((l) => { const i = l.indexOf('='); return [l.slice(0, i), l.slice(i + 1)]; }));
 
 test('.env.example lists every variable the config, the entries and the check read', () => {
-  const sources = ['src/config.js', 'agent.js', 'server.js', 'scripts/check.js'].map((f) => fs.readFileSync(path.join(root, f), 'utf8')).join('\n');
+  const sources = ['src/config.js', 'agent.js', 'server.js', 'learner.js', 'scripts/check.js'].map((f) => fs.readFileSync(path.join(root, f), 'utf8')).join('\n');
   const read = new Set([...sources.matchAll(/(?:env\.|r\.\w+\(\s*)['"]?([A-Z][A-Z0-9_]{2,})['"]?/g)].map((m) => m[1]));
   for (const name of read) assert.ok(Object.hasOwn(example, name), `${name} is missing from .env.example`);
   assert.ok(read.has('MONGODB_URI') && read.has('HARD_MAX_TRADE_PCT') && read.has('LOG_LEVEL'), 'the scan found the variables');

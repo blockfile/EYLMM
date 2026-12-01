@@ -1,0 +1,207 @@
+'use strict';
+// ELYMM's learner (stage 2 spec 1, 10): no keys, no wallet, no send context, a read-only RPC.
+// config → db → the `learner` lock → a pass every 60 s: renew the lease → take the operator's
+// learning_run requests → check due trials → resume or start a learning cycle. It writes its own
+// collections and asks the agent for every other change through `commands`; it never writes `state`.
+const os = require('os');
+const crypto = require('crypto');
+const { acquireLock, renewLock, releaseLock } = require('./src/db/lock');
+const { pendingCommands, finishCommand } = require('./src/db/commands');
+const { ensureBaseline } = require('./src/strategy/versions');
+const { stateForLearner, latestCycle } = require('./src/db/learning');
+const { createCycleRunner, LeaseLostError } = require('./src/learn/cycle');
+const { checkTrials } = require('./src/learn/trials');
+
+const LOCK_ID = 'learner';
+const LEASE_MS = 60_000; // spec 1: the agent lock's mechanics, a 60 s lease
+const LOOP_MS = 60_000; // a pass every minute; the lease is renewed at its start
+const RENEW_MS = 20_000; // inside a long cycle, the heartbeat renews at most this often
+const LOCK_POLL_MS = 5000; // start(): how often a held lock is looked at again
+const LOCK_GRACE_MS = 5000; // start(): a lease is taken over only this long after it ended
+const HOUR_MS = 3_600_000;
+const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const defaultOwner = () => `${os.hostname()}:${process.pid}:${crypto.randomBytes(4).toString('hex')}`;
+
+// The learner process. pass() is one pass of the loop; start() takes the lock (waiting out a
+// crashed learner's lease) and runs passes until stop() or a lost lease. cycleOptions go to
+// createCycleRunner (tests pass fakes for the collect step and the replay markets).
+function createLearner({ config, db, rpc, researcher = null, now = Date.now, sleep = defaultSleep, log, owner = defaultOwner(), cycleOptions = {} }) {
+  let stopping = false;
+  let lockLost = false;
+  let loop = null;
+  let wake = null;
+  let lastRenew = -Infinity;
+
+  async function renew() {
+    if (await renewLock(db, owner, LEASE_MS, { nowMs: now(), id: LOCK_ID })) {
+      lastRenew = now();
+      return;
+    }
+    lockLost = true;
+    stopping = true;
+    throw new LeaseLostError(owner);
+  }
+  // Between the steps of a cycle, its replays and its chain reads: a long step never outlives the lease.
+  async function heartbeat() {
+    if (lockLost) throw new LeaseLostError(owner);
+    if (now() - lastRenew >= RENEW_MS) await renew();
+  }
+
+  const runner = createCycleRunner({ db, rpc, config, researcher, now, log, heartbeat, shouldStop: () => stopping, ...cycleOptions });
+
+  async function cycleDue() {
+    const last = await latestCycle(db);
+    return !last || now() - new Date(last.startedAt).getTime() >= config.learn.everyHours * HOUR_MS;
+  }
+
+  async function pass() {
+    if (lockLost) throw new LeaseLostError(owner);
+    await renew();
+    const requests = await pendingCommands(db, { types: ['learning_run'] });
+    try {
+      for (const a of await checkTrials({ db, config, nowMs: now() })) log.info(`queued ${a.type} ${JSON.stringify(a.body)}`);
+    } catch (err) {
+      log.error(`checking the trials failed: ${err.message}`);
+    }
+    if (stopping) return;
+    const resumed = await runner.resume();
+    if (stopping || (resumed && resumed.status === 'running')) return;
+    if (!requests.length && !(await cycleDue())) return;
+    await runner.runCycle({
+      trigger: requests.length ? 'operator' : 'schedule',
+      onStart: async (cycle) => {
+        for (const r of requests) await finishCommand(db, r.id, { status: 'applied', result: { cycleId: cycle._id } });
+      },
+    });
+  }
+
+  async function run() {
+    try {
+      while (!stopping) {
+        const started = now();
+        try {
+          await pass();
+        } catch (err) {
+          if (err instanceof LeaseLostError) throw err;
+          log.error(`learner pass failed: ${err.message}`);
+        }
+        if (stopping) break;
+        await Promise.race([sleep(Math.max(0, LOOP_MS - (now() - started))), new Promise((r) => { wake = r; })]);
+      }
+    } finally {
+      if (!lockLost) await releaseLock(db, owner, { id: LOCK_ID }).catch(() => {});
+    }
+  }
+
+  // As the agent's start (final review item 5): after a hard crash the dead learner's lease is
+  // still stored; wait for it to end plus LOCK_GRACE_MS, looking again every LOCK_POLL_MS, and
+  // give up after two leases. → true once the lock is ours; false when stop() came while waiting.
+  async function takeLock() {
+    const giveUpAt = now() + 2 * LEASE_MS;
+    let waitingFor = null;
+    for (;;) {
+      if (stopping) {
+        if (waitingFor) log.info('stopped while waiting for the learner lock');
+        return false;
+      }
+      const held = await db.collection('locks').findOne({ _id: LOCK_ID });
+      const readyAt = held && held.expiresAt ? new Date(held.expiresAt).getTime() + LOCK_GRACE_MS : -Infinity;
+      if (!held || held.owner === owner || now() >= readyAt) {
+        if (await acquireLock(db, owner, LEASE_MS, { nowMs: now(), id: LOCK_ID })) {
+          lastRenew = now();
+          if (waitingFor) log.info(`took the learner lock after waiting for ${waitingFor}`);
+          return true;
+        }
+      }
+      const holder = held ? `${held.owner}, lease to ${held.expiresAt ? new Date(held.expiresAt).toISOString() : 'unknown'}` : 'unknown';
+      if (now() >= giveUpAt) throw new Error(`another ELYMM learner holds the lock (${holder}) and kept it for 2 leases (${(2 * LEASE_MS) / 1000} s): stop it first`);
+      if (!waitingFor) {
+        waitingFor = held ? held.owner : 'the lock';
+        log.info(`waiting for the learner lock (${holder}): taken once that lease is over by ${LOCK_GRACE_MS / 1000} s, for at most ${(2 * LEASE_MS) / 1000} s`);
+      }
+      await sleep(Math.min(LOCK_POLL_MS, Math.max(1, giveUpAt - now())));
+    }
+  }
+
+  // Takes the lock, refuses a database used for another token (as the agent does), makes sure the
+  // baseline version exists, then runs passes until stop(). Resolves when stopped; rejects with
+  // LeaseLostError when the lease is lost.
+  async function start() {
+    if (loop) return loop;
+    if (!(await takeLock())) return undefined;
+    try {
+      const state = await stateForLearner(db);
+      const stored = state && state.info && state.info.pool ? state.info.pool.token : null;
+      if (stored && String(stored).toLowerCase() !== String(config.token).toLowerCase()) {
+        throw new Error(`TOKEN ${config.token} is not the token this database was used for (${stored}): use a new MONGODB_DB per token (this one is "${config.mongoDb}")`);
+      }
+      await ensureBaseline(db, config);
+    } catch (err) {
+      await releaseLock(db, owner, { id: LOCK_ID }).catch(() => {});
+      throw err;
+    }
+    loop = run();
+    return loop;
+  }
+
+  // Finishes the current step (the cycle runner checks between steps), then releases the lock.
+  async function stop() {
+    stopping = true;
+    if (wake) wake();
+    if (loop) {
+      try { await loop; } catch { /* a lost lease is reported by start() */ }
+    } else if (!lockLost) {
+      await releaseLock(db, owner, { id: LOCK_ID }).catch(() => {});
+    }
+  }
+
+  return { owner, start, stop, pass };
+}
+
+async function main() {
+  require('dotenv').config();
+  const Anthropic = require('@anthropic-ai/sdk');
+  const { loadConfig } = require('./src/config');
+  const { createLog } = require('./src/log');
+  const { connect, ensureIndexes } = require('./src/db');
+  const { createLearnerRpc } = require('./src/learn/rpc');
+  const { createResearcher } = require('./src/learn/researcher');
+
+  const config = loadConfig(process.env);
+  const log = createLog({ name: 'learner', level: process.env.LOG_LEVEL || 'info' });
+  const { client, db } = await connect(config.mongoUri, config.mongoDb);
+  try {
+    await ensureIndexes(db);
+    // Read-only: allowSend false and guardSends dry-run inside createLearnerRpc. No wallet is loaded.
+    const rpc = createLearnerRpc(config);
+    const anthropic = config.anthropicApiKey ? new Anthropic({ apiKey: config.anthropicApiKey }) : null;
+    const researcher = anthropic ? createResearcher({ client: anthropic, db, config, now: Date.now, log }) : null;
+    const learner = createLearner({ config, db, rpc, researcher, log });
+    let stopping = false;
+    const shutdown = (signal) => {
+      if (stopping) return;
+      stopping = true;
+      log.info(`${signal}: finishing the current step, then stopping`);
+      learner.stop();
+    };
+    process.on('SIGINT', () => shutdown('SIGINT'));
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
+    log.info(`ELYMM learner for ${config.token}: a cycle every ${config.learn.everyHours} h, Claude ${anthropic ? config.learn.model : 'off (numeric search only)'}, auto mode ${config.learn.autoAllowed ? 'allowed (runtime switch)' : 'off'}`);
+    if (!anthropic) log.warn('no ANTHROPIC_API_KEY: candidates come from the numeric search only, and explanations from the template');
+    await learner.start(); // resolves on stop(); rejects when the lease is lost
+  } finally {
+    await client.close().catch(() => {});
+  }
+}
+
+if (require.main === module) {
+  main().then(
+    () => process.exit(0),
+    (err) => {
+      process.stderr.write(`ELYMM learner stopped: ${err.message}\n`);
+      process.exit(1); // pm2 restarts it
+    },
+  );
+}
+
+module.exports = { createLearner, LEASE_MS, LOOP_MS, RENEW_MS, LOCK_ID };
