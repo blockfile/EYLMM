@@ -289,7 +289,7 @@ Two calls per cycle, through the Anthropic SDK as stage 1's intel client makes t
   - the active version, the ranges and the step bound;
   - the numeric search's top results on training data;
   - **its notebook**: the last `LEARN_NOTEBOOK_CYCLES` (10) cycles' diagnoses, candidates, what each scored in validation and stress, and whether it passed, shadowed, was promoted or rolled back.
-  Output (schema-checked): `{ diagnosis: string[] (≤ 5), candidates: [{ changes: { <param>: value }, hypothesis: string, expected: string }] (≤ 3), note_for_next_cycle: string }`. Unknown parameters, out-of-range values and steps over the bound are dropped, each with a recorded reason.
+  Output (schema-checked): `{ diagnosis: string[] (≤ 5), candidates: [{ changes: { <param>: value }, hypothesis: string, expected: string }] (≤ 3), note_for_next_cycle: string }`. Unknown or fixed parameters are dropped, and out-of-range values and steps over the bound are clamped to the range and the step bound, each with a recorded reason.
 - **Explanation call,** only when there is a winner: given the winner's changes and evidence, a plain-language explanation of at most 120 words for the operator and the public page. It must say what changed, why, and what the evidence was, with no promise of returns.
 - **Failure** of either call (timeout, error, budget, schema) is recorded on the cycle and never stops it: without the research call the numeric candidates go on alone; without the explanation a fixed template lists the changes and the evidence.
 
