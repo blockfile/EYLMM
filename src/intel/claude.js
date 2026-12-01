@@ -107,7 +107,9 @@ function buildRequest(config, { trigger, rulesState, summaryInput }) {
   };
 }
 
-function readReply(res) {
+// Reads a structured-output reply and validates it with `validate(obj) → { ok, errors }`. Shared
+// with the learner's researcher (src/learn/researcher.js), which has other schemas.
+function readJsonReply(res, validate) {
   const block = Array.isArray(res && res.content) ? res.content.find((b) => b && b.type === 'text') : null;
   const output = block ? block.text : null;
   if (res && res.stop_reason === 'refusal') return { output, parsed: null, error: 'refusal' };
@@ -119,10 +121,12 @@ function readReply(res) {
   } catch (err) {
     return { output, parsed: null, error: `invalid json: ${err.message}` };
   }
-  const v = validateIntel(obj);
+  const v = validate(obj);
   if (!v.ok) return { output, parsed: null, error: `schema: ${v.errors.join('; ')}` };
   return { output, parsed: obj, error: null };
 }
+
+const readReply = (res) => readJsonReply(res, validateIntel);
 
 function pickUsage(u) {
   if (!u) return null;
@@ -199,4 +203,7 @@ function createIntel({ client, db, config, now = Date.now, log }) {
   return { enabled: true, maybeRead, inFlight: () => current !== null };
 }
 
-module.exports = { createIntel, buildRequest, SYSTEM_PROMPT, IntelTimeoutError };
+module.exports = {
+  createIntel, buildRequest, SYSTEM_PROMPT, IntelTimeoutError,
+  callWithTimeout, describeError, pickUsage, readJsonReply, readReply,
+};
