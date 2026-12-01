@@ -1,0 +1,382 @@
+# ELYMM stage 2: learning from its own results
+
+**Date:** 2026-12-01
+**Status:** approved by the owner in conversation. The answers: goal "Profit within risk", applying "Approval, auto switch", scope "Strategy + regimes", history "Other tokens, then own", Claude's role "A: researches, replay judges", section 1 "yes build it". The owner did not see sections 3 to 14 before building began; every choice made there is listed in the Decisions table, marked *default*, and can be overruled.
+
+Builds on the stage 1 spec, `docs/superpowers/specs/2026-12-01-elymm-design.md` ("stage 1 spec §N" below), and on stage 1's code as merged to `main` at 0d6fc51. `docs NNNN` means line NNNN of `D:\projects\montra\docs\montra\llms-full.txt`.
+
+## Why
+
+Stage 1 adapts to the market: every tick it classifies the market and trades by a fixed table. It never learns: the same market gives the same response forever, however that response has worked out.
+
+The concept PDF's section 7 asks for learning that is "controlled and evidence-based":
+- keep a dataset of market states, decisions, fills, fees, slippage, inventory and the price movement that followed;
+- evaluate decisions on execution quality, realized P&L, inventory risk and adverse selection;
+- train candidates offline and test them by simulation and historical replay, against a stable baseline, with stress scenarios for thin liquidity, sudden selling and abnormal activity;
+- promote a new strategy only when it passes set performance and risk thresholds, and keep rollback;
+- never modify its own code or bypass its safety constraints.
+
+It also fixes the LLM's role: it "should interpret complex context, summarize market conditions, explain anomalies, and recommend strategy adjustments. It should not be the low-latency pricing calculator, direct transaction signer, or sole authority for risk decisions."
+
+Stage 2 builds exactly that. Claude is the researcher: it reads the measured results, diagnoses what went wrong and proposes changes with its reasons. A deterministic replay of recorded markets is the judge. The operator, or a two-key auto switch, promotes.
+
+The frontend (`D:\projects\professionalsht-1`) already shows a Learn panel with a fixed baseline, versions, markouts and "promoted only if they beat the baseline, with rollback". Stage 2's API serves those numbers for real (section 11).
+
+## Decisions
+
+| Question | Decision |
+| --- | --- |
+| What "better" means | **Profit within risk** (owner). Profit and loss marked to market, less penalties for drawdown and for inventory away from its target (section 7.4). |
+| How a change is applied | **Approval, with an auto switch** (owner). By default the operator approves each proposal. An auto mode sits behind two keys, `LEARN_AUTO_ALLOWED` in the environment and the runtime `learning` switch, both off. Section 9. |
+| What learning may change | **Strategy knobs and the regime table** (owner): the four strategy knobs, the per-state rows, and the three classifier thresholds. Never the risk limits, the integrity rules or the `HARD_*` ceilings. Section 3. |
+| Where history comes from | **Other Montra tokens first, then its own** (owner). Section 5. |
+| Claude's role | **Researcher; the replay judges** (owner, approach A), with a day of shadow paper trading before a proposal. Claude's market reads also get their own track record. |
+| Where learning runs | *default:* a third process, `learner.js`, with no keys. The agent stays the only writer of `state`; the learner asks for changes through `commands`, as the server does. |
+| How often | *default:* every 24 h (`LEARN_EVERY_HOURS`), and on an operator command. |
+| How the replay prices a trade | *default:* Uniswap v4 math on the liquidity and price that the pool's last recorded `Swap` left, checked against the real quotes of paper fills (section 7.2). |
+| What the replay classifies with | *default:* the rules alone. Claude's reads cannot be replayed (none exist for other tokens, and replaying them would cost a call per step). Claude can only add caution in production, so the replay measures the floor. |
+| Shadow trial | *default:* 24 h on paper beside the active version (`LEARN_SHADOW_HOURS`). |
+| After a promotion | *default:* 48 h probation in both modes, with the previous version as the shadow. If the previous version does clearly better, or a loss limit trips, the agent rolls back by itself. Rolling back to settings that were already approved is always allowed. |
+| Auto mode's reach | *default:* each promotion moves each number at most 25 % of its current value (`LEARN_MAX_STEP_PCT`). Switching a side back on for a state (`allowBuys`/`allowSells` false → true) always needs the operator. |
+| Claude model and budget | *default:* `claude-opus-5-5`, adaptive thinking, structured output, its own daily budget `LEARN_DAILY_BUDGET_USD` (5). |
+| Frontend extras | *default:* out of scope. Market cap, holders, a swap SSE event and CORS `exposedHeaders` are separate work (section 15). |
+
+## 1. Processes
+
+| Process | Command | New in stage 2 | Holds keys |
+| --- | --- | --- | --- |
+| `agent.js` | `npm run agent` | Reads the active strategy version every tick; runs a shadow version on paper; applies strategy commands; rolls back on probation | yes |
+| `server.js` | `npm start` | Learning routes, the `learning` SSE event, strategy operator routes | no |
+| `learner.js` | `npm run learner` | Collects history, measures, searches, asks Claude, replays, gates, proposes | **no** |
+
+- **One learner.** It holds a lease in `locks` (`_id: "learner"`), with the agent lock's mechanics (stage 1 spec §10, final review item 5).
+- **No sends.** The learner has no wallet and builds no send context. Its RPC client is created with `allowSend: false` and wrapped by `guardSends({ dryRun: true })`, as `scripts/check.js` is.
+- **One writer of `state`.** The learner never writes `state`. It writes its own collections (section 12) and queues commands (`commands`, `source: "learner"`), which the agent applies within a tick like the operator's.
+- **The learner is optional.** Without it, the agent runs the active version (v1.0 baseline unless one was promoted) and behaves exactly as in stage 1.
+
+## 2. Source layout
+
+```
+learner.js                    entry: config, Mongo, read RPC, lock, the cycle loop
+src/strategy/
+  params.js                   the parameter set: names, ranges, baseline v1.0, validation, clamping, step bounds
+  versions.js                 strategies collection: create, get, list, the active/shadow/probation view
+src/learn/
+  corpus.js                   discovering other tokens (TokenLaunched), choosing them, backfilling their swaps
+  measure.js                  markouts, execution cost, P&L by state, outcome counts
+  trackRecord.js              scoring Claude's market reads against what followed
+  replay/market.js            rebuilding a pool's market from recorded swaps
+  replay/impact.js            v4 single-range pricing of a hypothetical trade; model error against paper fills
+  replay/run.js               one version over one segment: engine, rules, risk checks, paper portfolio, score
+  replay/stress.js            the stress transforms
+  search.js                   numeric candidates around the active version
+  researcher.js               Claude: diagnosis and proposals; the explanation of a winner
+  gates.js                    splits, the pass rules, choosing a winner
+  cycle.js                    one learning cycle, step by step, persisted
+src/api/learning.js           public learning routes and operator strategy routes
+```
+
+Changed: `src/engine/signal.js` and `src/engine/states.js` (the state table is passed in), `src/intel/rules.js` (thresholds passed in, already so), `src/intel/summary.js` and `src/intel/claude.js` (the track record block), `src/market/ingest.js` (liquidity and tick kept), `src/agent/tick.js` and `src/agent/commands.js` (versions, shadow, probation), `src/api/*`, `src/config.js`, `docs/API.md`, `README.md`, `.env.example`.
+
+## 3. Strategy versions (`src/strategy/`)
+
+### 3.1 The parameter set
+
+A version holds exactly these, and nothing else:
+
+| Group | Parameter | Stage 1 source | Baseline v1.0 | Range |
+| --- | --- | --- | --- | --- |
+| Strategy | `edgeBps` | `EDGE_BPS` | 50 | 10 – 300 |
+| Strategy | `refHalflifeMin` | `REF_HALFLIFE_MIN` | 30 | 5 – 240 |
+| Strategy | `targetTokenPct` | `TARGET_TOKEN_PCT` | 50 | 20 – 80 |
+| Strategy | `sizeScale` | new (stage 1 is 1) | 1 | 0.1 – 1 |
+| Classifier | `volHigh` | `VOL_HIGH` | 0.03 | 0.01 – 0.1 |
+| Classifier | `thinImpactBps` | `THIN_IMPACT_BPS` | 100 | 30 – 300 |
+| Classifier | `trendPct` | `TREND_PCT` | 10 | 3 – 30 |
+| Regime rows | `states.<s>.thresholdMult` for `trending_up`, `trending_down`, `thin`, `volatile` | stage 1 spec §5.1 table | 1.25, 1.5, 1.5, 2 | 1 – 4 |
+| Regime rows | `states.<s>.sizeMult` for `calm`, `trending_up`, `trending_down`, `thin`, `volatile` | same | 1, 0.75, 0.5, 0.5, 0.5 | 0 – 1 |
+| Regime rows | `states.<s>.allowBuys`, `states.<s>.allowSells` for the same five | same | as stage 1 | boolean |
+
+- **Fixed, not learnable:** `calm.thresholdMult` stays 1 (`edgeBps` scales the whole table). The `manipulated` and `unknown` rows stay "never trade". The inventory-skew factor (2) and the size ramp (`|d| / 2t`) stay as stage 1.
+- **`sizeScale`** multiplies the stage 1 size formula: `capital × MAX_TRADE_PCT/100 × min(1, |d|/(2t)) × size_mult × sizeScale`. It can only shrink a trade. `MAX_TRADE_PCT` stays an operator limit, and the `trade_size` check still caps every trade.
+- **Ranges** live in `params.js`, and the environment may only narrow them (`LEARN_RANGE_<PARAM>=min,max`, inside the built-in range, or config throws). Every value in a stored version is validated against them on read; a version that fails is refused and the agent stays on the version it has, with an `error` log and a `status` event.
+- **Baseline v1.0** is built at first start from the environment's stage 1 values (`EDGE_BPS` and the rest), so an operator who tuned stage 1 by hand keeps those values as the baseline. Its `source` is `baseline`. A stage 1 value outside its built-in range widens that range to include it (logged once), so the baseline is always valid as it stands.
+
+### 3.2 A version
+
+`strategies` collection, one document per version, immutable once written except for `status` and its timestamps:
+
+```
+{ _id: "v1.3", seq: 4, label: "v1.3", parentId: "v1.2", source: "baseline" | "learned",
+  params: { ... }, createdAt, cycleId,
+  status: "candidate" | "shadow" | "proposed" | "active" | "retired" | "rejected" | "rolled_back",
+  statusAt, activatedAt, retiredAt,
+  evidence: { replay: {...}, stress: {...}, own: {...}, shadow: {...} },
+  explanation: "plain-language text from Claude, at most 120 words",
+  changes: [{ param, from, to }] }
+```
+
+- **Labels.** v1.0 is the baseline. Each promotion bumps the minor number (v1.1, v1.2 …). A rollback activates an existing version again; it creates nothing.
+- **Exactly one active version.** `state.strategy = { activeId, shadowId, shadowStartedAt, probation: { previousId, until } | null }`, written only by the agent.
+- **The agent reads the active version every tick**, after commands and before the reference price. It passes `refHalflifeMin` to `updateRef`, the classifier thresholds to `classifyByRules`, and the strategy knobs and state table to `decideSignal`. Nothing else reads `config.engine` or the classifier thresholds once a version exists.
+
+## 4. What the agent does with versions (`src/agent/`)
+
+### 4.1 Commands
+
+New command types, queued by the operator (through the server) or by the learner, applied by the agent within one tick (stage 1 spec §8 "Replies and validation"):
+
+| Type | Queued by | Effect |
+| --- | --- | --- |
+| `strategy.shadow` `{ versionId }` | learner | Starts the shadow trial of a `candidate`: `status: "shadow"`, `state.strategy.shadowId`, a fresh shadow paper portfolio. Refused while a shadow trial or probation is running, or a version is `proposed`. |
+| `strategy.propose` `{ versionId }` | learner | Marks a version that passed its shadow trial `proposed`, and emits `learning` (`reason: "proposed"`). |
+| `strategy.activate` `{ versionId }` | operator (approve), learner (auto mode only) | Makes a `proposed` version active and starts probation (4.3). The learner's command is refused unless both auto keys are on (section 9) and the change switches no side back on. |
+| `strategy.reject` `{ versionId, reason }` | operator | `proposed` → `rejected`. |
+| `strategy.rollback` `{ toId? }` | operator; agent itself (4.3) | Activates `toId`, or the version active before the current one, ending any probation. Allowed in any mode, because it only returns to settings that were already active. |
+
+Every one is recorded in `commands` with its result, and a `learning` SSE event follows.
+
+### 4.2 Shadow trial
+
+While `state.strategy.shadowId` is set, each tick runs a second decision with the shadow version's parameters, on the same market read, metrics, anomalies and effective state:
+- **Paper only, always.** It has its own portfolio (`portfolio` row `mode: "shadow"`, seeded at the start of the trial with the paper portfolio's capital split at the shadow's `targetTokenPct`), its own decisions (`decisions` with `mode: "shadow"`, `versionId`) and its own trades (`trades` with `mode: "shadow"`).
+- **Every risk check runs**, on the shadow's own trade history and portfolio, with the same operator limits.
+- **It never sends, never touches the live or paper rows,** and never counts toward their checks (volume share, net buy, gaps).
+- **Its fills** use stage 1's paper fill (stage 1 spec §5.3): the same latency, the same quote.
+- After `LEARN_SHADOW_HOURS` the learner reads the trial (section 8.4) and queues `strategy.propose` or marks the version `rejected`; the agent then clears `shadowId`.
+
+### 4.3 Probation and automatic rollback
+
+When a version is activated, the version it replaced is `retired` and runs as the shadow, with 4.2's machinery, for `LEARN_PROBATION_HOURS` (48): `state.strategy.shadowId = previousId` and `state.strategy.probation = { previousId, until }`. During probation:
+- **The agent rolls back by itself** when the daily-loss pause or the drawdown kill trips. It queues nothing: it applies `strategy.rollback` to `previousId` on the spot, marks the new version `rolled_back`, and emits `learning` (`reason: "rolled_back"`, with the trigger).
+- **The learner rolls back** when, at the end of probation, the previous version's shadow score beats the new version's paper score by more than `LEARN_ROLLBACK_MARGIN` (section 7.4 units), measured over the same probation hours.
+- At the end of probation without a rollback, the shadow stops and the previous version stays `retired`. A rollback makes it `active` again and marks the version it replaces `rolled_back`.
+
+Probation and rollback work the same in approval and auto mode.
+
+## 5. History (`src/learn/corpus.js`, `src/market/ingest.js`)
+
+### 5.1 Swap records keep liquidity and tick
+
+`decodeSwap` keeps the PoolManager `Swap` event's `liquidity` and `tick` with `sqrtPriceX96`. Stage 1 swap documents lack them; the replay treats such a swap as carrying the last known liquidity, and the learner backfills the missing values for the own token once (5.3).
+
+### 5.2 Other tokens (the corpus)
+
+- **Discovery.** `TokenLaunched` logs from the Montra factory (docs 1885), read from the factory's deployment block, give each token's `token`, `poolId`, `quote` and `quoteIsCurrency0`. Decimals and symbols come from the same reads as `resolvePool`.
+- **Choice.** Every `LEARN_CORPUS_REFRESH_DAYS` (7) the learner picks up to `LEARN_CORPUS_SIZE` (8) tokens, other than the own token, with at least `LEARN_CORPUS_MIN_SWAPS_DAY` (50) swaps a day on average over the last `LEARN_WINDOW_DAYS` (30), counted from the `Swap` logs themselves. Tokens with the own token's quote are taken first, then by swap count. `LEARN_CORPUS_TOKENS` (a comma list of addresses) replaces the choice entirely.
+- **Backfill.** For each chosen token, the pool's `Swap` and `FeeAccrued` logs over the window, with traders, through stage 1's `ingestSwaps` and its pairing, into `corpus_swaps` (keyed by `poolId`, unique `txHash + logIndex`). A per-token cursor in `corpus_tokens` makes each later cycle read only new blocks.
+- **The RPC's limits** (docs 2191-2192): a query names the PoolManager and the indexed pool id, so up to 100,000 blocks a query; at most 5 `eth_getLogs` in a batch. The learner's client has its own rate, `LEARN_RPC_PER_SEC` (5), well under the agent's, and treats Montra's busy reply as stage 1's client does.
+- **Pruning.** Corpus swaps older than the window plus 7 days are deleted at each cycle. A token dropped from the corpus keeps its rows until they age out.
+
+### 5.3 The own token
+
+The own token's swaps are already in `swaps`, kept forever. At its first cycle the learner reads the pool's logs back to its `TokenLaunched` block, fills any gap before the agent's first cursor, and fills in `liquidity` and `tick` on stage 1 rows. Snapshots (7-day TTL) are not needed: the replay rebuilds the market from swaps alone.
+
+### 5.4 How much each counts
+
+- **Segments.** History is cut into 24 h segments per token (UTC days). A segment with fewer than 20 swaps is skipped.
+- **Weights.** A corpus segment weighs 1. An own-token segment weighs `LEARN_OWN_WEIGHT` (3).
+- **The own-token gate.** Once the own token has at least `LEARN_OWN_MIN_DAYS` (7) scored segments, a candidate must also pass on the own token's validation segments alone (section 8.2). Before that, the corpus decides, and the proposal says so.
+
+## 6. Measuring results (`src/learn/measure.js`, `src/learn/trackRecord.js`)
+
+Each cycle measures the agent's own trades and decisions, paper and live separately, over the window:
+
+| Measure | How |
+| --- | --- |
+| **Markouts** | For each filled trade, the pool's mid at fill time + 1, 5 and 30 min (the last swap's price at or before that time), signed so that positive is good for us: `(mid_later − price) / price` for a buy, the negative for a sell, in bps. Stored on the trade (`markouts: { m1, m5, m30 }`) once all three are due. |
+| **Execution cost** | Per fill: `(price − mid_at_decision) / mid_at_decision` for a buy, the negative for a sell, in bps. It includes the fee and price impact. Stored as `costBps`. |
+| **Adverse selection** | The share of fills whose `m5` is negative, and the mean `m5`, overall and by state. |
+| **P&L by state** | Each fill is booked to the effective state of its decision. Realized P&L and the m30 markout value are summed per state and per side. |
+| **Outcome counts** | Decisions by outcome (`paper_filled`, `live_filled`, `blocked`, `wait`, `reverted`, `error`) and blocked decisions by failing check code. |
+| **Claude's track record** | For each intel read, what followed over the next 30 min: the realized 15 min volatility and 1 h price change at +30 min (computed by stage 1's `computeMetrics`), and the states the rules gave on the ticks in between. A read is **confirmed** when the rules reached its state, or a more careful one by `STATE_ORDER`, on at least a third of those ticks. Per stated state: count, confirmed share, mean realized volatility, mean price change, and the P&L of fills made while it was in force. |
+
+- Markouts and costs are written onto `trades` by the learner (a field-level `$set` on documents the agent has finished with: `status` filled and settled). They are the only fields the learner writes outside its own collections.
+- The measurement report of each cycle is stored in its `learning_cycles` document (section 12).
+- **The track record goes back to Claude's market reads.** Stage 1's market-read input (stage 1 spec §4) gains a `trackRecord` block: the latest per-state table, numbers only. The system prompt gains one paragraph: the table is how its own earlier reads of this market turned out; use it to calibrate confidence. Its role is unchanged: its read can still only add caution.
+
+## 7. The replay (`src/learn/replay/`)
+
+### 7.1 Rebuilding a market
+
+For one token and one segment, `market.js` turns the recorded swaps (own: `swaps`; corpus: `corpus_swaps`) into a step series. Every `LEARN_STEP_SEC` (15 s) from the segment's start, each step has:
+- **mid**, from the last swap's `sqrtPriceX96` at or before the step;
+- **liquidity**, the same swap's `liquidity`;
+- **fee**, the rate of the last swap with a paired `FeeAccrued`: its fee over the swap's input amount, in pips (a segment that overlaps a token's anti-snipe window is skipped, so the rate is the pool's settled `totalFee`);
+- **the swaps since the last step**, with traders, as stage 1's metrics and anomaly detectors take them;
+- **a depth probe**, computed by `impact.js` for stage 1's three probe sizes.
+
+The first 6 h before each segment are replayed as warm-up (the EMA, the metric windows, the anomaly TTLs) and not scored.
+
+### 7.2 Pricing a hypothetical trade (`impact.js`)
+
+- **Within one liquidity range,** a v4 swap of `amountIn` (after the fee, `amountIn × (1 − fee/1e6)`) moves the price by: token0 in, `1/√P' = 1/√P + Δx/L`; token1 in, `√P' = √P + Δy/L`. The amount out is the difference in the other reserve. Montra pools start as one seeded range (docs 1402), and stage 1's `price_impact` check caps a trade at `MAX_IMPACT_BPS` (100), so a trade the replay lets through moves the price by at most about 1 % and does not cross the range.
+- **The price path is the recorded one.** Our hypothetical trade is filled at the modelled price, and the market continues as it really did: the replay assumes we are a price taker. To keep that honest:
+  - the `volume_share` check (20 % of pool volume) runs in the replay as in production;
+  - our own simulated price impact over the last 60 min is carried into the next fills of the same side, decaying linearly to zero over `LEARN_IMPACT_DECAY_MIN` (10), so that repeated buys into a dip pay for each other.
+- **Model error.** For every own paper fill in the window, `impact.js` prices the same trade from the swap before the decision's block and compares it with the fill's real quote. The cycle stores the median and the 90th percentile of the absolute error in bps. With at least 20 such fills and a median above `LEARN_MAX_MODEL_ERROR_BPS` (25), the cycle refuses to propose and says why.
+
+### 7.3 Running a version (`run.js`)
+
+For one version and one segment, every step does what the agent does every tick, with the same code:
+1. `updateRef` with the version's `refHalflifeMin`;
+2. `computeMetrics` and `detectAnomalies` on the replayed swaps and steps;
+3. `classifyByRules` with the version's thresholds (the effective state is the rules' state; section "Decisions");
+4. `decideSignal` with the version's knobs and table;
+5. the proposal priced by `impact.js`;
+6. `runChecks` with every stage 1 check, using the operator's current runtime limits and the replayed portfolio and trade history. `stale_data`, `anti_snipe` and `band_in_range` pass by construction; `balance` keeps stage 1's gas reserve rule;
+7. a paper fill `PAPER_LATENCY_SEC` later, priced from the step it lands on.
+
+The daily-loss and drawdown checks act as in production: a tripped daily loss stops the segment's trading for the rest of the day, a tripped drawdown stops the segment.
+
+Each segment starts from the same capital, `LEARN_REPLAY_CAPITAL_QUOTE` (default: the paper portfolio's starting quote), split at the version's `targetTokenPct` at the segment's first mid.
+
+### 7.4 The score
+
+Per segment, in percent of starting capital:
+- `returnPct`: end capital minus start capital, both marked at mid, over start capital;
+- `maxDrawdownPct`: the worst fall of marked capital from its running peak;
+- `inventoryDevPct`: the time-weighted mean of `|tokenValueShare − targetTokenPct/100| × 100`.
+
+`score = returnPct − LEARN_DD_WEIGHT (1.0) × maxDrawdownPct − LEARN_INV_WEIGHT (0.02) × inventoryDevPct`.
+
+A segment where the drawdown check would have killed scores its value at the kill and counts as **breached**.
+
+### 7.5 Stress scenarios (`stress.js`)
+
+Each validation segment is also replayed under three transforms of its recorded market, for both the candidate and the baseline:
+
+| Scenario | Transform |
+| --- | --- |
+| `thin` | Every recorded `liquidity` divided by 2 (prices unchanged): impact doubles. |
+| `selloff` | At a random point in the segment (seeded by the segment id), the mid falls 30 % over 5 min and recovers half of that, linearly, over the next 6 h; liquidity is unchanged. |
+| `abnormal` | Every swap in a random 2 h window (seeded) is duplicated as a round trip by one trader, so stage 1's `round_trip` and `concentration` detectors fire. |
+
+## 8. Search, Claude and the gates
+
+### 8.1 Splits
+
+Within `LEARN_WINDOW_DAYS`, per token, the most recent 30 % of segments are **validation**; the rest are **training**. The baseline in every comparison is the version active when the cycle started.
+
+### 8.2 Candidates and the pass rule
+
+1. **Numeric search** (`search.js`). `LEARN_SEARCH_SIZE` (24) candidates, each moving 1 to 3 numeric parameters of the active version, chosen at random (seeded by the cycle id) within the parameter's range and within `LEARN_MAX_STEP_PCT` of its current value. Booleans are not searched. All are replayed on the training segments; the best 3 by weighted mean score go on.
+2. **Claude's candidates** (8.3): up to 3, clamped to the ranges and step bound.
+3. **Validation.** Every remaining candidate and the baseline are replayed on the validation segments and under the stress scenarios.
+
+A candidate **passes** when all of these hold:
+- its weighted mean validation score beats the baseline's by at least `LEARN_MIN_GAIN` (0.10);
+- it beats the baseline on at least `LEARN_MIN_WIN_PCT` (55) % of validation segments;
+- in each stress scenario, its mean score is at least the baseline's minus `LEARN_STRESS_TOLERANCE` (0.25), and it breaches no more segments than the baseline;
+- with the own-token gate open (5.4), its mean own-token validation score is at least the baseline's;
+- the model error check (7.2) did not refuse the cycle.
+
+The passing candidate with the best weighted mean validation score is the **winner**. No winner, no proposal; the cycle still records everything.
+
+### 8.3 Claude as researcher (`researcher.js`)
+
+Two calls per cycle, through the Anthropic SDK as stage 1's intel client makes them (`maxRetries: 0`, abort on timeout, structured output, a cached system prompt), with `LEARN_MODEL` (`claude-opus-5-5`), adaptive thinking, and its own budget `LEARN_DAILY_BUDGET_USD` (5), tracked like `INTEL_DAILY_BUDGET_USD`.
+
+- **Research call,** after measuring and the numeric search's training results. Input, numbers and short labels only (no addresses, no keys; traders never appear):
+  - the measurement report (section 6) and Claude's track record;
+  - the active version, the ranges and the step bound;
+  - the numeric search's top results on training data;
+  - **its notebook**: the last `LEARN_NOTEBOOK_CYCLES` (10) cycles' diagnoses, candidates, what each scored in validation and stress, and whether it passed, shadowed, was promoted or rolled back.
+  Output (schema-checked): `{ diagnosis: string[] (≤ 5), candidates: [{ changes: { <param>: value }, hypothesis: string, expected: string }] (≤ 3), note_for_next_cycle: string }`. Unknown parameters, out-of-range values and steps over the bound are dropped, each with a recorded reason.
+- **Explanation call,** only when there is a winner: given the winner's changes and evidence, a plain-language explanation of at most 120 words for the operator and the public page. It must say what changed, why, and what the evidence was, with no promise of returns.
+- **Failure** of either call (timeout, error, budget, schema) is recorded on the cycle and never stops it: without the research call the numeric candidates go on alone; without the explanation a fixed template lists the changes and the evidence.
+
+### 8.4 Shadow and proposal
+
+The winner is written as a version with `status: "candidate"` and the learner queues `strategy.shadow`. After `LEARN_SHADOW_HOURS` (24) the learner scores the shadow's paper portfolio and the paper row over the same hours, with section 7.4's formula. The trial passes when the shadow's score is at least the paper row's minus `LEARN_SHADOW_TOLERANCE` (0.25) and the shadow breached no loss limit. It then queues `strategy.propose`; otherwise it marks the version `rejected` with the reason. A shadow trial with no trades by either side passes on the replay evidence alone, and the proposal says so.
+
+One version at a time is in shadow, proposed or on probation. A cycle that finds a winner while one is pending records it and stops there.
+
+## 9. Applying a proposal
+
+| Mode | What happens to a `proposed` version |
+| --- | --- |
+| **Approval** (default) | Nothing, until the operator calls `POST /api/operator/strategy/approve`. `.../reject` rejects it. It waits indefinitely; a later cycle's winner is recorded but not shadowed while it waits. |
+| **Auto** | The learner queues `strategy.activate` at once. |
+
+- **Auto needs both keys:** `LEARN_AUTO_ALLOWED=true` in the environment and the runtime `learning` switch on (`POST /api/operator/live { "learning": true }`, refused with 409 `not_allowed_by_env` when the environment forbids it). Both are off by default, as with live swaps and funding.
+- **Even in auto mode,** a version that switches a side back on for a state (`allowBuys` or `allowSells` from false to true) is left `proposed` for the operator.
+- **Live trading uses the active version too.** There is one active version for paper and live. The live switch is unaffected: activating a version never turns live trading on.
+
+## 10. Errors and recovery
+
+- **A cycle is a sequence of persisted steps** (`collect`, `measure`, `search`, `research`, `validate`, `explain`, `shadow`), each recorded on its `learning_cycles` document with its result or error. A crashed learner resumes an unfinished cycle at its first unfinished step, unless the cycle is older than `LEARN_EVERY_HOURS`, in which case it is closed as `abandoned` and a new one starts.
+- **A failed step** is recorded and ends the cycle as `failed`, except `research` and `explain`, which degrade (8.3). The next cycle starts on schedule.
+- **The RPC** fails as in stage 1: retried with backoff, and a collect step that cannot finish uses what it has, recording the gap.
+- **The agent never waits on the learner.** No learner, a crashed learner or a stuck cycle leaves the agent on its active version.
+- **A version the agent cannot validate** (3.1) is refused; the agent stays on the version it has.
+
+## 11. API (`src/api/learning.js`)
+
+Public (no key, rate-limited like stage 1's routes):
+
+| Route | Returns |
+| --- | --- |
+| `GET /api/strategy` | The active version (label, params, source, activatedAt, explanation, changes from its parent), the baseline's label, the shadow (if any, with its start and the hours left), probation (if any), and the auto mode's two keys |
+| `GET /api/strategy/versions` | Every version, newest first, paginated as stage 1 (`?limit=`, `?before=`) |
+| `GET /api/learning` · `GET /api/learning/latest` | Cycles: when, steps and their results, the measurement summary, candidates (source, changes, training, validation and stress scores, pass or why not), the winner, Claude's diagnosis, the model error, the outcome |
+| `GET /api/performance?mode=paper\|live\|shadow` | Markout means (m1, m5, m30), the adverse-selection share, mean execution cost, outcome counts, blocked counts by check, P&L by state |
+| `GET /api/intel/track-record` | Claude's per-state track record |
+
+- `GET /api/status` gains `strategy: { active, shadow, probation }` (labels).
+- `GET /api/trades` items gain `markouts` and `costBps` once measured.
+- **SSE:** one new event type, `learning`, with `reason` `cycle_finished`, `shadow_started`, `proposed`, `activated`, `rejected`, `rolled_back` or `probation_passed`, and the version or cycle.
+
+Operator (`x-api-key`, stage 1's rules; each answers `202` with a command):
+
+| Route | Body | Command |
+| --- | --- | --- |
+| `POST /api/operator/strategy/approve` | `{ "versionId" }` | `strategy.activate` |
+| `POST /api/operator/strategy/reject` | `{ "versionId", "reason" }` | `strategy.reject` |
+| `POST /api/operator/strategy/rollback` | `{ "toId"? }` | `strategy.rollback` |
+| `POST /api/operator/learning/run` | `{}` | a cycle on the learner's next check (the learner polls `commands` for `learning.run` every minute) |
+| `POST /api/operator/live` | `{ "learning"?: bool }` added | the auto switch |
+
+`docs/API.md` documents all of it with example JSON, as stage 1's routes are.
+
+## 12. Data (MongoDB)
+
+| Collection | Holds | Kept |
+| --- | --- | --- |
+| `strategies` | versions (3.2) | forever |
+| `learning_cycles` | one per cycle: steps, measurement report, candidates and scores, Claude's input digest and output, model error, winner, outcome | forever |
+| `corpus_tokens` | chosen tokens: pool, quote, decimals, chosen at, cursor | forever |
+| `corpus_swaps` | other tokens' swaps (unique `poolId + txHash + logIndex`) | window + 7 d |
+| `portfolio` · `decisions` · `trades` | gain `mode: "shadow"` rows and a `versionId` on each decision and trade | as stage 1 |
+| `state` | gains `strategy` (3.2) and `switches.learning` | as stage 1 |
+
+Indexes: `strategies {seq:-1}`, `strategies {status:1}`, `learning_cycles {startedAt:-1}`, `corpus_swaps {poolId:1, blockTime:1}` and the unique key, `trades {mode:1, markouts:1}`, `decisions {mode:1, versionId:1, at:-1}`.
+
+## 13. Testing
+
+Everything runs on stage 1's fakes (fake chain, in-memory MongoDB, fake Anthropic client); nothing touches the network.
+
+- **Parameters:** every range and the step bound are enforced; a version with an unknown, out-of-range or forbidden parameter (a risk limit, a `manipulated` row) is refused by validation, by the researcher's clamp, and by the agent.
+- **Same code in replay and production:** a test drives the agent's tick and the replay's step over the same recorded market and asserts the same decisions.
+- **Pricing:** `impact.js` against the fake chain's quoter on single-range pools, both quote sides, both directions, within 1 bp.
+- **A replay with a known answer:** a synthetic market that mean-reverts around a fixed price, where a wider `edgeBps` must score better than a narrower one, and a trending market where `trending_down.allowBuys = false` must beat `true`.
+- **Gates:** a candidate that wins on training but loses on validation fails; one that wins validation but breaks a stress tolerance fails; the own-token gate opens at 7 segments.
+- **Claude:** malformed output, out-of-range or forbidden changes, timeout and budget all degrade as in 8.3; the input contains no address.
+- **Commands and modes:** approval mode never activates without the operator; auto mode needs both keys and still holds a side switched back on; a rollback always works; probation rolls back on a loss-limit trip and on a losing comparison.
+- **Shadow:** it never sends, never touches the paper or live rows, and runs every risk check on its own history.
+- **Recovery:** a learner killed mid-cycle resumes at the right step; an old unfinished cycle is abandoned.
+- **API:** every new route and event, with the examples in `docs/API.md` checked against the serializers.
+
+## 14. Config reference (environment)
+
+`LEARN_EVERY_HOURS` (24), `LEARN_WINDOW_DAYS` (30), `LEARN_STEP_SEC` (15), `LEARN_REPLAY_CAPITAL_QUOTE` (paper start), `LEARN_SEARCH_SIZE` (24), `LEARN_MAX_STEP_PCT` (25), `LEARN_MIN_GAIN` (0.10), `LEARN_MIN_WIN_PCT` (55), `LEARN_STRESS_TOLERANCE` (0.25), `LEARN_SHADOW_TOLERANCE` (0.25), `LEARN_ROLLBACK_MARGIN` (0.25), `LEARN_DD_WEIGHT` (1.0), `LEARN_INV_WEIGHT` (0.02), `LEARN_IMPACT_DECAY_MIN` (10), `LEARN_MAX_MODEL_ERROR_BPS` (25), `LEARN_SHADOW_HOURS` (24), `LEARN_PROBATION_HOURS` (48), `LEARN_OWN_WEIGHT` (3), `LEARN_OWN_MIN_DAYS` (7), `LEARN_CORPUS_SIZE` (8), `LEARN_CORPUS_MIN_SWAPS_DAY` (50), `LEARN_CORPUS_REFRESH_DAYS` (7), `LEARN_CORPUS_TOKENS` (blank), `LEARN_RPC_PER_SEC` (5), `LEARN_MODEL` (`claude-opus-5-5`), `LEARN_DAILY_BUDGET_USD` (5), `LEARN_NOTEBOOK_CYCLES` (10), `LEARN_AUTO_ALLOWED` (false), `LEARN_RANGE_<PARAM>` (blank: the built-in range).
+
+Every one is parsed strictly by `src/config.js`, listed in `.env.example`, and documented in the README.
+
+## 15. Out of scope for stage 2
+
+- Range bands (stage 3).
+- Learning the risk limits, the integrity rules or the `HARD_*` ceilings.
+- Trading any token but the own one. The corpus is read, never traded.
+- Machine-learned models beyond the parameter search (the PDF's "supervised models … reinforcement learning in simulation"): the parameter set is small enough to search directly, and a model would need far more history than a launch has.
+- The frontend's other gaps (`D:\projects\professionalsht-1`): a market cap and holder count, a USD price, a swap SSE event, and CORS `exposedHeaders` for `retry-after`. They are separate work; the frontend-sync reports list them.
