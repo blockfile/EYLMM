@@ -406,6 +406,8 @@ test('a candidate is shadowed, proposed, approved by the operator and passes pro
   const [v0, v1] = [await versionOf('v1.0'), await versionOf('v1.1')];
   assert.deepEqual([v0.status, v1.status], ['retired', 'active']);
   assert.ok(v0.retiredAt instanceof Date && v1.activatedAt instanceof Date);
+  const at = new Date(NOW);
+  assert.deepEqual([v1.activatedAt, v1.statusAt, v0.retiredAt, v0.statusAt], [at, at, at, at], 'the agent\'s clock, not the wall clock');
 
   const [passed] = await runAs('learner', config, ['strategy_probation_pass', { versionId: 'v1.1' }]);
   assert.equal(passed.status, 'applied');
@@ -542,6 +544,7 @@ test('strategy_rollback during probation returns to the previous version and end
   assert.deepEqual(r.result.versions, [{ id: 'v1.1', from: 'active', to: 'rolled_back' }, { id: 'v1.0', from: 'retired', to: 'active' }]);
   assert.deepEqual(await strategyNow(config), NO_STRATEGY);
   assert.deepEqual([await statusOf('v1.0'), await statusOf('v1.1')], ['active', 'rolled_back']);
+  assert.deepEqual([(await versionOf('v1.0')).activatedAt, (await versionOf('v1.1')).statusAt], [new Date(NOW), new Date(NOW)], 'the agent\'s clock');
   assert.deepEqual(await learningEvents(), [{ reason: 'rolled_back', versionId: 'v1.0', cycleId: null, detail: { fromId: 'v1.1', reason: null, by: 'operator' } }]);
 });
 
@@ -636,6 +639,7 @@ test('a strategy command cut short after the state was written is finished from 
   const [done] = await applyCommands({ db, config, nowMs: NOW + 5000 });
   assert.equal(done.status, 'applied');
   assert.deepEqual([await statusOf('v1.0'), await statusOf('v1.1')], ['retired', 'active']);
+  assert.deepEqual([(await versionOf('v1.0')).retiredAt, (await versionOf('v1.1')).activatedAt], [new Date(NOW), new Date(NOW)], 'the times saved in the plan, not the replay\'s');
   assert.deepEqual(await strategyNow(config), { activeId: 'v1.1', shadowId: 'v1.0', shadowStartedAt: new Date(NOW), probation: { previousId: 'v1.0', until: new Date(NOW + 48 * HOUR) } });
   assert.deepEqual((await learningEvents()).map((e) => e.reason), ['activated']);
 });
@@ -669,4 +673,35 @@ test('a strategy command finished by someone else before its plan is saved is le
   assert.equal(await statusOf('v1.1'), 'candidate');
   assert.deepEqual(await strategyNow(config), NO_STRATEGY);
   assert.deepEqual(await eventsAfter(db, 0), [], 'no status event, no learning event');
+});
+
+test('only the operator\'s commands change the switches, the limits, a pause or a kill: the learner\'s, the agent\'s and an unknown sender\'s are refused operator_only', async () => {
+  const config = liveConfig({ LIVE_SWAPS_ALLOWED: 'true' });
+  await getState(db, config);
+  await patchState(db, { kill: { reason: 'drawdown', at: new Date(NOW), by: 'agent' } });
+  const before = await getState(db, config);
+  const asLearner = await runAs('learner', config,
+    ['live', { swaps: true }],
+    ['limits', { maxTradePct: 1 }],
+    ['resume', { confirm: 'resume-after-kill' }],
+    ['pause', { reason: 'x' }]);
+  assert.deepEqual(codes(asLearner), Array(4).fill(['rejected', 'operator_only']));
+  for (const by of ['agent', null, 'someone', 'AB12CD34']) {
+    assert.deepEqual(codes(await runAs(by, config, ['live', { swaps: true }])), [['rejected', 'operator_only']], String(by));
+  }
+  assert.deepEqual(await getState(db, config), before, 'nothing changed');
+  assert.equal((await run(config, ['live', { swaps: true }]))[0].status, 'applied', 'the operator\'s own is applied');
+});
+
+test('an activation from any sender but the operator gets the learner\'s gates, and its learning event never says operator', async () => {
+  const off = await strategyWorld();
+  await putVersion(off, 'v1.1', { status: 'proposed' });
+  for (const by of ['agent', null, 'someone', 'AB12CD34']) {
+    assert.deepEqual(codes(await runAs(by, off, ['strategy_activate', { versionId: 'v1.1' }])), [['rejected', 'not_allowed_by_env']], String(by));
+  }
+  const on = liveConfig({ LEARN_AUTO_ALLOWED: 'true' });
+  assert.deepEqual(codes(await runAs('someone', on, ['strategy_activate', { versionId: 'v1.1' }])), [['rejected', 'learning_off']]);
+  await patchState(db, { 'switches.learning': true });
+  assert.equal((await runAs('someone', on, ['strategy_activate', { versionId: 'v1.1' }]))[0].status, 'applied');
+  assert.deepEqual((await learningEvents()).map((e) => e.detail.by), ['unknown']);
 });

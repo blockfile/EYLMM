@@ -219,11 +219,18 @@ function validateCommand(type, body, config) {
 // A pause in force: set, and with no end or an end still ahead (the rule activePauses uses).
 const inForce = (p, nowMs) => Boolean(p) && (!p.until || new Date(p.until).getTime() > nowMs);
 const refuse = (code, message) => ({ reject: { code, message } });
-// Who did it, as public data shows it: never the operator key's fingerprint.
-const actor = (by) => (by === 'learner' || by === 'agent' ? by : 'operator');
+// Who sent a command, as public data shows it (never the operator key's fingerprint). The operator's
+// commands carry that fingerprint, 8 lowercase hex (src/api/auth.js); the learner's say 'learner',
+// the agent's 'agent'. Anything else is 'unknown' and has no operator authority: it fails closed.
+const OPERATOR_BY = /^[0-9a-f]{8}$/;
+function actor(by) {
+  if (by === 'learner' || by === 'agent') return by;
+  return typeof by === 'string' && OPERATOR_BY.test(by) ? 'operator' : 'unknown';
+}
 const timeOf = (d) => (d ? new Date(d).getTime() : 0);
-// One version's status change; `extra` is what setVersionStatus sets with it (a `reason`).
-const move = (v, to, extra = {}) => ({ id: v._id, from: v.status, to, extra });
+// One version's status change at `at` (the agent's clock, saved in the plan so a replay writes the
+// same time); `extra` is what setVersionStatus sets with it (a `reason`).
+const move = (v, to, at, extra = {}) => ({ id: v._id, from: v.status, to, extra: { ...extra, at } });
 
 // A strategy command's plan: the state.strategy it leaves (written whole, so a stage 1 state
 // document gets one too; `changes` null leaves the state alone), each version's status change, the
@@ -242,7 +249,7 @@ function strategyPlan(st, writes, changes, learning) {
 // the version retired last. Only to a version that was active before and is not now: it returns to
 // settings already approved, so it is allowed in any mode. A probation ends; so does a candidate's
 // shadow trial, rejected, since it was measured against the version rolled back.
-function planRollback(st, versions, body, by) {
+function planRollback(st, versions, body, by, at) {
   const lastRetired = [...versions.values()]
     .filter((x) => x.status === 'retired' && x._id !== st.activeId)
     .sort((a, b) => timeOf(b.retiredAt) - timeOf(a.retiredAt) || b.seq - a.seq)[0];
@@ -255,10 +262,10 @@ function planRollback(st, versions, body, by) {
   const reason = body.reason || null;
   const writes = [];
   const current = versions.get(st.activeId);
-  if (current) writes.push(move(current, 'rolled_back', reason ? { reason } : {}));
+  if (current) writes.push(move(current, 'rolled_back', at, reason ? { reason } : {}));
   const trial = !st.probation && st.shadowId ? versions.get(st.shadowId) : null;
-  if (trial && trial.status === 'shadow') writes.push(move(trial, 'rejected', { reason: 'the active version was rolled back during its shadow trial' }));
-  writes.push(move(target, 'active'));
+  if (trial && trial.status === 'shadow') writes.push(move(trial, 'rejected', at, { reason: 'the active version was rolled back during its shadow trial' }));
+  writes.push(move(target, 'active', at));
   return strategyPlan(st, writes, { activeId: toId, shadowId: null, shadowStartedAt: null, probation: null },
     { reason: 'rolled_back', versionId: toId, detail: { fromId: st.activeId, reason, by: actor(by) } });
 }
@@ -268,7 +275,7 @@ function planRollback(st, versions, body, by) {
 function planStrategy(type, body, { by, state, config, nowMs, versions }) {
   const st = strategyStateOf(state);
   const at = new Date(nowMs);
-  if (type === 'strategy_rollback') return planRollback(st, versions, body, by);
+  if (type === 'strategy_rollback') return planRollback(st, versions, body, by, at);
   if (type === 'strategy_probation_pass') {
     if (!st.probation) return refuse('no_probation', 'no probation is running');
     if (st.activeId !== body.versionId) return refuse('not_on_probation', `${body.versionId} is not the version on probation (${st.activeId} is)`);
@@ -284,31 +291,32 @@ function planStrategy(type, body, { by, state, config, nowMs, versions }) {
       if (st.shadowId) return refuse('trial_running', `the shadow trial of ${st.shadowId} is running: one trial at a time`);
       const proposed = [...versions.values()].find((x) => x.status === 'proposed');
       if (proposed) return refuse('proposal_waiting', `${proposed._id} is proposed and waits for the operator: no shadow trial until it is approved or rejected`);
-      return strategyPlan(st, [move(v, 'shadow')], { shadowId: v._id, shadowStartedAt: at }, { reason: 'shadow_started', versionId: v._id });
+      return strategyPlan(st, [move(v, 'shadow', at)], { shadowId: v._id, shadowStartedAt: at }, { reason: 'shadow_started', versionId: v._id });
     }
     case 'strategy_propose':
       if (v.status !== 'shadow') return refuse('wrong_status', `${v._id} is ${v.status}: only a version in its shadow trial can be proposed`);
       if (st.shadowId !== v._id) return refuse('not_the_shadow', `${v._id} is not the version in the shadow trial (that is ${st.shadowId || 'none'})`);
-      return strategyPlan(st, [move(v, 'proposed')], { shadowId: null, shadowStartedAt: null }, { reason: 'proposed', versionId: v._id });
+      return strategyPlan(st, [move(v, 'proposed', at)], { shadowId: null, shadowStartedAt: null }, { reason: 'proposed', versionId: v._id });
     case 'strategy_reject': {
       if (v.status !== 'proposed' && v.status !== 'shadow') return refuse('wrong_status', `${v._id} is ${v.status}: only a proposed version or one in its shadow trial can be rejected`);
       const endsTrial = st.shadowId === v._id;
-      return strategyPlan(st, [move(v, 'rejected', { reason: body.reason })], endsTrial ? { shadowId: null, shadowStartedAt: null } : null,
+      return strategyPlan(st, [move(v, 'rejected', at, { reason: body.reason })], endsTrial ? { shadowId: null, shadowStartedAt: null } : null,
         { reason: 'rejected', versionId: v._id, detail: { reason: body.reason } });
     }
     case 'strategy_activate': {
       if (v.status !== 'proposed') return refuse('wrong_status', `${v._id} is ${v.status}: only a proposed version can be activated`);
       const active = versions.get(st.activeId);
       if (!active) return refuse('unknown_version', `the active version ${st.activeId} is not in strategies`);
-      // Auto mode (spec 9): the learner's activation needs both keys, and leaves a side switched back on to the operator.
-      if (actor(by) === 'learner') {
+      // Auto mode (spec 9): any activation but the operator's (the learner's) needs both keys, and
+      // leaves a side switched back on to the operator.
+      if (actor(by) !== 'operator') {
         if (!config.learn.autoAllowed) return refuse('not_allowed_by_env', 'auto activation needs LEARN_AUTO_ALLOWED=true: on this deployment the operator approves each proposal');
         if (!(state.switches && state.switches.learning)) return refuse('learning_off', 'auto activation needs the runtime learning switch: POST /api/operator/live {"learning": true}');
         if (switchesSideOn(active.params, v.params)) return refuse('needs_operator', `${v._id} switches a side back on for a state: only the operator can approve it`);
       }
       // Probation (spec 4.3): the version replaced is retired and runs as the shadow until `until`.
       const until = new Date(nowMs + config.learn.probationHours * HOUR_MS);
-      return strategyPlan(st, [move(active, 'retired'), move(v, 'active')],
+      return strategyPlan(st, [move(active, 'retired', at), move(v, 'active', at)],
         { activeId: v._id, shadowId: active._id, shadowStartedAt: at, probation: { previousId: active._id, until } },
         { reason: 'activated', versionId: v._id, detail: { previousId: active._id, probationUntil: until, by: actor(by) } });
     }
@@ -327,6 +335,11 @@ function planCommand(cmd, { state, config, nowMs, portfolioModes = [], versions 
   if (STRATEGY_TYPES.includes(cmd.type)) {
     if (!versions) throw new Error(`planCommand: ${cmd.type} needs the version documents (strategyContext)`);
     return planStrategy(cmd.type, v.body, { by: cmd.by, state, config, nowMs, versions });
+  }
+  // The learner (global constraints) asks only for strategy commands: the switches, the limits, the
+  // pauses and the kill are the operator's alone. Fails closed for any other sender too.
+  if (!LEARNER_TYPES.includes(cmd.type) && actor(cmd.by) !== 'operator') {
+    return refuse('operator_only', `${cmd.type} is the operator's: a command from ${actor(cmd.by)} is never applied`);
   }
   const at = new Date(nowMs);
   switch (cmd.type) {
