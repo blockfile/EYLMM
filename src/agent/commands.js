@@ -176,12 +176,22 @@ function validateCommand(type, body, config) {
       return { ok: true, body: {} };
     case 'strategy_shadow':
     case 'strategy_propose':
-    case 'strategy_activate':
-    case 'strategy_probation_pass': {
+    case 'strategy_activate': {
       const extra = onlyKeys(b, ['versionId']);
       if (extra) return bad(`unknown field "${extra}"`);
       if (!isVersionId(b.versionId)) return needVersionId('versionId');
       return { ok: true, body: { versionId: b.versionId } };
+    }
+    // A pass may say how it was judged (the learner's "unjudged: no marks in the window"); the note
+    // goes into the probation_passed event.
+    case 'strategy_probation_pass': {
+      const extra = onlyKeys(b, ['versionId', 'note']);
+      if (extra) return bad(`unknown field "${extra}"`);
+      if (!isVersionId(b.versionId)) return needVersionId('versionId');
+      if (b.note === undefined) return { ok: true, body: { versionId: b.versionId } };
+      const why = reasonError(b.note);
+      if (why) return bad(why.replace(/^reason/, 'note'));
+      return { ok: true, body: { versionId: b.versionId, note: b.note.trim() } };
     }
     case 'strategy_reject': {
       const extra = onlyKeys(b, ['versionId', 'reason']);
@@ -280,7 +290,7 @@ function planStrategy(type, body, { by, state, config, nowMs, versions }) {
     if (!st.probation) return refuse('no_probation', 'no probation is running');
     if (st.activeId !== body.versionId) return refuse('not_on_probation', `${body.versionId} is not the version on probation (${st.activeId} is)`);
     return strategyPlan(st, [], { shadowId: null, shadowStartedAt: null, probation: null },
-      { reason: 'probation_passed', versionId: st.activeId, detail: { previousId: st.probation.previousId } });
+      { reason: 'probation_passed', versionId: st.activeId, detail: { previousId: st.probation.previousId, ...(body.note ? { note: body.note } : {}) } });
   }
   const v = versions.get(body.versionId);
   if (!v) return refuse('unknown_version', `there is no version ${body.versionId}`);

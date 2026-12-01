@@ -103,6 +103,25 @@ test('a pass takes an operator learning_run at once and marks it applied with it
   assert.equal((await getCycle(db, 'c3')).trigger, 'schedule');
 });
 
+test('a failed cycle is tried again after an hour; a finished or abandoned one waits LEARN_EVERY_HOURS', async () => {
+  for (const [status, retryAfterMs] of [['failed', HOUR_MS], ['finished', 24 * HOUR_MS], ['abandoned', 24 * HOUR_MS]]) {
+    for (const c of ['learning_cycles', 'counters', 'events', 'strategies', 'locks']) await db.collection(c).deleteMany({});
+    const t = learnerFor();
+    await getState(db, t.config);
+    await ensureBaseline(db, t.config);
+    const last = await insertCycle(db, { trigger: 'schedule', baselineId: 'v1.0', startedAt: new Date(NOW_MS - 10 * 60_000) });
+    await patchCycle(db, last._id, { status, finishedAt: new Date(NOW_MS - 5 * 60_000), outcome: status });
+    await holdLock(t);
+    t.clock.advance(retryAfterMs - 10 * 60_000 - 1000); // just under the interval since it started
+    await t.learner.pass();
+    assert.equal(await db.collection('learning_cycles').countDocuments(), 1, `${status}: not yet`);
+    t.clock.advance(1000);
+    await t.learner.pass();
+    assert.equal(await db.collection('learning_cycles').countDocuments(), 2, `${status}: the next cycle`);
+    assert.equal((await getCycle(db, 'c2')).trigger, 'schedule');
+  }
+});
+
 test('each pass checks the trials: a proposed version with both auto keys on is queued for activation', async () => {
   const t = learnerFor({ env: { LEARN_AUTO_ALLOWED: 'true' } });
   await getState(db, t.config);

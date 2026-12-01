@@ -18,6 +18,7 @@ const { stateForLearner, noteVersionEvidence, trialFills, midPoints, lossLimitBl
 const HOUR_MS = 3_600_000;
 const TRIAL_TYPES = ['strategy_propose', 'strategy_reject', 'strategy_activate', 'strategy_probation_pass', 'strategy_rollback'];
 const NO_TRADES = 'no trades by either side: passed on the replay evidence alone';
+const UNJUDGED = 'unjudged: no marks in the window';
 const big = (x) => BigInt(x ?? 0);
 const fmt = (x) => (Number.isFinite(x) ? x.toFixed(2) : String(x));
 const timeOf = (d) => (d === null || d === undefined ? null : new Date(d).getTime());
@@ -205,22 +206,35 @@ async function checkTrials({ db, config, nowMs }) {
   // 3. A probation past its end (spec 4.3): roll back when the previous version, run as the
   // shadow, beat the new one by more than LEARN_ROLLBACK_MARGIN over the probation hours. The
   // rollback names its target (toId), so it can never land on top of the agent's own automatic
-  // rollback; while that one is due (state.strategy.rollbackDue) nothing is queued at all.
+  // rollback; while that one is due (state.strategy.rollbackDue) nothing is queued at all. The
+  // window starts at shadowStartedAt, which the agent sets when it activates the version and starts
+  // the previous one as the shadow. A probation no snapshot marked (they live 7 days) passes, said
+  // to be unjudged in its command (and so in the agent's probation_passed event). Every comparison
+  // is kept as the version's evidence.probation.
   const rollbackDue = state.strategy && state.strategy.rollbackDue;
-  if (s.probation && !rollbackDue && nowMs >= timeOf(s.probation.until) && !isQueued(['strategy_probation_pass', 'strategy_rollback'])) {
+  if (s.probation && s.shadowStartedAt && !rollbackDue && nowMs >= timeOf(s.probation.until) && !isQueued(['strategy_probation_pass', 'strategy_rollback'])) {
+    const fromMs = timeOf(s.shadowStartedAt);
     const untilMs = timeOf(s.probation.until);
-    const fromMs = s.shadowStartedAt ? timeOf(s.shadowStartedAt) : untilMs - L.probationHours * HOUR_MS;
     const previous = await getVersion(db, s.probation.previousId);
     const active = await getVersion(db, s.activeId);
     const cmp = await compareRows({ db, config, state, shadowVersion: previous, mainVersion: active, startedAt: s.shadowStartedAt, fromMs, toMs: untilMs });
     if (cmp) {
       const lead = cmp.shadow.score - cmp.main.score;
-      if (!cmp.noTrades && lead > L.rollbackMargin) {
+      let command;
+      let evidence;
+      if (cmp.points < 2) {
+        evidence = { ...cmp, pass: true, unjudged: true, note: UNJUDGED };
+        command = ['strategy_probation_pass', { versionId: active._id, note: UNJUDGED }];
+      } else if (!cmp.noTrades && lead > L.rollbackMargin) {
         const reason = `probation: ${previous._id} scored ${fmt(cmp.shadow.score)} against ${active._id} ${fmt(cmp.main.score)} (margin ${L.rollbackMargin})`;
-        await queue('strategy_rollback', { toId: previous._id, reason }, cmp);
+        evidence = { ...cmp, pass: false, reason };
+        command = ['strategy_rollback', { toId: previous._id, reason }];
       } else {
-        await queue('strategy_probation_pass', { versionId: active._id }, cmp);
+        evidence = { ...cmp, pass: true };
+        command = ['strategy_probation_pass', { versionId: active._id }];
       }
+      await noteVersionEvidence(db, active._id, 'probation', evidence);
+      await queue(command[0], command[1], evidence);
     }
   }
   return actions;

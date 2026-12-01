@@ -19,6 +19,7 @@ const RENEW_MS = 20_000; // inside a long cycle, the heartbeat renews at most th
 const LOCK_POLL_MS = 5000; // start(): how often a held lock is looked at again
 const LOCK_GRACE_MS = 5000; // start(): a lease is taken over only this long after it ended
 const HOUR_MS = 3_600_000;
+const RETRY_FAILED_MS = HOUR_MS; // a cycle failed (an RPC outage, say) is tried again this soon, not a whole interval later
 const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const defaultOwner = () => `${os.hostname()}:${process.pid}:${crypto.randomBytes(4).toString('hex')}`;
 
@@ -49,9 +50,14 @@ function createLearner({ config, db, rpc, researcher = null, now = Date.now, sle
 
   const runner = createCycleRunner({ db, rpc, config, researcher, now, log, heartbeat, shouldStop: () => stopping, ...cycleOptions });
 
+  // A cycle is due LEARN_EVERY_HOURS after the last one started, or an hour after it when that one
+  // failed (never later than the interval).
   async function cycleDue() {
     const last = await latestCycle(db);
-    return !last || now() - new Date(last.startedAt).getTime() >= config.learn.everyHours * HOUR_MS;
+    if (!last) return true;
+    const everyMs = config.learn.everyHours * HOUR_MS;
+    const waitMs = last.status === 'failed' ? Math.min(RETRY_FAILED_MS, everyMs) : everyMs;
+    return now() - new Date(last.startedAt).getTime() >= waitMs;
   }
 
   async function pass() {

@@ -238,6 +238,30 @@ test('the notebook holds the last N finished cycles, oldest first, with how each
   assert.ok(!JSON.stringify(notebook).includes('secret'), 'unfinished and failed cycles are not in the notebook');
 });
 
+test('the notebook carries each validated candidate\'s summary scores only: no per-segment list, and a bounded size from full cycles', async () => {
+  const rows = Array.from({ length: 80 }, (_, i) => ({ id: `0x${'ab'.repeat(32)}:2026-11-${String((i % 28) + 1).padStart(2, '0')}`, poolId: `0x${'ab'.repeat(32)}`, weight: 3, score: 0.1 * i, breached: false }));
+  const full = (k) => ({ n: 80, score: 0.5, breached: 0, winPct: 60, segments: rows, ...k });
+  const cycles = [];
+  for (let i = 1; i <= 10; i += 1) {
+    const ranked = Array.from({ length: 24 }, (_, j) => ({ id: `s${j + 1}`, source: 'search', changes: [{ param: 'edgeBps', from: 50, to: 50 + j }], training: { n: 190, score: 0.1, breached: 0 }, validation: null, stress: null, own: null, pass: false, reasons: ['training_rank'] }));
+    const validated = Array.from({ length: 6 }, (_, j) => ({
+      id: `v${j}`, source: j < 3 ? 'search' : 'claude', changes: [{ param: 'edgeBps', from: 50, to: 60 + j }], training: { n: 190, score: 0.2, breached: 0 },
+      validation: full(), stress: { thin: full(), selloff: full(), abnormal: full() }, own: { n: 9, score: 0.3, segments: rows }, pass: false, reasons: ['min_gain'],
+    }));
+    cycles.push({ _id: `c${i}`, seq: i, status: 'finished', startedAt: new Date(T0 - (11 - i) * 3600000), outcome: 'no_winner', research: { diagnosis: ['d'], note: 'n' }, candidates: [...ranked, ...validated], winner: null });
+  }
+  await db.collection('learning_cycles').insertMany(cycles);
+  const { r, client } = setup([okReply(REPLY)], config({ notebookCycles: 10 }));
+  await r.research(input());
+  const sent = client.calls[0].messages[0].content;
+  assert.doesNotMatch(sent, /"segments"/, 'no per-segment list reaches Claude');
+  const { notebook } = dataOf(client.calls[0]);
+  assert.equal(notebook[0].candidates.length, 6, 'the candidates that did not reach validation are left out');
+  assert.deepEqual(notebook[0].candidates[0].validation, { n: 80, score: 0.5, breached: 0, winPct: 60 });
+  assert.deepEqual(notebook[0].candidates[0].stress.thin, { n: 80, score: 0.5, breached: 0, winPct: 60 });
+  assert.ok(sent.length < 40_000, `ten full cycles make a ${sent.length}-character message`);
+});
+
 test('no address, hash or key reaches Claude, even from stored cycles and the measurement', async () => {
   const addr = `0x${'ab'.repeat(20)}`;
   const poolId = `0x${'cd'.repeat(32)}`;

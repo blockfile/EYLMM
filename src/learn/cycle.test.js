@@ -3,8 +3,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { toQuantity, ZeroAddress } = require('ethers');
 const { createCycleRunner, collectHistory, loadReplayMarkets, LeaseLostError } = require('./cycle');
-const { getState } = require('../db/state');
-const { pendingCommands } = require('../db/commands');
+const { getState, patchState } = require('../db/state');
+const { insertCommand, pendingCommands } = require('../db/commands');
 const { insertTrade } = require('../db/trades');
 const { CYCLE_STEPS, insertCycle, setCycleStep, getCycle, unfinishedCycle } = require('../db/learning');
 const { ensureBaseline, getVersion, insertCandidate, setVersionStatus } = require('../strategy/versions');
@@ -108,6 +108,15 @@ test('a cycle that finds a better version persists every step in order, writes t
   assert.equal(v.explanation, cycle.explanation);
   assert.match(v.explanation, /^The edge went from 50 to 60 bps/);
   assert.equal(v.evidence.replay.ownGateOpen, true, 'ten own-token days open the gate at seven');
+  // The cycle's candidates keep summaries only (the notebook sends them to Claude); the per-day
+  // rows stay with the validate step and the winner's evidence.
+  assert.doesNotMatch(JSON.stringify(cycle.candidates), /"segments"/);
+  assert.ok(cycle.candidates.every((c) => JSON.stringify(Object.keys(c.training)) === '["n","score","breached"]'), 'one training shape for every candidate');
+  assert.deepEqual(Object.keys(winner.validation), ['n', 'score', 'breached', 'winPct']);
+  assert.equal(v.evidence.replay.validation.segments.length, 6);
+  assert.equal(v.evidence.replay.baseline.segments.length, 6);
+  assert.equal(cycle.steps.validate.result.validationRows.baseline.length, 6);
+  assert.equal(cycle.steps.validate.result.validationRows[winner.id].length, 6);
 
   // The agent is asked, once, to shadow it.
   const queued = await pendingCommands(db, { types: ['strategy_shadow'] });
@@ -125,6 +134,7 @@ test('a cycle that finds a better version persists every step in order, writes t
   assert.equal(input.active.id, 'v1.0');
   assert.deepEqual(input.ranges, rangesFor(s.config, baselineParams(s.config)));
   assert.doesNotMatch(JSON.stringify(input), ADDRESS);
+  assert.doesNotMatch(JSON.stringify(input), /"segments"/, 'no per-segment list');
   // The explanation's evidence is the winner against the baseline (Task 13's shape).
   const explained = s.researcher.inputs.explain[0];
   assert.deepEqual(Object.keys(explained.evidence).sort(), ['gain', 'ownGateOpen', 'segments', 'stressOk', 'winPct']);
@@ -243,6 +253,34 @@ test('a winner found while another version is in its trial is recorded on the cy
   assert.equal((await pendingCommands(db, { types: ['strategy_shadow'] })).length, 0);
 });
 
+test('a winner is held on the cycle while any trial or change of version is pending: probation, a proposal, a queued shadow, rollback or activation, or a new active version', async () => {
+  const until = new Date(NOW_MS + 24 * HOUR_MS);
+  const cases = [
+    ['on probation', async () => patchState(db, { strategy: { activeId: 'v1.0', shadowId: null, shadowStartedAt: null, probation: { previousId: 'v1.9', until } } }), 'v1.0 is on probation'],
+    ['a proposal', async (s) => {
+      const base = baselineParams(s.config);
+      const v = await insertCandidate(db, { config: s.config, params: withParam(base, 'sizeScale', 0.8), parentId: 'v1.0', cycleId: 'c0', changes: [] });
+      await setVersionStatus(db, v._id, 'proposed');
+    }, 'v1.1 is proposed'],
+    ['a queued shadow', async () => insertCommand(db, { type: 'strategy_shadow', body: { versionId: 'v1.7' }, by: 'learner' }), 'a strategy_shadow for v1.7 is queued'],
+    ['a queued rollback', async () => insertCommand(db, { type: 'strategy_rollback', body: { toId: 'v1.3' }, by: 'learner' }), 'a strategy_rollback to v1.3 is queued'],
+    ['a queued activation', async () => insertCommand(db, { type: 'strategy_activate', body: { versionId: 'v1.4' }, by: 'ab12cd34' }), 'a strategy_activate for v1.4 is queued'],
+    ['a new active version', null, 'the active version changed from v1.0 to v1.5 during the cycle'],
+  ];
+  for (const [what, arrange, pending] of cases) {
+    for (const c of ['learning_cycles', 'counters', 'strategies', 'commands', 'events', 'state']) await db.collection(c).deleteMany({});
+    // The new active version arrives while the cycle runs (at its collect step).
+    const s = await setup(arrange ? {} : { collectOpts: { onCall: () => patchState(db, { 'strategy.activeId': 'v1.5' }) } });
+    if (arrange) await arrange(s);
+    const commandsBefore = await db.collection('commands').countDocuments();
+    const cycle = await s.runner.runCycle({ trigger: 'schedule' });
+    assert.equal(cycle.outcome, 'winner_pending', what);
+    assert.equal(cycle.steps.shadow.result.pending, pending, what);
+    assert.equal(cycle.winner.versionId, null, what);
+    assert.equal(await db.collection('commands').countDocuments(), commandsBefore, `${what}: nothing queued`);
+  }
+});
+
 test('a failed step ends the cycle as failed, with the error on the step and a cycle_finished event', async () => {
   const s = await setup({ collectOpts: { onCall: () => { throw new Error('rpc down'); } } });
   const cycle = await s.runner.runCycle({ trigger: 'schedule' });
@@ -295,6 +333,25 @@ test('the heartbeat keeps beating while a Claude call is out, and a lease lost m
   const lost = s.make({ beatMs: 5, heartbeat: async () => { if (calling) throw new LeaseLostError('learner-1'); } });
   await assert.rejects(lost.runCycle({ trigger: 'schedule' }), LeaseLostError);
   assert.deepEqual(Object.keys((await unfinishedCycle(db)).steps), ['collect', 'measure', 'search']);
+
+  // Any other heartbeat failure (a database blip) is logged, and the beating goes on: research
+  // still finishes, and the cycle with it.
+  await db.collection('learning_cycles').deleteMany({});
+  let beatsAfterBlip = 0;
+  let blipped = false;
+  const blip = s.make({
+    beatMs: 5,
+    heartbeat: async () => {
+      if (!calling) return;
+      if (!blipped) { blipped = true; throw new Error('connection reset'); }
+      beatsAfterBlip += 1;
+    },
+  });
+  const ok = await blip.runCycle({ trigger: 'schedule' });
+  assert.equal(ok.status, 'finished');
+  assert.equal(ok.steps.research.status, 'done');
+  assert.ok(beatsAfterBlip >= 1, 'it kept beating after the failed one');
+  assert.ok(s.log.lines.some((l) => l.level === 'warn' && /heartbeat failed during a Claude call: connection reset/.test(l.message)));
 });
 
 test('a stop between steps leaves the cycle running; resume carries on at the next step', async () => {
@@ -464,4 +521,54 @@ test('loadReplayMarkets: whole days after the anti-snipe window, a day it cannot
   await m.runSegment(seg3, base, null);
   await m.runSegment(m.segmentsByToken[P2][0], base, 'selloff');
   assert.equal(reads, 6);
+});
+
+// What two runs of a cycle must agree on: every candidate, the scores, the gates' verdicts and the
+// winner (times and costs aside).
+const decided = (cycle) => ({
+  candidates: cycle.candidates, winner: cycle.winner, outcome: cycle.outcome,
+  search: cycle.steps.search.result, validate: cycle.steps.validate.result,
+});
+
+test('determinism: the same inputs give the same candidates, scores and winner (fake markets)', async () => {
+  const score = (s, seg) => (s.edgeBps - 50) / 10 - Math.abs(s.targetTokenPct - 50) / 20 - s.refHalflifeMin / 1000 + (seg.fromSec % 7) / 100;
+  const runs = [];
+  for (let k = 0; k < 2; k += 1) {
+    for (const c of ['learning_cycles', 'counters', 'strategies', 'commands', 'events', 'state']) await db.collection(c).deleteMany({});
+    const s = await setup({ score });
+    runs.push(decided(await s.runner.runCycle({ trigger: 'schedule' })));
+  }
+  assert.ok(runs[0].winner && runs[0].winner.candidateId, 'there is a winner to agree on');
+  assert.deepEqual(runs[1], runs[0]);
+});
+
+test('determinism: on recorded swaps, the replay, the search, the stress scenarios and the gates give the same result twice', async () => {
+  const config = testConfig({ LEARN_STEP_SEC: '300', LEARN_SEARCH_SIZE: '6' });
+  const own = poolInfoFixture();
+  const D = Date.UTC(2026, 10, 20) / 1000;
+  const nowSec = D + 4 * DAY_SEC + 21_600;
+  // Four days of a pool whose mid swings ±5 % around 1, so versions trade and score apart.
+  const swaps = [];
+  for (let d = 0; d < 4; d += 1) {
+    swaps.push(...daySwaps(D + d * DAY_SEC).map((w, k) => {
+      const mid = 1 + 0.05 * Math.sin((d * 30 + k) / 3);
+      return { ...w, priceAfter: mid, sqrtPriceX96: (BigInt(Math.round(Math.sqrt(1 / mid) * 2 ** 48)) * (1n << 48n)).toString() };
+    }));
+  }
+  const collect = async () => ({ toBlock: 1, nowSec, fromSec: nowSec - 30 * DAY_SEC, antiSnipe: { [own.poolId]: 0 }, gaps: [] });
+  const runs = [];
+  for (let k = 0; k < 2; k += 1) {
+    for (const c of ['learning_cycles', 'counters', 'strategies', 'commands', 'events', 'state', 'swaps']) await db.collection(c).deleteMany({});
+    await db.collection('swaps').insertMany(swaps.map((w) => ({ ...w })));
+    await getState(db, config);
+    await ensureBaseline(db, config);
+    const runner = createCycleRunner({ db, rpc: null, config, researcher: null, now: fakeClock(NOW_MS).now, log: quietLog(), poolInfo: own, collect });
+    const cycle = await runner.runCycle({ trigger: 'schedule' });
+    assert.equal(cycle.status, 'finished');
+    runs.push(decided(cycle));
+  }
+  assert.deepEqual(runs[0].search.segments, { tokens: 1, own: 4, training: 3, validation: 1, skipped: [], dropped: [] });
+  assert.equal(runs[0].candidates.length, 6);
+  assert.ok(new Set(runs[0].candidates.map((c) => c.training.score)).size > 1, 'the versions scored apart');
+  assert.deepEqual(runs[1], runs[0]);
 });

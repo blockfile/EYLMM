@@ -93,12 +93,26 @@ function templateExplanation(changes, evidence = {}) {
   return parts.join(' ');
 }
 
+// A replay result as the notebook shows it: its numbers and flags, one level of named parts (the
+// stress scenarios), never a list (a per-segment list would cost tens of thousands of tokens a call).
+function scoresOf(x, depth = 2) {
+  if (x === null || x === undefined) return null;
+  if (typeof x === 'number' || typeof x === 'boolean') return x;
+  if (typeof x !== 'object' || Array.isArray(x) || depth === 0) return undefined;
+  const out = {};
+  for (const [k, v] of Object.entries(x)) {
+    const d = scoresOf(v, depth - 1);
+    if (d !== undefined) out[k] = d;
+  }
+  return out;
+}
+
 function createResearcher({ client, db, config, now = Date.now, log }) {
   const enabled = Boolean(config.anthropicApiKey && client);
   const lc = config.learn;
 
   // The last notebookCycles finished cycles, oldest first: what Claude diagnosed and proposed, how
-  // each candidate scored, and what became of the winner.
+  // each candidate that reached validation scored (summaries only), and what became of the winner.
   async function loadNotebook() {
     const docs = await db.collection('learning_cycles').find({ status: 'finished' }).sort({ seq: -1 }).limit(lc.notebookCycles).toArray();
     docs.reverse();
@@ -109,9 +123,9 @@ function createResearcher({ client, db, config, now = Date.now, log }) {
       outcome: c.outcome ?? null,
       diagnosis: (c.research && c.research.diagnosis) || [],
       note: (c.research && c.research.note) || null,
-      candidates: (c.candidates || []).map((k) => ({
-        source: k.source, changes: k.changes, training: k.training ?? null, validation: k.validation ?? null,
-        stress: k.stress ?? null, pass: k.pass ?? null, reasons: k.reasons ?? [],
+      candidates: (c.candidates || []).filter((k) => !(k.reasons || []).includes('training_rank')).map((k) => ({
+        source: k.source, changes: k.changes, training: scoresOf(k.training) ?? null, validation: scoresOf(k.validation) ?? null,
+        stress: scoresOf(k.stress) ?? null, pass: k.pass ?? null, reasons: k.reasons ?? [],
       })),
       winner: c.winner ? { versionId: c.winner.versionId, status: (versions.get(c.winner.versionId) || {}).status ?? null } : null,
     }));

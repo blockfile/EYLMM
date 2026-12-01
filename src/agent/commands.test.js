@@ -271,6 +271,9 @@ test('validateCommand: strategy command bodies name a version as v1.<n>, a rejec
   assert.equal(validateCommand('strategy_reject', { versionId: 'v1.3' }, config).code, 'bad_request', 'a reject says why');
   assert.equal(validateCommand('strategy_reject', { versionId: 'v1.3', reason: '   ' }, config).code, 'bad_request');
   assert.equal(validateCommand('strategy_reject', { versionId: 'v1.3', reason: 'x'.repeat(201) }, config).code, 'bad_request');
+  assert.deepEqual(validateCommand('strategy_probation_pass', { versionId: 'v1.3', note: ' unjudged: no marks in the window ' }, config), { ok: true, body: { versionId: 'v1.3', note: 'unjudged: no marks in the window' } }, 'a pass may say how it was judged');
+  assert.equal(validateCommand('strategy_probation_pass', { versionId: 'v1.3', note: '  ' }, config).code, 'bad_request');
+  assert.equal(validateCommand('strategy_probation_pass', { versionId: 'v1.3', note: 'x'.repeat(201) }, config).code, 'bad_request');
   assert.deepEqual(validateCommand('strategy_rollback', undefined, config), { ok: true, body: {} });
   assert.deepEqual(validateCommand('strategy_rollback', { toId: 'v1.0', reason: ' loss ' }, config), { ok: true, body: { toId: 'v1.0', reason: 'loss' } });
   assert.equal(validateCommand('strategy_rollback', { toId: 'previous' }, config).code, 'bad_request');
@@ -534,6 +537,10 @@ test('strategy_probation_pass needs a probation, and the version on it', async (
   assert.deepEqual(codes(await runAs('learner', config, ['strategy_probation_pass', { versionId: 'v1.0' }])), [['rejected', 'not_on_probation']]);
   assert.deepEqual(await strategyNow(config), before);
   assert.deepEqual(await learningEvents(), []);
+  // A pass the learner could not judge says so in its event.
+  const [passed] = await runAs('learner', config, ['strategy_probation_pass', { versionId: 'v1.1', note: 'unjudged: no marks in the window' }]);
+  assert.equal(passed.status, 'applied');
+  assert.deepEqual(await learningEvents(), [{ reason: 'probation_passed', versionId: 'v1.1', cycleId: null, detail: { previousId: 'v1.0', note: 'unjudged: no marks in the window' } }]);
 });
 
 test('strategy_rollback during probation returns to the previous version and ends the probation', async () => {

@@ -209,6 +209,10 @@ test('at the end of probation the learner rolls back, to the previous version by
   assert.equal(a.type, 'strategy_rollback');
   assert.deepEqual(a.body, { toId: 'v1.0', reason: 'probation: v1.0 scored 0.21 against v1.1 -4.84 (margin 0.25)' });
   assert.equal((await pendingCommands(db, { types: ['strategy_rollback'] }))[0].by, 'learner');
+  const ev = (await getVersion(db, 'v1.1')).evidence.probation;
+  assert.equal(ev.pass, false, 'the comparison is kept on the version on probation');
+  assert.equal(ev.reason, a.body.reason);
+  close(ev.shadow.score, 1 - (0.02 * (50 + 47 * 39.1089)) / 48); // v1.0: +1 %, its token share 0 then 10.9 % over 48 h
   assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 48 * HOUR + 60_000 }), [], 'queued once');
 });
 
@@ -218,6 +222,8 @@ test('a probation the new version held, or one with no trades, passes', async ()
   let actions = await checkTrials({ db, config, nowMs: T0 + 48 * HOUR });
   assert.deepEqual(actions.map((a) => [a.type, a.body]), [['strategy_probation_pass', { versionId: 'v1.1' }]]);
   assert.ok(actions[0].evidence.main.score > actions[0].evidence.shadow.score);
+  assert.equal((await getVersion(db, 'v1.1')).evidence.probation.pass, true, 'a pass keeps its comparison too');
+  assert.equal((await getVersion(db, 'v1.1')).evidence.probation.points, 49);
 
   await clear();
   config = testConfig();
@@ -225,6 +231,17 @@ test('a probation the new version held, or one with no trades, passes', async ()
   actions = await checkTrials({ db, config, nowMs: T0 + 48 * HOUR });
   assert.deepEqual(actions.map((a) => [a.type, a.body]), [['strategy_probation_pass', { versionId: 'v1.1' }]]);
   assert.equal(actions[0].evidence.noTrades, true);
+});
+
+test('a probation no snapshot marked passes unjudged, and says so in the command and on the version', async () => {
+  const config = testConfig();
+  await probation(config, { paper: [100n, 80n], shadow: [100n, 110n] });
+  await db.collection('snapshots').deleteMany({});
+  const [a, ...rest] = await checkTrials({ db, config, nowMs: T0 + 8 * 24 * HOUR });
+  assert.deepEqual(rest, []);
+  assert.deepEqual([a.type, a.body], ['strategy_probation_pass', { versionId: 'v1.1', note: 'unjudged: no marks in the window' }]);
+  const ev = (await getVersion(db, 'v1.1')).evidence.probation;
+  assert.deepEqual([ev.pass, ev.unjudged, ev.note, ev.points], [true, true, 'unjudged: no marks in the window', 0]);
 });
 
 test('no probation pass is queued while the agent\'s own rollback is due', async () => {

@@ -247,11 +247,22 @@ function candidateDoc(c, training, goesOn) {
   };
 }
 
-// The winner's evidence, as its version keeps it (spec 3.2).
+// A replay result as the cycle's candidates keep it: the numbers, never the per-segment list (the
+// researcher's notebook shows the candidates to Claude; the lists stay with the validate step).
+const summaryOf = (x) => (x ? { n: x.n, score: x.score, breached: x.breached ?? 0, ...(x.winPct !== undefined ? { winPct: x.winPct } : {}) } : null);
+const stressOf = (st) => (st ? Object.fromEntries(Object.entries(st).map(([kind, x]) => [kind, summaryOf(x)])) : null);
+
+// The winner's evidence, as its version keeps it (spec 3.2), with the per-day validation scores of
+// the winner and the baseline.
 function evidenceOf(w, validated) {
   const base = (validated && validated.baseline) || {};
+  const rows = (validated && validated.validationRows) || {};
+  const withRows = (summary, id) => (summary ? { ...summary, segments: rows[id] || [] } : null);
   return {
-    replay: { training: w.training ?? null, validation: w.validation ?? null, baseline: base.validation ?? null, ownGateOpen: Boolean(validated && validated.ownGateOpen) },
+    replay: {
+      training: w.training ?? null, validation: withRows(w.validation, w.id), baseline: withRows(base.validation, 'baseline'),
+      ownGateOpen: Boolean(validated && validated.ownGateOpen),
+    },
     stress: { candidate: w.stress ?? null, baseline: base.stress ?? null },
     own: w.own ?? null,
     shadow: null,
@@ -316,7 +327,8 @@ function createCycleRunner({
 
   // Awaits one of Claude's calls with the heartbeat beating every beatMs meanwhile. → { value, lost }:
   // lost is the LeaseLostError of a lease lost during the call, for the caller to throw once it
-  // has booked the call's cost.
+  // has booked the call's cost. Any other heartbeat failure (a database blip) is logged and the
+  // beating goes on: research and explain degrade, they never fail the cycle.
   async function withBeats(call) {
     let stopped = false;
     let timer = null;
@@ -326,8 +338,11 @@ function createCycleRunner({
         try {
           await heartbeat();
         } catch (err) {
-          lost = err;
-          return;
+          if (err instanceof LeaseLostError) {
+            lost = err;
+            return;
+          }
+          log.warn(`heartbeat failed during a Claude call: ${err.message}; trying again in ${beatMs / 1000} s`);
         }
         if (!stopped) schedule();
       }, beatMs);
@@ -381,7 +396,8 @@ function createCycleRunner({
   }
 
   // Why a winner cannot be shadowed now (spec 8.4: one version at a time in shadow, proposed or on
-  // probation), or null.
+  // probation), or null. A queued rollback or activation counts too: the winner was measured
+  // against the active version, and must not be shadowed against another.
   async function pendingTrial(cycle) {
     const s = strategyStateOf((await stateForLearner(db)) || {});
     if (s.activeId !== cycle.baselineId) return `the active version changed from ${cycle.baselineId} to ${s.activeId} during the cycle`;
@@ -389,8 +405,11 @@ function createCycleRunner({
     if (s.probation) return `${s.activeId} is on probation`;
     const busy = await versionsWithStatus(db, ['shadow', 'proposed']);
     if (busy.length) return `${busy[0]._id} is ${busy[0].status}`;
-    const queued = await pendingCommands(db, { types: ['strategy_shadow'] });
-    if (queued.length) return `a strategy_shadow for ${queued[0].body.versionId} is queued`;
+    const [queued] = await pendingCommands(db, { types: ['strategy_shadow', 'strategy_rollback', 'strategy_activate'] });
+    if (queued) {
+      const body = queued.body || {};
+      return body.versionId ? `a ${queued.type} for ${body.versionId} is queued` : `a ${queued.type} to ${body.toId || 'the previous version'} is queued`;
+    }
     return null;
   }
 
@@ -520,17 +539,26 @@ function createCycleRunner({
         : out.results;
       const winner = pickWinner(judged);
       const byId = new Map(judged.map((r) => [r.id, r]));
-      const candidates = cycle.candidates.map((c) => {
-        const r = byId.get(c.id);
-        if (!r) return c;
-        return { ...c, training: c.training ?? r.training ?? null, validation: r.validation ?? null, stress: r.stress ?? null, own: r.own ?? null, pass: r.pass, reasons: r.reasons };
-      });
       const b = out.baseline;
+      const validationRows = { baseline: (b.validation && b.validation.segments) || [] };
+      const candidates = [];
+      for (const c of cycle.candidates) {
+        const r = byId.get(c.id);
+        if (!r) {
+          candidates.push(c);
+          continue;
+        }
+        if (r.validation) validationRows[c.id] = r.validation.segments || [];
+        // Claude's candidates get their training score here, in the search's shape (already replayed).
+        const trained = c.training ?? (await scoreOn(mk, training, strategyOf(c.params)));
+        candidates.push({ ...c, training: trained, validation: summaryOf(r.validation), stress: stressOf(r.stress), own: r.own ?? null, pass: r.pass, reasons: r.reasons });
+      }
       return {
         status: 'done',
         result: {
           evaluated: judged.length, ownGateOpen: out.ownGateOpen, modelErrorRefused: refused, winner: winner ? winner.id : null,
-          baseline: { validation: b.validation ?? null, stress: b.stress ?? null, own: b.own ?? null },
+          baseline: { validation: summaryOf(b.validation), stress: stressOf(b.stress), own: b.own ?? null },
+          validationRows,
         },
         patch: { candidates, winner: winner ? { versionId: null, candidateId: winner.id } : null },
       };
