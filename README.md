@@ -64,7 +64,7 @@ Fill in `.env`. These four are required:
 | `HARD_MAX_*` | Ceilings the operator's runtime limits can never pass | see `.env.example` |
 | `AI_MAX_CAPITAL_QUOTE` | The most the trading wallet may hold; the rest of any funding goes to `OWNER_ADDRESS` | required for live funding |
 | `GAS_RESERVE_HYPE`, `GAS_TOPUP_HYPE` | The HYPE the trading wallet keeps for gas, and how much one top-up buys | 0.05, 0.2 |
-| `GAS_TOPUP_MAX_QUOTE` | The most one gas top-up may spend, in quote units | blank: 1% of the trading wallet's quote balance |
+| `GAS_TOPUP_MAX_QUOTE` | The most one gas top-up may spend, in quote units | required for live swaps when the quote is not HYPE; blank: 1% of the trading wallet's quote balance |
 
 Then check the setup, read-only, against the real RPC:
 
@@ -135,7 +135,7 @@ Every live action needs two keys turned on: one in the environment and one at ru
   - with a HYPE quote, `GAS_RESERVE_HYPE` plus the transfer's own gas;
   - with any other quote, one gas top-up's worth: `GAS_TOPUP_MAX_QUOTE`, or 1% of its quote when that is blank.
   - If nothing is left to send after that, the transfer is skipped and the cycle's `error` says why.
-- **Set `GAS_TOPUP_MAX_QUOTE` when the quote is not HYPE.** Left blank, the sweep keeps only 1% of the quote back, and a later top-up's own 1% ceiling is measured on what is left.
+- **Set `GAS_TOPUP_MAX_QUOTE` when the quote is not HYPE.** With live swaps allowed, the agent refuses to start without it. Left blank, a top-up may spend only 1% of the wallet's quote, which a small wallet's 1% may not cover, so the wallet could run out of HYPE and stop trading.
 
 **The gas top-up** (only when the quote is not HYPE). When the trading wallet's HYPE falls under `GAS_RESERVE_HYPE`, the agent swaps quote for `GAS_TOPUP_HYPE` through `GAS_ROUTE`, at most once an hour.
 - **It belongs to the live swaps switch, not the funding one.** It runs only while swaps are live: `LIVE_SWAPS_ALLOWED`, the runtime swaps switch and a trading key. `FUNDING_MODE` and the funding switch make no difference.

@@ -110,6 +110,12 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       throw new Error(`TOKEN ${config.token} is not the token this database was used for (${storedToken}): use a new MONGODB_DB per token (this one is "${config.mongoDb}")`);
     }
     const info = await resolvePool(readRpc, { registry: config.registry, token: config.token });
+    // With a quote that is not HYPE, live gas comes only from top-ups (spec 6.2). Left blank, one
+    // top-up may spend 1% of the wallet's quote, which a small wallet's 1% may not cover: the
+    // wallet would run out of HYPE and stop trading until someone sent it some by hand.
+    if (tradingAddress && config.live.swapsAllowed && !info.quoteIsNative && !config.gas.topupMaxQuote) {
+      throw new Error(`GAS_TOPUP_MAX_QUOTE is required with LIVE_SWAPS_ALLOWED=true on a ${info.quoteSymbol} quote: left blank, a gas top-up may spend only 1% of the trading wallet's quote, which can leave it without HYPE for gas`);
+    }
     // Spec 5.2: never let the fee-recipient wallet trade (final review item 4).
     if (guardRecipient) {
       if (await recipientIsTrading(info)) {

@@ -310,7 +310,8 @@ Each one has a test that tries to break it.
 - the fee wallet equals the trading wallet;
 - in `recipient` mode, `LaunchHook.recipientOf(poolId)` is not the fee wallet;
 - in `splitter` mode, the splitter's `recipients()` does not include the trading wallet;
-- with a trading key and `LIVE_SWAPS_ALLOWED=true`, `LaunchHook.recipientOf(poolId)` is the trading wallet (section 5.2: never let the fee-recipient wallet trade).
+- with a trading key and `LIVE_SWAPS_ALLOWED=true`, `LaunchHook.recipientOf(poolId)` is the trading wallet (section 5.2: never let the fee-recipient wallet trade);
+- with a trading key and `LIVE_SWAPS_ALLOWED=true` on a quote that is not HYPE, `GAS_TOPUP_MAX_QUOTE` is blank. Left blank, a gas top-up may spend only 1% of the wallet's quote (section 6.2), which a small wallet's 1% may not cover, and the wallet would run out of gas.
 
 While it runs, the agent reads `recipientOf(poolId)` again at least every 10 minutes. If it becomes the trading wallet, the agent sets **kill** itself (`by: "agent"`), with that reason, and emits a `status` event.
 

@@ -412,7 +412,7 @@ test('every live send context, trading and fee, is behind the allowlist: a trans
 });
 
 test('a live swap whose approval may have gone out is recorded as an error, never as a block, and nothing trades until it settles', async () => {
-  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true' }, world: { quote: 'erc20' }, switches: { swaps: true, funding: false } });
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true', GAS_TOPUP_MAX_QUOTE: '5' }, world: { quote: 'erc20' }, switches: { swaps: true, funding: false } });
   a.world.setQuote(trading.address, 1000n * E18);
   a.world.setHype(trading.address, 10n * E18);
   await dipAndTick(a);
@@ -806,6 +806,25 @@ test('item 4: a fee recipient that later becomes the trading wallet is caught wi
   assert.equal(await db.collection('trades').countDocuments(), 0);
 });
 
+test('I-1: live swaps on a quote that is not HYPE refuse to start while GAS_TOPUP_MAX_QUOTE is blank', async () => {
+  const a = await startOnce({ env: { LIVE_SWAPS_ALLOWED: 'true' }, world: { quote: 'erc20' } });
+  await assert.rejects(a.agent.start(), /GAS_TOPUP_MAX_QUOTE is required with LIVE_SWAPS_ALLOWED=true/);
+  assert.equal(await db.collection('locks').countDocuments(), 0, 'the lock is released');
+  assert.equal(await db.collection('snapshots').countDocuments(), 0, 'no tick ran');
+  assert.equal(a.world.attempts.length, 0);
+  // With it set, it starts.
+  const s = await startOnce({ env: { LIVE_SWAPS_ALLOWED: 'true', GAS_TOPUP_MAX_QUOTE: '5' }, world: { quote: 'erc20' } });
+  await s.agent.start();
+  assert.ok(s.log.lines.some((l) => /^tick 1 /.test(l.message)));
+  // Paper only (live swaps not allowed), or a HYPE quote: the check does not apply.
+  const p = await startOnce({ world: { quote: 'erc20' } });
+  await p.agent.start();
+  assert.ok(p.log.lines.some((l) => /^tick 1 /.test(l.message)));
+  const n = await startOnce({ env: { LIVE_SWAPS_ALLOWED: 'true' } });
+  await n.agent.start();
+  assert.ok(n.log.lines.some((l) => /^tick 1 /.test(l.message)));
+});
+
 test('item 5: start() waits for a crashed agent\'s lease (plus 5 s), polling every 5 s, then takes the lock', async () => {
   let agent = null;
   const sleeps = [];
@@ -869,7 +888,7 @@ test('item 14: stale_data is measured at check time against the time of the succ
 });
 
 test('item 11: the MONTRA pairing (an ERC-20 quote that is currency1): pool read, mid, depth, ingest sides, and a live buy read from its receipt', async () => {
-  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true' }, world: { quote: 'erc20' }, switches: { swaps: true, funding: false } });
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true', GAS_TOPUP_MAX_QUOTE: '5' }, world: { quote: 'erc20' }, switches: { swaps: true, funding: false } });
   assert.equal(a.world.pool.quoteIsCurrency0, false, 'the fixture: the token 0x7e57… sorts before the quote 0x9a07…, so the quote is currency1');
   a.world.setQuote(trading.address, 1000n * E18);
   a.world.setHype(trading.address, 10n * E18); // gas: an ERC-20 quote is not HYPE
