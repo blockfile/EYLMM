@@ -21,7 +21,7 @@ const { runChecks } = require('../risk');
 const { CHECKS } = require('../risk/checks');
 const { newPortfolio, applyFill, valuation, rollDay, utcDay } = require('../exec/portfolio');
 const { paperFill } = require('../exec/paper');
-const { liveSwap, resolvePendingTrades, BarredError } = require('../exec/live');
+const { liveSwap, resolvePendingTrades, BarredError, STUCK_AFTER } = require('../exec/live');
 const { runFunding, fundingDue, checkFundingSetup } = require('../funding/claim');
 const { topUpGas, gasRouteFor } = require('../funding/gas');
 const { nextSeq } = require('../db/counters');
@@ -277,8 +277,23 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // Step 2's second half: live trades whose swap has settled are booked, each once: resolvePendingTrades
   // returns a trade only on its move from pending, and nothing else books it. Without a stored live
   // row yet, one is started here; step 9 then sets its balances from the wallet.
+  // A trade whose fill cannot be read is left pending (trading stays blocked behind it) and warned
+  // about until it is marked stuck; then one status event (reason trade_stuck) and a trade event.
+  async function pendingTradeFailed({ trade, err, attempts, stuck }) {
+    const what = `pending live trade #${trade.id} (decision #${trade.decisionId})`;
+    if (stuck) {
+      log.error(`${what} is stuck: ${trade.error}; trading stays blocked until it is settled`);
+      await emitEvent(db, 'trade', strip(trade));
+      await emitStatus(db, config, { reason: 'trade_stuck' });
+    } else if (trade.stuck) {
+      log.debug(`${what} is still stuck (attempt ${attempts}): ${err.message}`);
+    } else {
+      log.warn(`${what}: its fill could not be read (attempt ${attempts} of ${STUCK_AFTER}): ${err.message}`);
+    }
+  }
+
   async function finishPendingTrades() {
-    const done = await resolvePendingTrades({ ctx: ctxs.trading, db, poolInfo });
+    const done = await resolvePendingTrades({ ctx: ctxs.trading, db, poolInfo, onError: pendingTradeFailed });
     if (!done.length) return;
     let p = strip(await getPortfolio(db, 'live')) || newPortfolio({ startQuoteRaw: 0n, day: utcDay(now()) });
     for (const { trade, outcome, note } of done) {
@@ -566,11 +581,21 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
 
     // 2. Live: settle anything that may still be on its way; no new trade until it is. Held bytes
     // are re-sent only under their own switch (mayResendFor); the rest are only observed.
+    // A failure while booking settled trades never stops the tick (the market is still read and
+    // the snapshot written), but this tick does not trade.
     let sendsBlocked = false;
+    let settleFailed = false;
     if (mode === 'live' || fundingLive({ config, state })) {
       const r = await recover({ db, ctxs, log, mayResend: mayResendFor(state) });
       sendsBlocked = r.unsettled > 0;
-      if (!sendsBlocked && ctxs.trading) await finishPendingTrades();
+      if (!sendsBlocked && ctxs.trading) {
+        try {
+          await finishPendingTrades();
+        } catch (err) {
+          settleFailed = true;
+          log.error(`settling pending live trades failed: ${err.message}; no trade this tick`);
+        }
+      }
     }
 
     // 3-10.
@@ -584,7 +609,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // funding or top-up moved money: step 3's balances are stale, and the stored live row holds what
     // runFunding booked, which saving step 9's copy would undo. Step 9 already saved the portfolio.
     const paused = activePauses(state, nowMs).length > 0 || (m && m.effective.suggest.pause_minutes > 0);
-    const canTrade = m && !sendsBlocked && !paused && !stopping && !(moved && mode === 'live') && (mode === 'paper' || ctxs.trading);
+    const canTrade = m && !sendsBlocked && !settleFailed && !paused && !stopping && !(moved && mode === 'live') && (mode === 'paper' || ctxs.trading);
     if (canTrade) {
       const portfolio = await trade({ state, mode, nowMs, m });
       if (portfolio !== m.portfolio) await savePortfolio(db, mode, portfolio);

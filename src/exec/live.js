@@ -194,35 +194,66 @@ async function liveSwap({ ctx, db, poolInfo, proposal, decisionId, config }) {
   }
 }
 
+// After this many failed attempts to read a pending trade's fill, it is marked `stuck` (it stays
+// pending, and so keeps trading blocked: tradeStats counts a pending trade as landing now).
+const STUCK_AFTER = 10;
+
 // Live trades left 'pending' are finished once their swap's ledger row is settled (step 2 of the
 // tick settles it first). Each finished trade is updated in `trades` and returned with the
 // decision outcome it earns. A row still signed or sent stays pending.
-async function resolvePendingTrades({ ctx, db, poolInfo }) {
-  const pending = await db.collection('trades').find({ mode: 'live', status: 'pending' }).sort({ id: 1 }).toArray();
+// One trade whose fill cannot be read (a receipt with no Swap log, a node error) never stops the
+// others or the tick: it stays pending, its attempts are counted on the trade (resolveAttempts,
+// resolveError), and at STUCK_AFTER it is marked `stuck: true` with an `error`. `onError` (optional)
+// hears of each failure: ({ trade, err, attempts, stuck }), `stuck` true only on the attempt that
+// made it so.
+async function resolvePendingTrades({ ctx, db, poolInfo, onError = null }) {
+  const col = db.collection('trades');
+  const pending = await col.find({ mode: 'live', status: 'pending' }).sort({ id: 1 }).toArray();
   const done = [];
   for (const t of pending) {
-    const row = await ctx.repo.findSend(keyOf(t.decisionId, 'swap'));
-    const facts = { side: t.side, amountInRaw: t.amountInRaw, expectedOutRaw: t.expectedOutRaw, minOutRaw: t.minOutRaw, impactBps: t.impactBps };
-    let fields = null;
-    let note = null;
-    if (!row || row.status === 'refused' || row.status === 'dropped') {
-      fields = await revertedFields(ctx, { ...facts, hash: (row && row.hash) || t.txHash, receipt: null });
-      note = row ? `the swap was ${row.status}: it never ran and cost nothing` : 'no ledger row for the swap: it never went out';
-    } else if (row.status === 'mined' || row.status === 'reverted') {
-      const receipt = await ctx.read.call('eth_getTransactionReceipt', [row.hash]);
-      if (!receipt) continue;
-      fields = row.status === 'mined'
-        ? await filledFields(ctx, { poolInfo, ...facts, hash: row.hash, receipt })
-        : await revertedFields(ctx, { ...facts, hash: row.hash, receipt });
-    } else {
-      continue;
+    try {
+      const row = await ctx.repo.findSend(keyOf(t.decisionId, 'swap'));
+      const facts = { side: t.side, amountInRaw: t.amountInRaw, expectedOutRaw: t.expectedOutRaw, minOutRaw: t.minOutRaw, impactBps: t.impactBps };
+      let fields = null;
+      let note = null;
+      if (!row || row.status === 'refused' || row.status === 'dropped') {
+        fields = await revertedFields(ctx, { ...facts, hash: (row && row.hash) || t.txHash, receipt: null });
+        note = row ? `the swap was ${row.status}: it never ran and cost nothing` : 'no ledger row for the swap: it never went out';
+      } else if (row.status === 'mined' || row.status === 'reverted') {
+        const receipt = await ctx.read.call('eth_getTransactionReceipt', [row.hash]);
+        if (!receipt) continue;
+        fields = row.status === 'mined'
+          ? await filledFields(ctx, { poolInfo, ...facts, hash: row.hash, receipt })
+          : await revertedFields(ctx, { ...facts, hash: row.hash, receipt });
+      } else {
+        continue;
+      }
+      if (fields.blockTime) fields.at = atOf(fields, null);
+      // Only from pending: a trade another pass already finished is never booked again.
+      const r = await col.updateOne({ id: t.id, status: 'pending' }, { $set: fields });
+      if (r.matchedCount !== 1) continue;
+      const trade = { ...t, ...fields };
+      done.push({ trade, outcome: fields.status === 'filled' ? 'live_filled' : 'live_reverted', note });
+    } catch (err) {
+      const message = (err && err.message) || String(err);
+      const counted = await col.findOneAndUpdate(
+        { id: t.id, status: 'pending' },
+        { $inc: { resolveAttempts: 1 }, $set: { resolveError: message } },
+        { returnDocument: 'after' },
+      );
+      if (!counted) continue;
+      const attempts = counted.resolveAttempts;
+      let trade = counted;
+      let stuck = false;
+      if (attempts >= STUCK_AFTER && !counted.stuck) {
+        const error = `its fill could not be read after ${attempts} attempts: ${message}`;
+        trade = (await col.findOneAndUpdate({ id: t.id, status: 'pending' }, { $set: { stuck: true, error } }, { returnDocument: 'after' })) || { ...counted, stuck: true, error };
+        stuck = true;
+      }
+      if (onError) await onError({ trade, err, attempts, stuck });
     }
-    if (fields.blockTime) fields.at = atOf(fields, null);
-    await db.collection('trades').updateOne({ id: t.id }, { $set: fields });
-    const trade = { ...t, ...fields };
-    done.push({ trade, outcome: fields.status === 'filled' ? 'live_filled' : 'live_reverted', note });
   }
   return done;
 }
 
-module.exports = { liveSwap, resolvePendingTrades, parseFill, BarredError };
+module.exports = { liveSwap, resolvePendingTrades, parseFill, BarredError, STUCK_AFTER };

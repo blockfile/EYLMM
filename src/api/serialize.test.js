@@ -46,6 +46,15 @@ test('marketView flags the anti-snipe window; tradeView reads a sell\'s amounts 
   assert.deepEqual([t.amountIn, t.amountOut, t.quote, t.fee], ['2.0', '1.5', '1.5', '0.003']);
 });
 
+test('tradeView shows a stuck pending trade and its error, scrubbed; a normal trade is not stuck', () => {
+  const base = { id: 2, mode: 'live', side: 'buy', status: 'pending', amountInRaw: '1', at: new Date(NOW) };
+  const t = tradeView({ ...base, stuck: true, error: `its fill could not be read after 10 attempts: see https://rpc.example/key123 for ${ADDR}` }, POOL);
+  assert.equal(t.stuck, true);
+  assert.equal(t.error, `its fill could not be read after 10 attempts: see [url] for ${shortHash(ADDR)}`);
+  const n = tradeView(base, POOL);
+  assert.deepEqual([n.stuck, n.error], [false, null]);
+});
+
 test('limitsView never publishes a stored limit past the environment: values are re-clamped for display, missing ones filled', () => {
   const config = liveConfig({ HARD_MAX_TRADE_PCT: '6', MAX_TRADE_QUOTE: '50' });
   const { maxDrawdownPct, ...stored } = config.limits;

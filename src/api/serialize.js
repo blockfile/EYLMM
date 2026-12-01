@@ -249,6 +249,10 @@ function tradeView(t, pool) {
     feeRaw: str(t.feeRaw),
     gasWei: str(t.gasWei),
     gasHype: human(t.gasWei, 18),
+    // A live trade still pending whose fill could not be read after 10 attempts: trading stays
+    // blocked behind it until it is settled (final review item 3).
+    stuck: Boolean(t.stuck),
+    error: safeError(t.error ?? null),
   };
 }
 

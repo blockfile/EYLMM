@@ -5,10 +5,11 @@ const { MaxUint256, Wallet } = require('ethers');
 const { ERC20, ROUTER } = require('../montra/abi');
 const { RpcError } = require('../rpc/client');
 const { createSendContext } = require('../send/context');
-const { settleSend } = require('../send/steps');
+const { settleSend, runStep } = require('../send/steps');
+const { buildHypeTransfer } = require('../montra/trade');
 const { buildAllowlist, guardAllowlist, NotAllowedError } = require('../send/allowlist');
 const { createSendsRepo } = require('../db/sends');
-const { liveSwap, resolvePendingTrades, BarredError } = require('./live');
+const { liveSwap, resolvePendingTrades, BarredError, STUCK_AFTER } = require('./live');
 const { startMongo } = require('../../test/helpers/mongo');
 const { fakeClock } = require('../../test/helpers/clock');
 const { W, TRADING_KEY, liveWorld, liveConfig } = require('../../test/helpers/liveWorld');
@@ -223,6 +224,37 @@ test('a swap mined but unreadable afterwards is pending with its hash, and resol
   await db.collection('trades').insertOne({ ...trade, id: 9003 });
   const done = (await resolvePendingTrades({ ctx, db, poolInfo })).find((d) => d.trade.id === 9003);
   assert.equal(done.outcome, 'live_filled');
+});
+
+test('item 3: a pending trade whose fill cannot be read stays pending, counted, and never stops the others; at 10 tries it is stuck', async () => {
+  const { world, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  // Trade A's swap row is mined, but its receipt has no Swap log (a plain transfer stands in).
+  const bad = (nextDecision += 1);
+  const r = await runStep(ctx, { ...swapKey(bad), kind: 'transfer', cap: 21000n, build: async () => buildHypeTransfer({ to: W.owner, amount: 1n }) });
+  await db.collection('trades').insertOne({ id: 9010, mode: 'live', decisionId: bad, side: 'buy', status: 'pending', amountInRaw: '1', expectedOutRaw: '1', minOutRaw: '1', impactBps: 1, txHash: r.hash, at: new Date() });
+  // Trade B's swap was dropped: it resolves as before.
+  const fine = (nextDecision += 1);
+  await ctx.repo.recordSend({ ...swapKey(fine), status: 'dropped', hash: '0x' + 'ee'.repeat(32), nonce: 4, dryRun: false, from: trading.address });
+  await db.collection('trades').insertOne({ id: 9011, mode: 'live', decisionId: fine, side: 'sell', status: 'pending', amountInRaw: '5', expectedOutRaw: '4', minOutRaw: '3', impactBps: 1, txHash: '0x' + 'ee'.repeat(32), at: new Date() });
+  const heard = [];
+  const onError = async (e) => { heard.push(e); };
+  try {
+    const done = await resolvePendingTrades({ ctx, db, poolInfo, onError });
+    assert.deepEqual(done.map((d) => d.trade.id), [9011]);
+    let a = await db.collection('trades').findOne({ id: 9010 });
+    assert.deepEqual([a.status, a.resolveAttempts, a.stuck], ['pending', 1, undefined]);
+    assert.match(a.resolveError, /0 Swap/);
+    assert.deepEqual(heard.map((h) => [h.trade.id, h.attempts, h.stuck]), [[9010, 1, false]]);
+    for (let i = 2; i <= STUCK_AFTER + 1; i += 1) await resolvePendingTrades({ ctx, db, poolInfo, onError });
+    a = await db.collection('trades').findOne({ id: 9010 });
+    assert.deepEqual([a.status, a.resolveAttempts, a.stuck], ['pending', STUCK_AFTER + 1, true]);
+    assert.match(a.error, /could not be read after 10 attempts/);
+    assert.deepEqual(heard.filter((h) => h.stuck).map((h) => h.attempts), [STUCK_AFTER], 'stuck is reported once');
+    assert.equal(heard[heard.length - 1].trade.stuck, true);
+  } finally {
+    await db.collection('trades').deleteMany({ id: { $in: [9010, 9011] } });
+  }
 });
 
 test('a malformed transaction is refused before signing: a refused row, not pending', async () => {

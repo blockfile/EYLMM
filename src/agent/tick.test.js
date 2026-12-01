@@ -733,3 +733,29 @@ test('item 1: stored limits are re-clamped to the environment at start; a missin
   assert.equal(clamped[0].data.state.limits.maxTradePct, 6);
   assert.ok(a.log.lines.some((l) => l.level === 'warn' && /maxTradePct 9 -> 6/.test(l.message)));
 });
+
+test('item 3: a pending live trade whose receipt cannot be read as a fill never stops the tick; after 10 tries it is marked stuck, once', async () => {
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner }, switches: { swaps: true, funding: false } });
+  a.world.setHype(trading.address, 1000n * E18);
+  // A previous run's swap row is mined, but its receipt has no Swap log (here: a plain transfer).
+  const decision = await insertDecision(db, { at: new Date(a.clock.now()), mode: 'live', outcome: 'live_pending', proposal: null, checks: [], tradeId: null, error: null });
+  const earlier = createSendContext({ config: a.config, wallet: trading, repo: createSendsRepo(db), dryRun: false, read: a.world.rpc, sendRpc: a.world.rpc, now: a.clock.now, sleep: a.clock.sleep });
+  const r = await runStep(earlier, { cycleId: `trade:${decision.id}`, leg: 'swap', step: 'swap', kind: 'transfer', cap: 21000n, build: async () => buildHypeTransfer({ to: W.owner, amount: 1n }) });
+  const t = await insertTrade(db, { id: null, mode: 'live', decisionId: decision.id, side: 'buy', status: 'pending', amountInRaw: '1', expectedOutRaw: '1', minOutRaw: '1', impactBps: 1, txHash: r.hash, at: new Date(a.clock.now()) });
+  await lock(a);
+  await a.agent.tick();
+  assert.equal(await db.collection('snapshots').countDocuments(), 1, 'the tick went on to its snapshot');
+  let row = await db.collection('trades').findOne({ id: t.id });
+  assert.equal(row.status, 'pending', 'left pending: trading stays blocked behind it');
+  assert.equal(row.resolveAttempts, 1);
+  assert.ok(a.log.lines.some((l) => l.level === 'warn' && new RegExp(`trade #${t.id}`).test(l.message)));
+  for (let i = 0; i < 10; i += 1) { a.clock.advance(5000); await a.agent.tick(); }
+  row = await db.collection('trades').findOne({ id: t.id });
+  assert.equal(row.status, 'pending');
+  assert.equal(row.stuck, true);
+  assert.match(row.error, /Swap/);
+  assert.equal(await db.collection('snapshots').countDocuments(), 11);
+  const stuck = (await db.collection('events').find({ type: 'status' }).toArray()).filter((e) => e.data.reason === 'trade_stuck');
+  assert.equal(stuck.length, 1, 'one status event, when it became stuck');
+  assert.equal(await db.collection('decisions').countDocuments({ outcome: { $in: ['live_filled', 'paper_filled'] } }), 0, 'nothing traded behind it');
+});
