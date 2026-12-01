@@ -1,0 +1,76 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { computeMetrics, volatilityOf, WINDOWS } = require('./metrics');
+
+const NOW = 1_800_000_000;
+const A = '0x00000000000000000000000000000000000000a1';
+const B = '0x00000000000000000000000000000000000000b2';
+const US = '0x00000000000000000000000000000000000000c3';
+const swap = (ago, side, quote, trader = A, extra = {}) => ({ blockTime: NOW - ago, side, quote, token: quote * 1000, trader, ours: false, ...extra });
+const close = (a, b, eps = 1e-12) => assert.ok(Math.abs(a - b) < eps, `${a} is not ${b}`);
+
+test('the windows are 5 min, 15 min, 1 h and 24 h of block time', () => {
+  assert.deepEqual(WINDOWS, { w5m: 300, w15m: 900, w1h: 3600, w24h: 86400 });
+});
+
+test('each window counts only the swaps inside it', () => {
+  const swaps = [swap(90000, 'sell', 99), swap(50000, 'sell', 40), swap(2000, 'buy', 20), swap(600, 'sell', 5), swap(100, 'buy', 10)];
+  const m = computeMetrics({ swaps, snapshots: [], nowSec: NOW });
+  assert.equal(m.w5m.trades, 1);
+  assert.equal(m.w5m.buyVolQuote, 10);
+  assert.equal(m.w15m.trades, 2);
+  assert.equal(m.w15m.sellVolQuote, 5);
+  close(m.w15m.imbalance, (10 - 5) / 15);
+  assert.equal(m.w1h.trades, 3);
+  assert.equal(m.w1h.poolVolQuote, 35);
+  assert.equal(m.w24h.trades, 4);
+  assert.equal(m.w24h.poolVolQuote, 75);
+});
+
+test('unique traders, the top trader share and our share', () => {
+  const swaps = [swap(10, 'buy', 30, A), swap(20, 'sell', 10, B), swap(30, 'buy', 20, A), swap(40, 'sell', 40, US, { ours: true })];
+  const m = computeMetrics({ swaps, snapshots: [], nowSec: NOW });
+  assert.equal(m.w5m.uniqueTraders, 3);
+  close(m.w5m.topTraderShare, 0.5);
+  close(m.w5m.ourShare, 0.4);
+  assert.equal(m.w5m.ourVolQuote, 40);
+});
+
+test('our share also matches the trading address, whatever its case', () => {
+  const swaps = [swap(10, 'buy', 30, US), swap(20, 'sell', 70, A)];
+  const m = computeMetrics({ swaps, snapshots: [], nowSec: NOW, ourAddress: US.replace('c3', 'C3') });
+  close(m.w5m.ourShare, 0.3);
+});
+
+test('price change runs from the first to the last mid inside the window', () => {
+  const snapshots = [{ blockTime: NOW, mid: 1.2 }, { blockTime: NOW - 4000, mid: 0.5 }, { blockTime: NOW - 3500, mid: 1.0 }, { blockTime: NOW - 200, mid: 1.1 }];
+  const m = computeMetrics({ swaps: [], snapshots, nowSec: NOW });
+  close(m.w1h.priceChangePct, 20, 1e-9);
+  close(m.w5m.priceChangePct, (1.2 / 1.1 - 1) * 100, 1e-9);
+  assert.equal(computeMetrics({ swaps: [], snapshots: [{ blockTime: NOW, mid: 1 }], nowSec: NOW }).w5m.priceChangePct, 0);
+});
+
+test('volatility is the sample stdev of 1-minute log returns, using the last mid of each minute', () => {
+  const base = 60 * 1_000_000;
+  const points = [
+    { blockTime: base + 5, mid: 9 }, // replaced by the later mid in the same minute
+    { blockTime: base + 50, mid: 1 },
+    { blockTime: base + 65, mid: 2 },
+    { blockTime: base + 130, mid: 1 },
+  ];
+  close(volatilityOf(points), Math.LN2 * Math.SQRT2);
+  close(computeMetrics({ swaps: [], snapshots: points, nowSec: base + 130 }).w5m.volatility, Math.LN2 * Math.SQRT2);
+});
+
+test('a gap in the minutes is skipped, not counted as one big return', () => {
+  const base = 60 * 1_000_000;
+  const points = [{ blockTime: base, mid: 1 }, { blockTime: base + 60, mid: 2 }, { blockTime: base + 300, mid: 100 }, { blockTime: base + 360, mid: 200 }];
+  close(volatilityOf(points), 0);
+  assert.equal(volatilityOf(points.slice(0, 2)), 0, 'one return has no stdev');
+});
+
+test('no data gives zeros, never NaN', () => {
+  const m = computeMetrics({ swaps: [], snapshots: [], nowSec: NOW });
+  for (const w of Object.values(m)) for (const [k, v] of Object.entries(w)) assert.equal(v, 0, k);
+});

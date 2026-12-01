@@ -1,0 +1,75 @@
+'use strict';
+
+// Market metrics over trailing windows of block time (spec section 3). Pure.
+const WINDOWS = Object.freeze({ w5m: 300, w15m: 900, w1h: 3600, w24h: 86400 });
+
+function isOurs(swap, ourAddress) {
+  if (swap.ours === true) return true;
+  return Boolean(ourAddress && swap.trader && swap.trader.toLowerCase() === ourAddress.toLowerCase());
+}
+
+// Sample standard deviation of 1-minute log returns. Each minute keeps its last mid, and a
+// return is taken only between adjacent minutes, so a gap in the data is not one big return.
+function volatilityOf(points) {
+  const lastByMinute = new Map();
+  for (const p of [...points].sort((a, b) => a.blockTime - b.blockTime)) lastByMinute.set(Math.floor(p.blockTime / 60), p.mid);
+  const minutes = [...lastByMinute.keys()].sort((a, b) => a - b);
+  const returns = [];
+  for (let i = 1; i < minutes.length; i += 1) {
+    if (minutes[i] !== minutes[i - 1] + 1) continue;
+    returns.push(Math.log(lastByMinute.get(minutes[i]) / lastByMinute.get(minutes[i - 1])));
+  }
+  if (returns.length < 2) return 0;
+  const mean = returns.reduce((s, r) => s + r, 0) / returns.length;
+  const variance = returns.reduce((s, r) => s + (r - mean) ** 2, 0) / (returns.length - 1);
+  return Math.sqrt(variance);
+}
+
+function windowMetrics(swaps, points, fromSec, nowSec, ourAddress) {
+  let buyVolQuote = 0;
+  let sellVolQuote = 0;
+  let ourVolQuote = 0;
+  let trades = 0;
+  const byTrader = new Map();
+  for (const s of swaps) {
+    if (s.blockTime < fromSec || s.blockTime > nowSec) continue;
+    trades += 1;
+    const q = Math.abs(Number(s.quote) || 0);
+    if (s.side === 'buy') buyVolQuote += q;
+    else sellVolQuote += q;
+    if (isOurs(s, ourAddress)) ourVolQuote += q;
+    if (s.trader) {
+      const t = s.trader.toLowerCase();
+      byTrader.set(t, (byTrader.get(t) || 0) + q);
+    }
+  }
+  const poolVolQuote = buyVolQuote + sellVolQuote;
+  const top = byTrader.size ? Math.max(...byTrader.values()) : 0;
+  const inWindow = points.filter((p) => p.blockTime >= fromSec && p.blockTime <= nowSec);
+  const first = inWindow[0];
+  const last = inWindow[inWindow.length - 1];
+  return {
+    priceChangePct: inWindow.length >= 2 ? (last.mid / first.mid - 1) * 100 : 0,
+    volatility: volatilityOf(inWindow),
+    trades,
+    buyVolQuote,
+    sellVolQuote,
+    imbalance: poolVolQuote > 0 ? (buyVolQuote - sellVolQuote) / poolVolQuote : 0,
+    uniqueTraders: byTrader.size,
+    topTraderShare: poolVolQuote > 0 ? top / poolVolQuote : 0,
+    ourShare: poolVolQuote > 0 ? ourVolQuote / poolVolQuote : 0,
+    poolVolQuote,
+    ourVolQuote,
+  };
+}
+
+function computeMetrics({ swaps = [], snapshots = [], nowSec, ourAddress = null }) {
+  const points = snapshots
+    .filter((p) => Number.isFinite(p.blockTime) && Number.isFinite(p.mid) && p.mid > 0)
+    .sort((a, b) => a.blockTime - b.blockTime);
+  const out = {};
+  for (const [name, sec] of Object.entries(WINDOWS)) out[name] = windowMetrics(swaps, points, nowSec - sec, nowSec, ourAddress);
+  return out;
+}
+
+module.exports = { computeMetrics, volatilityOf, WINDOWS };
