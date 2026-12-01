@@ -1,0 +1,154 @@
+'use strict';
+const { toNum, midFromSqrt } = require('../market/price');
+
+// Spec 6 "Measuring results". Pure reads of the agent's finished trades and decisions, plus a
+// field-level $set of `markouts` and `costBps` on trades that are already filled. Nothing else is
+// written, and never `state`.
+const HORIZONS = [['m1', 60], ['m5', 300], ['m30', 1800]];
+const DUE_GRACE_SEC = 120; // the agent's swap ingest may lag the chain by a little
+const NO_ID = { projection: { _id: 0 } };
+
+const mean = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
+const finite = (x) => typeof x === 'number' && Number.isFinite(x);
+
+// The mid after a swap: from its sqrtPriceX96 when stored (Task 6 rows), else its stage 1 priceAfter.
+function midOf(swap, poolInfo) {
+  if (swap.sqrtPriceX96 !== undefined && swap.sqrtPriceX96 !== null && poolInfo) {
+    const mid = midFromSqrt(swap.sqrtPriceX96, poolInfo);
+    if (finite(mid)) return mid;
+  }
+  return finite(swap.priceAfter) ? swap.priceAfter : null;
+}
+
+// The mid after the last swap at or before tSec. `swapsSorted` ascending by (blockTime, blockNumber, logIndex).
+function midAt(swapsSorted, tSec, poolInfo) {
+  let lo = 0;
+  let hi = swapsSorted.length - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const k = (lo + hi) >> 1;
+    if (swapsSorted[k].blockTime <= tSec) { found = k; lo = k + 1; } else hi = k - 1;
+  }
+  return found < 0 ? null : midOf(swapsSorted[found], poolInfo);
+}
+
+const sign = (side) => (side === 'buy' ? 1 : -1);
+
+function markoutsFor(trade, swapsSorted, poolInfo) {
+  if (!trade || trade.status !== 'filled' || !(trade.price > 0) || !finite(trade.blockTime)) return null;
+  const out = {};
+  for (const [key, secs] of HORIZONS) {
+    const later = midAt(swapsSorted, trade.blockTime + secs, poolInfo);
+    if (!finite(later)) return null;
+    out[key] = sign(trade.side) * ((later - trade.price) / trade.price) * 1e4;
+  }
+  return out;
+}
+
+function costBpsFor(trade, decision) {
+  if (!trade || !decision || !(trade.price > 0) || !(decision.mid > 0)) return null;
+  return sign(trade.side) * ((trade.price - decision.mid) / decision.mid) * 1e4;
+}
+
+async function decisionsById(db, ids) {
+  const unique = [...new Set(ids)].filter((id) => id !== null && id !== undefined);
+  const map = new Map();
+  if (!unique.length) return map;
+  for (const d of await db.collection('decisions').find({ id: { $in: unique } }, NO_ID).toArray()) map.set(d.id, d);
+  return map;
+}
+
+const isDue = (t, nowSec) => finite(t.blockTime) && nowSec >= t.blockTime + 1800 + DUE_GRACE_SEC;
+
+// Sets `markouts` / `costBps` on filled trades of every mode that lack them. costBps goes in at
+// once (null when it can never be computed, so it is not retried); markouts when all three
+// horizons are due. Returns the number of trades updated.
+async function writeTradeMeasures({ db, poolInfo, nowSec }) {
+  const col = db.collection('trades');
+  const trades = await col.find({ status: 'filled', $or: [{ markouts: { $exists: false } }, { costBps: { $exists: false } }] }).toArray();
+  if (!trades.length) return 0;
+  const decisions = await decisionsById(db, trades.map((t) => t.decisionId));
+
+  const dueTimes = trades.filter((t) => !('markouts' in t) && isDue(t, nowSec)).map((t) => t.blockTime);
+  let swaps = [];
+  if (dueTimes.length) {
+    const from = Math.min(...dueTimes) - 86400;
+    const to = Math.max(...dueTimes) + 1800;
+    swaps = await db.collection('swaps').find({ blockTime: { $gte: from, $lte: to } }, NO_ID).sort({ blockTime: 1, blockNumber: 1, logIndex: 1 }).toArray();
+  }
+
+  let updated = 0;
+  for (const t of trades) {
+    const set = {};
+    if (!('costBps' in t)) set.costBps = costBpsFor(t, decisions.get(t.decisionId));
+    if (!('markouts' in t) && isDue(t, nowSec)) {
+      const m = markoutsFor(t, swaps, poolInfo);
+      if (m) set.markouts = m;
+    }
+    if (!Object.keys(set).length) continue;
+    await col.updateOne({ id: t.id }, { $set: set });
+    updated += 1;
+  }
+  return updated;
+}
+
+const inc = (obj, key, by = 1) => { obj[key] = (obj[key] || 0) + by; };
+
+async function measureMode({ db, mode, fromSec, toSec, quoteDecimals = 18 }) {
+  const trades = await db.collection('trades').find({ mode, status: 'filled', blockTime: { $gte: fromSec, $lte: toSec } }, NO_ID).sort({ id: 1 }).toArray();
+  const decisions = await decisionsById(db, trades.map((t) => t.decisionId));
+  const stateOf = (t) => {
+    const d = decisions.get(t.decisionId);
+    return (d && d.effective && d.effective.state) || 'unknown';
+  };
+
+  const withMarkouts = trades.filter((t) => t.markouts && finite(t.markouts.m5));
+  const markouts = {};
+  for (const [key] of HORIZONS) markouts[key] = mean(withMarkouts.map((t) => t.markouts[key]).filter(finite));
+  const m5 = withMarkouts.map((t) => t.markouts.m5);
+
+  const byState = {};
+  const groups = {};
+  for (const t of withMarkouts) (groups[stateOf(t)] = groups[stateOf(t)] || []).push(t.markouts.m5);
+  for (const [state, xs] of Object.entries(groups)) byState[state] = { n: xs.length, share: xs.filter((x) => x < 0).length / xs.length, meanM5: mean(xs) };
+
+  const pnlByState = {};
+  for (const t of trades) {
+    const state = stateOf(t);
+    const volume = toNum(BigInt(t.quoteRaw ?? 0), quoteDecimals);
+    const sides = (pnlByState[state] = pnlByState[state] || {});
+    const row = (sides[t.side] = sides[t.side] || { n: 0, volumeQuote: 0, edgeQuote: 0, m30Quote: 0 });
+    row.n += 1;
+    row.volumeQuote += volume;
+    if (finite(t.costBps)) row.edgeQuote += (-t.costBps / 1e4) * volume;
+    if (t.markouts && finite(t.markouts.m30)) row.m30Quote += (t.markouts.m30 / 1e4) * volume;
+  }
+
+  const outcomes = {};
+  const blockedBy = {};
+  const window = { $gte: new Date(fromSec * 1000), $lte: new Date(toSec * 1000) };
+  for (const d of await db.collection('decisions').find({ mode, at: window }, NO_ID).toArray()) {
+    inc(outcomes, d.outcome);
+    if (d.outcome === 'blocked') for (const c of d.checks || []) if (c && c.ok === false) inc(blockedBy, c.code);
+  }
+
+  return {
+    fills: trades.length,
+    markouts,
+    adverse: { share: m5.length ? m5.filter((x) => x < 0).length / m5.length : null, meanM5: mean(m5), byState },
+    costBps: mean(trades.map((t) => t.costBps).filter(finite)),
+    pnlByState,
+    outcomes,
+    blockedBy,
+  };
+}
+
+async function measureAll({ db, poolInfo, nowSec, windowDays }) {
+  await writeTradeMeasures({ db, poolInfo, nowSec });
+  const fromSec = nowSec - windowDays * 86400;
+  const out = {};
+  for (const mode of ['paper', 'live', 'shadow']) out[mode] = await measureMode({ db, mode, fromSec, toSec: nowSec, quoteDecimals: poolInfo.quoteDecimals });
+  return out;
+}
+
+module.exports = { midAt, markoutsFor, costBpsFor, writeTradeMeasures, measureMode, measureAll, DUE_GRACE_SEC };
