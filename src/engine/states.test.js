@@ -24,3 +24,18 @@ test('every state has a frozen row, and an unrecognised state gets the unknown r
   assert.equal(rowFor('sideways'), STATE_TABLE.unknown);
   assert.equal(rowFor('calm'), STATE_TABLE.calm);
 });
+
+test('rowFor reads a strategy table for the learnable rows, never for manipulated or unknown, and fails closed', () => {
+  const table = {
+    trending_down: { thresholdMult: 2, sizeMult: 0.25, allowBuys: true, allowSells: true },
+    manipulated: { thresholdMult: 1, sizeMult: 1, allowBuys: true, allowSells: true },
+    unknown: { thresholdMult: 1, sizeMult: 1, allowBuys: true, allowSells: true },
+  };
+  assert.equal(rowFor('trending_down', table), table.trending_down);
+  assert.equal(rowFor('manipulated', table), STATE_TABLE.manipulated);
+  assert.equal(rowFor('unknown', table), STATE_TABLE.unknown);
+  assert.equal(rowFor('calm', table), STATE_TABLE.unknown, 'a state the table does not name');
+  assert.equal(rowFor('toString', table), STATE_TABLE.unknown, 'own keys only');
+  assert.equal(rowFor('calm', null), STATE_TABLE.calm, 'no table: stage 1');
+  assert.equal(rowFor('calm'), STATE_TABLE.calm);
+});

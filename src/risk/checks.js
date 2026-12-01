@@ -220,12 +220,14 @@ function drawdown(ctx) {
   return pass(code, `capital ${capital}, peak ${peak}`);
 }
 
+// ctx.stateTable is the active strategy version's table (stage 2 spec 3.1), the one decideSignal
+// used; left out, stage 1's STATE_TABLE. manipulated and unknown block whatever a table says.
 function state(ctx) {
   const code = 'state';
   const eff = ctx.effective || {};
   const s = eff.state;
   if (!s || s === 'manipulated' || s === 'unknown') return fail(code, `state ${s || 'missing'}`);
-  const row = rowFor(s);
+  const row = rowFor(s, ctx.stateTable);
   const suggest = eff.suggest || {};
   if (ctx.proposal.action === 'buy' && !(row.allowBuys && suggest.allow_buys !== false)) return fail(code, `buys are off (${s})`);
   if (ctx.proposal.action === 'sell' && !(row.allowSells && suggest.allow_sells !== false)) return fail(code, `sells are off (${s})`);

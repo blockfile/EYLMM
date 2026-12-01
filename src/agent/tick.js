@@ -40,6 +40,8 @@ const { insertDecision, updateDecision, decisionsPage } = require('../db/decisio
 const { getPortfolio, savePortfolio, upsertDaily } = require('../db/portfolio');
 const { applyCommands, modeOf, fundingLive, emitStatus, clampLimits } = require('./commands');
 const { recover } = require('./recover');
+const { PARAMS, baselineParams, rangesFor, getParam, validateParams, strategyOf } = require('../strategy/params');
+const { ensureBaseline, getVersion, strategyStateOf, BASELINE_ID } = require('../strategy/versions');
 const { version: VERSION } = require('../../package.json');
 
 const LEASE_MS = 60_000; // spec 1: a 60 s lease, renewed every tick
@@ -72,6 +74,18 @@ const publicPool = (p) => ({
   quoteSymbol: p.quoteSymbol, tokenSymbol: p.tokenSymbol, quoteDecimals: p.quoteDecimals, tokenDecimals: p.tokenDecimals,
 });
 const defaultOwner = () => `${os.hostname()}:${process.pid}:${crypto.randomBytes(4).toString('hex')}`;
+// The engine settings Claude is shown: config.engine with the active version's knobs in place of
+// the environment's (stage 2 spec 3.2). Same keys as stage 1, so the baseline's input is unchanged.
+const engineFor = (engine, view) => ({ ...engine, refHalflifeMin: view.refHalflifeMin, edgeBps: view.edgeBps, targetTokenPct: view.targetTokenPct });
+// Stage 2 spec 3.1: a stage 1 value outside its built-in range widens that range (rangesFor), so
+// the baseline stays valid. One warning per such number param, for init() to log once.
+const widenedRangeWarnings = (baseline) => PARAMS.filter((p) => p.kind === 'number').flatMap((p) => {
+  const v = getParam(baseline, p.name);
+  const [lo, hi] = p.range;
+  return Number.isFinite(v) && (v < lo || v > hi)
+    ? [`strategy baseline: ${p.name} ${v} is outside its built-in range ${lo} to ${hi}; the range is widened to include it`]
+    : [];
+});
 
 // The agent (spec 1, 3-7, 10). tick() is one pass of "The tick" in the plan; start() takes the
 // lock, recovers, then ticks every TICK_MS until stop() or a lost lock. `owner` names this
@@ -97,6 +111,16 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   let lockLost = false;
   let loop = null;
   let wake = null;
+  // The strategy (stage 2 spec 3.1, 3.2). Every stored version is validated against `ranges` when
+  // it is read. `running` is what the last tick ran ({ id, view }), `loaded` the last version that
+  // passed validation, `refusedId` the active id refused last (reported once, not every tick).
+  const baseline = baselineParams(config);
+  const ranges = rangesFor(config, baseline);
+  const baselineStrategy = Object.freeze({ id: BASELINE_ID, view: strategyOf(baseline) });
+  let loaded = null;
+  let running = null;
+  let refusedId = null;
+  let strategyState = strategyStateOf(null);
 
   // Once, before the first tick (and retried by the next tick if it failed): the pool, the startup
   // checks of spec 6.1, the send allowlist on both senders, and what the server may show.
@@ -141,11 +165,18 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       poolInfo: info, tradingAddress, feeAddress, ownerAddress: config.ownerAddress,
       splitter: config.funding.mode === 'splitter' ? config.funding.splitter : null, gasRoute,
     });
-    await patchState(db, { info: { version: VERSION, tradingAddress, pool: publicPool(info) } });
+    // Stage 2 spec 3.1, 3.2: the baseline v1.0 exists from the first start, and a stage 1 state
+    // document gains its strategy pointers (v1.0 active, no shadow, no probation). v1.0 must exist
+    // before any candidate is inserted: one inserted without it would take seq 1, the label v1.0.
+    // ensureBaseline throws on an invalid baseline, which refuses the start.
+    await ensureBaseline(db, config);
+    await patchState(db, { info: { version: VERSION, tradingAddress, pool: publicPool(info) }, ...(state.strategy ? {} : { strategy: strategyStateOf(state) }) });
     await clampStoredLimits(state);
     prevSnapshot = await latestSnapshot(db);
     points = await snapshotsSince(db, new Date(now() - DAY_MS), { projection: { _id: 0, at: 1, blockTime: 1, mid: 1 } });
-    // Last, after everything that can fail (a failed init is retried, and must not wrap twice).
+    // Last, after everything that can fail (a failed init is retried, and must not wrap twice nor
+    // warn twice).
+    for (const w of widenedRangeWarnings(baseline)) log.warn(w);
     installAllowlist(allowlist);
     poolInfo = info;
   }
@@ -198,6 +229,51 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     await patchState(db, { limits });
     log.warn(`runtime limits re-clamped to the environment: ${changes.map((c) => `${c.key} ${c.from} -> ${c.to} (${c.why})`).join('; ')}`);
     await emitStatus(db, config, { reason: 'limits_clamped' });
+  }
+
+  // Each tick, after commands and before the reference price (stage 2 spec 3.2): the version named
+  // by state.strategy.activeId, read again only when that id changes (versions are immutable). One
+  // that is missing or fails validateParams is refused (spec 3.1, 10): an error log and a status
+  // event, once per refusal, and the agent stays on the version it ran last, or on the baseline
+  // built from this environment when none has loaded yet. → { id, view }: view is strategyOf(params).
+  async function loadStrategy(state) {
+    strategyState = strategyStateOf(state);
+    const { activeId } = strategyState;
+    const keep = loaded || baselineStrategy;
+    if (loaded && loaded.id === activeId) {
+      refusedId = null;
+      running = loaded;
+      return running;
+    }
+    if (activeId === refusedId) {
+      running = keep;
+      return running;
+    }
+    const version = await getVersion(db, activeId);
+    let check;
+    try {
+      check = version ? validateParams(version.params, ranges) : { ok: false, errors: ['no such version'] };
+    } catch (err) {
+      check = { ok: false, errors: [`validation failed: ${err.message}`] };
+    }
+    if (check.ok) {
+      loaded = { id: activeId, view: strategyOf(version.params) };
+      refusedId = null;
+      running = loaded;
+      log.info(`strategy ${activeId} in use`);
+      return running;
+    }
+    refusedId = activeId;
+    running = keep;
+    log.error(`strategy ${activeId} refused: ${check.errors.join('; ')}; staying on ${keep.id}`);
+    await emitStatus(db, config, { reason: 'strategy_invalid' });
+    return running;
+  }
+
+  // The version this agent ran on its last tick (null before the first), and the shadow and
+  // probation it last read from state.strategy. For tests and for Task 5's shadow.
+  function strategyView() {
+    return { activeId: running ? running.id : null, shadowId: strategyState.shadowId, probation: strategyState.probation };
   }
 
   // The first block at or after `minTime` (chain seconds), for paperFill.
@@ -373,10 +449,11 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     await savePortfolio(db, 'live', p);
   }
 
-  // A wait, block or error is written when it differs from the last one, or every REPEAT_MS.
+  // A wait, block or error is written when it differs from the last one (another strategy version
+  // counts as different), or every REPEAT_MS.
   async function writeDecision(fields, nowMs) {
     const failing = (fields.checks || []).filter((c) => !c.ok).map((c) => c.code).join(',');
-    const sig = `${fields.outcome}:${fields.proposal ? `${fields.proposal.action}:${fields.proposal.reason}` : ''}:${failing}:${fields.error || ''}`;
+    const sig = `${fields.versionId}:${fields.outcome}:${fields.proposal ? `${fields.proposal.action}:${fields.proposal.reason}` : ''}:${failing}:${fields.error || ''}`;
     if (sig === lastWritten.sig && nowMs - lastWritten.at < REPEAT_MS) return null;
     lastWritten = { sig, at: nowMs };
     const saved = strip(await insertDecision(db, { at: new Date(nowMs), tradeId: null, error: null, checks: [], ...fields }));
@@ -384,8 +461,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     return saved;
   }
 
-  // Steps 3-10. Returns null when the read failed (no snapshot this tick).
-  async function market({ state, mode, nowMs }) {
+  // Steps 3-10. Returns null when the read failed (no snapshot this tick). `strategy` is
+  // loadStrategy's { id, view }: its half-life drives the reference price and its thresholds the rules.
+  async function market({ state, mode, nowMs, strategy }) {
     let read;
     let readAt; // when the pool read succeeded (now()): what stale_data measures at check time
     let balances;
@@ -441,12 +519,13 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       newSwaps, recentSwaps: swaps.filter((s) => s.blockTime >= nowSec - 3600), prevSnapshot, snapshot: current, lastGoodReadAt: state.lastGoodReadAt, nowMs,
     }));
 
-    // 7. The reference price.
-    const ref = updateRef(state.ref, read.mid, read.blockTime, config.engine.refHalflifeMin);
+    // 7. The reference price, with the active version's half-life.
+    const ref = updateRef(state.ref, read.mid, read.blockTime, strategy.view.refHalflifeMin);
 
-    // 8. The rules' state, Claude's read (never awaited: at most one in flight), the merge.
+    // 8. The rules' state (the active version's thresholds), Claude's read (never awaited: at most
+    // one in flight), the merge.
     const anomalies = await liveAnomalies(db, new Date(nowMs));
-    const rules = classifyByRules({ metrics, anomalies, depth, intelConfig: config.intel });
+    const rules = classifyByRules({ metrics, anomalies, depth, intelConfig: { ...config.intel, ...strategy.view.classifier } });
     if (intel.enabled && !intel.inFlight()) {
       const trigger = state.intelRequested ? 'operator' : inserted.some((a) => a.severity !== 'info') ? 'anomaly' : 'schedule';
       // Claude sees buildSummary's output only: traders as short hashes, no full address. None of
@@ -461,7 +540,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
         },
         metrics, anomalies, recentSwaps: swaps.slice(-20),
         portfolioView: lastView, decisions: await decisionsPage(db, { limit: 5 }),
-        limits: state.limits, engine: config.engine,
+        limits: state.limits, engine: engineFor(config.engine, strategy.view),
       });
       const pending = intel.maybeRead({ trigger, summaryInput, rulesState: rules.state, nowMs });
       if (pending) Promise.resolve(pending).catch((err) => log.warn(`intel read failed: ${err.message}`));
@@ -569,14 +648,15 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     return moved;
   }
 
-  // Step 12: propose, check, execute. Returns the portfolio to save.
-  async function trade({ state, mode, nowMs, m }) {
+  // Step 12: propose, check, execute. Returns the portfolio to save. Every decision and trade it
+  // writes carries the strategy version it ran (stage 2 spec 3.2).
+  async function trade({ state, mode, nowMs, m, strategy }) {
     let portfolio = m.portfolio;
     const { read, balances, val, effective, ref } = m;
-    const base = { mode, blockNumber: read.blockNumber, mid: read.mid, ref: ref ? ref.value : null, effective };
+    const base = { mode, versionId: strategy.id, blockNumber: read.blockNumber, mid: read.mid, ref: ref ? ref.value : null, effective };
     let proposal;
     try {
-      const signal = decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits: state.limits });
+      const signal = decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits: state.limits, strategy: strategy.view });
       proposal = await buildProposal({ rpc: readRpc, poolInfo, poolRead: read, signal, balances, engine: config.engine });
     } catch (err) {
       await writeDecision({ ...base, proposal: null, outcome: 'error', error: err.message }, nowMs);
@@ -595,7 +675,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       lastBuyAt: stats.lastBuyAt, lastSellAt: stats.lastSellAt, lastTradeAt: stats.lastTradeAt, tradesLastHour: stats.tradesLastHour,
       poolVol60mQuote: vol.poolVolQuote, ourVol60mQuote: stats.ourVol60mQuote, ourImpact60mBps: stats.ourImpact60mBps, netBuy24hQuote: stats.netBuy24hQuote,
       capitalQuote: val.capitalQuote, peakCapitalQuote: portfolio.peakCapitalQuote, dayStartCapitalQuote: portfolio.dayStartCapitalQuote,
-      balances, gasReserveHype: config.gas.reserveHype, quoteIsNative: poolInfo.quoteIsNative, bandInRange: false,
+      balances, gasReserveHype: config.gas.reserveHype, quoteIsNative: poolInfo.quoteIsNative, bandInRange: false, stateTable: strategy.view.table,
     });
     await applyEffects(checks.effects || [], nowMs);
     if (!checks.ok) {
@@ -625,7 +705,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     let saved = null;
     if (fill) {
       // One trade per decision, booked only when this insert stored it (or completed a pending one).
-      const once = await insertTradeOnce(db, { ...fill, mode, decisionId: decision.id });
+      const once = await insertTradeOnce(db, { ...fill, mode, versionId: strategy.id, decisionId: decision.id });
       saved = strip(once.trade);
       if (once.changed && saved.status !== 'pending') portfolio = mode === 'live' ? bookLive(portfolio, fill) : applyFill(portfolio, fill, { poolInfo });
     }
@@ -651,6 +731,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     await watchRecipient(nowMs);
     let state = await getState(db, config);
     const mode = modeOf({ config, state, tradingAddress });
+    // The active strategy version (stage 2 spec 3.2): after commands, before the reference price.
+    const strategy = await loadStrategy(state);
 
     // 2. Live: settle anything that may still be on its way; no new trade until it is. Held bytes
     // are re-sent only under their own switch (mayResendFor); the rest are only observed.
@@ -672,7 +754,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     }
 
     // 3-10.
-    const m = await market({ state, mode, nowMs });
+    const m = await market({ state, mode, nowMs, strategy });
     state = await getState(db, config);
 
     // 11.
@@ -684,7 +766,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     const paused = activePauses(state, nowMs).length > 0 || (m && m.effective.suggest.pause_minutes > 0);
     const canTrade = m && !sendsBlocked && !settleFailed && !paused && !stopping && !(moved && mode === 'live') && (mode === 'paper' || ctxs.trading);
     if (canTrade) {
-      const portfolio = await trade({ state, mode, nowMs, m });
+      const portfolio = await trade({ state, mode, nowMs, m, strategy });
       if (portfolio !== m.portfolio) await savePortfolio(db, mode, portfolio);
     }
 
@@ -776,7 +858,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     }
   }
 
-  return { owner, start, stop, tick };
+  return { owner, start, stop, tick, strategyView };
 }
 
 module.exports = { createAgent, LockLostError, LEASE_MS };

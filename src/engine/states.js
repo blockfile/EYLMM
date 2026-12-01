@@ -14,6 +14,17 @@ const STATE_TABLE = Object.freeze({
   unknown: row(null, 0, false, false),
 });
 
-const rowFor = (state) => (Object.prototype.hasOwnProperty.call(STATE_TABLE, state) ? STATE_TABLE[state] : STATE_TABLE.unknown);
+const NEVER_TRADE = Object.freeze(['manipulated', 'unknown']);
+const has = (o, k) => o !== null && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
+
+// The row for a state. `table` is the active strategy version's (stage 2 spec 3.1: strategyOf's
+// `table`); left out or null, stage 1's STATE_TABLE. A table sets the five learnable rows only:
+// manipulated and unknown always get the fixed never-trade rows above, and a state the table does
+// not name gets the unknown row, so a malformed table fails closed.
+function rowFor(state, table = STATE_TABLE) {
+  if (NEVER_TRADE.includes(state)) return STATE_TABLE[state];
+  const rows = table ?? STATE_TABLE;
+  return has(rows, state) ? rows[state] : STATE_TABLE.unknown;
+}
 
 module.exports = { STATE_TABLE, rowFor };

@@ -1,0 +1,304 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { Wallet } = require('ethers');
+const { deferredAllowlist } = require('../send/allowlist');
+const { createSendContext } = require('../send/context');
+const { createSendsRepo } = require('../db/sends');
+const { acquireLock } = require('../db/lock');
+const { getState, patchState } = require('../db/state');
+const { ensureIndexes } = require('../db/index');
+const { updateRef } = require('../engine/reference');
+const { baselineParams, getParam, withParam } = require('../strategy/params');
+const { ensureBaseline, getVersion, insertCandidate, setVersionStatus } = require('../strategy/versions');
+const { createAgent } = require('./tick');
+const { startMongo } = require('../../test/helpers/mongo');
+const { fakeClock } = require('../../test/helpers/clock');
+const { fakeAnthropic, okReply } = require('../../test/helpers/fakeAnthropic');
+const { TRADING_KEY, liveWorld, liveConfig, quietLog } = require('../../test/helpers/liveWorld');
+
+const trading = new Wallet(TRADING_KEY);
+const OWNER = 'test-agent';
+const traderA = '0xa11ce00000000000000000000000000000000a11';
+const traderB = '0xb0b0000000000000000000000000000000000b0b';
+let mongo;
+let db;
+test.before(async () => { mongo = await startMongo(); db = mongo.db; });
+test.beforeEach(async () => { await db.dropDatabase(); await ensureIndexes(db); });
+test.after(async () => { await mongo.stop(); });
+
+// From tick.test.js: one paper agent on the fake chain, its trading context dry and guarded by a
+// deferred allowlist, as agent.js builds it with the live switches off.
+async function agentFor({ env = {}, anthropicClient = null } = {}) {
+  const clock = fakeClock(Date.parse('2026-12-01T12:00:00Z'));
+  const world = liveWorld({ now: clock.now });
+  const config = liveConfig(env);
+  const log = quietLog();
+  const ctx = createSendContext({ config, wallet: trading, repo: createSendsRepo(db), dryRun: true, allowlist: deferredAllowlist(), read: world.rpc, sendRpc: world.rpc, now: clock.now, sleep: clock.sleep });
+  const agent = createAgent({
+    config, db, readRpc: world.rpc, sendCtxs: { trading: ctx, fee: null }, wallets: { trading, fee: null },
+    anthropicClient, now: clock.now, sleep: clock.sleep, log, owner: OWNER,
+  });
+  await getState(db, config);
+  return { clock, world, config, log, agent };
+}
+
+const lock = (a) => acquireLock(db, OWNER, 60_000, { nowMs: a.clock.now() });
+const waitFor = async (check) => { for (let i = 0; i < 200 && !(await check()); i += 1) await new Promise((r) => setImmediate(r)); };
+
+// From tick.test.js: three quiet ticks with two other traders' swaps (pool volume for the
+// volume-share check), then the price dips 1.5% under the reference: a buy for stage 1.
+async function dipAndTick(a) {
+  await lock(a);
+  await a.agent.tick();
+  a.clock.advance(5000);
+  a.world.externalSwap({ trader: traderA, side: 'buy', quote: 150 });
+  a.world.externalSwap({ trader: traderB, side: 'sell', quote: 150 });
+  await a.agent.tick();
+  a.clock.advance(5000);
+  await a.agent.tick();
+  a.clock.advance(5000);
+  a.world.setMid(0.000985);
+}
+
+// dipAndTick, then: the dip buys; a 2% rise 5 s later proposes a sell that the gaps block; 11
+// minutes on, the reference has followed the price and it waits.
+async function buyBlockWait(a) {
+  await dipAndTick(a);
+  await a.agent.tick();
+  a.clock.advance(5000);
+  a.world.setMid(0.00102);
+  await a.agent.tick();
+  a.clock.advance(660_000);
+  await a.agent.tick();
+}
+
+// What stage 1's code (main at 0d6fc51) decided on buyBlockWait, captured by running it: every
+// decision, the one trade, and the reference price of each of the six snapshots.
+const STAGE1_DECISIONS = [
+  { outcome: 'wait', ref: 0.001, mid: 0.001, state: 'calm', action: 'wait', reason: 'inside_band', d: 0, t: 0.009000000000000001, amountInRaw: '0', expectedOutRaw: '0', minOutRaw: '0', blocked: [] },
+  { outcome: 'paper_filled', ref: 0.0009999711466536344, mid: 0.0009850000000000002, state: 'calm', action: 'buy', reason: 'd -1.50% beyond t 0.90%, skew -0.50', d: -0.0149715786337782, t: 0.009000000000000001, amountInRaw: '41587718427161654000', expectedOutRaw: '42134839503614000000000', minOutRaw: '41924165306095930000000', blocked: [] },
+  { outcome: 'blocked', ref: 0.0010000327536798385, mid: 0.00102, state: 'calm', action: 'sell', reason: 'd 2.00% beyond t 0.90%, skew -0.46', d: 0.019966592340788614, t: 0.009000000000000001, amountInRaw: '42134839503614000000000', expectedOutRaw: '42889737846000000000', minOutRaw: '42675289156770000000', blocked: ['opposite_side_gap', 'min_trade_gap', 'volume_share'] },
+  { outcome: 'wait', ref: 0.0010045139552311189, mid: 0.00102, state: 'calm', action: 'wait', reason: 'inside_band', d: 0.015416455578576967, t: 0.009000000000000001, amountInRaw: '0', expectedOutRaw: '0', minOutRaw: '0', blocked: [] },
+];
+const STAGE1_TRADE = { side: 'buy', status: 'filled', amountInRaw: '41587718427161654000', tokenRaw: '42134839503614000000000', quoteRaw: '41587718427161654000' };
+const STAGE1_REFS = [0.001, 0.001, 0.001, 0.0009999711466536344, 0.0010000327536798385, 0.0010045139552311189];
+
+const decisionView = (d) => ({
+  outcome: d.outcome, ref: d.ref, mid: d.mid, state: d.effective.state, action: d.proposal.action, reason: d.proposal.reason, d: d.proposal.d, t: d.proposal.t,
+  amountInRaw: d.proposal.amountInRaw, expectedOutRaw: d.proposal.expectedOutRaw, minOutRaw: d.proposal.minOutRaw, blocked: d.checks.filter((c) => !c.ok).map((c) => c.code),
+});
+const tradeView = (t) => ({ side: t.side, status: t.status, amountInRaw: t.amountInRaw, tokenRaw: t.tokenRaw, quoteRaw: t.quoteRaw });
+
+// A learned version: the baseline with `changes` ({ name: value }), stored through insertCandidate
+// and made active the way Task 4's strategy_activate leaves it (this task has no commands). → its id.
+async function activate(a, changes) {
+  await ensureBaseline(db, a.config);
+  const base = baselineParams(a.config);
+  let params = base;
+  for (const [name, value] of Object.entries(changes)) params = withParam(params, name, value);
+  const v = await insertCandidate(db, {
+    config: a.config, params, parentId: 'v1.0', changes: Object.entries(changes).map(([param, to]) => ({ param, from: getParam(base, param), to })),
+  });
+  await setVersionStatus(db, v._id, 'active');
+  await patchState(db, { 'strategy.activeId': v._id });
+  return v._id;
+}
+
+// A version document written past insertCandidate's validation (as a corrupt or hand-edited one
+// would be), made active.
+async function activateRaw(a, id, seq, params) {
+  const at = new Date(a.clock.now());
+  await db.collection('strategies').insertOne({
+    _id: id, seq, label: id, parentId: 'v1.0', source: 'learned', params, changes: [], cycleId: null,
+    status: 'active', statusAt: at, createdAt: at, activatedAt: at, retiredAt: null,
+    evidence: { replay: null, stress: null, own: null, shadow: null }, explanation: null, reason: null,
+  });
+  await patchState(db, { 'strategy.activeId': id });
+}
+
+const refusals = async () => (await db.collection('events').find({ type: 'status' }).toArray()).filter((e) => e.data.reason === 'strategy_invalid');
+const refusedLogs = (a) => a.log.lines.filter((l) => l.level === 'error' && /^strategy v1\.\d+ refused/.test(l.message));
+
+test('the baseline v1.0 reproduces stage 1\'s decisions exactly, and every decision and trade carries its versionId', async () => {
+  const a = await agentFor();
+  await buyBlockWait(a);
+
+  const decisions = await db.collection('decisions').find().sort({ id: 1 }).toArray();
+  assert.deepEqual(decisions.map(decisionView), STAGE1_DECISIONS);
+  const trades = await db.collection('trades').find().sort({ id: 1 }).toArray();
+  assert.deepEqual(trades.map(tradeView), [STAGE1_TRADE]);
+  const snapshots = await db.collection('snapshots').find().sort({ at: 1 }).toArray();
+  assert.deepEqual(snapshots.map((s) => s.ref), STAGE1_REFS);
+  assert.deepEqual(snapshots.map((s) => s.rulesState), ['calm', 'calm', 'calm', 'calm', 'calm', 'calm']);
+
+  for (const d of decisions) assert.equal(d.versionId, 'v1.0', `decision #${d.id}`);
+  assert.equal(trades[0].versionId, 'v1.0');
+  const v1 = await getVersion(db, 'v1.0');
+  assert.deepEqual([v1.source, v1.status], ['baseline', 'active']);
+  assert.deepEqual(v1.params, baselineParams(a.config));
+  assert.deepEqual(a.agent.strategyView(), { activeId: 'v1.0', shadowId: null, probation: null });
+  assert.equal((await refusals()).length, 0);
+});
+
+test('a stage 1 state document gains its strategy pointers at init, and v1.0 is written', async () => {
+  const a = await agentFor();
+  await db.collection('state').updateOne({ _id: 'agent' }, { $unset: { strategy: '', 'switches.learning': '' } });
+  await lock(a);
+  await a.agent.tick();
+  const state = await getState(db, a.config);
+  assert.deepEqual(state.strategy, { activeId: 'v1.0', shadowId: null, shadowStartedAt: null, probation: null });
+  assert.deepEqual(await db.collection('strategies').find().map((v) => [v._id, v.status]).toArray(), [['v1.0', 'active']]);
+  assert.equal((await db.collection('decisions').findOne()).versionId, 'v1.0');
+});
+
+test('a learned version with a higher edgeBps waits on the dip that the baseline buys', async () => {
+  const a = await agentFor();
+  const id = await activate(a, { edgeBps: 200 });
+  await dipAndTick(a);
+  await a.agent.tick();
+
+  assert.equal(await db.collection('trades').countDocuments(), 0);
+  const dip = await db.collection('snapshots').find().sort({ at: -1 }).limit(1).next();
+  assert.equal(dip.d, STAGE1_DECISIONS[1].d, 'the same 1.5% dip as the baseline\'s buy');
+  // One wait, written on the first tick and not again while it stays the same.
+  const decisions = await db.collection('decisions').find().toArray();
+  assert.deepEqual(decisions.map((d) => [d.versionId, d.outcome, d.proposal.reason]), [[id, 'wait', 'inside_band']]);
+  assert.ok(Math.abs(decisions[0].proposal.t - 0.024) < 1e-12, `t ${decisions[0].proposal.t}: the 0.4% fee floor plus 200 bps`);
+  assert.deepEqual(a.agent.strategyView(), { activeId: id, shadowId: null, probation: null });
+});
+
+test('sizeScale 0.5 halves the trade the baseline makes on the same dip', async () => {
+  const a = await agentFor();
+  const id = await activate(a, { sizeScale: 0.5 });
+  await dipAndTick(a);
+  await a.agent.tick();
+  const t = await db.collection('trades').findOne();
+  assert.equal(t.versionId, id);
+  assert.equal(t.side, 'buy');
+  assert.equal(t.amountInRaw, '20793859213580827000', 'half of stage 1\'s 41587718427161654000');
+  const d = await db.collection('decisions').findOne({ id: t.decisionId });
+  assert.deepEqual([d.versionId, d.outcome], [id, 'paper_filled']);
+});
+
+test('the reference half-life and the classifier thresholds come from the active version', async () => {
+  const a = await agentFor();
+  const id = await activate(a, { refHalflifeMin: 5, trendPct: 3 });
+  await dipAndTick(a);
+  a.world.setMid(0.00096); // 4% under the start: past a 3% trend, inside stage 1's 10%
+  await a.agent.tick();
+
+  const snapshots = await db.collection('snapshots').find().sort({ at: 1 }).toArray();
+  let ref = null;
+  for (const s of snapshots) {
+    ref = updateRef(ref, s.mid, s.blockTime, 5);
+    assert.equal(s.ref, ref.value, `snapshot at ${s.blockTime}: a 5 min half-life`);
+  }
+  const stage1Ref = updateRef({ value: 0.001, blockTime: snapshots[2].blockTime }, snapshots[3].mid, snapshots[3].blockTime, 30).value;
+  assert.notEqual(snapshots[3].ref, stage1Ref, 'not the environment\'s 30 min');
+  assert.equal(snapshots[3].rulesState, 'trending_down');
+
+  const last = await db.collection('decisions').find().sort({ id: -1 }).limit(1).next();
+  assert.deepEqual([last.versionId, last.effective.state, last.proposal.reason], [id, 'trending_down', 'buys_off']);
+  assert.equal(await db.collection('trades').countDocuments(), 0);
+});
+
+test('a side the active version switches on trades: the state risk check reads the version\'s table', async () => {
+  const a = await agentFor();
+  const id = await activate(a, { trendPct: 3, 'states.trending_down.allowBuys': true });
+  await dipAndTick(a);
+  a.world.setMid(0.00096);
+  await a.agent.tick();
+  const t = await db.collection('trades').findOne();
+  assert.ok(t, 'stage 1\'s table would block a trending_down buy');
+  const d = await db.collection('decisions').findOne({ id: t.decisionId });
+  assert.deepEqual([d.versionId, d.outcome, d.effective.state, t.side], [id, 'paper_filled', 'trending_down', 'buy']);
+  assert.deepEqual(d.checks.find((c) => c.code === 'state'), { ok: true, code: 'state', detail: 'trending_down' });
+});
+
+test('an invalid active version is refused once, logged and announced, and the agent keeps trading on the last good version', async () => {
+  const a = await agentFor();
+  const good = await activate(a, { edgeBps: 200 });
+  await dipAndTick(a); // three ticks on the good version
+  const base = baselineParams(a.config);
+  // 5 bps is under the 10 bps floor: run, it would buy this dip, as the 50 bps baseline would.
+  await activateRaw(a, 'v1.98', 98, { ...base, edgeBps: 5 });
+  await a.agent.tick();
+  a.clock.advance(5000);
+  await a.agent.tick();
+  assert.equal(await db.collection('trades').countDocuments(), 0, 'still on 200 bps: the dip waits');
+  assert.equal((await refusals()).length, 1, 'once, not every tick');
+  assert.equal(refusedLogs(a).length, 1);
+  assert.match(refusedLogs(a)[0].message, /^strategy v1\.98 refused: .*edgeBps.*; staying on v1\.\d+$/);
+  assert.deepEqual(a.agent.strategyView(), { activeId: good, shadowId: null, probation: null });
+
+  // A risk limit and a manipulated row are not parameters: refused as well.
+  await activateRaw(a, 'v1.99', 99, { ...base, maxTradePct: 50, states: { ...base.states, manipulated: { thresholdMult: 1, sizeMult: 1, allowBuys: true, allowSells: true } } });
+  a.clock.advance(5000);
+  await a.agent.tick();
+  assert.equal((await refusals()).length, 2);
+  assert.match(refusedLogs(a)[1].message, /^strategy v1\.99 refused: .*maxTradePct.*states\.manipulated/);
+  assert.equal(await db.collection('trades').countDocuments(), 0);
+  for (const d of await db.collection('decisions').find().toArray()) assert.equal(d.versionId, good);
+  assert.equal((await getState(db, a.config)).strategy.activeId, 'v1.99', 'the agent refuses it; it does not rewrite state.strategy');
+});
+
+test('an invalid active version before any good one: the agent runs the baseline built from the environment, as v1.0', async () => {
+  const a = await agentFor();
+  await ensureBaseline(db, a.config);
+  await activateRaw(a, 'v1.98', 98, { ...baselineParams(a.config), edgeBps: 5 });
+  await dipAndTick(a);
+  await a.agent.tick();
+  const t = await db.collection('trades').findOne();
+  assert.deepEqual(tradeView(t), STAGE1_TRADE, 'the baseline\'s buy, not the larger one 5 bps would make');
+  assert.equal(t.versionId, 'v1.0');
+  assert.equal((await refusals()).length, 1);
+  assert.equal(a.agent.strategyView().activeId, 'v1.0');
+});
+
+test('the version is read again when activeId changes: v1.0, then a wider edge, then v1.0 again', async () => {
+  const a = await agentFor();
+  await dipAndTick(a); // three ticks on v1.0, then the dip
+  assert.equal(a.agent.strategyView().activeId, 'v1.0');
+  const wide = await activate(a, { edgeBps: 200 });
+  await a.agent.tick();
+  assert.equal(a.agent.strategyView().activeId, wide);
+  assert.equal(await db.collection('trades').countDocuments(), 0);
+  const waits = await db.collection('decisions').find({ versionId: wide }).toArray();
+  assert.equal(waits.length, 1, 'a wait under another version is written, though v1.0 wrote the same wait 15 s ago');
+  assert.ok(Math.abs(waits[0].proposal.t - 0.024) < 1e-12);
+
+  await patchState(db, { 'strategy.activeId': 'v1.0' });
+  a.clock.advance(5000);
+  await a.agent.tick();
+  assert.equal(a.agent.strategyView().activeId, 'v1.0');
+  const t = await db.collection('trades').findOne();
+  assert.deepEqual([t.side, t.status, t.versionId], ['buy', 'filled', 'v1.0']);
+});
+
+test('Claude\'s input shows the active version\'s engine settings, not the environment\'s', async () => {
+  const client = fakeAnthropic([okReply()]);
+  const a = await agentFor({ env: { ANTHROPIC_API_KEY: 'test-key' }, anthropicClient: client });
+  await activate(a, { edgeBps: 120, targetTokenPct: 40, refHalflifeMin: 60 });
+  await lock(a);
+  await a.agent.tick();
+  await waitFor(async () => (await db.collection('intel').countDocuments()) > 0);
+  const { engine } = (await db.collection('intel').findOne()).input.summary;
+  assert.deepEqual([engine.edgeBps, engine.targetTokenPct, engine.refHalflifeMin], [120, 40, 60]);
+  assert.equal(engine.slippageBps, a.config.engine.slippageBps, 'the rest is config.engine as before');
+});
+
+test('a stage 1 value outside its built-in range widens that range with one warning per start, and v1.0 runs as it stands', async () => {
+  const a = await agentFor({ env: { EDGE_BPS: '5', TREND_PCT: '40' } });
+  await lock(a);
+  await a.agent.tick();
+  a.clock.advance(5000);
+  await a.agent.tick();
+  const widened = a.log.lines.filter((l) => l.level === 'warn' && /^strategy baseline: /.test(l.message)).map((l) => l.message);
+  assert.deepEqual(widened, [
+    'strategy baseline: edgeBps 5 is outside its built-in range 10 to 300; the range is widened to include it',
+    'strategy baseline: trendPct 40 is outside its built-in range 3 to 30; the range is widened to include it',
+  ], 'once each over two ticks; the in-range params are not named');
+  assert.deepEqual([(await getVersion(db, 'v1.0')).params.edgeBps, a.agent.strategyView().activeId], [5, 'v1.0']);
+  assert.equal((await refusals()).length, 0);
+});

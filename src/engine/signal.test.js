@@ -2,7 +2,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { decideSignal } = require('./signal');
-const { NEUTRAL_SUGGEST } = require('../intel/merge');
+const { STATE_TABLE } = require('./states');
+const { NEUTRAL_SUGGEST, STATE_ORDER } = require('../intel/merge');
+const { loadConfig } = require('../config');
+const { baselineParams, strategyOf } = require('../strategy/params');
 
 const ENGINE = { refHalflifeMin: 30, edgeBps: 50, targetTokenPct: 50, minTradeQuote: '1', slippageBps: 50, deadlineSec: 60 };
 const LIMITS = { maxTradePct: 5, maxTradeQuote: null, maxImpactBps: 100, maxWindowMoveBps: 300, maxVolumeSharePct: 20, maxNetBuyPct24h: 20, oppositeSideGapSec: 600, minTradeGapSec: 60, maxTradesPerHour: 20, maxDailyLossPct: 5, maxDrawdownPct: 15 };
@@ -82,4 +85,69 @@ test('no price or no capital waits', () => {
 
 test('ref may be the state.ref object', () => {
   assert.equal(sig({ ref: { value: 1, blockTime: 0 } }).action, 'buy');
+});
+
+// ---- stage 2: the strategy version (spec 3.1) ----
+
+// ENGINE's knobs and stage 1's table, as a strategy view; `learned` changes some of it.
+const STAGE1 = { edgeBps: 50, targetTokenPct: 50, sizeScale: 1, table: STATE_TABLE };
+const learned = (o = {}) => ({ ...STAGE1, ...o });
+
+test('the baseline version decides exactly as stage 1 over a grid of markets, states, inventories and suggests', () => {
+  const config = loadConfig({ MONGODB_URI: 'mongodb://127.0.0.1:27017', TOKEN: '0x7a11000000000000000000000000000000007a11', PAPER_START_QUOTE: '1000', MIN_TRADE_QUOTE: '5' });
+  const strategy = strategyOf(baselineParams(config));
+  let trades = 0;
+  for (const mid of [0.8, 0.9, 0.95, 0.97, 0.99, 1, 1.01, 1.03, 1.05, 1.1, 1.2]) {
+    for (const state of [...STATE_ORDER, 'sideways']) {
+      for (const tokenValueShare of [0, 0.25, 0.5, 0.75, 1]) {
+        for (const suggest of [{}, { threshold_mult: 2, size_mult: 0.5 }, { allow_buys: false }, { allow_sells: false }]) {
+          const args = { mid, ref: 1, totalFee: 10000, capitalQuote: 1000, tokenValueShare, effective: eff(state, suggest), engine: config.engine, limits: LIMITS };
+          const stage1 = decideSignal(args);
+          assert.deepEqual(decideSignal({ ...args, strategy }), stage1, JSON.stringify({ mid, state, tokenValueShare, suggest }));
+          if (stage1.action !== 'wait') trades += 1;
+        }
+      }
+    }
+  }
+  assert.ok(trades > 100, `the grid reaches buys and sells (${trades})`);
+});
+
+test('a strategy\'s edgeBps and targetTokenPct replace the environment\'s', () => {
+  assert.equal(sig({ mid: 0.97 }).action, 'buy', 'ENGINE: t = 2% + 50 bps');
+  const s = sig({ mid: 0.97, strategy: learned({ edgeBps: 150 }) });
+  assert.equal(s.reason, 'inside_band');
+  close(s.t, 0.035);
+  // A 25% target at a 50% share is a skew of 0.25: buying gets harder, as holding 75% at 50 does.
+  assert.equal(sig({ mid: 0.97, strategy: learned({ targetTokenPct: 25 }) }).reason, 'inside_band');
+  assert.equal(sig({ mid: 0.96, strategy: learned({ targetTokenPct: 25 }) }).action, 'buy');
+  assert.equal(sig({ mid: 0.97, engine: { ...ENGINE, edgeBps: 150 }, strategy: STAGE1 }).action, 'buy', 'with a strategy, engine.edgeBps is not read');
+});
+
+test('sizeScale multiplies the size and can only shrink it', () => {
+  close(sig({ strategy: learned({ sizeScale: 0.5 }) }).sizeQuote, 25);
+  close(sig({ mid: 0.9625, strategy: learned({ sizeScale: 0.5 }) }).sizeQuote, 18.75);
+  assert.equal(sig({ strategy: learned({ sizeScale: 2 }) }).sizeQuote, 50, 'above 1 counts as 1');
+  assert.equal(sig({ strategy: learned({ sizeScale: undefined }) }).reason, 'below_min_trade', 'not a number: no trade');
+  assert.equal(sig({ strategy: learned({ sizeScale: 0.01 }) }).reason, 'below_min_trade', '0.5 quote is under MIN_TRADE_QUOTE');
+});
+
+test('a strategy\'s table sets the learnable rows; manipulated and unknown never trade, whatever it says', () => {
+  const table = {
+    ...STATE_TABLE,
+    calm: { thresholdMult: 1, sizeMult: 0.25, allowBuys: true, allowSells: false },
+    trending_down: { thresholdMult: 1.5, sizeMult: 0.5, allowBuys: true, allowSells: true },
+    manipulated: { thresholdMult: 1, sizeMult: 1, allowBuys: true, allowSells: true },
+    unknown: { thresholdMult: 1, sizeMult: 1, allowBuys: true, allowSells: true },
+  };
+  const down = sig({ mid: 0.9, effective: eff('trending_down'), strategy: learned({ table }) });
+  assert.equal(down.action, 'buy', 'stage 1 never buys in trending_down');
+  close(down.t, 0.0375);
+  close(down.sizeQuote, 25);
+  close(sig({ strategy: learned({ table }) }).sizeQuote, 12.5);
+  assert.equal(sig({ mid: 1.1, strategy: learned({ table }) }).reason, 'sells_off');
+  assert.equal(sig({ mid: 0.5, effective: eff('manipulated'), strategy: learned({ table }) }).reason, 'state_manipulated');
+  assert.equal(sig({ mid: 0.5, effective: eff('unknown'), strategy: learned({ table }) }).reason, 'state_unknown');
+  const noThin = { ...table };
+  delete noThin.thin;
+  assert.equal(sig({ mid: 0.5, effective: eff('thin'), strategy: learned({ table: noThin }) }).reason, 'state_thin', 'a row the table lacks never trades');
 });

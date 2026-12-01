@@ -207,6 +207,20 @@ test('state: manipulated and unknown block; a buy in trending_down blocks; a sid
   blocked(C.state(riskCtx({ proposal: sell(), effective: { suggest: { allow_sells: false } } })), 'state');
 });
 
+test('state: with a strategy table, its rows decide which sides are on; manipulated and unknown still block', () => {
+  const table = {
+    calm: { thresholdMult: 1, sizeMult: 1, allowBuys: false, allowSells: true },
+    trending_down: { thresholdMult: 1.5, sizeMult: 0.5, allowBuys: true, allowSells: true },
+    manipulated: { thresholdMult: 1, sizeMult: 1, allowBuys: true, allowSells: true },
+  };
+  ok(C.state(riskCtx({ effective: { state: 'trending_down' }, stateTable: table })), 'state');
+  blocked(C.state(riskCtx({ stateTable: table })), 'state');
+  ok(C.state(riskCtx({ proposal: sell(), stateTable: table })), 'state');
+  blocked(C.state(riskCtx({ effective: { state: 'manipulated' }, stateTable: table })), 'state');
+  blocked(C.state(riskCtx({ effective: { state: 'thin' }, stateTable: table })), 'state');
+  blocked(C.state(riskCtx({ effective: { state: 'trending_down', suggest: { allow_buys: false } }, stateTable: table })), 'state');
+});
+
 // band_in_range
 test('band_in_range: stage 1 passes; the hook point blocks when a band covers the tick', () => {
   ok(C.band_in_range(riskCtx()), 'band_in_range');
