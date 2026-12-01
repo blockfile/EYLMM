@@ -194,6 +194,8 @@ Stage 1 trades by a fixed table: the same market gets the same response forever.
 
 **The replay is the judge, and Claude only researches.** The replay runs the production decision code over markets rebuilt from recorded swaps. A candidate wins only when it beats the active version by `LEARN_MIN_GAIN` on validation days, on at least `LEARN_MIN_WIN_PCT` percent of them, holds up in each stress scenario, and (once the own token has `LEARN_OWN_MIN_DAYS` days) beats it on the own token alone. With at least 20 own paper fills, a median error above `LEARN_MAX_MODEL_ERROR_BPS` between the replay's price and the real fill stops the cycle from proposing. If Claude fails (no key, timeout, bad output, the daily budget `LEARN_DAILY_BUDGET_USD` spent), the cycle goes on without it.
 
+**Every version starts from the same position.** Each replayed day starts every version, the active one and each candidate, from `LEARN_REPLAY_CAPITAL_QUOTE` split at the active version's `targetTokenPct`. A candidate with another target has to trade its way there through the engine, paying the fees and impact, rather than being handed its own split for free: otherwise a lower target would win every falling market on price direction alone. A shadow trial likewise starts from the actual balances of the row it is compared against (the paper row, or the live row when the agent trades live). Each version's inventory deviation is still measured against its own target.
+
 **A failed cycle is tried again after 1 hour,** not a whole interval later (an RPC outage, say). Each new attempt is a new cycle, so it can repeat the Claude research call: up to 24 times a day, and never past `LEARN_DAILY_BUDGET_USD`. Set that budget to 0 to turn Claude off.
 
 **The corpus and its RPC load.** The replay learns from other Montra tokens as well as from this one. Up to `LEARN_CORPUS_SIZE` (8) tokens with at least `LEARN_CORPUS_MIN_SWAPS_DAY` swaps a day over the window are chosen, tokens paired with the own token's quote first, and chosen again every `LEARN_CORPUS_REFRESH_DAYS` days. `LEARN_CORPUS_TOKENS` replaces the choice with your own list. The corpus is read, never traded.
@@ -240,7 +242,7 @@ To read it, with no key: `GET /api/strategy` (the active version, the shadow, pr
 | Variable | What | Default |
 | --- | --- | --- |
 | `LEARN_EVERY_HOURS`, `LEARN_WINDOW_DAYS` | How often a cycle starts, and how many days of history it reads | 24, 30 |
-| `LEARN_STEP_SEC`, `LEARN_REPLAY_CAPITAL_QUOTE` | The replay's step in seconds; the starting quote of each replayed day | 15, `PAPER_START_QUOTE` |
+| `LEARN_STEP_SEC`, `LEARN_REPLAY_CAPITAL_QUOTE` | The replay's step in seconds; the starting capital of each replayed day, split at the active version's `targetTokenPct` for every version | 15, `PAPER_START_QUOTE` |
 | `LEARN_DD_WEIGHT`, `LEARN_INV_WEIGHT` | The score: return %, less this much per % of drawdown and per % of inventory off its target | 1.0, 0.02 |
 | `LEARN_SEARCH_SIZE`, `LEARN_MAX_STEP_PCT` | Numeric candidates per cycle; the most any number may move, as a share of its value | 24, 25 |
 | `LEARN_MIN_GAIN`, `LEARN_MIN_WIN_PCT`, `LEARN_STRESS_TOLERANCE` | The pass rule: score gain, share of days won, and the score a stress scenario may lose | 0.10, 55, 0.25 |

@@ -972,7 +972,7 @@ The strategy the agent trades now, and what is being tried. A strategy is a set 
     - `rolled_back`: it was active, and an earlier version replaced it.
   - `explanation`: Claude's plain-language reason, at most about 120 words. It is a fixed template listing the changes when Claude was not available, and `null` on the baseline.
   - `reason`: why a version was rejected or rolled back, `null` otherwise.
-  - `evidence`: what the learner measured. Its fields vary, and any can be `null` (all are on the baseline). The scores are in percent of capital over one recorded day: return, less the worst drawdown, less a small penalty for straying from `targetTokenPct`.
+  - `evidence`: what the learner measured. Its fields vary, and any can be `null` (all are on the baseline). The scores are in percent of capital over one recorded day: return, less the worst drawdown, less a small penalty for straying from `targetTokenPct`. Every version starts each day from the same position (the capital split at the active version's `targetTokenPct`), and a shadow trial from the balances of the row it is compared against, so a different target is reached only by trading.
     - `replay`: the version's mean scores on recorded markets.
       - `training` covers the days it was searched on. `validation` covers held-out days: `winPct` is the share of those days on which it beat the version it was measured against. `baseline` is that version, on the same days.
       - Each has `n` days and `breached`, the number of days on which the drawdown limit would have killed it.

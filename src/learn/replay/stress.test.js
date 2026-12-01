@@ -127,7 +127,7 @@ test('abnormal through the replay: the rules classify the window manipulated, an
   // ±5 % around 0.001 with a 1 h period: the recorded market trades all along.
   const steps = stepsFrom(midsOf(6 * H, (i) => 0.001 * (1 + 0.05 * Math.sin((2 * Math.PI * i) / H))));
   const config = liveConfig();
-  const run = (s) => replayVersion({ steps: s, scoredFrom: H, poolMeta: POOL_META, strategy: strategyOf(baselineParams(config)), limits: config.limits, config, capitalQuote: '1000', trace: true });
+  const run = (s) => replayVersion({ steps: s, scoredFrom: H, poolMeta: POOL_META, strategy: strategyOf(baselineParams(config)), limits: config.limits, config, capitalQuote: '1000', startTokenPct: baselineParams(config).targetTokenPct, trace: true });
   const out = applyStress('abnormal', steps, 'p:2026-11-02', { fromSec: steps[H].t });
   const [first, last] = windowOf(out);
   const inWindow = (e) => e.t >= first && e.t <= last;

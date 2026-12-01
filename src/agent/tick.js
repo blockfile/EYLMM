@@ -778,7 +778,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       return await runShadow({
         db, config, poolInfo, read: m.read, readAt: m.readAt, effective: m.effective, shadowStrategy, versionId: shadowId, startedAt: shadowStartedAt,
         limits: current.limits, paused: activePauses(current, nowMs).length > 0 || m.effective.suggest.pause_minutes > 0 || Boolean(rollbackDueOf(current)),
-        seedCapitalQuote: mode === 'paper' ? m.val.capitalQuote : null, nowMs, now, readRpc, waitForBlock, from: tradingAddress,
+        // A new trial starts from the balances of the row the agent trades on (paper, or live when
+        // it trades live): the row it will be compared against (final review item 3).
+        seedBalances: { quoteRaw: m.portfolio.quoteRaw, tokenRaw: m.portfolio.tokenRaw }, nowMs, now, readRpc, waitForBlock, from: tradingAddress,
       });
     } catch (err) {
       log.warn(`shadow ${shadowId}: ${err.message}`);

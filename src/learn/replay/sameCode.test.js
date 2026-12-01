@@ -105,7 +105,7 @@ test('the agent\'s tick and replayVersion over the same recorded market make the
   const fromSec = START_MS / 1000;
   const lastTick = fromSec + (TICKS - 1) * STEP_SEC;
   const { steps, scoredFrom } = buildSteps({ swaps, poolMeta, fromSec, toSec: lastTick + 2 * STEP_SEC, stepSec: STEP_SEC, warmupSec: 0 });
-  const r = replayVersion({ steps, scoredFrom, poolMeta, strategy: strategyOf(baselineParams(config)), limits, config, capitalQuote: '1000', trace: true });
+  const r = replayVersion({ steps, scoredFrom, poolMeta, strategy: strategyOf(baselineParams(config)), limits, config, capitalQuote: '1000', startTokenPct: baselineParams(config).targetTokenPct, trace: true });
   const byT = new Map(r.trace.map((e) => [e.t, e]));
 
   // Every tick: a replay step at its block time with the same mid, reference price and states.

@@ -493,7 +493,8 @@ test('loadReplayMarkets: whole days after the anti-snipe window, a day it cannot
   });
   const nowSec = D + 4 * DAY_SEC + 21_600;
   const window = { nowSec, fromSec: nowSec - 30 * DAY_SEC, antiSnipe: { [own.poolId]: D + 43_200, [P2]: 0 } };
-  const m = await loadReplayMarkets({ db: counted, config, poolInfo: own, window, limits: config.limits });
+  await assert.rejects(loadReplayMarkets({ db: counted, config, poolInfo: own, window, limits: config.limits }), /startTokenPct/, 'the baseline\'s split is required');
+  const m = await loadReplayMarkets({ db: counted, config, poolInfo: own, window, limits: config.limits, startTokenPct: baselineParams(config).targetTokenPct });
   const day = (k) => new Date((D + k * DAY_SEC) * 1000).toISOString().slice(0, 10);
   assert.equal(m.ownPoolId, own.poolId);
   assert.deepEqual(Object.keys(m.segmentsByToken), [own.poolId, P2, P3]);
@@ -521,6 +522,23 @@ test('loadReplayMarkets: whole days after the anti-snipe window, a day it cannot
   await m.runSegment(seg3, base, null);
   await m.runSegment(m.segmentsByToken[P2][0], base, 'selloff');
   assert.equal(reads, 6);
+});
+
+// Final-review item 3: every version a cycle replays starts from the same split, the cycle's
+// baseline's (the active version's) targetTokenPct, not each version's own.
+test('every version a cycle replays starts from the active version\'s split: loadMarkets is given its targetTokenPct', async () => {
+  const s = await setup();
+  const base = baselineParams(s.config);
+  const params = withParam(base, 'targetTokenPct', 40);
+  const v = await insertCandidate(db, { config: s.config, params, parentId: 'v1.0', cycleId: null, changes: diffParams(base, params) });
+  await setVersionStatus(db, v._id, 'active');
+  await patchState(db, { 'strategy.activeId': v._id });
+  const seen = [];
+  const markets = fakeMarkets({ nowSec: NOW_SEC, score: edgeScore, onLoad: (args) => { seen.push(args.startTokenPct); } });
+  const cycle = await s.make({ loadMarkets: markets.loadMarkets }).runCycle({ trigger: 'schedule' });
+  assert.equal(cycle.baselineId, v._id);
+  assert.equal(cycle.status, 'finished');
+  assert.deepEqual(seen, [40], 'one load, at the active version\'s 40 %');
 });
 
 // What two runs of a cycle must agree on: every candidate, the scores, the gates' verdicts and the

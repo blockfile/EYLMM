@@ -154,8 +154,13 @@ function statsOf(trades, nowSec) {
 // - poolMeta: poolMetaOf's output, plus quoteIsNative: true when the quote is HYPE (the balance
 //   check's gas reserve); absent means an ERC-20 quote.
 // - strategy: a runtime view (strategyOf). limits: the operator's runtime limits (state.limits).
-// - capitalQuote (number or decimal string): split at the version's targetTokenPct at the first
-//   scored step's mid. Warm-up steps (before scoredFrom) move the reference price, the metric
+// - capitalQuote (number or decimal string), split at startTokenPct (0 to 100) at the first scored
+//   step's mid. Every version replayed on a segment starts from the same split, the baseline's
+//   targetTokenPct (final review item 3): a version with another target trades toward it through
+//   the engine, at the replay's real cost, rather than being handed it for free at mid, which
+//   scored price direction (a lower target won in falling markets on the same fills). The
+//   inventory deviation is still measured against the version's own target. Warm-up steps (before
+//   scoredFrom) move the reference price, the metric
 //   windows and the anomaly TTLs; they neither trade nor score. Depth is probed every
 //   DEPTH_EVERY_TICKS steps, counted from the first, as the agent counts its ticks (a step that could
 //   not be read uses its turn, as a tick whose read failed does), and the last probe holds between.
@@ -168,7 +173,7 @@ function statsOf(trades, nowSec) {
 //     loss paused trading (once per UTC day at most), which is no breach. outcomes counts wait,
 //     blocked, paper_filled, paper_reverted, unfilled (decided too near the end to land) and error
 //     (a quote v4 would refuse).
-function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, config, capitalQuote, prepared = null, trace = false }) {
+function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, config, capitalQuote, startTokenPct, prepared = null, trace = false }) {
   if (prepared !== null && PREPARED_FROM.get(prepared) !== steps) {
     throw new Error('replayVersion: the prepared market was not built from these steps (pass prepareMarket({ steps }) with the same steps array)');
   }
@@ -178,6 +183,10 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
   }
   const startQuote = Number(capitalQuote);
   if (!(startQuote > 0)) throw new Error(`replayVersion: capitalQuote must be above 0, got ${capitalQuote}`);
+  if (!(typeof startTokenPct === 'number' && startTokenPct >= 0 && startTokenPct <= 100)) {
+    throw new Error(`replayVersion: startTokenPct (the baseline's targetTokenPct, 0 to 100) is required, got ${startTokenPct}`);
+  }
+  const startShare = startTokenPct / 100;
   const qd = poolMeta.quoteDecimals;
   const td = poolMeta.tokenDecimals;
   const quoteIsNative = poolMeta.quoteIsNative === true;
@@ -346,7 +355,7 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
 
     if (!portfolio) {
       portfolio = newPortfolio({
-        startQuoteRaw: toRaw(startQuote * (1 - target), qd), startTokenRaw: toRaw((startQuote * target) / step.mid, td),
+        startQuoteRaw: toRaw(startQuote * (1 - startShare), qd), startTokenRaw: toRaw((startQuote * startShare) / step.mid, td),
         day: utcDay(nowMs), avgCost: step.mid,
       });
     }

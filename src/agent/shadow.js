@@ -1,5 +1,5 @@
 'use strict';
-const { toNum, toRaw } = require('../market/price');
+const { toRaw } = require('../market/price');
 const { quoteExactInAt } = require('../market/pool');
 const { updateRef } = require('../engine/reference');
 const { decideSignal } = require('../engine/signal');
@@ -48,18 +48,22 @@ function strategyForVersion(version, ranges) {
 // The pause and kill the shadow's `paused` check reads: its own, never the agent's.
 const shadowStateOf = (row) => ({ kill: (row && row.kill) || null, pauses: { daily_loss: (row && row.pause) || null } });
 
-// A fresh shadow portfolio for one trial: `startQuoteRaw` of capital (the paper row's, which the
-// caller passes; PAPER_START_QUOTE when it has none), split at the version's targetTokenPct at
-// `mid`, the token share bought notionally at mid. Replaces any earlier trial's row.
-// → the row as stored, without _id.
-async function seedShadow({ db, config, poolInfo, versionId, startedAt = null, targetTokenPct, mid, nowMs, startQuoteRaw = null }) {
-  if (!(Number.isFinite(mid) && mid > 0)) throw new Error(`seedShadow: no mid to split the capital at (${mid})`);
-  if (!(Number.isFinite(targetTokenPct) && targetTokenPct >= 0 && targetTokenPct <= 100)) throw new Error(`seedShadow: targetTokenPct must be 0 to 100, got ${targetTokenPct}`);
-  const capitalRaw = startQuoteRaw === null || startQuoteRaw === undefined ? toRaw(config.paper.startQuote, poolInfo.quoteDecimals) : BigInt(startQuoteRaw);
-  const forTokenRaw = (capitalRaw * BigInt(Math.round(targetTokenPct * 100))) / 10000n;
-  const tokenRaw = toRaw(toNum(forTokenRaw, poolInfo.quoteDecimals) / mid, poolInfo.tokenDecimals);
+// A fresh shadow portfolio for one trial (spec 4.2): the balances of the row the agent trades on at
+// the trial's start (`quoteRaw` and `tokenRaw`: the paper row's, or the live row's when it trades
+// live), which the caller passes, so the shadow starts where the row it is compared against stands
+// (final review item 3). A version with another targetTokenPct trades toward it at real cost; it
+// is never handed its own split for free at mid, which made a trial's score follow the price. With
+// neither given, the paper row's own start (PAPER_START_QUOTE and PAPER_START_TOKEN). The token
+// is booked at `mid`. Replaces any earlier trial's row. → the row as stored, without _id.
+async function seedShadow({ db, config, poolInfo, versionId, startedAt = null, mid, nowMs, quoteRaw = null, tokenRaw = null }) {
+  if (!(Number.isFinite(mid) && mid > 0)) throw new Error(`seedShadow: no mid to book the token at (${mid})`);
+  const given = [quoteRaw, tokenRaw].filter((x) => x !== null && x !== undefined).length;
+  if (given === 1) throw new Error('seedShadow: give both quoteRaw and tokenRaw, or neither');
+  const quote = given ? BigInt(quoteRaw) : toRaw(config.paper.startQuote, poolInfo.quoteDecimals);
+  const token = given ? BigInt(tokenRaw) : toRaw(config.paper.startToken, poolInfo.tokenDecimals);
+  if (quote < 0n || token < 0n) throw new Error(`seedShadow: balances must be 0 or more, got ${quote} quote and ${token} token`);
   const row = {
-    ...newPortfolio({ startQuoteRaw: capitalRaw - forTokenRaw, startTokenRaw: tokenRaw, day: utcDay(nowMs), avgCost: mid }),
+    ...newPortfolio({ startQuoteRaw: quote, startTokenRaw: token, day: utcDay(nowMs), avgCost: mid }),
     mode: SHADOW,
     versionId,
     startedAt: new Date(startedAt ?? nowMs),
@@ -165,11 +169,12 @@ async function decide({ db, config, poolInfo, read, readAt, effective, strategy,
 
 // One shadow tick (spec 4.2). `read`, `readAt` and `effective` are the active version's (this
 // tick's market read and effective state); `paused` is true while the agent itself is paused or
-// killed (step 12 does not run then, and neither does the shadow's decision). `seedCapitalQuote`
-// is the paper row's capital, used only when a trial starts. → the decision written, or null.
+// killed (step 12 does not run then, and neither does the shadow's decision). `seedBalances`
+// ({ quoteRaw, tokenRaw }) are the balances of the row the agent trades on (paper, or live when it
+// trades live), used only when a trial starts. → the decision written, or null.
 async function runShadow({
   db, config, poolInfo, read, readAt, effective, shadowStrategy, versionId, startedAt = null, limits, paused = false,
-  seedCapitalQuote = null, nowMs, now = () => nowMs, readRpc, waitForBlock, from = null,
+  seedBalances = null, nowMs, now = () => nowMs, readRpc, waitForBlock, from = null,
 }) {
   if (!versionId || !shadowStrategy) return null;
   // The row of this trial, seeded on its first tick: a trial is its version and its start.
@@ -178,8 +183,8 @@ async function runShadow({
     || (startedAt !== null && startedAt !== undefined && timeOf(stored.startedAt) !== timeOf(startedAt));
   let row = stored;
   if (newTrial) {
-    const startQuoteRaw = Number.isFinite(seedCapitalQuote) && seedCapitalQuote > 0 ? toRaw(seedCapitalQuote, poolInfo.quoteDecimals) : null;
-    row = await seedShadow({ db, config, poolInfo, versionId, startedAt, targetTokenPct: shadowStrategy.targetTokenPct, mid: read.mid, nowMs, startQuoteRaw });
+    const seed = seedBalances ? { quoteRaw: seedBalances.quoteRaw, tokenRaw: seedBalances.tokenRaw } : {};
+    row = await seedShadow({ db, config, poolInfo, versionId, startedAt, mid: read.mid, nowMs, ...seed });
   }
 
   // Its own reference price: an EMA with the shadow version's half-life, seeded from the first mid it sees.

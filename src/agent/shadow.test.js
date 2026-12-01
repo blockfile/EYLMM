@@ -40,7 +40,7 @@ function harness(env = {}) {
     const read = await readPool(world.rpc, poolInfo);
     const decision = await runShadow({
       db, config, poolInfo, read, readAt: clock.now(), effective: CALM, shadowStrategy: strategy, versionId: 'v1.1', startedAt: new Date(START),
-      limits: { ...config.limits }, paused: false, seedCapitalQuote: null, nowMs: clock.now(), now: clock.now, readRpc: world.rpc, waitForBlock, from: null,
+      limits: { ...config.limits }, paused: false, seedBalances: null, nowMs: clock.now(), now: clock.now, readRpc: world.rpc, waitForBlock, from: null,
       ...over,
     });
     return { decision, row: await getPortfolio(db, SHADOW), read };
@@ -52,24 +52,30 @@ function harness(env = {}) {
 const strategyWith = (config, changes = {}) => strategyOf(Object.entries(changes).reduce((p, [name, value]) => withParam(p, name, value), baselineParams(config)));
 const failing = (d) => d.checks.filter((c) => !c.ok).map((c) => c.code);
 
-test('seedShadow splits the capital it is given at the version\'s targetTokenPct at mid, and falls back to PAPER_START_QUOTE', async () => {
-  const h = harness();
+// Final-review item 3: a trial starts where the row it is compared against stands, never split at
+// the version's own targetTokenPct for free.
+test('seedShadow starts the trial from the balances it is given (the row the agent trades on), and falls back to the paper row\'s own start', async () => {
+  const h = harness({ PAPER_START_TOKEN: '200000' });
   const row = await seedShadow({
-    db, config: h.config, poolInfo: h.poolInfo, versionId: 'v1.1', startedAt: new Date(START - 60_000), targetTokenPct: 30, mid: 0.002, nowMs: START, startQuoteRaw: 2000n * E18,
+    db, config: h.config, poolInfo: h.poolInfo, versionId: 'v1.1', startedAt: new Date(START - 60_000), mid: 0.002, nowMs: START,
+    quoteRaw: String(1400n * E18), tokenRaw: String(300000n * E18),
   });
   assert.equal(row.quoteRaw, String(1400n * E18));
-  assert.equal(row.tokenRaw, String(300000n * E18), '600 quote of the token at 0.002');
+  assert.equal(row.tokenRaw, String(300000n * E18), 'as given: the row\'s own split');
   assert.equal(row.avgCost, 0.002);
   assert.equal(row.day, '2026-12-01');
   assert.deepEqual([row.mode, row.versionId, row.startedAt, row.seededAt], [SHADOW, 'v1.1', new Date(START - 60_000), new Date(START)]);
   assert.deepEqual([row.ref, row.pause, row.kill, row.lastWritten, row.trial], [null, null, null, null, null]);
   assert.equal((await db.collection('portfolio').findOne({ _id: 'shadow' })).quoteRaw, row.quoteRaw);
 
-  const again = await seedShadow({ db, config: h.config, poolInfo: h.poolInfo, versionId: 'v1.2', startedAt: null, targetTokenPct: 50, mid: 0.001, nowMs: START + 1000 });
-  assert.equal(again.quoteRaw, String(500n * E18), 'PAPER_START_QUOTE 1000, half of it kept in quote');
-  assert.equal(again.tokenRaw, String(500000n * E18));
+  const again = await seedShadow({ db, config: h.config, poolInfo: h.poolInfo, versionId: 'v1.2', startedAt: null, mid: 0.001, nowMs: START + 1000 });
+  assert.equal(again.quoteRaw, String(1000n * E18), 'PAPER_START_QUOTE');
+  assert.equal(again.tokenRaw, String(200000n * E18), 'PAPER_START_TOKEN');
   assert.deepEqual([again.versionId, again.startedAt], ['v1.2', new Date(START + 1000)]);
   assert.equal(await db.collection('portfolio').countDocuments(), 1, 'one shadow row: a new trial replaces the last');
+  const half = { db, config: h.config, poolInfo: h.poolInfo, versionId: 'v1.3', mid: 0.001, nowMs: START };
+  await assert.rejects(seedShadow({ ...half, quoteRaw: '1' }), /both quoteRaw and tokenRaw, or neither/);
+  await assert.rejects(seedShadow({ ...half, quoteRaw: '-1', tokenRaw: '0' }), /0 or more/);
 });
 
 test('strategyForVersion validates a stored version against the ranges: a good one gives its runtime view, a bad or missing one is refused with reasons', () => {
@@ -150,7 +156,7 @@ test('runShadow\'s state check reads the shadow version\'s table: a side it turn
 test('runShadow values its row at liquidation and keeps the trial\'s measures: start, peak, worst drawdown, time-weighted inventory deviation', async () => {
   const h = harness();
   const strategy = strategyWith(h.config, { targetTokenPct: 40 });
-  const a = await h.step(strategy, { seedCapitalQuote: 1000 });
+  const a = await h.step(strategy, { seedBalances: { quoteRaw: String(600n * E18), tokenRaw: String(400000n * E18) } });
   assert.equal(a.row.quoteRaw, String(600n * E18));
   const t1 = a.row.trial;
   assert.equal(t1.capitalQuote, 600 + toNum(h.world.outFor('sell', BigInt(a.row.tokenRaw)), 18), 'the token at what selling it all brings, never at mid');

@@ -13,8 +13,9 @@ const BASE = baselineParams(config);
 const H = 240; // 15 s steps in an hour
 const close = (a, b, eps = 1e-9) => assert.ok(Math.abs(a - b) <= eps * Math.max(1, Math.abs(b)), `${a} is not ${b}`);
 // One version over `steps`, the first `warm` of them warm-up (scoredFrom is a step index, as buildSteps gives it).
-function replay(steps, { warm = 0, params = BASE, limits = LIMITS, cfg = config, prepared = null, trace = true } = {}) {
-  return replayVersion({ steps, scoredFrom: warm, poolMeta: POOL_META, strategy: strategyOf(params), limits, config: cfg, capitalQuote: '1000', prepared, trace });
+// Every version starts from the baseline's split (final review item 3): startTokenPct is BASE's 50.
+function replay(steps, { warm = 0, params = BASE, limits = LIMITS, cfg = config, prepared = null, trace = true, startTokenPct = BASE.targetTokenPct } = {}) {
+  return replayVersion({ steps, scoredFrom: warm, poolMeta: POOL_META, strategy: strategyOf(params), limits, config: cfg, capitalQuote: '1000', startTokenPct, prepared, trace });
 }
 const scored = (r) => r.trace.filter((e) => e.outcome !== 'warmup');
 const fillsOf = (r) => r.trace.filter((e) => e.fill).map((e) => ({ t: e.t, ...e.fill }));
@@ -43,7 +44,7 @@ test('statsOf reads the replay\'s own trades as tradeStats reads the trades coll
   assert.deepEqual(statsOf([], now), { lastBuyAt: null, lastSellAt: null, lastTradeAt: null, tradesLastHour: 0, ourImpact60mBps: 0, ourVol60mQuote: 0, netBuy24hQuote: 0 });
 });
 
-test('the warm-up moves the reference price but neither trades nor scores; the segment starts from the capital split at targetTokenPct', () => {
+test('the warm-up moves the reference price but neither trades nor scores; the segment starts from the capital split at startTokenPct', () => {
   // A 3 % dip inside the 30 min warm-up (it would buy if scored), back to 0.001 before scoring starts.
   const mids = midsOf(2 * 120, (i) => (i >= 40 && i < 100 ? 0.00097 : 0.001));
   const r = replay(stepsFrom(mids), { warm: 120 });
@@ -54,6 +55,43 @@ test('the warm-up moves the reference price but neither trades nor scores; the s
   close(r.startCapitalQuote, 1000, 1e-9);
   assert.equal(r.scoredSteps, 120);
   close(r.score, scoreOf(r, config));
+});
+
+// Final-review item 3. Each version used to start at its own targetTokenPct, for free, so in a
+// falling market a lower target won on price direction alone (+2.18 over the baseline in the
+// review's probe, with the same fills). Every version of a segment now starts from the same split.
+test('every version starts from the same split: with no fills and a drifting price, a lower targetTokenPct gains nothing from the drift', () => {
+  const low = withParam(BASE, 'targetTokenPct', 37.5);
+  for (const drift of [-0.08, 0.08]) {
+    // 6 h flat (warm-up), then a smooth drift over a day: the reference keeps up, nothing trades.
+    const steps = stepsFrom(midsOf(30 * H, (i) => 0.001 * (1 + (drift * Math.max(0, i - 6 * H)) / (24 * H))));
+    const prepared = prepareMarket({ steps });
+    const b = replay(steps, { warm: 6 * H, prepared, trace: false });
+    const l = replay(steps, { warm: 6 * H, prepared, params: low, trace: false });
+    assert.deepEqual([b.fills, l.fills], [0, 0], `drift ${drift}: no trades`);
+    close(l.startCapitalQuote, b.startCapitalQuote);
+    close(l.returnPct, b.returnPct);
+    close(l.maxDrawdownPct, b.maxDrawdownPct);
+    // It holds 50 % against its own 37.5: its inventory deviation, and only that, scores it apart.
+    assert.ok(l.inventoryDevPct > b.inventoryDevPct + 9, `drift ${drift}: ${l.inventoryDevPct} vs ${b.inventoryDevPct}`);
+    close(l.score - b.score, -config.learn.invWeight * (l.inventoryDevPct - b.inventoryDevPct));
+    assert.ok(l.score < b.score, `drift ${drift}: no gain from the drift alone`);
+  }
+});
+
+test('a version whose target differs from the start split trades toward it through the engine, paying for it', () => {
+  // ±1 % around 0.001 with a 2 h period, after a 6 h warm-up: both versions start at 50 %. The
+  // swings are small enough that the skew's wider buy threshold (the 20 % version holds too much
+  // token) keeps it from buying the shallower dips, while it still sells the rises.
+  const steps = stepsFrom(midsOf(30 * H, (i) => 0.001 * (1 + 0.01 * Math.sin((2 * Math.PI * i) / (2 * H)))));
+  const prepared = prepareMarket({ steps });
+  const sides = (r) => fillsOf(r).reduce((n, f) => ({ ...n, [f.side]: (n[f.side] || 0) + 1 }), { buy: 0, sell: 0 });
+  const b = replay(steps, { warm: 6 * H, prepared });
+  const l = replay(steps, { warm: 6 * H, prepared, params: withParam(BASE, 'targetTokenPct', 20) });
+  close(l.startCapitalQuote, b.startCapitalQuote);
+  const [sb, sl] = [sides(b), sides(l)];
+  assert.ok(sl.sell - sl.buy > sb.sell - sb.buy + 5, `the 20 % version sells its way down: ${JSON.stringify(sl)} vs ${JSON.stringify(sb)}`);
+  assert.ok(l.inventoryDevPct < 15, `it started 30 points off its own target and got near it: ${l.inventoryDevPct}`);
 });
 
 test('a mean-reverting market scores a wider edgeBps above a too-narrow one (spec 13)', () => {
@@ -179,7 +217,7 @@ test('depth is probed every DEPTH_EVERY_TICKS steps, as the agent probes, and th
   // Thin liquidity at steps 1-2 and 4-5 (no tokens to value, so only the probe sees it).
   const steps = stepsFrom(midsOf(12, () => 0.001));
   for (const i of [1, 2, 4, 5]) steps[i] = { ...steps[i], liquidity: 10n ** 21n };
-  const states = (every) => replay(steps, { cfg: liveConfig({ DEPTH_EVERY_TICKS: every }), params: withParam(BASE, 'targetTokenPct', 0) }).trace.map((e) => e.rulesState);
+  const states = (every) => replay(steps, { cfg: liveConfig({ DEPTH_EVERY_TICKS: every }), params: withParam(BASE, 'targetTokenPct', 0), startTokenPct: 0 }).trace.map((e) => e.rulesState);
   const [C, T] = ['calm', 'thin'];
   assert.deepEqual(states('4'), [C, C, C, C, T, T, T, T, C, C, C, C]);
   assert.deepEqual(states('1'), [C, T, T, C, T, T, C, C, C, C, C, C]);
@@ -234,11 +272,11 @@ test('a step whose valuation v4 would refuse is skipped as the agent skips a fai
 });
 
 test('a trade whose quote v4 would refuse is an error decision, as the agent\'s failed proposal, and the replay goes on', () => {
-  // No tokens to value (targetTokenPct 0), so the step is valued; the dip's buy into a liquidity of
+  // No tokens to value (a start split and a target of 0), so the step is valued; the dip's buy into a liquidity of
   // 1 would run the price past v4's limit.
   const steps = stepsFrom(stepMids(40, 20, 0.97));
   steps[20] = { ...steps[20], liquidity: 1n };
-  const r = replay(steps, { params: withParam(BASE, 'targetTokenPct', 0) });
+  const r = replay(steps, { params: withParam(BASE, 'targetTokenPct', 0), startTokenPct: 0 });
   assert.equal(r.trace[20].outcome, 'error');
   assert.equal(r.trace[20].action, 'buy');
   assert.equal(r.outcomes.error, 1);
@@ -255,7 +293,7 @@ test('the same inputs give the same result, and a prepared market shared by vers
 
 test('malformed inputs are refused: scoredFrom must be a step index, a prepared market must be built from these very steps, capital above 0', () => {
   const steps = stepsFrom(stepMids(10, 5, 0.97));
-  const run = (over) => replayVersion({ steps, scoredFrom: 0, poolMeta: POOL_META, strategy: strategyOf(BASE), limits: LIMITS, config, capitalQuote: '1000', ...over });
+  const run = (over) => replayVersion({ steps, scoredFrom: 0, poolMeta: POOL_META, strategy: strategyOf(BASE), limits: LIMITS, config, capitalQuote: '1000', startTokenPct: 50, ...over });
   for (const scoredFrom of [-1, 11, 1.5, steps[0].t, null]) assert.throws(() => run({ scoredFrom }), /scoredFrom must be a step index/);
   // A market prepared from other steps would replay those (a stress scenario silently undone).
   const notBuilt = /the prepared market was not built from these steps/;
@@ -265,5 +303,6 @@ test('malformed inputs are refused: scoredFrom must be a step index, a prepared 
   assert.throws(() => run({ steps: null, prepared: prepareMarket({ steps }) }), notBuilt, 'the steps must come with it');
   assert.equal(run({ prepared: prepareMarket({ steps }) }).scoredSteps, 10);
   assert.throws(() => run({ capitalQuote: '0' }), /capitalQuote must be above 0/);
+  for (const startTokenPct of [undefined, null, -1, 101, '50']) assert.throws(() => run({ startTokenPct }), /startTokenPct/, String(startTokenPct));
   assert.equal(run({ scoredFrom: 10 }).scoredSteps, 0, 'scoredFrom = steps.length: all warm-up, nothing scored');
 });

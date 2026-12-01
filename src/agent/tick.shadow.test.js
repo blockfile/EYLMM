@@ -161,7 +161,7 @@ test('a shadow trades on paper beside the active version in rows of its own, and
   assert.deepEqual(sd.effective, pd.effective, 'on the same effective state');
   const row = await getPortfolio(db, 'shadow');
   assert.equal(row.versionId, v._id);
-  assert.equal(BigInt(row.quoteRaw), 500n * E18 - BigInt(st.quoteRaw) - BigInt(st.gasWei), 'seeded with half the paper row\'s 1000, less the buy and its gas (HYPE is the quote)');
+  assert.equal(BigInt(row.quoteRaw), 1000n * E18 - BigInt(st.quoteRaw) - BigInt(st.gasWei), 'seeded with the paper row\'s 1000 and no token, less the buy and its gas (HYPE is the quote)');
   assert.equal(row.today.trades, 1);
   const feed = await db.collection('events').find({ type: { $in: ['decision', 'trade'] } }).toArray();
   assert.ok(feed.length >= 2 && feed.every((e) => e.data.mode !== 'shadow'), 'no SSE event carries a shadow row');
@@ -201,7 +201,7 @@ test('the shadow\'s own drawdown kill stops only the shadow: the agent is not ki
   const a = await agentFor();
   const v = await startShadow(a);
   const { shadowStartedAt } = strategyStateOf(await getState(db, a.config));
-  await seedShadow({ db, config: a.config, poolInfo: a.world.poolInfo(), versionId: v._id, startedAt: shadowStartedAt, targetTokenPct: 50, mid: 0.001, nowMs: a.clock.now() });
+  await seedShadow({ db, config: a.config, poolInfo: a.world.poolInfo(), versionId: v._id, startedAt: shadowStartedAt, mid: 0.001, nowMs: a.clock.now() });
   await db.collection('portfolio').updateOne({ _id: 'shadow' }, { $set: { peakCapitalQuote: 1250 } });
   await dipAndTick(a);
   const state = await getState(db, a.config);
@@ -239,16 +239,18 @@ test('the shadow never sends: with live swaps on, an agent with a shadow sends e
   assert.deepEqual([st.side, st.status, st.txHash], ['buy', 'filled', null], 'the shadow bought too, on paper');
 });
 
-test('a fresh shadow is seeded once per trial: on its first tick, not again, then afresh for a new shadowId and for the same version in a new trial', async () => {
+// Final-review item 3: the shadow starts from the paper row's actual split (30 % here), never from
+// its own targetTokenPct (60) bought for free at mid, so it is compared from the same position.
+test('a fresh shadow is seeded once per trial, from the paper row\'s actual balances: on its first tick, not again, then afresh for a new shadowId and for the same version in a new trial', async () => {
   const a = await agentFor();
-  const v = await startShadow(a, { changes: { targetTokenPct: 30 } });
+  await savePortfolio(db, 'paper', newPortfolio({ startQuoteRaw: 700n * E18, startTokenRaw: 300000n * E18, day: '2026-12-01', avgCost: 0.001 }));
+  const v = await startShadow(a, { changes: { targetTokenPct: 60 } });
   const started = strategyStateOf(await getState(db, a.config)).shadowStartedAt;
   await a.agent.tick();
   const { mid } = await db.collection('snapshots').findOne();
   let row = await getPortfolio(db, 'shadow');
   assert.deepEqual([row.mode, row.versionId, row.startedAt], ['shadow', v._id, started]);
-  assert.equal(row.quoteRaw, String(700n * E18), 'the paper row\'s capital of 1000, 30% of it in the token');
-  assert.ok(Math.abs((Number(BigInt(row.tokenRaw)) / 1e18) * mid - 300) < 1e-6);
+  assert.deepEqual([row.quoteRaw, row.tokenRaw], [String(700n * E18), String(300000n * E18)], 'the paper row\'s 700 and 300,000 tokens, not 60 % of its capital');
   assert.equal(row.avgCost, mid);
 
   const mark = () => db.collection('portfolio').updateOne({ _id: 'shadow' }, { $set: { quoteRaw: String(650n * E18) } });
@@ -266,7 +268,7 @@ test('a fresh shadow is seeded once per trial: on its first tick, not again, the
   a.clock.advance(5000);
   await a.agent.tick();
   row = await getPortfolio(db, 'shadow');
-  assert.deepEqual([row.versionId, row.startedAt, row.quoteRaw], [w._id, next, String(600n * E18)]);
+  assert.deepEqual([row.versionId, row.startedAt, row.quoteRaw], [w._id, next, String(700n * E18)]);
   assert.ok(await db.collection('decisions').countDocuments({ mode: 'shadow', versionId: v._id }) >= 1, 'the earlier trial\'s decisions stay');
 
   await mark();
@@ -275,7 +277,20 @@ test('a fresh shadow is seeded once per trial: on its first tick, not again, the
   a.clock.advance(5000);
   await a.agent.tick();
   row = await getPortfolio(db, 'shadow');
-  assert.deepEqual([row.versionId, row.startedAt, row.quoteRaw], [w._id, again, String(600n * E18)]);
+  assert.deepEqual([row.versionId, row.startedAt, row.quoteRaw], [w._id, again, String(700n * E18)]);
+});
+
+test('when the agent trades live, a shadow trial starts from the live row\'s balances, the row it is compared against', async () => {
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true' }, switches: { swaps: true, funding: false } });
+  a.world.setHype(trading.address, 800n * E18);
+  a.world.setBalance(a.world.poolInfo().token, trading.address, 150000n * E18);
+  await startShadow(a, { changes: { targetTokenPct: 30 } });
+  await a.agent.tick();
+  const live = await getPortfolio(db, 'live');
+  const row = await getPortfolio(db, 'shadow');
+  assert.deepEqual([live.quoteRaw, live.tokenRaw], [String(800n * E18), String(150000n * E18)]);
+  assert.deepEqual([row.quoteRaw, row.tokenRaw], [live.quoteRaw, live.tokenRaw], 'the wallet\'s 800 HYPE and 150,000 tokens, not PAPER_START_QUOTE split at 30 %');
+  assert.equal(a.sends.length, 0);
 });
 
 test('a shadow version that fails validation is refused once, with an error log and a status event: no shadow runs, and paper trading goes on', async () => {

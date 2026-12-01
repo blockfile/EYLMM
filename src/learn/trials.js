@@ -4,8 +4,9 @@
 // A trial is scored with spec 7.4's formula over its own hours, for the shadow row and for the row
 // the active version traded (paper, or live when the agent made live decisions in the window),
 // both marked at the snapshots' mids. The scores are made of returns, drawdowns and inventory
-// deviations, all in percent, so rows of different sizes compare (in live mode the shadow is
-// seeded from PAPER_START_QUOTE). Nothing here writes `state`; every change is a command.
+// deviations, all in percent. The shadow starts from the balances of the row the agent trades on
+// (final review item 3), so both sides start from the same position. Nothing here writes
+// `state`; every change is a command.
 const { insertCommand, pendingCommands } = require('../db/commands');
 const { getPortfolio } = require('../db/portfolio');
 const { utcDay } = require('../exec/portfolio');

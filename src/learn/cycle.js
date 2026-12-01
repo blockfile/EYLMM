@@ -138,15 +138,19 @@ async function collectHistory({ db, rpc, config, poolInfo, log, heartbeat = asyn
 
 // The default replay markets (spec 5.4, 7.1, 7.3): the own token's and each corpus token's
 // segments over the window, and runSegment(segment, strategy, stressKind), which replays one
-// version from LEARN_REPLAY_CAPITAL_QUOTE over the segment's steps, or a stress variant of them
+// version from LEARN_REPLAY_CAPITAL_QUOTE split at startTokenPct (the baseline's targetTokenPct:
+// every version of a cycle starts from the same split) over the segment's steps, or a stress variant of them
 // (seeded by the segment id, from the segment's start). A segment's swaps are read from the last one
 // before its warm-up on, never from before its token's anti-snipe end. Each segment is built once
 // here to keep only the days the replay can price (a day without a liquidity or a paired fee is
 // dropped); runSegment keeps the last segment's steps and prepared market, and the last stress
 // variant's, so replaying every version on one segment before the next builds each market once.
 // A token whose anti-snipe end is unknown is skipped.
-async function loadReplayMarkets({ db, config, poolInfo, window, limits, heartbeat = async () => {} }) {
+async function loadReplayMarkets({ db, config, poolInfo, window, limits, startTokenPct, heartbeat = async () => {} }) {
   const L = config.learn;
+  if (!(typeof startTokenPct === 'number' && startTokenPct >= 0 && startTokenPct <= 100)) {
+    throw new Error(`loadReplayMarkets: startTokenPct (the baseline's targetTokenPct) is required, got ${startTokenPct}`);
+  }
   const { fromSec, nowSec: toSec } = window;
   const ownMeta = poolMetaOf(poolInfo);
   const antiSnipe = window.antiSnipe || {};
@@ -218,7 +222,7 @@ async function loadReplayMarkets({ db, config, poolInfo, window, limits, heartbe
     const t = markets.get(segment.poolId);
     if (!t) throw new Error(`runSegment: no market for segment ${segment.id}`);
     const mk = await marketFor(t, segment, stressKind);
-    return replayVersion({ steps: mk.steps, prepared: mk.prepared, scoredFrom: base.scoredFrom, poolMeta: t.replayMeta, strategy, limits, config, capitalQuote });
+    return replayVersion({ steps: mk.steps, prepared: mk.prepared, scoredFrom: base.scoredFrom, poolMeta: t.replayMeta, strategy, limits, config, capitalQuote, startTokenPct });
   }
   return { segmentsByToken, ownPoolId: ownMeta.poolId, runSegment, skipped, dropped };
 }
@@ -307,10 +311,14 @@ function createCycleRunner({
     return pool;
   }
   const limitsOf = (state) => ({ ...config.limits, ...((state && state.limits) || {}) });
+  // A cycle's replay markets, loaded once. Every version is replayed from the baseline's split (its
+  // targetTokenPct; final review item 3), so a candidate's score never includes a free move to its
+  // own target at mid.
   async function marketsFor(cycle) {
     if (markets && markets.cycleId === cycle._id) return markets;
     const state = await stateForLearner(db);
-    const value = await loadMarkets({ db, config, poolInfo: await ownPool(), window: cycle.steps.collect.result, limits: limitsOf(state), heartbeat });
+    const startTokenPct = (await activeOf(cycle)).params.targetTokenPct;
+    const value = await loadMarkets({ db, config, poolInfo: await ownPool(), window: cycle.steps.collect.result, limits: limitsOf(state), startTokenPct, heartbeat });
     markets = { cycleId: cycle._id, value, results: new Map(), strategyIds: new Map() };
     return markets;
   }
