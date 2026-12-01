@@ -1,0 +1,123 @@
+'use strict';
+const { nextSeq } = require('../db/counters');
+const { pageSize } = require('../db/decisions');
+const { baselineParams, rangesFor, validateParams } = require('./params');
+
+// The `strategies` collection (stage 2 spec 3.2): one document per version, immutable except for
+// `status`, its timestamps, `evidence`, `explanation` and `reason`. `_id` is the label ('v1.3').
+const BASELINE_ID = 'v1.0';
+const STATUSES = ['candidate', 'shadow', 'proposed', 'active', 'retired', 'rejected', 'rolled_back'];
+const EVIDENCE_KEYS = ['replay', 'stress', 'own', 'shadow'];
+const EXTRA_KEYS = ['evidence', 'explanation', 'reason', 'at'];
+const DUPLICATE_KEY = 11000;
+
+const emptyEvidence = () => ({ replay: null, stress: null, own: null, shadow: null });
+const coll = (db) => db.collection('strategies');
+
+async function getVersion(db, id) {
+  return coll(db).findOne({ _id: id });
+}
+
+async function getVersions(db, ids) {
+  const out = new Map();
+  if (!ids || ids.length === 0) return out;
+  for (const v of await coll(db).find({ _id: { $in: ids } }).toArray()) out.set(v._id, v);
+  return out;
+}
+
+// v1.0, built from the environment's stage 1 values, written once. Concurrent callers race on the
+// unique _id: the loser reads the winner's document. An existing baseline is never rewritten.
+async function ensureBaseline(db, config) {
+  const existing = await getVersion(db, BASELINE_ID);
+  if (existing) return existing;
+  // The counter starts at 1 for the baseline, so the first candidate is seq 2 (label v1.1). $max
+  // makes this safe to repeat and to race.
+  await db.collection('counters').updateOne({ _id: 'strategy' }, { $max: { seq: 1 } }, { upsert: true });
+  const now = new Date();
+  const doc = {
+    _id: BASELINE_ID, seq: 1, label: BASELINE_ID, parentId: null, source: 'baseline',
+    params: baselineParams(config), changes: [], cycleId: null,
+    status: 'active', statusAt: now, createdAt: now, activatedAt: now, retiredAt: null,
+    evidence: emptyEvidence(), explanation: null, reason: null,
+  };
+  try {
+    await coll(db).insertOne({ ...doc });
+  } catch (err) {
+    if (!err || err.code !== DUPLICATE_KEY) throw err;
+  }
+  return getVersion(db, BASELINE_ID);
+}
+
+// A cycle's winner, as a `candidate` with the next label. The params must pass validateParams
+// against the ranges the environment allows; nothing is written (and no number used) otherwise.
+async function insertCandidate(db, { config, params, parentId, cycleId = null, changes = [], evidence = {}, explanation = null } = {}) {
+  if (!config) throw new Error('insertCandidate: config is required');
+  const check = validateParams(params, rangesFor(config, baselineParams(config)));
+  if (!check.ok) throw new Error(`insertCandidate: invalid params: ${check.errors.join('; ')}`);
+  const seq = await nextSeq(db, 'strategy');
+  const label = `v1.${seq - 1}`;
+  const now = new Date();
+  const doc = {
+    _id: label, seq, label, parentId: parentId ?? null, source: 'learned',
+    params, changes, cycleId,
+    status: 'candidate', statusAt: now, createdAt: now, activatedAt: null, retiredAt: null,
+    evidence: { ...emptyEvidence(), ...evidence }, explanation, reason: null,
+  };
+  await coll(db).insertOne({ ...doc });
+  return doc;
+}
+
+// Moves a version to `status`. Stamps statusAt; `active` sets activatedAt (and clears retiredAt: a
+// rollback target is active again), `retired` sets retiredAt. `extra` may carry `evidence`
+// ({ replay | stress | own | shadow }, each replacing that one field), `explanation`, `reason`, and
+// `at` (a Date, default now). It never touches params or changes.
+async function setVersionStatus(db, id, status, extra = {}) {
+  if (!STATUSES.includes(status)) throw new Error(`setVersionStatus: unknown status "${status}"`);
+  for (const k of Object.keys(extra)) {
+    if (!EXTRA_KEYS.includes(k)) throw new Error(`setVersionStatus: unknown field "${k}"`);
+  }
+  const at = extra.at ?? new Date();
+  const $set = { status, statusAt: at };
+  if (status === 'active') { $set.activatedAt = at; $set.retiredAt = null; }
+  if (status === 'retired') $set.retiredAt = at;
+  if (extra.explanation !== undefined) $set.explanation = extra.explanation;
+  if (extra.reason !== undefined) $set.reason = extra.reason;
+  for (const [k, v] of Object.entries(extra.evidence ?? {})) {
+    if (!EVIDENCE_KEYS.includes(k)) throw new Error(`setVersionStatus: unknown evidence field "${k}"`);
+    $set[`evidence.${k}`] = v;
+  }
+  const out = await coll(db).findOneAndUpdate({ _id: id }, { $set }, { returnDocument: 'after' });
+  if (!out) throw new Error(`setVersionStatus: no version "${id}"`);
+  return out;
+}
+
+// Newest first. `before` is a seq: only versions with a smaller one. limit 1..200, default 50.
+async function versionsPage(db, { limit, before = null } = {}) {
+  const filter = {};
+  if (before !== null && before !== undefined) {
+    if (!Number.isInteger(Number(before))) throw new Error('before: not a version seq');
+    filter.seq = { $lt: Number(before) };
+  }
+  return coll(db).find(filter).sort({ seq: -1 }).limit(pageSize(limit)).toArray();
+}
+
+async function versionsWithStatus(db, statuses) {
+  if (!statuses || statuses.length === 0) return [];
+  return coll(db).find({ status: { $in: statuses } }).sort({ seq: -1 }).toArray();
+}
+
+// The agent's strategy pointers. Stage 1 state documents lack them: every reader goes through here.
+function strategyStateOf(state) {
+  const s = (state && state.strategy) || {};
+  return {
+    activeId: s.activeId ?? BASELINE_ID,
+    shadowId: s.shadowId ?? null,
+    shadowStartedAt: s.shadowStartedAt ?? null,
+    probation: s.probation ? { ...s.probation } : null,
+  };
+}
+
+module.exports = {
+  ensureBaseline, getVersion, getVersions, insertCandidate, setVersionStatus,
+  versionsPage, versionsWithStatus, strategyStateOf, BASELINE_ID, STATUSES,
+};

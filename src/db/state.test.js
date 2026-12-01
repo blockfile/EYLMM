@@ -20,7 +20,8 @@ test('the first getState creates the defaults; limits are a copy of config.limit
   assert.deepEqual(s, {
     _id: 'agent',
     ingestCursor: null, ref: null,
-    switches: { swaps: false, funding: false },
+    switches: { swaps: false, funding: false, learning: false },
+    strategy: { activeId: 'v1.0', shadowId: null, shadowStartedAt: null, probation: null },
     limits: { ...config.limits },
     pauses: { operator: null, daily_loss: null, barred: null, claude: null },
     kill: null,
@@ -68,4 +69,17 @@ test('activePauses lists kill first, then every pause in force; an expired pause
   ]);
   assert.deepEqual(activePauses({ kill: null, pauses: { operator: null, daily_loss: null, barred: null, claude: null } }, now), []);
   assert.deepEqual(activePauses({ kill: null, pauses: { claude: { reason: 'thin', until: new Date(now) } } }, now), [], 'until == now is over');
+});
+
+test('a stage 1 state document without strategy or switches.learning is returned unchanged', async () => {
+  const { defaultState, STATE_ID } = require('./state');
+  const { strategyStateOf } = require('../strategy/versions');
+  const stage1 = defaultState(config);
+  delete stage1.strategy;
+  delete stage1.switches.learning;
+  await mongo.db.collection('state').insertOne({ _id: STATE_ID, ...stage1 });
+  const s = await getState(mongo.db, config);
+  assert.equal(s.strategy, undefined, 'getState does not backfill: the agent patches it in init');
+  assert.equal(s.switches.learning, undefined);
+  assert.deepEqual(strategyStateOf(s), { activeId: 'v1.0', shadowId: null, shadowStartedAt: null, probation: null });
 });

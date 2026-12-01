@@ -7,7 +7,8 @@ function defaultState(config) {
   return {
     ingestCursor: null,
     ref: null,
-    switches: { swaps: false, funding: false },
+    switches: { swaps: false, funding: false, learning: false },
+    strategy: { activeId: 'v1.0', shadowId: null, shadowStartedAt: null, probation: null },
     limits: { ...config.limits },
     pauses: { operator: null, daily_loss: null, barred: null, claude: null },
     kill: null,
@@ -23,7 +24,7 @@ function defaultState(config) {
 }
 
 // The one state document ({ _id: 'agent', … }), created with defaults on the first call: limits
-// start as a copy of config.limits, both switches off. A stored document is returned as it is.
+// start as a copy of config.limits, the switches off. A stored document is returned as it is.
 async function getState(db, config) {
   return db.collection('state').findOneAndUpdate(
     { _id: STATE_ID },

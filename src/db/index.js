@@ -41,6 +41,8 @@ async function ensureIndexes(db) {
     c('commands').createIndex({ status: 1, id: 1 }),
     c('events').createIndex({ seq: 1 }, { unique: true }),
     c('events').createIndex({ at: 1 }, { expireAfterSeconds: DAY_SEC }),
+    c('strategies').createIndex({ seq: -1 }, { unique: true }),
+    c('strategies').createIndex({ status: 1 }), // versionsWithStatus
   ]);
 }
 

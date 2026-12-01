@@ -39,6 +39,16 @@ test('ensureIndexes creates every shared-shape index, and running it twice is ha
   }
 });
 
+test('ensureIndexes creates the strategies indexes: a unique seq and a status index', async () => {
+  const { db } = mongo;
+  await ensureIndexes(db);
+  const list = await indexes(db, 'strategies');
+  assert.equal(find(list, { seq: -1 }).unique, true);
+  assert.ok(find(list, { status: 1 }), 'versionsWithStatus: strategies {status:1}');
+  await db.collection('strategies').insertOne({ _id: 'v9.1', seq: 91 });
+  await assert.rejects(db.collection('strategies').insertOne({ _id: 'v9.2', seq: 91 }), (e) => e.code === 11000);
+});
+
 test('ensureIndexes creates the indexes the hot queries need (final review item 6)', async () => {
   const { db } = mongo;
   await ensureIndexes(db);

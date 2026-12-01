@@ -1,0 +1,230 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { startMongo } = require('../../test/helpers/mongo');
+const { loadConfig } = require('../config');
+const { baselineParams, withParam } = require('./params');
+const {
+  ensureBaseline, getVersion, getVersions, insertCandidate, setVersionStatus,
+  versionsPage, versionsWithStatus, strategyStateOf, BASELINE_ID, STATUSES,
+} = require('./versions');
+
+const config = loadConfig({ MONGODB_URI: 'mongodb://x', PAPER_START_QUOTE: '1000', MIN_TRADE_QUOTE: '5', TOKEN: '0x7a11000000000000000000000000000000007a11', EDGE_BPS: '60' });
+let mongo;
+let db;
+test.before(async () => { mongo = await startMongo(); db = mongo.db; });
+test.after(async () => { if (mongo) await mongo.stop(); });
+test.beforeEach(async () => {
+  await db.collection('strategies').deleteMany({});
+  await db.collection('counters').deleteMany({ _id: 'strategy' });
+});
+
+const base = () => baselineParams(config);
+const candidate = async (over = {}) => insertCandidate(db, {
+  config, params: withParam(base(), 'edgeBps', 80), parentId: 'v1.0', cycleId: 'c1',
+  changes: [{ param: 'edgeBps', from: 60, to: 80 }], ...over,
+});
+
+test('ensureBaseline writes v1.0 once, active, from the environment values', async () => {
+  const v = await ensureBaseline(db, config);
+  assert.equal(v._id, 'v1.0');
+  assert.equal(BASELINE_ID, 'v1.0');
+  assert.equal(v.seq, 1);
+  assert.equal(v.label, 'v1.0');
+  assert.equal(v.parentId, null);
+  assert.equal(v.source, 'baseline');
+  assert.equal(v.status, 'active');
+  assert.ok(v.activatedAt instanceof Date);
+  assert.equal(v.retiredAt, null);
+  assert.equal(v.cycleId, null);
+  assert.deepEqual(v.changes, []);
+  assert.deepEqual(v.params, base());
+  assert.equal(v.params.edgeBps, 60, 'the stage 1 value the operator tuned becomes the baseline');
+  assert.deepEqual(v.evidence, { replay: null, stress: null, own: null, shadow: null });
+  assert.equal(v.explanation, null);
+  assert.equal(v.reason, null);
+
+  const again = await ensureBaseline(db, config);
+  assert.deepEqual(again, v);
+  assert.equal(await db.collection('strategies').countDocuments({}), 1);
+});
+
+test('ensureBaseline is idempotent under concurrent calls and keeps the first baseline', async () => {
+  const out = await Promise.all([1, 2, 3, 4, 5].map(() => ensureBaseline(db, config)));
+  assert.equal(await db.collection('strategies').countDocuments({}), 1);
+  assert.ok(out.every((v) => v._id === 'v1.0' && v.seq === 1));
+  const other = loadConfig({ MONGODB_URI: 'mongodb://x', PAPER_START_QUOTE: '1000', MIN_TRADE_QUOTE: '5', TOKEN: '0x7a11000000000000000000000000000000007a11', EDGE_BPS: '90' });
+  const kept = await ensureBaseline(db, other);
+  assert.equal(kept.params.edgeBps, 60, 'a later environment change does not rewrite v1.0');
+});
+
+test('candidates take v1.<seq - 1> after the baseline, and a gap stays a gap', async () => {
+  await ensureBaseline(db, config);
+  const a = await candidate();
+  const b = await candidate({ params: withParam(base(), 'edgeBps', 70) });
+  assert.deepEqual([a._id, a.seq, a.label], ['v1.1', 2, 'v1.1']);
+  assert.deepEqual([b._id, b.seq, b.label], ['v1.2', 3, 'v1.2']);
+  await setVersionStatus(db, 'v1.1', 'rejected', { reason: 'validation' });
+  const c = await candidate();
+  assert.equal(c._id, 'v1.3', 'a rejected candidate leaves its number used');
+});
+
+test('a candidate is stored with its parent, cycle, changes, defaults and learned source', async () => {
+  await ensureBaseline(db, config);
+  const params = withParam(base(), 'edgeBps', 80);
+  const v = await candidate({ evidence: { replay: { gain: 0.2 } }, explanation: 'wider edge' });
+  assert.equal(v.status, 'candidate');
+  assert.equal(v.source, 'learned');
+  assert.equal(v.parentId, 'v1.0');
+  assert.equal(v.cycleId, 'c1');
+  assert.deepEqual(v.params, params);
+  assert.deepEqual(v.changes, [{ param: 'edgeBps', from: 60, to: 80 }]);
+  assert.deepEqual(v.evidence, { replay: { gain: 0.2 }, stress: null, own: null, shadow: null });
+  assert.equal(v.explanation, 'wider edge');
+  assert.equal(v.reason, null);
+  assert.equal(v.activatedAt, null);
+  assert.equal(v.retiredAt, null);
+  assert.ok(v.createdAt instanceof Date);
+  assert.equal(v.statusAt.getTime(), v.createdAt.getTime());
+  assert.deepEqual(await getVersion(db, 'v1.1'), v);
+});
+
+test('insertCandidate refuses params that fail validation, and writes nothing', async () => {
+  await ensureBaseline(db, config);
+  const bad = [
+    withParam(base(), 'edgeBps', 5), // below the 10 floor
+    withParam(base(), 'sizeScale', 1.5), // above 1
+    { ...base(), states: { ...base().states, calm: { ...base().states.calm, thresholdMult: 2 } } }, // fixed at 1
+    { ...base(), surprise: 1 }, // an extra key
+  ];
+  for (const params of bad) {
+    await assert.rejects(candidate({ params }), /insertCandidate: invalid params/);
+  }
+  assert.equal(await db.collection('strategies').countDocuments({}), 1);
+  const ok = await candidate();
+  assert.equal(ok._id, 'v1.1', 'a refusal does not use a number');
+  await assert.rejects(insertCandidate(db, { params: base(), parentId: 'v1.0', cycleId: null }), /insertCandidate: config is required/);
+});
+
+test('getVersion returns null for an unknown id; getVersions returns a Map of the ones found', async () => {
+  await ensureBaseline(db, config);
+  await candidate();
+  assert.equal(await getVersion(db, 'v1.9'), null);
+  const m = await getVersions(db, ['v1.0', 'v1.1', 'v1.9']);
+  assert.ok(m instanceof Map);
+  assert.deepEqual([...m.keys()].sort(), ['v1.0', 'v1.1']);
+  assert.equal(m.get('v1.1').status, 'candidate');
+  assert.equal((await getVersions(db, [])).size, 0);
+});
+
+test('setVersionStatus stamps statusAt and the status-specific time, and never touches params', async () => {
+  await ensureBaseline(db, config);
+  const v = await candidate();
+  const t1 = new Date('2026-12-02T10:00:00Z');
+  const shadow = await setVersionStatus(db, v._id, 'shadow', { at: t1 });
+  assert.equal(shadow.status, 'shadow');
+  assert.equal(shadow.statusAt.getTime(), t1.getTime());
+  assert.equal(shadow.activatedAt, null);
+  assert.equal(shadow.retiredAt, null);
+
+  const t2 = new Date('2026-12-03T10:00:00Z');
+  const active = await setVersionStatus(db, v._id, 'active', { at: t2 });
+  assert.equal(active.activatedAt.getTime(), t2.getTime());
+  assert.equal(active.retiredAt, null);
+
+  const t3 = new Date('2026-12-05T10:00:00Z');
+  const retired = await setVersionStatus(db, v._id, 'retired', { at: t3 });
+  assert.equal(retired.retiredAt.getTime(), t3.getTime());
+  assert.equal(retired.activatedAt.getTime(), t2.getTime(), 'activatedAt is kept: the version was active once');
+
+  const t4 = new Date('2026-12-06T10:00:00Z');
+  const again = await setVersionStatus(db, v._id, 'active', { at: t4 });
+  assert.equal(again.activatedAt.getTime(), t4.getTime());
+  assert.equal(again.retiredAt, null, 'a rollback target is no longer retired');
+
+  const rb = await setVersionStatus(db, v._id, 'rolled_back', { at: t4, reason: 'loss_limit' });
+  assert.equal(rb.reason, 'loss_limit');
+  assert.equal(rb.retiredAt, null);
+  assert.deepEqual(rb.params, v.params);
+  assert.deepEqual(rb.changes, v.changes);
+});
+
+test('setVersionStatus defaults the time to now', async () => {
+  await ensureBaseline(db, config);
+  const v = await candidate();
+  const before = Date.now();
+  const out = await setVersionStatus(db, v._id, 'proposed');
+  assert.ok(out.statusAt.getTime() >= before && out.statusAt.getTime() <= Date.now());
+});
+
+test('setVersionStatus sets one evidence field at a time, explanation and reason', async () => {
+  await ensureBaseline(db, config);
+  const v = await candidate({ evidence: { replay: { gain: 0.2 }, stress: { ok: true } } });
+  const out = await setVersionStatus(db, v._id, 'proposed', {
+    evidence: { shadow: { gain: 0.15 }, replay: { gain: 0.25 } },
+    explanation: 'Wider edge helped.',
+    reason: 'shadow beat paper',
+  });
+  assert.deepEqual(out.evidence, { replay: { gain: 0.25 }, stress: { ok: true }, own: null, shadow: { gain: 0.15 } });
+  assert.equal(out.explanation, 'Wider edge helped.');
+  assert.equal(out.reason, 'shadow beat paper');
+  const kept = await setVersionStatus(db, v._id, 'active');
+  assert.equal(kept.explanation, 'Wider edge helped.', 'fields not named in extra are left alone');
+  assert.deepEqual(kept.evidence, out.evidence);
+});
+
+test('setVersionStatus refuses an unknown version, status, or extra key', async () => {
+  await ensureBaseline(db, config);
+  const v = await candidate();
+  await assert.rejects(setVersionStatus(db, 'v1.9', 'active'), /setVersionStatus: no version "v1.9"/);
+  await assert.rejects(setVersionStatus(db, v._id, 'frozen'), /setVersionStatus: unknown status "frozen"/);
+  await assert.rejects(setVersionStatus(db, v._id, 'active', { params: {} }), /setVersionStatus: unknown field "params"/);
+  await assert.rejects(setVersionStatus(db, v._id, 'active', { evidence: { luck: 1 } }), /setVersionStatus: unknown evidence field "luck"/);
+  assert.equal((await getVersion(db, v._id)).status, 'candidate', 'a refusal changes nothing');
+  assert.deepEqual([...STATUSES], ['candidate', 'shadow', 'proposed', 'active', 'retired', 'rejected', 'rolled_back']);
+});
+
+test('versionsPage is newest first, limited 1..200, and pages with before (a seq)', async () => {
+  await ensureBaseline(db, config);
+  for (let i = 0; i < 5; i += 1) await candidate({ params: withParam(base(), 'edgeBps', 70 + i) });
+  assert.deepEqual((await versionsPage(db, {})).map((v) => v._id), ['v1.5', 'v1.4', 'v1.3', 'v1.2', 'v1.1', 'v1.0']);
+  assert.deepEqual((await versionsPage(db, { limit: 2 })).map((v) => v._id), ['v1.5', 'v1.4']);
+  assert.deepEqual((await versionsPage(db, { limit: 2, before: 4 })).map((v) => v._id), ['v1.2', 'v1.1'], 'before is a seq: seq 4 is v1.3');
+  assert.deepEqual((await versionsPage(db, { before: 2 })).map((v) => v._id), ['v1.0']);
+  assert.equal((await versionsPage(db, { limit: 0 })).length, 6, 'limit 0 is not a valid limit: the default applies');
+  assert.equal((await versionsPage(db, { limit: 1000 })).length, 6);
+  assert.deepEqual(await versionsPage(db), (await versionsPage(db, {})), 'called without options');
+  await assert.rejects(versionsPage(db, { before: 'abc' }), /before: not a version seq/);
+});
+
+test('versionsWithStatus returns the versions in any of the statuses, newest first', async () => {
+  await ensureBaseline(db, config);
+  const a = await candidate();
+  const b = await candidate({ params: withParam(base(), 'edgeBps', 70) });
+  await candidate({ params: withParam(base(), 'edgeBps', 75) });
+  await setVersionStatus(db, a._id, 'proposed');
+  await setVersionStatus(db, b._id, 'shadow');
+  assert.deepEqual((await versionsWithStatus(db, ['proposed', 'shadow'])).map((v) => v._id), ['v1.2', 'v1.1']);
+  assert.deepEqual((await versionsWithStatus(db, ['candidate'])).map((v) => v._id), ['v1.3']);
+  assert.deepEqual((await versionsWithStatus(db, ['active'])).map((v) => v._id), ['v1.0']);
+  assert.deepEqual(await versionsWithStatus(db, ['rejected']), []);
+  assert.deepEqual(await versionsWithStatus(db, []), []);
+});
+
+test('strategyStateOf supplies the defaults for a stage 1 state document', () => {
+  const stage1 = { _id: 'agent', switches: { swaps: true, funding: false }, limits: {}, kill: null };
+  assert.deepEqual(strategyStateOf(stage1), { activeId: 'v1.0', shadowId: null, shadowStartedAt: null, probation: null });
+  assert.deepEqual(strategyStateOf(null), { activeId: 'v1.0', shadowId: null, shadowStartedAt: null, probation: null });
+  assert.deepEqual(strategyStateOf({ strategy: null }), { activeId: 'v1.0', shadowId: null, shadowStartedAt: null, probation: null });
+});
+
+test('strategyStateOf returns what the state holds and fills the fields it lacks', () => {
+  const until = new Date('2026-12-05T00:00:00Z');
+  const started = new Date('2026-12-03T00:00:00Z');
+  const full = { strategy: { activeId: 'v1.3', shadowId: 'v1.2', shadowStartedAt: started, probation: { previousId: 'v1.2', until } } };
+  assert.deepEqual(strategyStateOf(full), { activeId: 'v1.3', shadowId: 'v1.2', shadowStartedAt: started, probation: { previousId: 'v1.2', until } });
+  assert.deepEqual(strategyStateOf({ strategy: { activeId: 'v1.1' } }), { activeId: 'v1.1', shadowId: null, shadowStartedAt: null, probation: null });
+  const view = strategyStateOf(full);
+  view.probation.previousId = 'x';
+  assert.equal(full.strategy.probation.previousId, 'v1.2', 'the result does not alias the state');
+});
