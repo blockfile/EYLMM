@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { startMongo } = require('../../test/helpers/mongo');
 const { loadConfig } = require('../config');
-const { baselineParams, withParam } = require('./params');
+const { baselineParams, withParam, rangesFor, validateParams } = require('./params');
 const {
   ensureBaseline, getVersion, getVersions, insertCandidate, setVersionStatus,
   versionsPage, versionsWithStatus, strategyStateOf, BASELINE_ID, STATUSES,
@@ -227,4 +227,18 @@ test('strategyStateOf returns what the state holds and fills the fields it lacks
   const view = strategyStateOf(full);
   view.probation.previousId = 'x';
   assert.equal(full.strategy.probation.previousId, 'v1.2', 'the result does not alias the state');
+});
+
+test('ensureBaseline accepts a stage 1 env value outside the built-in range: the range widens to it', async () => {
+  const low = loadConfig({ MONGODB_URI: 'mongodb://x', PAPER_START_QUOTE: '1000', MIN_TRADE_QUOTE: '5', TOKEN: '0x7a11000000000000000000000000000000007a11', EDGE_BPS: '5' });
+  const v = await ensureBaseline(db, low);
+  assert.equal(v.params.edgeBps, 5);
+  assert.equal(validateParams(v.params, rangesFor(low, baselineParams(low))).ok, true);
+});
+
+test('ensureBaseline throws and inserts nothing when the baseline fails validation', async () => {
+  // Not reachable through loadConfig (it checks its values), so a stub config carries a malformed one.
+  const bad = { ...config, engine: { ...config.engine, edgeBps: 'sixty' } };
+  await assert.rejects(ensureBaseline(db, bad), /ensureBaseline: invalid baseline params: .*edgeBps/);
+  assert.equal(await db.collection('strategies').countDocuments({}), 0);
 });

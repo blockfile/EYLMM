@@ -30,13 +30,18 @@ async function getVersions(db, ids) {
 async function ensureBaseline(db, config) {
   const existing = await getVersion(db, BASELINE_ID);
   if (existing) return existing;
+  // Written versions are validated (global constraints). rangesFor widens each range to the baseline's
+  // own value, so this fails only for a malformed value (not a number, a missing key), never a range.
+  const params = baselineParams(config);
+  const check = validateParams(params, rangesFor(config, params));
+  if (!check.ok) throw new Error(`ensureBaseline: invalid baseline params: ${check.errors.join('; ')}`);
   // The counter starts at 1 for the baseline, so the first candidate is seq 2 (label v1.1). $max
   // makes this safe to repeat and to race.
   await db.collection('counters').updateOne({ _id: 'strategy' }, { $max: { seq: 1 } }, { upsert: true });
   const now = new Date();
   const doc = {
     _id: BASELINE_ID, seq: 1, label: BASELINE_ID, parentId: null, source: 'baseline',
-    params: baselineParams(config), changes: [], cycleId: null,
+    params, changes: [], cycleId: null,
     status: 'active', statusAt: now, createdAt: now, activatedAt: now, retiredAt: null,
     evidence: emptyEvidence(), explanation: null, reason: null,
   };
