@@ -41,9 +41,10 @@ function market() {
     quoteDecimals: { [A.kntq]: 6 },
     launches: [
       // The own token: active today, never in the corpus. 100,500 was the trading wallet's swap. The
-      // two swaps stage 1 stored (250,000 and 260,000) each have their own price, liquidity and tick.
+      // two swaps stage 1 stored (250,000 and 260,000) each have their own price, liquidity and tick,
+      // and the second is past the pool's LP line (an LP fee of 0.3 %).
       { token: OWN, block: 100_000, swaps: [{ block: 100_000, side: 'buy' }, { block: 100_500, side: 'sell', trader: WALLET }, { block: 101_000, side: 'buy' },
-        ...[250_000, 260_000].map((block, i) => ({ block, side: 'buy', sqrtPriceX96: 2n ** 96n * BigInt(i + 2), liquidity: 10n ** 20n * BigInt(i + 3), tick: 6_000 * (i + 1) }))] },
+        ...[250_000, 260_000].map((block, i) => ({ block, side: 'buy', sqrtPriceX96: 2n ** 96n * BigInt(i + 2), liquidity: 10n ** 20n * BigInt(i + 3), tick: 6_000 * (i + 1), lpFee: 3000 * i }))] },
       // Another quote: 7 swaps today, each with its own liquidity and tick.
       { token: T2, quote: A.kntq, block: 110_000, swaps: swapsAt(250_000, 7).map((s, i) => ({ ...s, liquidity: 10n ** 20n * BigInt(i + 1), tick: -600 + 100 * i })) },
       // 2 swaps today, 5 earlier in the window, 1 before it.
@@ -253,8 +254,9 @@ test('backfillOwn reads the own pool from its launch to the agent\'s first swap,
   assert.deepEqual(await backfillOwn({ rpc: w.rpc, db: mongo.db, config: cfg(), poolInfo, toBlock: T0 }), { swaps: 3, filled: 2, launchBlock: 100_000 });
   const own = w.launches.find((l) => l.token === OWN);
   const rows = await mongo.db.collection('swaps').find({}).sort({ blockNumber: 1 }).toArray();
-  assert.deepEqual(rows.map((r) => [r.txHash, r.liquidity, r.tick, r.sqrtPriceX96]),
-    own.swaps.map((s) => [s.txHash, s.liquidity.toString(), s.tick, s.sqrtPriceX96.toString()]), 'each stage 1 row filled from its own Swap log');
+  assert.deepEqual(rows.map((r) => [r.txHash, r.liquidity, r.tick, r.sqrtPriceX96, r.lpFeePips]),
+    own.swaps.map((s) => [s.txHash, s.liquidity.toString(), s.tick, s.sqrtPriceX96.toString(), s.lpFee]), 'each stage 1 row filled from its own Swap log, its LP fee too');
+  assert.deepEqual(rows.slice(-2).map((r) => r.lpFeePips), [0, 3000]);
   assert.deepEqual(rows.map((r) => r.ours), [false, true, false, false, false], 'the trading wallet\'s swap is ours');
   assert.ok(logQueries(w.rpc).every((q) => q.topics[1] === poolInfo.poolId && q.from >= 100_000 && q.to <= 260_000));
   assert.deepEqual(await mongo.db.collection('state').findOne({ _id: 'agent' }), { _id: 'agent', ingestCursor: 270_000, info: { tradingAddress: WALLET } }, 'state untouched');

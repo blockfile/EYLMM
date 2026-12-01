@@ -121,7 +121,24 @@ test('fillSwapLiquidity refuses a malformed row and writes nothing', async () =>
   await assert.rejects(fillSwapLiquidity(db, [{ txHash, logIndex: 0, liquidity: 1000, tick: 1, sqrtPriceX96: '5' }]), /liquidity must be a decimal string/);
   await assert.rejects(fillSwapLiquidity(db, [{ txHash, logIndex: 0, liquidity: '10', tick: 1.5, sqrtPriceX96: '5' }]), /tick must be an integer/);
   await assert.rejects(fillSwapLiquidity(db, [{ txHash, logIndex: 0, liquidity: '10', tick: 1, sqrtPriceX96: 5 }]), /sqrtPriceX96 must be a decimal string/);
+  for (const lpFeePips of [-1, 1_000_001, 2.5, '3000', null]) {
+    await assert.rejects(fillSwapLiquidity(db, [{ txHash, logIndex: 0, liquidity: '10', tick: 1, sqrtPriceX96: '5', lpFeePips }]), /lpFeePips must be a whole number from 0 to 1000000/, String(lpFeePips));
+  }
   assert.equal((await swapsSince(db, 0))[0].liquidity, undefined);
+});
+
+test('fillSwapLiquidity sets the LP fee with the rest when a row carries one', async () => {
+  const { db } = mongo;
+  await insertSwaps(db, [swap(1, 0), swap(2, 0), swap(3, 0)]);
+  const at = (n) => swap(n, 0).txHash;
+  assert.equal(await fillSwapLiquidity(db, [
+    { txHash: at(1), logIndex: 0, liquidity: '10', tick: 1, sqrtPriceX96: '5', lpFeePips: 3000 },
+    { txHash: at(2), logIndex: 0, liquidity: '10', tick: 1, sqrtPriceX96: '5', lpFeePips: 0 },
+    { txHash: at(3), logIndex: 0, liquidity: '10', tick: 1, sqrtPriceX96: '5' }, // a row without one sets none
+  ]), 3);
+  const got = await swapsSince(db, 0);
+  assert.deepEqual(got.map((s) => [s.blockNumber, s.lpFeePips]), [[1, 3000], [2, 0], [3, undefined]]);
+  assert.ok(!('lpFeePips' in got[2]));
 });
 
 test('fillSwapLiquidity works on another collection', async () => {

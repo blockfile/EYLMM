@@ -2,15 +2,20 @@
 const { toRaw, midFromSqrt, impactBps } = require('../../market/price');
 const { MULTS, REFUSED_BPS } = require('../../market/depth');
 const { buyDirection, sellDirection } = require('../../montra/trade');
-const { poolMetaOf, sqrtOfSwap, liquidityOf, feePipsOf } = require('./market');
+const { poolMetaOf, sqrtOfSwap, liquidityOf, feePipsOf, lpFeePipsOf } = require('./market');
 
 // Pricing a hypothetical trade (spec 7.2) with Uniswap v4's own integer math on one liquidity
 // range: SqrtPriceMath and SwapMath.computeSwapStep (exact input, the target not reached), so a
-// trade the replay prices delivers what v4 would deliver at that sqrtPriceX96 and liquidity, to the
-// unit. Montra's fee is the hook's, outside v4's Swap amounts (docs 911): an exact-input buy pays
-// fee = amountIn × h / 1e6 off its quote first and the pool swaps the rest; an exact-input sell's
-// fee = quoteOut × h / 1e6 comes off the quote the pool pays out (docs 921, 923). The pool's own LP
-// fee reads zero until a pool's LP line, and is not modelled.
+// trade the replay prices delivers what v4 would deliver at that sqrtPriceX96, liquidity and fees,
+// to the unit. A Montra trade pays two fees, which compound (docs 1432):
+// - the hook's, h (feePips), outside v4's Swap amounts (docs 911);
+// - the pool's own LP fee, lp (lpFeePips: Swap's `fee`, docs 1150), zero until the pool's LP line.
+//   v4 charges it on what the pool swaps: amountRemainingLessFee = floor(amount × (1e6 − lp) / 1e6)
+//   moves the price, and the rest is the LP's.
+// An exact-input buy pays the hook's fee = amountIn × h / 1e6 off its quote first (docs 921), then
+// the pool charges its LP fee on the rest and swaps what is left. An exact-input sell pays the LP
+// fee on the token in before the pool swaps it, and the hook takes fee = quoteOut × h / 1e6 from the
+// quote the pool pays out (docs 923). Every fee is floored.
 const Q96 = 1n << 96n;
 const U256 = 1n << 256n;
 const PIPS = 1_000_000n;
@@ -46,18 +51,24 @@ function refused(message) {
   return err;
 }
 
-// One exact-input v4 swap step that ends inside the range: the whole amount goes in.
-function swapExactIn(sqrtP, liquidity, amountIn, zeroForOne) {
-  const next = zeroForOne ? nextFromAmount0(sqrtP, liquidity, amountIn) : nextFromAmount1(sqrtP, liquidity, amountIn);
+// One exact-input v4 swap step that ends inside the range: the whole amount goes in, the LP fee
+// (pips) taken from it first, as SwapMath.computeSwapStep does.
+function swapExactIn(sqrtP, liquidity, amountIn, zeroForOne, lpFee) {
+  const lessFee = (amountIn * (PIPS - lpFee)) / PIPS; // amountRemainingLessFee
+  const next = zeroForOne ? nextFromAmount0(sqrtP, liquidity, lessFee) : nextFromAmount1(sqrtP, liquidity, lessFee);
   if (zeroForOne ? next <= MIN_SQRT_PRICE : next >= MAX_SQRT_PRICE) throw refused('quoteOut: the trade would run the price past v4\'s limit');
   const amountOut = zeroForOne ? amount1Delta(next, sqrtP, liquidity) : amount0Delta(sqrtP, next, liquidity);
   return { amountOut, next };
 }
 
-// What an exact-input trade of amountInRaw delivers at this pool state, after the hook's fee:
+const isPips = (x) => Number.isInteger(x) && x >= 0 && x < 1e6;
+
+// What an exact-input trade of amountInRaw delivers at this pool state, after both fees. lpFeePips
+// is required (0 below the LP line), so no caller prices a pool past its line without it.
 // → { amountOutRaw, feeRaw (the hook's, in the quote), sqrtPriceAfterX96, impactBps (stage 1's
-// impactBps against the state's own mid and feePips) }. 'buy' spends quote, 'sell' spends token.
-function quoteOut({ sqrtPriceX96, liquidity, feePips, side, amountInRaw, poolMeta }) {
+// impactBps against the state's own mid and the pool's total fee, feePips + lpFeePips, as poolView's
+// totalFee reads) }. 'buy' spends quote, 'sell' spends token.
+function quoteOut({ sqrtPriceX96, liquidity, feePips, lpFeePips, side, amountInRaw, poolMeta }) {
   if (side !== 'buy' && side !== 'sell') throw new Error(`quoteOut: side must be buy or sell, got "${side}"`);
   if (typeof poolMeta.quoteIsCurrency0 !== 'boolean') throw new Error('quoteOut: poolMeta.quoteIsCurrency0 must be a boolean');
   const sqrtP = BigInt(sqrtPriceX96);
@@ -66,37 +77,41 @@ function quoteOut({ sqrtPriceX96, liquidity, feePips, side, amountInRaw, poolMet
   if (sqrtP < MIN_SQRT_PRICE || sqrtP >= MAX_SQRT_PRICE) throw new Error(`quoteOut: sqrtPriceX96 ${sqrtP} is outside v4's range`);
   if (L <= 0n) throw new Error(`quoteOut: liquidity must be above 0, got ${L}`);
   if (amountIn < 0n) throw new Error(`quoteOut: amountInRaw must be >= 0, got ${amountIn}`);
-  if (!Number.isInteger(feePips) || feePips < 0 || feePips >= 1e6) throw new Error(`quoteOut: feePips must be a whole number from 0 to 999999, got ${feePips}`);
+  if (!isPips(feePips)) throw new Error(`quoteOut: feePips must be a whole number from 0 to 999999, got ${feePips}`);
+  if (!isPips(lpFeePips)) throw new Error(`quoteOut: lpFeePips must be a whole number from 0 to 999999, got ${lpFeePips}`);
+  if (feePips + lpFeePips >= 1e6) throw new Error(`quoteOut: feePips + lpFeePips must be under 1000000, got ${feePips + lpFeePips}`);
   if (amountIn === 0n) return { amountOutRaw: 0n, feeRaw: 0n, sqrtPriceAfterX96: sqrtP, impactBps: 0 };
 
   const fee = BigInt(feePips);
+  const lpFee = BigInt(lpFeePips);
   let amountOutRaw;
   let feeRaw;
   let next;
   if (side === 'buy') {
-    feeRaw = (amountIn * fee) / PIPS;
-    ({ amountOut: amountOutRaw, next } = swapExactIn(sqrtP, L, amountIn - feeRaw, buyDirection(poolMeta.quoteIsCurrency0)));
+    feeRaw = (amountIn * fee) / PIPS; // the hook's, off the quote in, before the pool
+    ({ amountOut: amountOutRaw, next } = swapExactIn(sqrtP, L, amountIn - feeRaw, buyDirection(poolMeta.quoteIsCurrency0), lpFee));
   } else {
-    const r = swapExactIn(sqrtP, L, amountIn, sellDirection(poolMeta.quoteIsCurrency0));
-    feeRaw = (r.amountOut * fee) / PIPS;
+    const r = swapExactIn(sqrtP, L, amountIn, sellDirection(poolMeta.quoteIsCurrency0), lpFee);
+    feeRaw = (r.amountOut * fee) / PIPS; // the hook's, off the quote the pool paid out
     amountOutRaw = r.amountOut - feeRaw;
     next = r.next;
   }
   const mid = midFromSqrt(sqrtP, poolMeta);
   return {
     amountOutRaw, feeRaw, sqrtPriceAfterX96: next,
-    impactBps: impactBps({ side, amountInRaw: amountIn, amountOutRaw, mid, totalFee: feePips, poolInfo: poolMeta }),
+    impactBps: impactBps({ side, amountInRaw: amountIn, amountOutRaw, mid, totalFee: feePips + lpFeePips, poolInfo: poolMeta }),
   };
 }
 
 // The depth probe of one step, in stage 1 probeDepth's shape: a buy of P × mult quote and a sell of
-// its worth in tokens at the step's mid, for mult 0.25, 1 and 4. A trade v4 would refuse is
-// REFUSED_BPS, as a reverted probe is in stage 1.
+// its worth in tokens at the step's mid, for mult 0.25, 1 and 4, at the step's fees (its LP fee
+// too). A trade v4 would refuse is REFUSED_BPS, as a reverted probe is in stage 1.
 function depthAt(step, poolMeta, probeQuote) {
   if (!(probeQuote > 0) || !(step && step.mid > 0)) throw new Error(`depthAt needs probeQuote > 0 and a step with mid > 0, got ${probeQuote} and ${step && step.mid}`);
   const impact = (side, amountInRaw) => {
     try {
-      return quoteOut({ sqrtPriceX96: step.sqrtPriceX96, liquidity: step.liquidity, feePips: step.feePips, side, amountInRaw, poolMeta }).impactBps;
+      const { sqrtPriceX96, liquidity, feePips, lpFeePips } = step;
+      return quoteOut({ sqrtPriceX96, liquidity, feePips, lpFeePips, side, amountInRaw, poolMeta }).impactBps;
     } catch (err) {
       if (err.refused) return REFUSED_BPS;
       throw err;
@@ -109,23 +124,28 @@ function depthAt(step, poolMeta, probeQuote) {
   }));
 }
 
-// The own pool's state as of a block, from `swaps`: the last swap at or before it, the last
-// liquidity recorded, the last paired fee. null when any of the three is missing.
+// The own pool's state as of a block, from `swaps`, as buildSteps builds a step: the last swap at or
+// before it, the last liquidity recorded, the last paired fee, and the last LP fee recorded (0 when
+// none is). null when the swap, the liquidity or the fee is missing.
 async function stateAtBlock(db, blockNumber, meta) {
   const col = db.collection('swaps');
   const lastOf = (extra) => col.find({ blockNumber: { $lte: blockNumber }, ...extra }, { projection: { _id: 0 } }).sort({ blockNumber: -1, logIndex: -1 }).limit(1).next();
-  const [last, withLiquidity, withFee] = await Promise.all([lastOf({}), lastOf({ liquidity: { $nin: [null, ''] } }), lastOf({ feeRaw: { $ne: null } })]);
+  const [last, withLiquidity, withFee, withLpFee] = await Promise.all([
+    lastOf({}), lastOf({ liquidity: { $nin: [null, ''] } }), lastOf({ feeRaw: { $ne: null } }), lastOf({ lpFeePips: { $type: 'number' } }),
+  ]);
   if (!last || !withLiquidity || !withFee) return null;
   const feePips = feePipsOf(withFee);
   if (feePips === null) return null;
-  return { sqrtPriceX96: sqrtOfSwap(last, meta), liquidity: liquidityOf(withLiquidity), feePips };
+  const lpFeePips = withLpFee ? lpFeePipsOf(withLpFee) : 0;
+  return { sqrtPriceX96: sqrtOfSwap(last, meta), liquidity: liquidityOf(withLiquidity), feePips, lpFeePips };
 }
 
 // Model error (spec 7.2): every own paper fill with blockTime in [fromSec, toSec], priced by
 // quoteOut from the pool as the swaps left it at the fill's block (the block whose quote the fill
-// took), against the fill's real quote, amountOutRaw. → { n, medianBps, p90Bps } of
-// |model − real| / real in bps; nulls when no fill could be priced. A fill whose block has no swap,
-// liquidity or fee before it is left out, as is one v4 would refuse.
+// took: its price, liquidity, the hook's fee and the pool's LP fee), against the fill's real quote,
+// amountOutRaw. → { n, medianBps, p90Bps } of |model − real| / real in bps; nulls when no fill could
+// be priced. A fill whose block has no swap, liquidity or fee before it is left out, as is one v4
+// would refuse.
 async function modelError({ db, poolInfo, fromSec, toSec }) {
   const meta = poolMetaOf(poolInfo);
   const fills = await db.collection('trades')

@@ -44,7 +44,7 @@ const where = (log) => ({
 
 function decodeSwap(log) {
   const { args } = POOL_MANAGER.parseLog({ topics: log.topics, data: log.data });
-  return { ...where(log), amount0: args.amount0, amount1: args.amount1, sqrtPriceX96: args.sqrtPriceX96, liquidity: args.liquidity, tick: Number(args.tick) };
+  return { ...where(log), amount0: args.amount0, amount1: args.amount1, sqrtPriceX96: args.sqrtPriceX96, liquidity: args.liquidity, tick: Number(args.tick), lpFee: Number(args.fee) };
 }
 
 function decodeFee(log) {
@@ -81,6 +81,8 @@ function pairFees(swaps, fees) {
 
 // A stored swap. quoteRaw / tokenRaw are the Swap's own amounts, unsigned. The hook's fee (feeRaw,
 // in the quote) is outside them: a buyer paid quoteRaw + feeRaw, a seller got quoteRaw − feeRaw.
+// lpFeePips is the Swap's own `fee`, v4's swap fee: the pool's LP fee, zero until its LP line
+// (docs 1150, 1432), charged inside the Swap's amounts.
 function toSwap(sw, fee, poolInfo) {
   const q = poolInfo.quoteIsCurrency0 ? sw.amount0 : sw.amount1;
   const t = poolInfo.quoteIsCurrency0 ? sw.amount1 : sw.amount0;
@@ -99,6 +101,7 @@ function toSwap(sw, fee, poolInfo) {
     sqrtPriceX96: sw.sqrtPriceX96.toString(),
     liquidity: sw.liquidity.toString(),
     tick: sw.tick,
+    lpFeePips: sw.lpFee,
     feeRaw: fee ? fee.fee.toString() : null,
     protocolPartRaw: fee ? fee.protocolPart.toString() : null,
     ours: false,

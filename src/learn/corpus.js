@@ -190,10 +190,10 @@ async function backfillCorpus({ rpc, db, config, toBlock, nowSec, maxCalls = 20_
   return out;
 }
 
-// Stage 1 rows lack the Swap event's liquidity, tick and sqrtPriceX96 (spec 5.1). They are read
-// back from the pool's Swap logs, oldest rows first and at most maxRows a call, one query (naming
-// the pool id: 100,000 blocks) per span of rows, and written with fillSwapLiquidity after each
-// span. Returns how many rows were filled.
+// Stage 1 rows lack the Swap event's liquidity, tick, sqrtPriceX96 and fee (lpFeePips, the pool's
+// LP fee; spec 5.1). They are read back from the pool's Swap logs, oldest rows first and at most
+// maxRows a call, one query (naming the pool id: 100,000 blocks) per span of rows, and written with
+// fillSwapLiquidity after each span. Returns how many rows were filled.
 async function fillOwnLiquidity({ rpc, db, poolInfo, maxCalls, maxRows }) {
   const rows = await db.collection('swaps').find({ liquidity: { $exists: false } }, { projection: { _id: 0, txHash: 1, logIndex: 1, blockNumber: 1 } })
     .sort({ blockNumber: 1, logIndex: 1 }).limit(maxRows).toArray();
@@ -212,7 +212,7 @@ async function fillOwnLiquidity({ rpc, db, poolInfo, maxCalls, maxRows }) {
           const logIndex = num(log.logIndex);
           if (!wanted.has(`${txHash}:${logIndex}`)) continue;
           const { args } = POOL_MANAGER.parseLog({ topics: log.topics, data: log.data });
-          found.push({ txHash, logIndex, liquidity: args.liquidity.toString(), tick: Number(args.tick), sqrtPriceX96: args.sqrtPriceX96.toString() });
+          found.push({ txHash, logIndex, liquidity: args.liquidity.toString(), tick: Number(args.tick), sqrtPriceX96: args.sqrtPriceX96.toString(), lpFeePips: Number(args.fee) });
         }
       },
     });

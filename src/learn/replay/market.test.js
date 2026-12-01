@@ -126,6 +126,16 @@ test('before any swap records a liquidity, steps take the first one recorded', (
   assert.deepEqual(steps.map((s) => [s.t - D, s.liquidity]), [[-45, 7000n], [-30, 7000n], [-15, 7000n], [0, 7000n], [15, 7000n]]);
 });
 
+test('steps carry the last swap\'s LP fee: 0 before any is known, the tier\'s once the pool passes its LP line', () => {
+  const stage1 = swap(D - 50, { lpFeePips: undefined }); // no LP fee recorded, none known before: 0
+  const below = swap(D + 10, { lpFeePips: 0 });
+  const past = swap(D + 25, { lpFeePips: 3000 }); // the first trade past the LP line pays the tier's 0.3 %
+  const unfilled = swap(D + 40, { lpFeePips: undefined }); // a stage 1 row after it carries the last known
+  const { steps } = buildSteps({ swaps: [unfilled, past, below, stage1], poolMeta: meta(), fromSec: D, toSec: D + 60, stepSec: 15, warmupSec: 60 });
+  assert.deepEqual(steps.map((s) => [s.t - D, s.lpFeePips]), [[-45, 0], [-30, 0], [-15, 0], [0, 0], [15, 0], [30, 3000], [45, 3000]]);
+  assert.throws(() => buildSteps({ swaps: [swap(D, { lpFeePips: 2.5 })], poolMeta: meta(), fromSec: D, toSec: D + 60, stepSec: 15 }), /lpFeePips/);
+});
+
 test('a segment with no swap before it scores from its first priced step; nothing to price with throws', () => {
   const late = swap(D + 40, { sqrtPriceX96: String(Q96) });
   const out = buildSteps({ swaps: [late], poolMeta: meta(), fromSec: D, toSec: D + 60, stepSec: 15, warmupSec: 60 });

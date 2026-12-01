@@ -25,8 +25,9 @@ const tx = (n) => '0x' + n.toString(16).padStart(64, '0');
 const at = (block, index, hash) => ({ blockNumber: toQuantity(block), logIndex: toQuantity(index), transactionHash: hash, removed: false });
 
 // The pool's quote (MONTRA) is currency0: a buy pays amount0 in (negative) and takes amount1 out.
-function swapLog({ block, index, hash, amount0, amount1, sqrtPriceX96 = 2n * 2n ** 96n, liquidity = 10n ** 20n, tick = -600 }) {
-  const ev = POOL_MANAGER.encodeEventLog('Swap', [POOL_ID, A.router, amount0, amount1, sqrtPriceX96, liquidity, tick, 10_000]);
+// Its `fee` is v4's own swap fee, the pool's LP fee (docs 1150): 1% unless a test says otherwise.
+function swapLog({ block, index, hash, amount0, amount1, sqrtPriceX96 = 2n * 2n ** 96n, liquidity = 10n ** 20n, tick = -600, fee = 10_000 }) {
+  const ev = POOL_MANAGER.encodeEventLog('Swap', [POOL_ID, A.router, amount0, amount1, sqrtPriceX96, liquidity, tick, fee]);
   return { address: A.poolManager, topics: ev.topics, data: ev.data, ...at(block, index, hash) };
 }
 function feeLog({ block, index, hash, zeroForOne, fee, protocolPart }) {
@@ -63,7 +64,7 @@ test('pairs each Swap with its FeeAccrued in the same transaction and stores buy
     from: { [tx(1)]: WALLET, [tx(2)]: STRANGER },
   });
   const out = await ingestSwaps({ rpc, db: mongo.db, poolInfo, ourAddress: WALLET, fromBlock: BLOCK0, toBlock: BLOCK0 + 5 });
-  const common = { priceAfter: 0.25, liquidity: '100000000000000000000', tick: -600, sqrtPriceX96: '158456325028528675187087900672' };
+  const common = { priceAfter: 0.25, liquidity: '100000000000000000000', tick: -600, sqrtPriceX96: '158456325028528675187087900672', lpFeePips: 10_000 };
   assert.deepEqual(out.swaps, [
     { txHash: tx(1), logIndex: 4, blockNumber: b, blockTime: timeOf(b), trader: WALLET.toLowerCase(), side: 'buy',
       quoteRaw: (990n * E15).toString(), tokenRaw: (3960n * E15).toString(), quote: 0.99, token: 3.96, ...common,
@@ -180,25 +181,28 @@ test('fromBlock past toBlock reads nothing and keeps the cursor', async () => {
   assert.equal(rpc.calls.length, 0);
 });
 
-test('a swap keeps the Swap event\'s liquidity and sqrtPriceX96 (decimal strings) and tick (a number)', async () => {
+test('a swap keeps the Swap event\'s liquidity and sqrtPriceX96 (decimal strings), tick and LP fee (numbers)', async () => {
   const b = BLOCK0 + 1;
   const uint128Max = 2n ** 128n - 1n;
   const uint160Max = 2n ** 160n - 1n;
   const { rpc, poolInfo } = await world({
     logs: [
-      swapLog({ block: b, index: 0, hash: tx(1), amount0: -E18, amount1: 4n * E18, liquidity: uint128Max, tick: -8388608, sqrtPriceX96: uint160Max }),
-      swapLog({ block: b + 1, index: 0, hash: tx(2), amount0: E18, amount1: -4n * E18, liquidity: 5n, tick: 887271 }),
+      swapLog({ block: b, index: 0, hash: tx(1), amount0: -E18, amount1: 4n * E18, liquidity: uint128Max, tick: -8388608, sqrtPriceX96: uint160Max, fee: 0 }),
+      swapLog({ block: b + 1, index: 0, hash: tx(2), amount0: E18, amount1: -4n * E18, liquidity: 5n, tick: 887271, fee: 3000 }),
+      swapLog({ block: b + 2, index: 0, hash: tx(3), amount0: E18, amount1: -4n * E18, fee: 1_000_000 }), // v4's MAX_LP_FEE
     ],
-    from: { [tx(1)]: STRANGER, [tx(2)]: STRANGER },
+    from: { [tx(1)]: STRANGER, [tx(2)]: STRANGER, [tx(3)]: STRANGER },
   });
-  const { swaps } = await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: b, toBlock: b + 1 });
-  assert.deepEqual(swaps.map((s) => [s.liquidity, s.tick]), [[uint128Max.toString(), -8388608], ['5', 887271]]);
+  const { swaps } = await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: b, toBlock: b + 2 });
+  assert.deepEqual(swaps.map((s) => [s.liquidity, s.tick]), [[uint128Max.toString(), -8388608], ['5', 887271], ['100000000000000000000', -600]]);
   assert.equal(swaps[0].sqrtPriceX96, uint160Max.toString(), 'no precision lost to a JS number');
   assert.equal(swaps[1].sqrtPriceX96, (2n * 2n ** 96n).toString());
   assert.equal(typeof swaps[0].liquidity, 'string');
   assert.equal(typeof swaps[0].tick, 'number');
+  // The pool's LP fee in pips (Swap's `fee`, docs 1150): zero below the LP line, the tier's past it.
+  assert.deepEqual(swaps.map((s) => s.lpFeePips), [0, 3000, 1_000_000]);
   const stored = await mongo.db.collection('swaps').find({}, { projection: { _id: 0 } }).sort({ blockNumber: 1 }).toArray();
-  assert.deepEqual(stored.map((s) => [s.liquidity, s.tick, s.sqrtPriceX96]), swaps.map((s) => [s.liquidity, s.tick, s.sqrtPriceX96]));
+  assert.deepEqual(stored.map((s) => [s.liquidity, s.tick, s.sqrtPriceX96, s.lpFeePips]), swaps.map((s) => [s.liquidity, s.tick, s.sqrtPriceX96, s.lpFeePips]));
 });
 
 test('collection and extra send each swap, with the extra fields, to another collection', async () => {

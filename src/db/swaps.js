@@ -20,7 +20,8 @@ async function insertSwaps(db, swaps, { collection = 'swaps' } = {}) {
   return r.upsertedCount;
 }
 
-// Fills `liquidity`, `sqrtPriceX96` (decimal strings) and `tick` on rows stored without a liquidity
+// Fills `liquidity`, `sqrtPriceX96` (decimal strings), `tick` and, when a row carries it,
+// `lpFeePips` (the Swap event's fee in pips, 0 to v4's 1,000,000) on rows stored without a liquidity
 // (stage 1 rows). A row that has a liquidity is left alone and a row that does not exist is not
 // created. Returns how many rows changed.
 async function fillSwapLiquidity(db, rows, { collection = 'swaps' } = {}) {
@@ -28,13 +29,16 @@ async function fillSwapLiquidity(db, rows, { collection = 'swaps' } = {}) {
     if (typeof r.liquidity !== 'string' || !/^\d+$/.test(r.liquidity)) throw new Error('fillSwapLiquidity: liquidity must be a decimal string');
     if (typeof r.sqrtPriceX96 !== 'string' || !/^\d+$/.test(r.sqrtPriceX96)) throw new Error('fillSwapLiquidity: sqrtPriceX96 must be a decimal string');
     if (!Number.isInteger(r.tick)) throw new Error('fillSwapLiquidity: tick must be an integer');
+    if (r.lpFeePips !== undefined && !(Number.isInteger(r.lpFeePips) && r.lpFeePips >= 0 && r.lpFeePips <= 1_000_000)) {
+      throw new Error(`fillSwapLiquidity: lpFeePips must be a whole number from 0 to 1000000, got ${r.lpFeePips}`);
+    }
   }
   if (!rows.length) return 0;
   const res = await db.collection(collection).bulkWrite(
     rows.map((r) => ({
       updateOne: {
         filter: { txHash: r.txHash, logIndex: r.logIndex, liquidity: { $exists: false } },
-        update: { $set: { liquidity: r.liquidity, tick: r.tick, sqrtPriceX96: r.sqrtPriceX96 } },
+        update: { $set: { liquidity: r.liquidity, tick: r.tick, sqrtPriceX96: r.sqrtPriceX96, ...(r.lpFeePips === undefined ? {} : { lpFeePips: r.lpFeePips }) } },
       },
     })),
     { ordered: false },

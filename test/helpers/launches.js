@@ -38,7 +38,8 @@ function topicMatches(want, got) {
 
 // launches: [{ token, quote = A.montra (ZeroAddress: HYPE), block, hook = A.hook, tokenDecimals = 18,
 //              swaps: [{ block, side: 'buy' | 'sell', quoteRaw = 1e18, tokenRaw = 4e18, trader,
-//                        sqrtPriceX96 = 2^96, liquidity = 1e21, tick = 0, fee = quoteRaw / 100 }] }]
+//                        sqrtPriceX96 = 2^96, liquidity = 1e21, tick = 0, fee = quoteRaw / 100 (the hook's),
+//                        lpFee = 0 (the Swap event's own fee, the pool's LP fee in pips) }] }]
 // strays: Swap logs of pools no launch names: [{ poolId, block, side }]
 // opts: latest (head block), logCap (10,000), knownHooks ([A.hook]), quoteDecimals ({ [quote]: n }, 18).
 // Returns { rpc, launches (each with token, quote, hook, poolId, quoteIsCurrency0, block, and its
@@ -59,12 +60,12 @@ function launchWorld({ latest, launches = [], strays = [], logCap = 10_000, know
     const swap = {
       ...s, side: buy ? 'buy' : 'sell', txHash: hash, trader: getAddress(s.trader ?? TRADER), quoteRaw, tokenRaw,
       sqrtPriceX96: BigInt(s.sqrtPriceX96 ?? SQRT_ONE), liquidity: BigInt(s.liquidity ?? 10n ** 21n), tick: s.tick ?? 0,
-      fee: BigInt(s.fee ?? quoteRaw / 100n),
+      fee: BigInt(s.fee ?? quoteRaw / 100n), lpFee: s.lpFee ?? 0,
     };
     const fee = { block: s.block, hash, trader: swap.trader, address: hook,
       encoded: HOOK.encodeEventLog('FeeAccrued', [poolId, zeroForOne, -quoteRaw, swap.fee, swap.fee / 4n]) };
     const sw = { block: s.block, hash, trader: swap.trader, address: A.poolManager, swap,
-      encoded: POOL_MANAGER.encodeEventLog('Swap', [poolId, A.router, amount0, amount1, swap.sqrtPriceX96, swap.liquidity, swap.tick, 0]) };
+      encoded: POOL_MANAGER.encodeEventLog('Swap', [poolId, A.router, amount0, amount1, swap.sqrtPriceX96, swap.liquidity, swap.tick, swap.lpFee]) };
     // The hook takes a buy's fee before the swap and a sell's after it (docs 1875).
     events.push(...(buy ? [fee, sw] : [sw, fee]));
     return swap;
