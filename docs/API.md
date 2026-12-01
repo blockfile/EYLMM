@@ -982,7 +982,7 @@ The strategy the agent trades now, and what is being tried. A strategy is a set 
     - `stress`: the same scores under three stress scenarios: `thin` (half the liquidity), `selloff` (a 30% drop) and `abnormal` (wash trading and sandwiches). They are given for this version (`candidate`) and for the one it was measured against (`baseline`).
     - `own`: the score on this token's own days, when there were enough.
     - `shadow`: the shadow trial. It compares the shadow's paper portfolio with the agent's row (`main`, traded in `mode`) over the trial's hours.
-      - Each side has `returnPct`, `maxDrawdownPct`, `inventoryDevPct`, `score`, `fills`, and whether it `breached` a loss limit.
+      - Each side has `returnPct`, `maxDrawdownPct`, `inventoryDevPct`, `score`, `fills`, and whether it `breached` a loss limit. `maxDrawdownPct` is the worst fall from the running peak in percent of the starting capital, as in the replay's scores; `breached` uses the drawdown limit's own measure, the fall in percent of the peak.
       - `points` is how many snapshot marks valued them, and `agentTrial` is the agent's own running measure of the shadow.
       - `pass` says how it ended, with a `reason` when it failed, or a `note` (for example, a trial with no trades on either side passes on the replay evidence alone).
     - `probation`: set once a probation is judged, in the same shape. Here `shadow` is the previous version and `main` this one. When no snapshot marked its hours, it passes with `unjudged: true` and a `note`.

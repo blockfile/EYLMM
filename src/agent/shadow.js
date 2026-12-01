@@ -78,14 +78,15 @@ async function seedShadow({ db, config, poolInfo, versionId, startedAt = null, m
 }
 
 // Spec 8.4's inputs for the learner, kept as the trial runs (now()'s clock): the capital it started
-// with and has now, its peak and worst fall from it (percent), and the time-weighted deviation of
-// its token share from the version's target (percent × ms, over `ms`). `breaches` lists each loss
-// limit it hit (keepEffects).
+// with and has now, its peak and worst fall from it (in percent of the starting capital, as spec
+// 7.4 and the replay score it: final review item 9), and the time-weighted deviation of its token
+// share from the version's target (percent × ms, over `ms`). `breaches` lists each loss limit it
+// hit (keepEffects, by the limits' own measures).
 function trialAfter(trial, { capitalQuote, tokenValueShare, targetTokenPct, nowMs }) {
   if (!Number.isFinite(capitalQuote)) return trial;
   const t = trial || { startCapitalQuote: capitalQuote, peakCapitalQuote: capitalQuote, maxDrawdownPct: 0, inventoryDevPctMs: 0, ms: 0, atMs: nowMs, breaches: [] };
   const peak = Math.max(t.peakCapitalQuote, capitalQuote);
-  const drawdownPct = peak > 0 ? ((peak - capitalQuote) / peak) * 100 : 0;
+  const drawdownPct = t.startCapitalQuote > 0 ? ((peak - capitalQuote) / t.startCapitalQuote) * 100 : 0;
   const dt = Math.max(0, nowMs - t.atMs);
   const devPct = Math.abs(tokenValueShare - targetTokenPct / 100) * 100;
   return {

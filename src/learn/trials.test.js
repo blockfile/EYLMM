@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { checkTrials } = require('./trials');
+const { checkTrials, seriesMeasures } = require('./trials');
 const { getState, patchState } = require('../db/state');
 const { savePortfolio } = require('../db/portfolio');
 const { insertSnapshot } = require('../db/market');
@@ -89,6 +89,18 @@ test('a shadow trial past LEARN_SHADOW_HOURS that scored within the tolerance of
   close(ev.main.score, -1);
   assert.equal((await getVersion(db, 'v1.1')).status, 'shadow', 'the status is left to the agent');
   assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 24 * HOUR + 60_000 }), [], 'queued once: the next check waits for the agent');
+});
+
+// Final-review item 9: one drawdown formula. The replay divides by the segment's start capital
+// (spec 7.4, "in percent of starting capital"); a trial divided by its running peak.
+test('a trial\'s maxDrawdownPct is in percent of its starting capital, as the replay\'s; a breach is still the drawdown limit\'s own measure, from the peak', () => {
+  const at = (h) => T0 + h * HOUR;
+  const series = [{ atMs: at(0), capital: 100, share: 0.5 }, { atMs: at(1), capital: 200, share: 0.5 }, { atMs: at(2), capital: 150, share: 0.5 }];
+  const m = seriesMeasures(series, 50, { maxDrawdownPct: 30, maxDailyLossPct: 100 });
+  close(m.maxDrawdownPct, 50, 1e-9); // (200 - 150) / 100, not / 200
+  close(m.returnPct, 50, 1e-9);
+  assert.equal(m.breached, false, '25 % off the peak is inside a 30 % drawdown limit');
+  assert.equal(seriesMeasures(series, 50, { maxDrawdownPct: 25, maxDailyLossPct: 100 }).breached, true, 'and trips a 25 % one');
 });
 
 test('a shadow that scored below the paper row by more than the tolerance is rejected, with the scores as the reason', async () => {

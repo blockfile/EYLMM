@@ -68,6 +68,9 @@ function markSeries({ row, fills, points, pool }) {
 
 // Spec 7.4's three measures over a series, in percent of the first point's capital, and whether
 // the series crossed a loss limit (the runtime drawdown or daily-loss limit, per UTC day).
+// maxDrawdownPct is the worst fall from the running peak over the starting capital, as the replay
+// scores it (final review item 9: one formula); the drawdown limit's own measure, against which a
+// breach is judged, is the fall over the peak, as the agent's drawdown check computes it.
 function seriesMeasures(series, targetPct, limits) {
   if (!series.length) return { returnPct: 0, maxDrawdownPct: 0, inventoryDevPct: 0, breached: false };
   const first = series[0];
@@ -75,12 +78,14 @@ function seriesMeasures(series, targetPct, limits) {
   const returnPct = first.capital > 0 ? ((last.capital - first.capital) / first.capital) * 100 : 0;
   let peak = -Infinity;
   let maxDrawdownPct = 0;
+  let worstFromPeakPct = 0;
   let day = null;
   let dayStart = 0;
   let worstDayLossPct = 0;
   for (const s of series) {
     peak = Math.max(peak, s.capital);
-    if (peak > 0) maxDrawdownPct = Math.max(maxDrawdownPct, ((peak - s.capital) / peak) * 100);
+    if (first.capital > 0) maxDrawdownPct = Math.max(maxDrawdownPct, ((peak - s.capital) / first.capital) * 100);
+    if (peak > 0) worstFromPeakPct = Math.max(worstFromPeakPct, ((peak - s.capital) / peak) * 100);
     const d = utcDay(s.atMs);
     if (d !== day) {
       day = d;
@@ -96,7 +101,7 @@ function seriesMeasures(series, targetPct, limits) {
     for (let k = 0; k < series.length - 1; k += 1) sum += dev(series[k]) * (series[k + 1].atMs - series[k].atMs);
     inventoryDevPct = sum / span;
   }
-  const breached = maxDrawdownPct >= limits.maxDrawdownPct || worstDayLossPct >= limits.maxDailyLossPct;
+  const breached = worstFromPeakPct >= limits.maxDrawdownPct || worstDayLossPct >= limits.maxDailyLossPct;
   return { returnPct, maxDrawdownPct, inventoryDevPct, breached };
 }
 

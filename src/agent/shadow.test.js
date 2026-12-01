@@ -173,6 +173,19 @@ test('runShadow values its row at liquidation and keeps the trial\'s measures: s
   assert.ok(t2.capitalQuote < t1.capitalQuote);
   assert.ok(Math.abs(t2.maxDrawdownPct - ((t1.capitalQuote - t2.capitalQuote) / t1.capitalQuote) * 100) < 1e-9);
   assert.ok(Math.abs(t2.inventoryDevPctMs - Math.abs(t2.tokenValueShare - 0.4) * 100 * 30_000) < 1e-6);
+
+  // Final-review item 9: a new peak above the start, then a fall from it. The worst fall is in
+  // percent of the trial's starting capital, as the replay's (spec 7.4), not of the peak.
+  h.clock.advance(30_000);
+  h.world.setMid(0.00105);
+  const t3 = (await h.step(strategy)).row.trial;
+  h.clock.advance(30_000);
+  h.world.setMid(0.0009);
+  const t4 = (await h.step(strategy)).row.trial;
+  assert.ok(t3.peakCapitalQuote > t1.capitalQuote, 'a new peak');
+  const fromStart = ((t3.peakCapitalQuote - t4.capitalQuote) / t1.capitalQuote) * 100;
+  assert.ok(fromStart > t2.maxDrawdownPct);
+  assert.ok(Math.abs(t4.maxDrawdownPct - fromStart) < 1e-9, `${t4.maxDrawdownPct} is ${fromStart}, the fall over the start`);
 });
 
 test('the shadow\'s own loss limits trip on its own row only: kept as pause, kill and trial.breaches, never in state, and they stop its decisions', async () => {
