@@ -759,3 +759,81 @@ test('item 3: a pending live trade whose receipt cannot be read as a fill never 
   assert.equal(stuck.length, 1, 'one status event, when it became stuck');
   assert.equal(await db.collection('decisions').countDocuments({ outcome: { $in: ['live_filled', 'paper_filled'] } }), 0, 'nothing traded behind it');
 });
+
+test('item 4: with a trading key and live swaps allowed, start is refused while the pool\'s fee recipient is the trading wallet', async () => {
+  const a = await startOnce({ env: { LIVE_SWAPS_ALLOWED: 'true' }, world: { recipient: trading.address } });
+  await assert.rejects(a.agent.start(), /fee recipient is the trading wallet/);
+  assert.equal(await db.collection('locks').countDocuments(), 0, 'the lock is released');
+  assert.equal(a.world.attempts.length, 0);
+  // Paper only (live swaps not allowed): the check does not apply.
+  const p = await startOnce({ world: { recipient: trading.address } });
+  await p.agent.start();
+  assert.ok(p.log.lines.some((l) => /^tick 1 /.test(l.message)));
+});
+
+test('item 4: a fee recipient that later becomes the trading wallet is caught within 10 minutes and kills the agent', async () => {
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true' }, world: { recipient: W.stranger }, switches: { swaps: true, funding: false } });
+  a.world.setHype(trading.address, 1000n * E18);
+  await lock(a);
+  await a.agent.tick();
+  assert.equal((await getState(db, a.config)).kill, null);
+  a.world.state.recipient = trading.address;
+  a.clock.advance(5000);
+  await lock(a);
+  await a.agent.tick();
+  assert.equal((await getState(db, a.config)).kill, null, 'not read again yet');
+  a.clock.advance(10 * 60_000);
+  await lock(a);
+  await a.agent.tick();
+  const { kill } = await getState(db, a.config);
+  assert.equal(kill.by, 'agent');
+  assert.match(kill.reason, /fee recipient .*trading wallet/);
+  const events = (await db.collection('events').find({ type: 'status' }).toArray()).filter((e) => e.data.reason === 'recipient_is_trading');
+  assert.equal(events.length, 1);
+  assert.equal(await db.collection('trades').countDocuments(), 0);
+});
+
+test('item 5: start() waits for a crashed agent\'s lease (plus 5 s), polling every 5 s, then takes the lock', async () => {
+  let agent = null;
+  const sleeps = [];
+  const a = await agentFor({
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      a.clock.advance(ms);
+      if (a.log.lines.some((l) => /^tick 1 /.test(l.message))) agent.stop();
+    },
+  });
+  agent = a.agent;
+  const t0 = a.clock.now();
+  await acquireLock(db, 'crashed-agent', 60_000, { nowMs: t0 - 50_000 }); // its lease ends 10 s from now
+  await a.agent.start();
+  assert.ok(a.log.lines.some((l) => /^tick 1 /.test(l.message)), 'it started and ticked');
+  const waited = sleeps.filter((ms) => ms <= 5000);
+  assert.ok(waited.length >= 3 && waited.every((ms) => ms > 0 && ms <= 5000), `polled every 5 s: ${waited}`);
+  const lockedAt = a.log.lines.find((l) => /took the agent lock/.test(l.message));
+  assert.ok(lockedAt, 'it says it took the lock after waiting');
+  assert.ok(a.log.lines.some((l) => /waiting for the agent lock/.test(l.message)));
+});
+
+test('item 5: start() gives up after two leases when another agent keeps the lock', async () => {
+  const sleeps = [];
+  const a = await agentFor({ sleep: async (ms) => { sleeps.push(ms); a.clock.advance(ms); } });
+  const t0 = a.clock.now();
+  await acquireLock(db, 'live-agent', 60_000, { nowMs: t0 + 10 * 60_000 }); // renewed far ahead, as a live agent's would be
+  await assert.rejects(a.agent.start(), /another ELYMM agent holds the lock .*120 s/);
+  const waited = a.clock.now() - t0;
+  assert.ok(waited >= 120_000 && waited <= 125_000, `gave up after ${waited} ms`);
+  assert.equal((await db.collection('locks').findOne({ _id: 'agent' })).owner, 'live-agent');
+});
+
+test('item 8: a TOKEN other than the one this database was used for refuses to start, naming MONGODB_DB', async () => {
+  const a = await startOnce();
+  await patchState(db, { info: { version: '0.1.0', tradingAddress: null, pool: { token: '0x1111111111111111111111111111111111111111', poolId: '0x01' } } });
+  await assert.rejects(a.agent.start(), /TOKEN .*MONGODB_DB/);
+  assert.equal(await db.collection('snapshots').countDocuments(), 0);
+  assert.equal((await getState(db, a.config)).info.pool.token, '0x1111111111111111111111111111111111111111', 'the stored pool is not overwritten');
+  // The same token, in another case: it starts.
+  await patchState(db, { 'info.pool.token': W.token.toUpperCase().replace('0X', '0x') });
+  await a.agent.start();
+  assert.ok(a.log.lines.some((l) => /^tick 1 /.test(l.message)));
+});

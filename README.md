@@ -79,6 +79,8 @@ npm start       # the API on PORT (default 3200), behind nginx
 Under pm2, run each as its own app.
 - **Give the agent a long `kill_timeout`** (for example 200000). On SIGINT or SIGTERM it finishes its tick, which may be waiting for a live receipt, then releases its lock.
 - **A non-zero exit is meant to restart it.** The agent exits non-zero if it loses its lock, and pm2 restarts it.
+- **After a hard crash it waits for its old lease.** The crashed agent's 60-second lease is still stored when pm2 restarts it. On start the agent waits until that lease has been over for 5 seconds, looking again every 5 seconds, then takes the lock. If another agent keeps renewing the lock for two leases (about 120 seconds), it gives up and exits non-zero.
+- **Space out pm2's restarts** so that a refused start (a bad setting, a second agent) does not use up its restarts in seconds. Set `restart_delay` (for example 10000 ms), or `exp_backoff_restart_delay` (for example 1000 ms, which doubles on each failed restart up to 15 s).
 - **Recovery runs first.** On start, it settles any send left unsettled before it does anything else.
 
 Without `ANTHROPIC_API_KEY`, the agent reads the market by rules alone and says so in `GET /api/status`.

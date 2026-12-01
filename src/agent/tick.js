@@ -1,7 +1,9 @@
 'use strict';
 const os = require('os');
 const crypto = require('crypto');
-const { latestBlock } = require('../montra/call');
+const { getAddress } = require('ethers');
+const { HOOK } = require('../montra/abi');
+const { latestBlock, callView } = require('../montra/call');
 const { SendError } = require('../send/sender');
 const { buildAllowlist, guardAllowlist } = require('../send/allowlist');
 const { resolvePool, readPool, readBalances, quoteExactInAt } = require('../market/pool');
@@ -25,7 +27,7 @@ const { liveSwap, resolvePendingTrades, BarredError, STUCK_AFTER } = require('..
 const { runFunding, fundingDue, checkFundingSetup } = require('../funding/claim');
 const { topUpGas, gasRouteFor } = require('../funding/gas');
 const { nextSeq } = require('../db/counters');
-const { acquireLock, renewLock, releaseLock } = require('../db/lock');
+const { acquireLock, renewLock, releaseLock, LOCK_ID } = require('../db/lock');
 const { getState, patchState, activePauses } = require('../db/state');
 const { emitEvent } = require('../db/events');
 const { insertSnapshot, latestSnapshot, snapshotsSince, insertAnomalies, liveAnomalies } = require('../db/market');
@@ -46,6 +48,9 @@ const HOUR_MS = 3_600_000;
 const REPEAT_MS = 5 * 60_000; // the same wait or block is written again at most this often
 const BLOCK_POLL_MS = 500;
 const BLOCK_WAIT_MS = 60_000;
+const RECIPIENT_CHECK_MS = 10 * 60_000; // the pool's fee recipient is read again at least this often
+const LOCK_POLL_MS = 5000; // start(): how often a held lock is looked at again
+const LOCK_GRACE_MS = 5000; // start(): a lease is taken over only this long after it ended
 const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 class LockLostError extends Error {
@@ -60,6 +65,7 @@ const strip = (doc) => {
   const { _id, ...rest } = doc;
   return rest;
 };
+const sameAddress = (a, b) => Boolean(a && b) && getAddress(a) === getAddress(b);
 const isBarred = (err) => err instanceof BarredError || (err instanceof SendError && err.code === 'barred');
 const publicPool = (p) => ({
   token: p.token, poolId: p.poolId, hook: p.hook, quote: p.quote, quoteIsNative: p.quoteIsNative, quoteIsCurrency0: p.quoteIsCurrency0,
@@ -83,6 +89,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   let lastCapital = null;
   let lastView = null; // inventory and P&L of the last valuation, for Claude's input (numbers only)
   let rebateShare = 0; // our share of the creator part of the fees our own trades pay
+  // Spec 5.2: with a trading key and live swaps allowed, the fee recipient must never be the trading wallet.
+  const guardRecipient = Boolean(tradingAddress) && config.live.swapsAllowed;
+  let lastRecipientCheck = -Infinity;
   let lastWritten = { sig: null, at: 0 };
   let stopping = false;
   let lockLost = false;
@@ -93,7 +102,21 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // checks of spec 6.1, the send allowlist on both senders, and what the server may show.
   async function init() {
     if (poolInfo) return;
+    // One database per token (final review item 8): a database whose stored pool is another
+    // token's is refused before anything is read or written for this one.
+    const state = await getState(db, config);
+    const storedToken = state.info && state.info.pool ? state.info.pool.token : null;
+    if (storedToken && String(storedToken).toLowerCase() !== String(config.token).toLowerCase()) {
+      throw new Error(`TOKEN ${config.token} is not the token this database was used for (${storedToken}): use a new MONGODB_DB per token (this one is "${config.mongoDb}")`);
+    }
     const info = await resolvePool(readRpc, { registry: config.registry, token: config.token });
+    // Spec 5.2: never let the fee-recipient wallet trade (final review item 4).
+    if (guardRecipient) {
+      if (await recipientIsTrading(info)) {
+        throw new Error(`the pool's fee recipient is the trading wallet ${tradingAddress}: ELYMM never lets the fee-recipient wallet trade (spec 5.2); make another address the recipient, or use another trading wallet`);
+      }
+      lastRecipientCheck = now();
+    }
     // Spec 6.1's startup checks: with live funding allowed, a bad setup refuses to start. They also
     // give the self-rebate share: FUNDING_AI_PCT in recipient mode, our splitter slot in splitter
     // mode, none with funding off or a setup that does not check out.
@@ -113,12 +136,38 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       splitter: config.funding.mode === 'splitter' ? config.funding.splitter : null, gasRoute,
     });
     for (const c of [ctxs.trading, ctxs.fee]) if (c) c.sender = guardAllowlist(c.sender, allowlist);
-    const state = await getState(db, config);
     await patchState(db, { info: { version: VERSION, tradingAddress, pool: publicPool(info) } });
     await clampStoredLimits(state);
     prevSnapshot = await latestSnapshot(db);
     points = await snapshotsSince(db, new Date(now() - DAY_MS), { projection: { _id: 0, at: 1, blockTime: 1, mid: 1 } });
     poolInfo = info;
+  }
+
+  async function recipientIsTrading(pool) {
+    const [recipient] = await callView(readRpc, { to: pool.hook, iface: HOOK, fn: 'recipientOf', args: [pool.poolId] });
+    return sameAddress(recipient, tradingAddress);
+  }
+
+  // The fee recipient can be changed on chain at any time, so it is read again at least every
+  // RECIPIENT_CHECK_MS. Once it is the trading wallet, the agent kills itself (by: 'agent'); a read
+  // that fails is retried on the next tick.
+  async function watchRecipient(nowMs) {
+    if (!guardRecipient || nowMs - lastRecipientCheck < RECIPIENT_CHECK_MS) return;
+    let isTrading;
+    try {
+      isTrading = await recipientIsTrading(poolInfo);
+    } catch (err) {
+      log.warn(`reading the pool's fee recipient failed: ${err.message}; tried again next tick`);
+      return;
+    }
+    lastRecipientCheck = nowMs;
+    if (!isTrading) return;
+    const s = await getState(db, config);
+    if (s.kill) return;
+    const reason = 'the pool\'s fee recipient is now the trading wallet: ELYMM never lets the fee-recipient wallet trade (spec 5.2)';
+    await patchState(db, { kill: { reason, at: new Date(nowMs), by: 'agent' } });
+    await emitStatus(db, config, { reason: 'recipient_is_trading' });
+    log.error(`killed: ${reason}`);
   }
 
   // The environment only seeds the runtime limits on the first start. On every start the stored
@@ -576,6 +625,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
 
     // 1. Operator commands.
     await applyCommands({ db, config, nowMs });
+    await watchRecipient(nowMs);
     let state = await getState(db, config);
     const mode = modeOf({ config, state, tradingAddress });
 
@@ -639,11 +689,38 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     }
   }
 
-  // Takes the lock, recovers (spec 10), then ticks until stop(). Resolves when stopped; rejects
-  // with LockLostError when the lease is lost, or at once when another agent holds the lock.
+  // The lock at start (final review item 5). After a hard crash the dead agent's lease is still
+  // stored, and pm2 restarts at once: rather than exit (and use up pm2's restarts), wait for that
+  // lease to end plus LOCK_GRACE_MS, looking again every LOCK_POLL_MS (a lock released meanwhile is
+  // taken at once). Gives up after two leases: an agent that keeps renewing is alive.
+  async function takeLock() {
+    const giveUpAt = now() + 2 * LEASE_MS;
+    let waitingFor = null;
+    for (;;) {
+      const held = await db.collection('locks').findOne({ _id: LOCK_ID });
+      const readyAt = held && held.expiresAt ? new Date(held.expiresAt).getTime() + LOCK_GRACE_MS : -Infinity;
+      if (!held || held.owner === owner || now() >= readyAt) {
+        if (await acquireLock(db, owner, LEASE_MS, { nowMs: now() })) {
+          if (waitingFor) log.info(`took the agent lock after waiting for ${waitingFor}`);
+          return;
+        }
+      }
+      const holder = held ? `${held.owner}, lease to ${held.expiresAt ? new Date(held.expiresAt).toISOString() : 'unknown'}` : 'unknown';
+      if (now() >= giveUpAt) throw new Error(`another ELYMM agent holds the lock (${holder}) and kept it for 2 leases (${(2 * LEASE_MS) / 1000} s): stop it first`);
+      if (!waitingFor) {
+        waitingFor = held ? held.owner : 'the lock';
+        log.info(`waiting for the agent lock (${holder}): taken once that lease is over by ${LOCK_GRACE_MS / 1000} s, for at most ${(2 * LEASE_MS) / 1000} s`);
+      }
+      await sleep(Math.min(LOCK_POLL_MS, Math.max(1, giveUpAt - now())));
+    }
+  }
+
+  // Takes the lock (waiting out a crashed agent's lease), recovers (spec 10), then ticks until
+  // stop(). Resolves when stopped; rejects with LockLostError when the lease is lost, or when
+  // another agent keeps the lock for two leases.
   async function start() {
     if (loop) return loop;
-    if (!(await acquireLock(db, owner, LEASE_MS, { nowMs: now() }))) throw new Error('another ELYMM agent holds the lock; stop it first');
+    await takeLock();
     try {
       await init();
       // Commands queued while the agent was down (a kill, a switch turned off) are in force before
