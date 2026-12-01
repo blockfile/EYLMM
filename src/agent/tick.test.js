@@ -867,3 +867,47 @@ test('item 14: stale_data is measured at check time against the time of the succ
   assert.match(stale.detail, /31 s old/);
   assert.equal(await db.collection('trades').countDocuments(), 0);
 });
+
+test('item 11: the MONTRA pairing (an ERC-20 quote that is currency1): pool read, mid, depth, ingest sides, and a live buy read from its receipt', async () => {
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true' }, world: { quote: 'erc20' }, switches: { swaps: true, funding: false } });
+  assert.equal(a.world.pool.quoteIsCurrency0, false, 'the fixture: the token 0x7e57… sorts before the quote 0x9a07…, so the quote is currency1');
+  a.world.setQuote(trading.address, 1000n * E18);
+  a.world.setHype(trading.address, 10n * E18); // gas: an ERC-20 quote is not HYPE
+  await dipAndTick(a);
+
+  // Pool read and mid: quote per token, the right way up.
+  const [first] = await db.collection('snapshots').find().sort({ at: 1 }).limit(1).toArray();
+  assert.ok(Math.abs(first.mid - 0.001) / 0.001 < 1e-6, `mid ${first.mid}`);
+  assert.equal(first.valuation.mode, 'live');
+  assert.ok(Math.abs(first.valuation.capitalQuote - 1000) < 1e-9, `capital ${first.valuation.capitalQuote}`);
+  // Depth: small, finite impacts both ways (the probe sizes are in the quote, converted at mid for a sell).
+  assert.equal(first.depth.length, 3);
+  for (const p of first.depth) for (const bps of [p.buyImpactBps, p.sellImpactBps]) assert.ok(Number.isFinite(bps) && bps >= 0 && bps < 10, `impact ${bps} bps`);
+
+  // Ingest: the other traders' buy and sell, with the quote amounts on the quote's side.
+  const byTrader = Object.fromEntries((await db.collection('swaps').find().toArray()).map((s) => [s.trader.toLowerCase(), s]));
+  const buy = byTrader[traderA.toLowerCase()];
+  const sell = byTrader[traderB.toLowerCase()];
+  assert.equal(buy.side, 'buy');
+  assert.equal(sell.side, 'sell');
+  assert.ok(Math.abs(buy.quote - 150 * 0.998) < 0.01, `buy quote ${buy.quote}`);
+  assert.ok(Math.abs(buy.token - (150 * 0.998) / 0.001) / buy.token < 0.01, `buy token ${buy.token}`);
+  assert.ok(Math.abs(sell.token - 150 / 0.001) < 1, `sell token ${sell.token}`);
+  assert.ok(Math.abs(sell.priceAfter - 0.001) / 0.001 < 1e-6, `price after ${sell.priceAfter}`);
+
+  // The dip: a live buy, the quote approved to LaunchRouter, the fill read from the receipt.
+  await a.agent.tick();
+  const t = await db.collection('trades').findOne();
+  assert.deepEqual([t.mode, t.side, t.status], ['live', 'buy', 'filled']);
+  const [approve, swap] = a.world.sent.map((x) => x.tx);
+  assert.equal(approve.to, W.quote);
+  assert.equal(swap.to, W.router);
+  const amountIn = BigInt(t.amountInRaw);
+  assert.equal(t.quoteRaw, String(amountIn), 'a buy paid the pool\'s quote plus the fee: the whole amount in');
+  assert.equal(t.tokenRaw, String(a.world.outFor('buy', amountIn)));
+  assert.equal(t.feeRaw, String(a.world.feeFor('buy', amountIn)));
+  assert.ok(Math.abs(t.price - 0.000985 / 0.998) / t.price < 0.01, `price ${t.price}`);
+  const live = await getPortfolio(db, 'live');
+  assert.equal(live.tokenRaw, t.tokenRaw);
+  assert.equal(BigInt(live.quoteRaw), 1000n * E18 - amountIn);
+});

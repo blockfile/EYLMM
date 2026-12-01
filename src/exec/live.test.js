@@ -118,6 +118,22 @@ test('an ERC-20 quote buy approves the quote; with APPROVE_UNLIMITED a later buy
   assert.equal(world.sent.length, 3, 'the second buy sent only its swap');
 });
 
+test('item 11: the MONTRA pairing (quote is currency1): a sell\'s fill reads the quote from amount1 and the token from amount0', async () => {
+  const { world, config, poolInfo, ctx } = setup({ quote: 'erc20' });
+  assert.equal(poolInfo.quoteIsCurrency0, false);
+  world.setBalance(W.token, trading.address, 5000n * E18);
+  const amountIn = 1000n * E18;
+  const p = proposal(world, 'sell', amountIn);
+  const trade = await liveSwap({ ctx, db, poolInfo, proposal: p, decisionId: (nextDecision += 1), config });
+  assert.equal(trade.status, 'filled');
+  assert.equal(trade.tokenRaw, String(amountIn));
+  assert.equal(trade.amountInRaw, String(amountIn));
+  assert.equal(trade.quoteRaw, String(p.expectedOutRaw), 'the pool\'s quote less the fee');
+  assert.equal(trade.feeRaw, String(world.feeFor('sell', amountIn)));
+  assert.equal(world.balanceOf(W.quote, trading.address), p.expectedOutRaw);
+  assert.ok(Math.abs(trade.price - 0.001 * 0.998) / trade.price < 0.01, `price ${trade.price}`);
+});
+
 test('a swap mined but reverted is a reverted trade that paid only gas', async () => {
   const { world, config, poolInfo, ctx } = setup();
   world.setHype(trading.address, 10n * E18);
