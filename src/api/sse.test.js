@@ -1,0 +1,109 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const express = require('express');
+const { sseHandler, parseSeq } = require('./sse');
+const { emitEvent } = require('../db/events');
+const { getState, patchState } = require('../db/state');
+const { ensureIndexes } = require('../db/index');
+const { startMongo } = require('../../test/helpers/mongo');
+const { listen, readSse } = require('../../test/helpers/http');
+const { POOL, PROPOSAL, EFFECTIVE, snapshot, NOW } = require('../../test/helpers/apiSeed');
+const { liveConfig } = require('../../test/helpers/liveWorld');
+
+let mongo;
+let db;
+let server;
+const config = liveConfig();
+const named = (frames) => frames.filter((f) => f.event);
+const GAP_MS = 300;
+
+test.before(async () => {
+  mongo = await startMongo();
+  db = mongo.db;
+  await db.dropDatabase();
+  await ensureIndexes(db);
+  await getState(db, config);
+  await patchState(db, { info: { version: '0.1.0', tradingAddress: null, pool: POOL } });
+  const app = express();
+  app.get('/stream', sseHandler({ db, config, now: () => NOW, pollMs: 20, keepAliveMs: 60 }));
+  app.get('/stream-gap', sseHandler({ db, config, now: () => NOW, pollMs: 20, keepAliveMs: 5000, gapMs: GAP_MS }));
+  server = await listen(app);
+});
+test.after(async () => { await server.close(); await mongo.stop(); });
+
+const decision = { id: 7, at: new Date(NOW), mode: 'paper', blockNumber: 1, mid: 0.001, ref: 0.001, effective: EFFECTIVE, proposal: { ...PROPOSAL, amountInRaw: '41388888888888888888', expectedOutRaw: '1', minOutRaw: '1' }, checks: [], outcome: 'wait', tradeId: null, error: null };
+
+test('parseSeq accepts only a whole number', () => {
+  assert.equal(parseSeq('42'), 42);
+  assert.equal(parseSeq(' 7 '), 7);
+  assert.equal(parseSeq('7a'), null);
+  assert.equal(parseSeq(undefined), null);
+});
+
+test('a new client gets the events after it connects, framed id / event / data, data as the REST view', async () => {
+  const reading = readSse(`${server.base}/stream`, { until: (frames) => named(frames).length >= 2 });
+  await new Promise((r) => setTimeout(r, 100));
+  const s1 = await emitEvent(db, 'decision', decision);
+  const s2 = await emitEvent(db, 'status', { state: { switches: { swaps: false, funding: false }, pauses: {}, kill: null, info: { pool: POOL } }, effectiveState: 'calm', command: { id: 3, type: 'pause', status: 'applied', result: { paused: true } }, reason: null });
+  const { status, headers, frames, raw } = await reading;
+  assert.equal(status, 200);
+  assert.match(headers.get('content-type'), /^text\/event-stream/);
+  assert.match(raw, /^retry: 3000\n\n/);
+  const [d, s] = named(frames);
+  assert.deepEqual([d.id, d.event], [String(s1), 'decision']);
+  assert.equal(d.data.proposal.amountIn, '41.388888888888888888');
+  assert.equal(d.data.at, new Date(NOW).toISOString());
+  assert.deepEqual([s.id, s.event], [String(s2), 'status']);
+  assert.equal(s.data.mode, 'paper');
+  assert.equal(s.data.effectiveState, 'calm');
+  assert.deepEqual(s.data.command, { id: 3, type: 'pause', status: 'applied', result: { paused: true } });
+});
+
+test('Last-Event-ID resumes after that seq, in order; ?lastEventId= does the same', async () => {
+  const a = await emitEvent(db, 'tick', snapshot(1000));
+  const b = await emitEvent(db, 'intel', { id: 1, at: new Date(NOW), model: 'claude-opus-5-5', trigger: 'schedule', state: 'calm', confidence: 0.8, reasons: [], risk_flags: [], suggest: null, error: null, costUsd: 0.01, latencyMs: 900 });
+  const c = await emitEvent(db, 'anomaly', { type: 'price_jump', severity: 'warn', key: 'price_jump:1', evidence: { movePct: 9 }, at: new Date(NOW), expiresAt: new Date(NOW + 60_000) });
+  const resumed = await readSse(`${server.base}/stream`, { headers: { 'last-event-id': String(a) }, until: (f) => named(f).length >= 2 });
+  assert.deepEqual(named(resumed.frames).map((f) => [f.id, f.event]), [[String(b), 'intel'], [String(c), 'anomaly']]);
+  assert.equal(named(resumed.frames)[0].data.at, new Date(NOW).toISOString());
+  assert.equal(named(resumed.frames)[1].data.live, true);
+  const byQuery = await readSse(`${server.base}/stream?lastEventId=${b}`, { until: (f) => named(f).length >= 1 });
+  assert.deepEqual(named(byQuery.frames).map((f) => f.id), [String(c)]);
+  const tickView = (await readSse(`${server.base}/stream`, { headers: { 'last-event-id': String(a - 1) }, until: (f) => named(f).length >= 1 })).frames.find((f) => f.event === 'tick');
+  assert.equal(tickView.data.mid, 0.000985);
+  assert.equal(tickView.data.fee.totalPct, 0.2);
+});
+
+test('a quiet stream sends keep-alive comments', async () => {
+  const { frames } = await readSse(`${server.base}/stream`, { until: (f) => f.some((x) => x.comment === 'keep-alive') });
+  assert.ok(frames.some((x) => x.comment === 'keep-alive'));
+});
+
+// Carried requirement: emitEvent takes its seq before inserting, so seq N+1 can be visible before N.
+const rawEvent = (seq) => db.collection('events').insertOne({ seq, type: 'tick', data: snapshot(1000), at: new Date() });
+
+test('a late seq is not skipped: 1, 3 inserted, then 2, arrive as 1, 2, 3 in order', async () => {
+  const base = 1000;
+  await rawEvent(base + 1);
+  await rawEvent(base + 3);
+  const reading = readSse(`${server.base}/stream-gap`, { headers: { 'last-event-id': String(base) }, until: (f) => named(f).length >= 3 });
+  await new Promise((r) => setTimeout(r, 100)); // well inside the hold, so 3 must be held back
+  await rawEvent(base + 2);
+  const { frames } = await reading;
+  assert.deepEqual(named(frames).map((f) => f.id), [String(base + 1), String(base + 2), String(base + 3)]);
+});
+
+test('a permanent gap is held for the timeout, then skipped', async () => {
+  const base = 2000;
+  await rawEvent(base + 1);
+  await rawEvent(base + 3);
+  const t0 = Date.now();
+  let at3 = null;
+  const { frames } = await readSse(`${server.base}/stream-gap`, {
+    headers: { 'last-event-id': String(base) },
+    until: (f) => { if (named(f).some((x) => x.id === String(base + 3))) { at3 = Date.now() - t0; return true; } return false; },
+  });
+  assert.deepEqual(named(frames).map((f) => f.id), [String(base + 1), String(base + 3)]);
+  assert.ok(at3 >= GAP_MS - 20, `seq ${base + 3} came after ${at3} ms, before the ${GAP_MS} ms hold`);
+});
