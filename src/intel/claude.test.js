@@ -217,3 +217,39 @@ test('the system prompt is fixed, advisory, careful-only, and defines every stat
   assert.ok(!/\d{4}-\d{2}-\d{2}/.test(SYSTEM_PROMPT), 'no dates: the cached prefix must not change');
   assert.ok(SYSTEM_PROMPT.length > 2400, 'comfortably above the 512-token cache minimum');
 });
+
+test('every call passes an abort signal, the timeout and no SDK retries', async () => {
+  const { intel, client } = setup([], { timeoutMs: 777 });
+  await mustRead(intel, args());
+  const [opts] = client.options;
+  assert.equal(opts.maxRetries, 0);
+  assert.equal(opts.timeout, 777);
+  assert.ok(opts.signal instanceof AbortSignal);
+  assert.equal(opts.signal.aborted, false);
+});
+
+test('on a timeout the request is aborted, and one read stays in flight until it settles', async () => {
+  let signal;
+  let settle;
+  const { intel, client } = setup([(req, opts) => new Promise((_, reject) => {
+    signal = opts.signal;
+    settle = () => reject(new Error('aborted'));
+    opts.signal.addEventListener('abort', () => setTimeout(settle, 10));
+  })], { timeoutMs: 30 });
+  const p = mustRead(intel, args());
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(signal.aborted, true);
+  assert.equal(intel.inFlight(), true, 'still in flight until the aborted call settles');
+  assert.equal(intel.maybeRead(args({ trigger: 'operator' })), null);
+  const doc = await p;
+  assert.equal(doc.error, 'timeout');
+  assert.equal(intel.inFlight(), false);
+  assert.equal(client.calls.length, 1);
+});
+
+test("the real SDK's abort and timeout errors are recorded as 'timeout'", async () => {
+  const sdk = require('@anthropic-ai/sdk');
+  const { intel } = setup([new sdk.APIUserAbortError(), new sdk.APIConnectionTimeoutError()]);
+  assert.equal((await mustRead(intel, args({ trigger: 'operator' }))).error, 'timeout');
+  assert.equal((await mustRead(intel, args({ trigger: 'operator' }))).error, 'timeout');
+});

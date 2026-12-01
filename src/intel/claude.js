@@ -61,18 +61,31 @@ class IntelTimeoutError extends Error {
 const isA = (err, cls) => typeof cls === 'function' && err instanceof cls;
 
 function describeError(err) {
-  if (err instanceof IntelTimeoutError) return 'timeout';
+  if (err instanceof IntelTimeoutError || isA(err, Anthropic.APIUserAbortError) || isA(err, Anthropic.APIConnectionTimeoutError)) return 'timeout';
   if (isA(err, Anthropic.APIConnectionError)) return `connection: ${err.message}`;
   if (isA(err, Anthropic.APIError)) return `api_error ${err.status ?? '?'}: ${err.message}`;
   return `error: ${err && err.message ? err.message : String(err)}`;
 }
 
-function withTimeout(promise, ms) {
+// One attempt: the request gets an AbortSignal, the SDK's own timeout and no SDK retries, so a
+// timed-out call is cancelled instead of left running (and billing) behind the next one. After
+// abort() we wait for the call to settle, but only for a short grace, in case a client never does.
+async function callWithTimeout(client, request, ms) {
+  const controller = new AbortController();
   let timer;
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new IntelTimeoutError(ms)), ms);
+  const call = Promise.resolve().then(() => client.messages.create(request, { signal: controller.signal, timeout: ms, maxRetries: 0 }));
+  const settled = call.then((value) => ({ value }), (error) => ({ error }));
+  const expired = new Promise((resolve) => {
+    timer = setTimeout(() => { controller.abort(); resolve(); }, ms);
   });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  const first = await Promise.race([settled, expired.then(() => null)]);
+  clearTimeout(timer);
+  if (first) {
+    if (first.error) throw first.error;
+    return first.value;
+  }
+  await Promise.race([settled, new Promise((r) => setTimeout(r, Math.min(2000, ms)))]);
+  throw new IntelTimeoutError(ms);
 }
 
 function buildRequest(config, { trigger, rulesState, summaryInput }) {
@@ -158,7 +171,7 @@ function createIntel({ client, db, config, now = Date.now, log }) {
     let res = null;
     let error = null;
     try {
-      res = await withTimeout(Promise.resolve().then(() => client.messages.create(request)), ic.timeoutMs);
+      res = await callWithTimeout(client, request, ic.timeoutMs);
     } catch (err) {
       error = describeError(err);
     }

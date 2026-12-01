@@ -25,13 +25,15 @@ const hang = () => new Promise(() => {});
 
 function fakeAnthropic(queue = []) {
   const calls = [];
-  async function create(req) {
+  const options = [];
+  async function create(req, opts) {
     calls.push(req);
+    options.push(opts);
     const next = queue.length ? queue.shift() : okReply();
     if (next instanceof Error) throw next;
-    return typeof next === 'function' ? next(req) : next;
+    return typeof next === 'function' ? next(req, opts) : next;
   }
-  return { messages: { create }, calls };
+  return { messages: { create }, calls, options };
 }
 
 module.exports = { fakeAnthropic, okReply, hang, CALM_READ, USAGE };
