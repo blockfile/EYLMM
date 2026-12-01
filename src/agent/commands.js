@@ -44,6 +44,40 @@ function limitBounds(config) {
   return out;
 }
 
+// The stored runtime limits, re-clamped to this environment's bounds (final review item 1). The
+// environment only seeds `state.limits` on the first start, so a redeploy that lowers a HARD_
+// ceiling (or raises a gap's floor) would otherwise leave a value the operator set earlier past it.
+// Each limit goes to its ceiling, or up to its floor for the gaps; a missing or malformed one is
+// the environment's own value. Unknown stored keys are kept as they are. Pure: the agent applies
+// it at start and saves the result, and limitsView shows the same values before it has.
+// → { limits, changes: [{ key, from, to, why }] }.
+function clampLimits(stored, config) {
+  const src = stored && typeof stored === 'object' ? stored : {};
+  const limits = { ...src };
+  const changes = [];
+  for (const [key, b] of Object.entries(limitBounds(config))) {
+    const v = Object.hasOwn(src, key) ? src[key] : undefined;
+    let to = v;
+    let why = null;
+    if (v === undefined) {
+      to = config.limits[key];
+      why = 'missing';
+    } else if (v === null) {
+      if (!b.nullable) [to, why] = [config.limits[key], 'not a number'];
+      else if (b.ceiling !== null) [to, why] = [b.ceiling, `no cap is above its ceiling ${b.env}=${b.ceiling}`];
+    } else if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
+      [to, why] = [config.limits[key], 'not a number, 0 or more'];
+    } else if (b.moreCareful === 'lower' && b.ceiling !== null && v > b.ceiling) {
+      [to, why] = [b.ceiling, `above its ceiling ${b.env}=${b.ceiling}`];
+    } else if (b.moreCareful === 'higher' && v < b.floor) {
+      [to, why] = [b.floor, `below its floor ${b.env}=${b.floor}`];
+    }
+    limits[key] = to;
+    if (why) changes.push({ key, from: v === undefined ? null : v, to, why });
+  }
+  return { limits, changes };
+}
+
 const bad = (message) => ({ ok: false, status: 400, code: 'bad_request', message });
 const notAllowed = (message) => ({ ok: false, status: 409, code: 'not_allowed_by_env', message });
 const onlyKeys = (body, keys) => Object.keys(body).find((k) => !keys.includes(k));
@@ -223,4 +257,4 @@ async function applyCommands({ db, config, nowMs }) {
   return done;
 }
 
-module.exports = { applyCommands, validateCommand, planCommand, limitBounds, modeOf, fundingLive, emitStatus, CONFIRM_KILL };
+module.exports = { applyCommands, validateCommand, planCommand, limitBounds, clampLimits, modeOf, fundingLive, emitStatus, CONFIRM_KILL };

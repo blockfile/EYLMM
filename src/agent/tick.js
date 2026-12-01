@@ -36,7 +36,7 @@ const { insertTradeOnce, hasPendingTrade, tradeStats } = require('../db/trades')
 const { noteCommand } = require('../db/commands');
 const { insertDecision, updateDecision, decisionsPage } = require('../db/decisions');
 const { getPortfolio, savePortfolio, upsertDaily } = require('../db/portfolio');
-const { applyCommands, modeOf, fundingLive, emitStatus } = require('./commands');
+const { applyCommands, modeOf, fundingLive, emitStatus, clampLimits } = require('./commands');
 const { recover } = require('./recover');
 const { version: VERSION } = require('../../package.json');
 
@@ -113,11 +113,23 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       splitter: config.funding.mode === 'splitter' ? config.funding.splitter : null, gasRoute,
     });
     for (const c of [ctxs.trading, ctxs.fee]) if (c) c.sender = guardAllowlist(c.sender, allowlist);
-    await getState(db, config);
+    const state = await getState(db, config);
     await patchState(db, { info: { version: VERSION, tradingAddress, pool: publicPool(info) } });
+    await clampStoredLimits(state);
     prevSnapshot = await latestSnapshot(db);
     points = await snapshotsSince(db, new Date(now() - DAY_MS), { projection: { _id: 0, at: 1, blockTime: 1, mid: 1 } });
     poolInfo = info;
+  }
+
+  // The environment only seeds the runtime limits on the first start. On every start the stored
+  // ones are re-clamped to this environment's ceilings and floors, and a missing one is filled, so a
+  // redeploy that lowers a HARD_ ceiling takes effect at once (final review item 1).
+  async function clampStoredLimits(state) {
+    const { limits, changes } = clampLimits(state.limits, config);
+    if (!changes.length) return;
+    await patchState(db, { limits });
+    log.warn(`runtime limits re-clamped to the environment: ${changes.map((c) => `${c.key} ${c.from} -> ${c.to} (${c.why})`).join('; ')}`);
+    await emitStatus(db, config, { reason: 'limits_clamped' });
   }
 
   // The first block at or after `minTime` (chain seconds), for paperFill.

@@ -2,7 +2,7 @@
 const { formatUnits } = require('ethers');
 const { shortHash } = require('../market/price');
 const { activePauses } = require('../db/state');
-const { modeOf, fundingLive, limitBounds } = require('../agent/commands');
+const { modeOf, fundingLive, limitBounds, clampLimits } = require('../agent/commands');
 const { intelView } = require('../db/intel');
 
 // What the API shows (spec 8): amounts as decimal strings in token units plus `*Raw` integer
@@ -325,8 +325,11 @@ function commandView(c) {
 }
 
 // The runtime limits and how far each may go: published so anyone can see how the agent is bounded.
+// The stored values are re-clamped to this environment first (clampLimits, as the agent does at
+// start), so a value past a ceiling lowered by a redeploy is never published, even before the agent
+// has restarted and saved the clamped limits.
 function limitsView({ config, state }) {
-  const limits = (state && state.limits) || config.limits;
+  const { limits } = clampLimits(state && state.limits, config);
   const out = {};
   for (const [k, b] of Object.entries(limitBounds(config))) {
     out[k] = b.moreCareful === 'lower'

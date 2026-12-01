@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { applyCommands, validateCommand, limitBounds, modeOf, fundingLive } = require('./commands');
+const { applyCommands, validateCommand, limitBounds, clampLimits, modeOf, fundingLive } = require('./commands');
 const { insertCommand, listCommands } = require('../db/commands');
 const { getState, patchState } = require('../db/state');
 const { savePortfolio } = require('../db/portfolio');
@@ -80,6 +80,31 @@ test('validateCommand: limits move freely toward careful and up to the ceiling t
   assert.equal(validateCommand('limits', { maxTradePct: '5' }, config).code, 'bad_request');
   assert.equal(validateCommand('limits', { madeUp: 1 }, config).code, 'bad_request');
   assert.deepEqual(Object.keys(limitBounds(config)).sort(), Object.keys(config.limits).sort());
+});
+
+test('clampLimits re-clamps stored limits to the environment: ceilings, floors, missing and malformed keys', () => {
+  const config = liveConfig({ HARD_MAX_TRADE_PCT: '6', OPPOSITE_SIDE_GAP_SEC: '900', MAX_TRADE_QUOTE: '50' });
+  const stored = { ...config.limits, maxTradePct: 9, oppositeSideGapSec: 600, minTradeGapSec: 120, maxTradeQuote: null, maxImpactBps: 'lots', legacy: 1 };
+  delete stored.maxDrawdownPct;
+  const { limits, changes } = clampLimits(stored, config);
+  assert.equal(limits.maxTradePct, 6, 'above the lowered HARD_MAX_TRADE_PCT: its ceiling');
+  assert.equal(limits.oppositeSideGapSec, 900, 'below its raised floor: the floor');
+  assert.equal(limits.minTradeGapSec, 120, 'more careful than the floor: kept');
+  assert.equal(limits.maxTradeQuote, 50, 'no cap is above MAX_TRADE_QUOTE: the cap');
+  assert.equal(limits.maxImpactBps, 100, 'not a number: the environment value');
+  assert.equal(limits.maxDrawdownPct, 15, 'missing: filled from the environment');
+  assert.equal(limits.legacy, 1, 'an unknown key is left as it is');
+  assert.deepEqual(changes.map((c) => c.key).sort(), ['maxDrawdownPct', 'maxImpactBps', 'maxTradePct', 'maxTradeQuote', 'oppositeSideGapSec']);
+  assert.deepEqual(changes.find((c) => c.key === 'maxTradePct'), { key: 'maxTradePct', from: 9, to: 6, why: 'above its ceiling HARD_MAX_TRADE_PCT=6' });
+  // Within every bound: nothing changes. No MAX_TRADE_QUOTE: a stored null (no cap) stands, a missing one is null.
+  assert.deepEqual(clampLimits(limits, config).changes, []);
+  const open = liveConfig();
+  assert.deepEqual(clampLimits({ ...open.limits, maxTradeQuote: null }, open).changes, []);
+  const { maxTradeQuote, ...noCap } = open.limits;
+  const filled = clampLimits(noCap, open);
+  assert.equal(filled.limits.maxTradeQuote, null);
+  assert.deepEqual(filled.changes.map((c) => c.key), ['maxTradeQuote']);
+  assert.deepEqual(clampLimits(undefined, open).limits, { ...open.limits });
 });
 
 test('modeOf is live only with the env switch, the runtime switch and a trading key; fundingLive likewise', () => {

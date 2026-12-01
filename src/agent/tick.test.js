@@ -714,3 +714,22 @@ test('start() applies a queued swaps-off before recovery: nothing is re-sent', a
   assert.equal(a.world.attempts.length, 0);
   assert.equal((await swapRow('trade:10')).status, 'sent');
 });
+
+// ---- final review fixes ----
+
+test('item 1: stored limits are re-clamped to the environment at start; a missing key is filled; a status event says so', async () => {
+  // An earlier deploy let the operator set maxTradePct 9; this one lowers HARD_MAX_TRADE_PCT to 6.
+  const a = await startOnce({ env: { HARD_MAX_TRADE_PCT: '6', OPPOSITE_SIDE_GAP_SEC: '900' } });
+  const { maxDrawdownPct, ...older } = a.config.limits;
+  await db.collection('state').updateOne({ _id: 'agent' }, { $set: { limits: { ...older, maxTradePct: 9, oppositeSideGapSec: 600 } } });
+  await a.agent.start();
+  const { limits } = await getState(db, a.config);
+  assert.equal(limits.maxTradePct, 6);
+  assert.equal(limits.oppositeSideGapSec, 900);
+  assert.equal(limits.maxDrawdownPct, 15, 'filled from MAX_DRAWDOWN_PCT');
+  assert.equal(limits.maxTradeQuote, null);
+  const clamped = (await db.collection('events').find({ type: 'status' }).toArray()).filter((e) => e.data.reason === 'limits_clamped');
+  assert.equal(clamped.length, 1);
+  assert.equal(clamped[0].data.state.limits.maxTradePct, 6);
+  assert.ok(a.log.lines.some((l) => l.level === 'warn' && /maxTradePct 9 -> 6/.test(l.message)));
+});

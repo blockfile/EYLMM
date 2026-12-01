@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { ObjectId } = require('mongodb');
-const { toJson, scrub, statusView, marketView, tradeView, anomalyView, eventView } = require('./serialize');
+const { toJson, scrub, statusView, marketView, tradeView, anomalyView, eventView, limitsView } = require('./serialize');
 const { shortHash } = require('../market/price');
 const { liveConfig } = require('../../test/helpers/liveWorld');
 const { POOL, snapshot, NOW } = require('../../test/helpers/apiSeed');
@@ -44,6 +44,16 @@ test('marketView flags the anti-snipe window; tradeView reads a sell\'s amounts 
   const pool = { ...POOL, quoteDecimals: 6 };
   const t = tradeView({ id: 1, mode: 'paper', side: 'sell', status: 'filled', amountInRaw: '2000000000000000000', amountOutRaw: '1500000', quoteRaw: '1500000', tokenRaw: '2000000000000000000', feeRaw: '3000', gasWei: '0', at: new Date(NOW) }, pool);
   assert.deepEqual([t.amountIn, t.amountOut, t.quote, t.fee], ['2.0', '1.5', '1.5', '0.003']);
+});
+
+test('limitsView never publishes a stored limit past the environment: values are re-clamped for display, missing ones filled', () => {
+  const config = liveConfig({ HARD_MAX_TRADE_PCT: '6', MAX_TRADE_QUOTE: '50' });
+  const { maxDrawdownPct, ...stored } = config.limits;
+  const { limits } = limitsView({ config, state: { limits: { ...stored, maxTradePct: 9, maxTradeQuote: null, oppositeSideGapSec: 300 } } });
+  assert.deepEqual(limits.maxTradePct, { value: 6, moreCareful: 'lower', ceiling: 6, ceilingEnv: 'HARD_MAX_TRADE_PCT' });
+  assert.equal(limits.maxTradeQuote.value, 50);
+  assert.equal(limits.oppositeSideGapSec.value, 600);
+  assert.equal(limits.maxDrawdownPct.value, 15);
 });
 
 test('anomalyView is live until it expires; eventView renders each type with its REST view', () => {
