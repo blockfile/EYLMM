@@ -1,0 +1,192 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { AbiCoder, MaxUint256, Wallet, ZeroAddress } = require('ethers');
+const { ERC20, HOOK, ROUTER, SPLITTER, TOKEN } = require('../montra/abi');
+const { PERMIT2, UNIVERSAL_ROUTER, MAX_UINT160, encodeExactIn, buildExecute } = require('../montra/universal');
+const { buildBuy, buildSell, buildApprove, buildTransfer, buildHypeTransfer } = require('../montra/trade');
+const { buildAllowlist, guardAllowlist, NotAllowedError } = require('./allowlist');
+const { SendError } = require('./sender');
+const { W, TRADING_KEY, FEE_KEY, liveWorld } = require('../../test/helpers/liveWorld');
+
+const trading = new Wallet(TRADING_KEY);
+const fee = new Wallet(FEE_KEY);
+const hype = liveWorld({ quote: 'native' }).poolInfo();
+const erc = liveWorld({ quote: 'erc20' }).poolInfo();
+const ROUTE = [
+  { intermediateCurrency: W.kntq, fee: 0x800000, tickSpacing: 200, hooks: W.hook, hookData: '0x' },
+  { intermediateCurrency: ZeroAddress, fee: 3000, tickSpacing: 60, hooks: ZeroAddress, hookData: '0x' },
+];
+const list = (poolInfo, over = {}) => buildAllowlist({
+  poolInfo, tradingAddress: trading.address, feeAddress: fee.address, ownerAddress: W.owner, splitter: W.splitter, gasRoute: null, ...over,
+});
+const refused = (allowlist, from, tx, pattern) => assert.throws(() => allowlist.check(from, tx), (err) => {
+  assert.ok(err instanceof NotAllowedError, err && err.message);
+  assert.ok(err instanceof SendError, 'a SendError, so runStep records it refused');
+  assert.equal(err.maybeSent, false);
+  if (pattern) assert.match(err.message, pattern);
+  return true;
+});
+const call = (to, iface, fn, args, value = 0n) => ({ to, data: iface.encodeFunctionData(fn, args), value });
+const swapArgs = (poolInfo, over = {}) => ({
+  router: W.router, key: poolInfo.key, quoteIsCurrency0: poolInfo.quoteIsCurrency0, quote: poolInfo.quote,
+  amountIn: 1000n, minOut: 1n, recipient: trading.address, deadline: 2_000_000_000n, ...over,
+});
+
+// ---- what the agent sends is allowed ----
+
+test('the trading wallet may swap this pool both ways, to itself, with HYPE value only on a HYPE buy', () => {
+  const a = list(hype);
+  a.check(trading.address, buildBuy(swapArgs(hype)));
+  a.check(trading.address, buildSell(swapArgs(hype)));
+  const e = list(erc);
+  e.check(trading.address, buildBuy(swapArgs(erc)));
+  e.check(trading.address, buildSell(swapArgs(erc)));
+});
+
+test('the trading wallet may approve LaunchRouter, run the splitter and the token, and pay OWNER_ADDRESS', () => {
+  const a = list(erc);
+  a.check(trading.address, buildApprove({ token: W.quote, spender: W.router, amount: MaxUint256 }));
+  a.check(trading.address, buildApprove({ token: W.token, spender: W.router, amount: 5n }));
+  a.check(trading.address, call(W.splitter, SPLITTER, 'distribute', []));
+  a.check(trading.address, call(W.splitter, SPLITTER, 'collect', [trading.address, 7n]));
+  a.check(trading.address, call(W.token, TOKEN, 'distribute', []));
+  a.check(trading.address, buildTransfer({ token: W.quote, to: W.owner, amount: 9n }));
+  a.check(trading.address, buildHypeTransfer({ to: W.owner, amount: 9n }));
+});
+
+test('the fee wallet may claim this pool to itself and pay the trading wallet or OWNER_ADDRESS', () => {
+  const a = list(erc);
+  a.check(fee.address, call(W.hook, HOOK, 'claim', [erc.poolId, fee.address]));
+  a.check(fee.address, buildTransfer({ token: W.quote, to: trading.address, amount: 1n }));
+  a.check(fee.address, buildTransfer({ token: W.quote, to: W.owner, amount: 1n }));
+  a.check(fee.address, buildHypeTransfer({ to: trading.address, amount: 1n }));
+  a.check(fee.address, buildHypeTransfer({ to: W.owner, amount: 1n }));
+});
+
+test('with a gas route, the trading wallet may approve Permit2 and run exactly that route', () => {
+  const a = list(erc, { gasRoute: ROUTE });
+  a.check(trading.address, buildApprove({ token: W.quote, spender: W.permit2, amount: MaxUint256 }));
+  a.check(trading.address, call(W.permit2, PERMIT2, 'approve', [W.quote, W.universalRouter, MAX_UINT160, 2_000_000_000]));
+  const swapInput = encodeExactIn({ currencyIn: W.quote, path: ROUTE, amountIn: 10n, minOut: 1n, currencyOut: ZeroAddress });
+  a.check(trading.address, buildExecute({ universalRouter: W.universalRouter, swapInput, deadline: 2_000_000_000n }));
+});
+
+// ---- one test per forbidden call ----
+
+test('forbidden: updateRecipient, from either wallet', () => {
+  const a = list(erc);
+  const tx = call(W.hook, HOOK, 'updateRecipient', [erc.poolId, W.stranger]);
+  refused(a, fee.address, tx, /updateRecipient/);
+  refused(a, trading.address, tx, /updateRecipient/);
+});
+
+test('forbidden: rotate on the splitter', () => {
+  refused(list(erc), trading.address, call(W.splitter, SPLITTER, 'rotate', [W.stranger]), /rotate/);
+});
+
+test('forbidden: lowering or locking the fee (lowerTotalFee, lockFee, lowerProtocolFee)', () => {
+  const a = list(erc);
+  refused(a, fee.address, call(W.hook, HOOK, 'lowerTotalFee', [erc.poolId, 1000]), /lowerTotalFee/);
+  refused(a, fee.address, call(W.hook, HOOK, 'lockFee', [erc.poolId]), /lockFee/);
+  refused(a, fee.address, call(W.hook, HOOK, 'lowerProtocolFee', [erc.poolId, 0]), /lowerProtocolFee/);
+  refused(a, trading.address, call(W.hook, HOOK, 'lowerTotalFee', [erc.poolId, 1000]), /lowerTotalFee/);
+});
+
+test('forbidden: a transfer to a stranger, in the quote or in HYPE, from either wallet', () => {
+  const a = list(erc);
+  refused(a, trading.address, buildTransfer({ token: W.quote, to: W.stranger, amount: 1n }), /OWNER_ADDRESS/);
+  refused(a, fee.address, buildTransfer({ token: W.quote, to: W.stranger, amount: 1n }), /trading wallet or OWNER_ADDRESS/);
+  refused(a, trading.address, buildHypeTransfer({ to: W.stranger, amount: 1n }), /OWNER_ADDRESS/);
+  refused(a, fee.address, buildHypeTransfer({ to: W.stranger, amount: 1n }), /OWNER_ADDRESS/);
+  refused(a, trading.address, buildTransfer({ token: W.token, to: W.stranger, amount: 1n }), /token/);
+});
+
+test('forbidden: an unknown selector, and any contract not on the list', () => {
+  const a = list(erc);
+  refused(a, trading.address, { to: W.router, data: '0xdeadbeef', value: 0n }, /only swapExactIn/);
+  refused(a, trading.address, { to: W.splitter, data: '0xdeadbeef00', value: 0n }, /FeeSplitter/);
+  refused(a, trading.address, { to: W.stranger, data: '0xa9059cbb', value: 0n }, /may not call/);
+  refused(a, fee.address, call(W.router, ROUTER, 'quoteExactIn', [Object.values(erc.key), true, 1n]), /may not call/);
+});
+
+test('forbidden: the fee wallet swapping, either way', () => {
+  const a = list(erc);
+  refused(a, fee.address, buildBuy(swapArgs(erc, { recipient: fee.address })), /fee wallet may not call/);
+  refused(a, fee.address, buildSell(swapArgs(erc, { recipient: fee.address })), /fee wallet may not call/);
+});
+
+// ---- the arguments are checked, not only the selector ----
+
+test('a swap must be this pool, to the trading wallet, with the right value', () => {
+  const a = list(hype);
+  refused(a, trading.address, buildBuy(swapArgs(hype, { recipient: W.stranger })), /recipient/);
+  refused(a, trading.address, buildBuy(swapArgs(hype, { key: { ...hype.key, tickSpacing: 60 } })), /pool/);
+  refused(a, trading.address, { ...buildBuy(swapArgs(hype)), value: 1n }, /value/);
+  refused(a, trading.address, { ...buildSell(swapArgs(hype)), value: 1000n }, /value/);
+});
+
+test('approvals only to LaunchRouter, collect only to the trading wallet, claim only this pool to the fee wallet', () => {
+  const a = list(erc);
+  refused(a, trading.address, buildApprove({ token: W.quote, spender: W.stranger }), /LaunchRouter/);
+  refused(a, trading.address, buildApprove({ token: W.quote, spender: W.permit2 }), /LaunchRouter/); // no gas route
+  refused(a, trading.address, call(W.splitter, SPLITTER, 'collect', [W.stranger, 0n]), /trading wallet/);
+  refused(a, fee.address, call(W.hook, HOOK, 'claim', [erc.poolId, W.stranger]), /this pool/);
+  refused(a, fee.address, call(W.hook, HOOK, 'claim', ['0x' + '11'.repeat(32), fee.address]), /this pool/);
+});
+
+test('the gas route is refused without one configured, and any other route with one', () => {
+  const swapInput = encodeExactIn({ currencyIn: W.quote, path: ROUTE, amountIn: 10n, minOut: 1n, currencyOut: ZeroAddress });
+  const exec = buildExecute({ universalRouter: W.universalRouter, swapInput, deadline: 2_000_000_000n });
+  refused(list(erc), trading.address, exec, /may not call/);
+  const other = encodeExactIn({ currencyIn: W.quote, path: [ROUTE[1]], amountIn: 10n, minOut: 1n, currencyOut: ZeroAddress });
+  refused(list(erc, { gasRoute: ROUTE }), trading.address, buildExecute({ universalRouter: W.universalRouter, swapInput: other, deadline: 1n }), /configured route/);
+  const toToken = encodeExactIn({ currencyIn: W.quote, path: ROUTE, amountIn: 10n, minOut: 1n, currencyOut: W.token });
+  refused(list(erc, { gasRoute: ROUTE }), trading.address, buildExecute({ universalRouter: W.universalRouter, swapInput: toToken, deadline: 1n }), /HYPE/);
+  refused(list(erc, { gasRoute: ROUTE }), trading.address, call(W.permit2, PERMIT2, 'approve', [W.token, W.universalRouter, 1n, 1]), /Permit2/);
+});
+
+test('a wallet that is neither ours, and a contract creation, are refused', () => {
+  const a = list(erc);
+  refused(a, W.stranger, buildSell(swapArgs(erc)), /neither/);
+  refused(a, trading.address, { to: null, data: '0x60', value: 0n }, /creation/);
+});
+
+// ---- the guard: checked before signing ----
+
+function spySender() {
+  const calls = [];
+  return { calls, send: async (args) => { calls.push(['send', args]); return { hash: '0xok' }; }, resend: async (args) => { calls.push(['resend', args]); return { hash: '0xok' }; } };
+}
+
+test('guardAllowlist refuses before the sender is reached, so nothing is ever signed', async () => {
+  const inner = spySender();
+  const guarded = guardAllowlist(inner, list(erc));
+  await assert.rejects(guarded.send({ wallet: fee, tx: call(W.hook, HOOK, 'updateRecipient', [erc.poolId, W.stranger]) }), NotAllowedError);
+  await assert.rejects(guarded.send({ wallet: trading, tx: () => buildSell(swapArgs(erc)) }), NotAllowedError);
+  assert.equal(inner.calls.length, 0);
+  await guarded.send({ wallet: trading, tx: { ...buildSell(swapArgs(erc)), gasLimit: 1n } });
+  assert.equal(inner.calls.length, 1);
+});
+
+test('guardAllowlist checks the stored signed bytes of a resend too', async () => {
+  const inner = spySender();
+  const guarded = guardAllowlist(inner, list(erc));
+  const sign = (wallet, tx) => wallet.signTransaction({ type: 2, chainId: 99901, nonce: 0, gasLimit: 100000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 0n, ...tx });
+  const bad = await sign(fee, call(W.hook, HOOK, 'updateRecipient', [erc.poolId, W.stranger]));
+  await assert.rejects(guarded.resend({ address: fee.address, raw: bad, hash: '0x1', nonce: 0 }), NotAllowedError);
+  const good = await sign(trading, buildSell(swapArgs(erc)));
+  await assert.rejects(guarded.resend({ address: fee.address, raw: good, hash: '0x1', nonce: 0 }), /not signed by this wallet/);
+  assert.equal(inner.calls.length, 0);
+  await guarded.resend({ address: trading.address, raw: good, hash: '0x1', nonce: 0 });
+  assert.deepEqual(inner.calls.map((c) => c[0]), ['resend']);
+});
+
+test('the coder used for the route check reads what encodeExactIn writes', () => {
+  // A guard against a silent ABI drift between universal.js and the allowlist.
+  const input = encodeExactIn({ currencyIn: W.quote, path: ROUTE, amountIn: 10n, minOut: 1n, currencyOut: ZeroAddress });
+  const [actions] = AbiCoder.defaultAbiCoder().decode(['bytes', 'bytes[]'], input);
+  assert.equal(actions, '0x070c0f');
+  assert.equal(UNIVERSAL_ROUTER.getFunction('execute').inputs.length, 3);
+  assert.ok(ERC20.getFunction('transfer'));
+});

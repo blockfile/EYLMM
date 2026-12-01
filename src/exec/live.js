@@ -1,0 +1,218 @@
+'use strict';
+const { MaxUint256 } = require('ethers');
+const { ERC20, HOOK, POOL_MANAGER } = require('../montra/abi');
+const { GAS, buildApprove, buildBuy, buildSell } = require('../montra/trade');
+const { callView, latestBlock } = require('../montra/call');
+const { runStep, findLogs, refuseZeroQuote, LegError } = require('../send/steps');
+const { SendError } = require('../send/sender');
+const { toNum } = require('../market/price');
+
+// Montra holds an account's sends for an hour after 3 drops of its own doing (docs 2224). The tick
+// turns this into pauses.barred for an hour.
+class BarredError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'BarredError';
+  }
+}
+
+const LEG = 'swap';
+const keyOf = (decisionId, step) => ({ cycleId: `trade:${decisionId}`, leg: LEG, step });
+const abs = (x) => (x < 0n ? -x : x);
+const atOf = (fields, nowMs) => (fields.blockTime ? new Date(fields.blockTime * 1000) : new Date(nowMs));
+const gasWeiOf = (receipt) => BigInt(receipt.gasUsed || 0) * BigInt(receipt.effectiveGasPrice || 0);
+
+async function allowanceOf(ctx, token, owner, spender) {
+  const [a] = await callView(ctx.read, { to: token, iface: ERC20, fn: 'allowance', args: [owner, spender] });
+  return BigInt(a);
+}
+
+async function blockTimeOf(ctx, blockNumber) {
+  const b = await ctx.read.call('eth_getBlockByNumber', [blockNumber, false]);
+  return b ? Number(BigInt(b.timestamp)) : null;
+}
+
+// The fill, from the receipt's own logs (spec 5.3), never from balance changes. The pool manager's
+// Swap gives what the pool swapped and the price after; the hook's FeeAccrued (one per Swap, docs
+// 1445) gives the fee, in the quote, and the protocol's part of it (the rest is the creator's). A buy names the quote, so the hook took its fee before the
+// pool swapped: we paid the pool's quote plus the fee. A sell's fee came out of the quote the pool
+// paid: we got the pool's quote less the fee. Absolute values, so the sign convention is moot.
+function parseFill(receipt, { poolInfo, side }) {
+  const poolId = String(poolInfo.poolId).toLowerCase();
+  const swaps = findLogs(receipt, { address: poolInfo.addresses.poolManager, iface: POOL_MANAGER, event: 'Swap' })
+    .filter((l) => String(l.args.id).toLowerCase() === poolId);
+  const fees = findLogs(receipt, { address: poolInfo.hook, iface: HOOK, event: 'FeeAccrued' })
+    .filter((l) => String(l.args.poolId).toLowerCase() === poolId);
+  if (swaps.length !== 1 || fees.length !== 1) {
+    throw new LegError(`the swap was mined, but its receipt has ${swaps.length} Swap and ${fees.length} FeeAccrued logs for this pool, not one of each`);
+  }
+  const sw = swaps[0].args;
+  const a0 = abs(BigInt(sw.amount0));
+  const a1 = abs(BigInt(sw.amount1));
+  const poolQuote = poolInfo.quoteIsCurrency0 ? a0 : a1;
+  const tokenRaw = poolInfo.quoteIsCurrency0 ? a1 : a0;
+  const feeRaw = BigInt(fees[0].args.fee);
+  const protocolPartRaw = BigInt(fees[0].args.protocolPart);
+  const quoteRaw = side === 'buy' ? poolQuote + feeRaw : poolQuote - feeRaw;
+  return { quoteRaw, tokenRaw, feeRaw, creatorPartRaw: feeRaw - protocolPartRaw };
+}
+
+// The trades-document fields of a mined swap (Mongo shape: raw amounts as strings).
+async function filledFields(ctx, { poolInfo, side, expectedOutRaw, minOutRaw, impactBps, hash, receipt }) {
+  const fill = parseFill(receipt, { poolInfo, side });
+  const amountInRaw = side === 'buy' ? fill.quoteRaw : fill.tokenRaw;
+  const amountOutRaw = side === 'buy' ? fill.tokenRaw : fill.quoteRaw;
+  const expected = BigInt(expectedOutRaw);
+  const q = toNum(fill.quoteRaw, poolInfo.quoteDecimals);
+  const t = toNum(fill.tokenRaw, poolInfo.tokenDecimals);
+  return {
+    side,
+    status: 'filled',
+    blockNumber: Number(BigInt(receipt.blockNumber)),
+    blockTime: await blockTimeOf(ctx, receipt.blockNumber),
+    amountInRaw: String(amountInRaw),
+    amountOutRaw: String(amountOutRaw),
+    quoteRaw: String(fill.quoteRaw),
+    tokenRaw: String(fill.tokenRaw),
+    price: t > 0 ? q / t : null,
+    expectedOutRaw: String(expected),
+    minOutRaw: String(minOutRaw),
+    // Positive: we got less than the decision expected.
+    slippageBps: expected > 0n ? Number(((expected - amountOutRaw) * 1_000_000n) / expected) / 100 : 0,
+    impactBps,
+    feeRaw: String(fill.feeRaw),
+    // The creator's part of our own fee: the tick books our share of it as self-rebate (spec 5.3).
+    creatorPartRaw: String(fill.creatorPartRaw),
+    gasWei: String(gasWeiOf(receipt)),
+    txHash: hash,
+  };
+}
+
+async function revertedFields(ctx, { side, amountInRaw, expectedOutRaw, minOutRaw, impactBps, hash, receipt }) {
+  return {
+    side,
+    status: 'reverted',
+    blockNumber: receipt ? Number(BigInt(receipt.blockNumber)) : null,
+    blockTime: receipt ? await blockTimeOf(ctx, receipt.blockNumber) : null,
+    amountInRaw: String(amountInRaw),
+    amountOutRaw: '0',
+    quoteRaw: '0',
+    tokenRaw: '0',
+    price: null,
+    expectedOutRaw: String(expectedOutRaw),
+    minOutRaw: String(minOutRaw),
+    slippageBps: null,
+    impactBps,
+    feeRaw: '0',
+    creatorPartRaw: '0',
+    gasWei: receipt ? String(gasWeiOf(receipt)) : '0',
+    txHash: hash,
+  };
+}
+
+function pendingFields({ side, amountInRaw, expectedOutRaw, minOutRaw, impactBps, hash }) {
+  return {
+    side, status: 'pending', blockNumber: null, blockTime: null, amountInRaw: String(amountInRaw), amountOutRaw: null,
+    quoteRaw: null, tokenRaw: null, price: null, expectedOutRaw: String(expectedOutRaw), minOutRaw: String(minOutRaw),
+    slippageBps: null, impactBps, feeRaw: null, creatorPartRaw: null, gasWei: '0', txHash: hash || null,
+  };
+}
+
+// A refusal before broadcast: Montra's bar becomes BarredError, anything else is thrown as it is.
+function refusal(err) {
+  if (err instanceof SendError && err.code === 'barred') return new BarredError(err.message);
+  return err;
+}
+
+// One live swap of a proposal that passed every check. `db` is not written here: the tick writes
+// the trade and the decision. Returns the trade in the trades-document shape, as paperFill does
+// (id null until insertTrade, mode 'live', the decisionId, at = the block's time or now):
+// - status 'filled': read from the receipt;
+// - status 'reverted': mined but reverted, paying only gas;
+// - status 'pending': the send may have gone out; the tick settles it on a later tick.
+// Throws BarredError on Montra's bar, and any other refusal (nothing went out) as it is.
+async function liveSwap({ ctx, db, poolInfo, proposal, decisionId, config }) {
+  if (ctx.dryRun) throw new Error('liveSwap needs a live send context; this one is a dry run');
+  const side = proposal.action;
+  if (side !== 'buy' && side !== 'sell') throw new Error(`liveSwap needs a buy or a sell, not "${side}"`);
+  const me = ctx.wallet.address;
+  const router = poolInfo.addresses.router;
+  const amountIn = BigInt(proposal.amountInRaw);
+  const minOut = BigInt(proposal.minOutRaw);
+  const facts = { side, amountInRaw: amountIn, expectedOutRaw: proposal.expectedOutRaw, minOutRaw: minOut, impactBps: proposal.impactBps };
+  const trade = (fields) => ({ id: null, mode: 'live', decisionId, ...fields, at: atOf(fields, ctx.now()) });
+  await refuseZeroQuote(ctx, keyOf(decisionId, 'swap'), BigInt(proposal.expectedOutRaw));
+
+  // An ERC-20 input is approved to LaunchRouter first: exactly this trade's amount, or unlimited
+  // with APPROVE_UNLIMITED. An approval that may be out leaves no trade: the next tick settles it.
+  const input = side === 'buy' ? (poolInfo.quoteIsNative ? null : poolInfo.quote) : poolInfo.token;
+  if (input) {
+    try {
+      await runStep(ctx, {
+        ...keyOf(decisionId, 'approve'), kind: 'approval', cap: GAS.approve,
+        build: async () => ((await allowanceOf(ctx, input, me, router)) >= amountIn
+          ? null
+          : buildApprove({ token: input, spender: router, amount: config.approveUnlimited ? MaxUint256 : amountIn })),
+      });
+    } catch (err) {
+      throw refusal(err);
+    }
+  }
+
+  let r;
+  try {
+    r = await runStep(ctx, {
+      ...keyOf(decisionId, 'swap'), kind: 'trade', cap: GAS.swapCap,
+      // The deadline counts from the latest block, read when the swap is built (after any approval).
+      build: async () => {
+        const { timestamp } = await latestBlock(ctx.read);
+        const common = { router, key: poolInfo.key, quoteIsCurrency0: poolInfo.quoteIsCurrency0, amountIn, minOut, recipient: me, deadline: BigInt(timestamp + config.engine.deadlineSec) };
+        return side === 'buy' ? buildBuy({ ...common, quote: poolInfo.quote }) : buildSell(common);
+      },
+    });
+  } catch (err) {
+    if (err instanceof SendError && err.action === 'reverted' && err.hash) {
+      const receipt = await ctx.read.call('eth_getTransactionReceipt', [err.hash]);
+      return trade(await revertedFields(ctx, { ...facts, hash: err.hash, receipt }));
+    }
+    if (err && err.maybeSent) {
+      const row = await ctx.repo.findSend(keyOf(decisionId, 'swap'));
+      return trade(pendingFields({ ...facts, hash: err.hash || (row && row.hash) || null }));
+    }
+    throw refusal(err);
+  }
+  return trade(await filledFields(ctx, { poolInfo, ...facts, hash: r.hash, receipt: r.receipt }));
+}
+
+// Live trades left 'pending' are finished once their swap's ledger row is settled (step 2 of the
+// tick settles it first). Each finished trade is updated in `trades` and returned with the
+// decision outcome it earns. A row still signed or sent stays pending.
+async function resolvePendingTrades({ ctx, db, poolInfo }) {
+  const pending = await db.collection('trades').find({ mode: 'live', status: 'pending' }).sort({ id: 1 }).toArray();
+  const done = [];
+  for (const t of pending) {
+    const row = await ctx.repo.findSend(keyOf(t.decisionId, 'swap'));
+    const facts = { side: t.side, amountInRaw: t.amountInRaw, expectedOutRaw: t.expectedOutRaw, minOutRaw: t.minOutRaw, impactBps: t.impactBps };
+    let fields = null;
+    let note = null;
+    if (!row || row.status === 'refused' || row.status === 'dropped') {
+      fields = await revertedFields(ctx, { ...facts, hash: (row && row.hash) || t.txHash, receipt: null });
+      note = row ? `the swap was ${row.status}: it never ran and cost nothing` : 'no ledger row for the swap: it never went out';
+    } else if (row.status === 'mined' || row.status === 'reverted') {
+      const receipt = await ctx.read.call('eth_getTransactionReceipt', [row.hash]);
+      if (!receipt) continue;
+      fields = row.status === 'mined'
+        ? await filledFields(ctx, { poolInfo, ...facts, hash: row.hash, receipt })
+        : await revertedFields(ctx, { ...facts, hash: row.hash, receipt });
+    } else {
+      continue;
+    }
+    if (fields.blockTime) fields.at = atOf(fields, null);
+    await db.collection('trades').updateOne({ id: t.id }, { $set: fields });
+    const trade = { ...t, ...fields };
+    done.push({ trade, outcome: fields.status === 'filled' ? 'live_filled' : 'live_reverted', note });
+  }
+  return done;
+}
+
+module.exports = { liveSwap, resolvePendingTrades, parseFill, BarredError };

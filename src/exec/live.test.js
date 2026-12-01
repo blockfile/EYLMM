@@ -1,0 +1,206 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { MaxUint256, Wallet } = require('ethers');
+const { ERC20, ROUTER } = require('../montra/abi');
+const { RpcError } = require('../rpc/client');
+const { createSendContext } = require('../send/context');
+const { settleSend } = require('../send/steps');
+const { buildAllowlist, guardAllowlist, NotAllowedError } = require('../send/allowlist');
+const { createSendsRepo } = require('../db/sends');
+const { liveSwap, resolvePendingTrades, BarredError } = require('./live');
+const { startMongo } = require('../../test/helpers/mongo');
+const { fakeClock } = require('../../test/helpers/clock');
+const { W, TRADING_KEY, liveWorld, liveConfig } = require('../../test/helpers/liveWorld');
+
+const trading = new Wallet(TRADING_KEY);
+const E18 = 10n ** 18n;
+let mongo;
+let db;
+let nextDecision = 100;
+test.before(async () => { mongo = await startMongo(); db = mongo.db; });
+test.after(async () => { await mongo.stop(); });
+
+function setup({ quote = 'native', env = {}, allowFor = trading.address, dryRun = false } = {}) {
+  const clock = fakeClock(1_800_000_000_000);
+  const world = liveWorld({ now: clock.now, quote });
+  const config = liveConfig({ LIVE_SWAPS_ALLOWED: 'true', ...env });
+  const poolInfo = world.poolInfo();
+  const ctx = createSendContext({ config, wallet: trading, repo: createSendsRepo(db), dryRun, read: world.rpc, sendRpc: world.rpc, now: clock.now, sleep: clock.sleep });
+  ctx.sender = guardAllowlist(ctx.sender, buildAllowlist({ poolInfo, tradingAddress: allowFor, ownerAddress: W.owner }));
+  return { clock, world, config, poolInfo, ctx };
+}
+
+function proposal(world, side, amountInRaw, { slippageBps = 50, expectedOutRaw } = {}) {
+  const expected = expectedOutRaw ?? world.outFor(side, amountInRaw);
+  return {
+    action: side, reason: 'test', d: side === 'buy' ? -0.02 : 0.02, t: 0.01, amountInRaw, amountInQuote: 1,
+    expectedOutRaw: expected, minOutRaw: (expected * BigInt(10000 - slippageBps)) / 10000n, impactBps: 1.5,
+    blockNumber: world.head(), blockTime: world.timeOf(world.head()), state: 'calm',
+  };
+}
+
+const swapKey = (decisionId) => ({ cycleId: `trade:${decisionId}`, leg: 'swap', step: 'swap' });
+
+test('a HYPE buy is one swap to the trading wallet, value = amountIn, deadline = latest block + DEADLINE_SEC; the fill comes from the receipt', async () => {
+  const { world, config, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  const decisionId = (nextDecision += 1);
+  const amountIn = E18;
+  const p = proposal(world, 'buy', amountIn);
+  const deadline = BigInt(world.timeOf(world.head()) + config.engine.deadlineSec);
+
+  const trade = await liveSwap({ ctx, db, poolInfo, proposal: p, decisionId, config });
+
+  assert.equal(world.sent.length, 1);
+  const tx = world.sent[0].tx;
+  const s = ROUTER.decodeFunctionData('swapExactIn', tx.data)[0];
+  assert.equal(s.recipient, trading.address);
+  assert.equal(s.amountIn, amountIn);
+  assert.equal(s.minAmountOut, p.minOutRaw);
+  assert.equal(s.deadline, deadline);
+  assert.equal(tx.value, amountIn);
+  assert.equal(tx.maxPriorityFeePerGas, 0n);
+  assert.equal(trade.status, 'filled');
+  assert.equal(trade.side, 'buy');
+  assert.equal(trade.mode, 'live');
+  assert.equal(trade.decisionId, decisionId);
+  assert.equal(trade.id, null, 'insertTrade (Task 11) assigns the id');
+  assert.equal(trade.at.getTime(), trade.blockTime * 1000);
+  assert.equal(trade.quoteRaw, String(amountIn)); // the pool's (amountIn - fee) plus the hook's fee
+  assert.equal(trade.tokenRaw, String(p.expectedOutRaw));
+  assert.equal(trade.amountInRaw, String(amountIn));
+  assert.equal(trade.amountOutRaw, String(p.expectedOutRaw));
+  assert.equal(trade.feeRaw, String(world.feeFor('buy', amountIn)));
+  const fee = world.feeFor('buy', amountIn);
+  assert.equal(trade.creatorPartRaw, String(fee - fee / 4n)); // the world's protocol part is a quarter of the fee
+  assert.equal(trade.slippageBps, 0);
+  assert.equal(trade.gasWei, String(60_000n * 500_000_000n));
+  assert.equal(trade.txHash, world.sent[0].hash);
+  assert.equal(trade.blockTime, world.timeOf(trade.blockNumber));
+  assert.ok(Math.abs(trade.price - 1 / (Number(p.expectedOutRaw) / 1e18)) < 1e-12); // quote per token, fee included
+  assert.equal(world.balanceOf(W.token, trading.address), p.expectedOutRaw);
+  assert.equal((await ctx.repo.findSend(swapKey(decisionId))).status, 'mined');
+});
+
+test('a sell approves exactly its tokens to LaunchRouter, then swaps; it receives the pool\'s quote less the fee', async () => {
+  const { world, config, poolInfo, ctx } = setup();
+  world.setBalance(W.token, trading.address, 5000n * E18);
+  const decisionId = (nextDecision += 1);
+  const amountIn = 1000n * E18;
+  const p = proposal(world, 'sell', amountIn);
+
+  const trade = await liveSwap({ ctx, db, poolInfo, proposal: p, decisionId, config });
+
+  const [approve, swap] = world.sent.map((x) => x.tx);
+  assert.equal(approve.to, W.token);
+  assert.deepEqual([...ERC20.decodeFunctionData('approve', approve.data)], [W.router, amountIn]);
+  assert.equal(swap.to, W.router);
+  assert.equal(swap.value, 0n);
+  assert.equal(trade.status, 'filled');
+  assert.equal(trade.tokenRaw, String(amountIn));
+  assert.equal(trade.quoteRaw, String(p.expectedOutRaw));
+  assert.equal(trade.amountOutRaw, String(p.expectedOutRaw));
+  assert.equal(trade.feeRaw, String(world.feeFor('sell', amountIn)));
+  assert.equal((await ctx.repo.findSend({ cycleId: `trade:${decisionId}`, leg: 'swap', step: 'approve' })).status, 'mined');
+});
+
+test('an ERC-20 quote buy approves the quote; with APPROVE_UNLIMITED a later buy needs no approval', async () => {
+  const { world, config, poolInfo, ctx } = setup({ quote: 'erc20', env: { APPROVE_UNLIMITED: 'true' } });
+  world.setBalance(W.quote, trading.address, 100n * E18);
+  await liveSwap({ ctx, db, poolInfo, proposal: proposal(world, 'buy', E18), decisionId: (nextDecision += 1), config });
+  const [approve, swap] = world.sent.map((x) => x.tx);
+  assert.equal(approve.to, W.quote);
+  assert.deepEqual([...ERC20.decodeFunctionData('approve', approve.data)], [W.router, MaxUint256]);
+  assert.equal(swap.value, 0n);
+  await liveSwap({ ctx, db, poolInfo, proposal: proposal(world, 'buy', E18), decisionId: (nextDecision += 1), config });
+  assert.equal(world.sent.length, 3, 'the second buy sent only its swap');
+});
+
+test('a swap mined but reverted is a reverted trade that paid only gas', async () => {
+  const { world, config, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  world.state.next = { revert: true };
+  const decisionId = (nextDecision += 1);
+  const trade = await liveSwap({ ctx, db, poolInfo, proposal: proposal(world, 'buy', E18), decisionId, config });
+  assert.equal(trade.status, 'reverted');
+  assert.equal(trade.amountOutRaw, '0');
+  assert.equal(trade.gasWei, String(60_000n * 500_000_000n));
+  assert.equal(trade.txHash, world.sent[0].hash);
+  assert.equal((await ctx.repo.findSend(swapKey(decisionId))).status, 'reverted');
+});
+
+test('a swap with no receipt yet is pending; once it lands and is settled, resolvePendingTrades fills it', async () => {
+  const { world, config, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  world.state.next = { hold: true };
+  const decisionId = (nextDecision += 1);
+  const p = proposal(world, 'buy', E18);
+  const trade = await liveSwap({ ctx, db, poolInfo, proposal: p, decisionId, config });
+  assert.equal(trade.status, 'pending');
+  assert.equal(trade.txHash, world.sent[0].hash);
+  const row = await ctx.repo.findSend(swapKey(decisionId));
+  assert.equal(row.status, 'sent');
+  // The tick stores it with insertTrade (Task 11), which assigns the id.
+  await db.collection('trades').insertOne({ ...trade, id: 9001 });
+  assert.deepEqual(await resolvePendingTrades({ ctx, db, poolInfo }), [], 'still on its way');
+
+  world.land(trade.txHash);
+  await settleSend(ctx, row);
+  const [done] = await resolvePendingTrades({ ctx, db, poolInfo });
+  assert.equal(done.outcome, 'live_filled');
+  assert.equal(done.trade.status, 'filled');
+  assert.equal(done.trade.tokenRaw, String(p.expectedOutRaw));
+  const stored = await db.collection('trades').findOne({ id: 9001 });
+  assert.equal(stored.status, 'filled');
+  assert.equal(stored.quoteRaw, String(E18));
+});
+
+test('a pending trade whose swap was dropped is finished as reverted at no cost', async () => {
+  const { world, poolInfo, ctx } = setup();
+  const decisionId = (nextDecision += 1);
+  await ctx.repo.recordSend({ ...swapKey(decisionId), status: 'dropped', hash: '0x' + 'dd'.repeat(32), nonce: 3, dryRun: false, from: trading.address });
+  await db.collection('trades').insertOne({ id: 9002, mode: 'live', decisionId, side: 'sell', status: 'pending', amountInRaw: '5', expectedOutRaw: '4', minOutRaw: '3', impactBps: 1, txHash: '0x' + 'dd'.repeat(32), at: new Date() });
+  const [done] = await resolvePendingTrades({ ctx, db, poolInfo });
+  assert.equal(done.outcome, 'live_reverted');
+  assert.equal(done.trade.gasWei, '0');
+  assert.match(done.note, /dropped/);
+  assert.equal(world.sent.length, 0);
+});
+
+test('Montra\'s bar throws BarredError, and the swap is recorded refused', async () => {
+  const { world, config, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  world.state.next = { refuse: new RpcError({ code: -32005, message: 'barred for an hour', data: { montra: 'barred' } }) };
+  const decisionId = (nextDecision += 1);
+  await assert.rejects(liveSwap({ ctx, db, poolInfo, proposal: proposal(world, 'buy', E18), decisionId, config }), BarredError);
+  assert.equal(world.sent.length, 0);
+  assert.equal(world.attempts.length, 1);
+  assert.equal((await ctx.repo.findSend(swapKey(decisionId))).status, 'refused');
+});
+
+test('a refusal before broadcast (the pool would pay less than minOut) throws with nothing taken', async () => {
+  const { world, config, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  const p = proposal(world, 'buy', E18, { expectedOutRaw: world.outFor('buy', E18) * 2n });
+  const decisionId = (nextDecision += 1);
+  await assert.rejects(liveSwap({ ctx, db, poolInfo, proposal: p, decisionId, config }), /minimum output|TooLittleReceived/);
+  assert.equal(world.sent.length, 0);
+  assert.equal((await ctx.repo.findSend(swapKey(decisionId))).status, 'refused');
+});
+
+test('a zero quote, a dry-run context and a wallet off the allowlist each send nothing', async () => {
+  const a = setup();
+  await assert.rejects(liveSwap({ ...a, db, proposal: proposal(a.world, 'buy', E18, { expectedOutRaw: 0n }), decisionId: (nextDecision += 1) }), /quote for this swap is 0/);
+  assert.equal(a.world.attempts.length, 0);
+
+  const b = setup({ dryRun: true });
+  await assert.rejects(liveSwap({ ...b, db, proposal: proposal(b.world, 'buy', E18), decisionId: (nextDecision += 1) }), /dry run/);
+
+  const c = setup({ allowFor: W.stranger });
+  c.world.setHype(trading.address, 10n * E18);
+  const decisionId = (nextDecision += 1);
+  await assert.rejects(liveSwap({ ...c, db, proposal: proposal(c.world, 'buy', E18), decisionId }), NotAllowedError);
+  assert.equal(c.world.attempts.length, 0, 'refused before signing');
+  assert.equal((await c.ctx.repo.findSend(swapKey(decisionId))).status, 'refused');
+});

@@ -1,0 +1,231 @@
+'use strict';
+const { AbiCoder, Transaction, ZeroAddress, getAddress } = require('ethers');
+const { ERC20, HOOK, ROUTER, SPLITTER, TOKEN } = require('../montra/abi');
+const { PERMIT2, UNIVERSAL_ROUTER } = require('../montra/universal');
+const { SendError } = require('./sender');
+
+// The send allowlist (spec 6.3). Every transaction is checked against it before it is signed:
+// (from wallet, to, selector, decoded arguments). Anything not listed throws NotAllowedError and
+// is never signed. It is built once at startup from the registry's addresses (poolInfo) and config.
+//
+// trading wallet: LaunchRouter.swapExactIn on this pool, to itself; quote/token approve(LaunchRouter);
+//   with a gas route, quote approve(Permit2), Permit2.approve(quote, Universal Router) and
+//   Universal Router execute of exactly that route; FeeSplitter distribute() and
+//   collect(tradingWallet, …); token distribute(); quote transfer and plain HYPE to OWNER_ADDRESS.
+// fee wallet: LaunchHook.claim(poolId, feeWallet); quote transfer and plain HYPE to the trading
+//   wallet or OWNER_ADDRESS.
+// Never: updateRecipient, lowerTotalFee, lockFee, lowerProtocolFee, rotate, any other selector,
+// any other contract, any other wallet.
+
+// A SendError that is not maybeSent: runStep records the step 'refused' and nothing was signed.
+class NotAllowedError extends SendError {
+  constructor(message) {
+    super(`not on the send allowlist: ${message}`, { action: 'not-allowed', code: 'not-allowed' });
+    this.name = 'NotAllowedError';
+  }
+}
+
+const coder = AbiCoder.defaultAbiCoder();
+const V4_SWAP = '0x10';
+const SWAP_EXACT_IN_SETTLE_TAKE = '0x070c0f';
+const EXACT_IN = 'tuple(address,tuple(address,uint24,int24,address,bytes)[],uint256[],uint128,uint128)';
+
+const sel = (iface, name) => iface.getFunction(name).selector;
+const SEL = {
+  swapExactIn: sel(ROUTER, 'swapExactIn'),
+  approve: sel(ERC20, 'approve'),
+  transfer: sel(ERC20, 'transfer'),
+  distribute: sel(TOKEN, 'distribute'), // the same selector on the token and the splitter
+  collect: sel(SPLITTER, 'collect'),
+  claim: sel(HOOK, 'claim'),
+  permit2Approve: sel(PERMIT2, 'approve'),
+  execute: sel(UNIVERSAL_ROUTER, 'execute'),
+};
+
+// Selector → a readable name, so a refusal says what was attempted (updateRecipient, rotate, …).
+const NAMES = new Map();
+for (const [label, iface] of [['LaunchHook', HOOK], ['FeeSplitter', SPLITTER], ['LaunchRouter', ROUTER], ['token', TOKEN]]) {
+  iface.forEachFunction((f) => { if (!NAMES.has(f.selector)) NAMES.set(f.selector, `${label}.${f.name}`); });
+}
+const nameOf = (s) => NAMES.get(s) || `selector ${s}`;
+
+const addr = (a) => (a ? getAddress(a) : null);
+const same = (a, b) => Boolean(a && b) && getAddress(a) === getAddress(b);
+const selectorOf = (data) => (typeof data === 'string' && data.length >= 10 ? data.slice(0, 10).toLowerCase() : null);
+const isPlain = (data) => data === undefined || data === null || data === '0x' || data === '';
+
+function decode(iface, name, data) {
+  try { return iface.decodeFunctionData(name, data); } catch { return null; }
+}
+
+function sameKey(k, key) {
+  return same(k.currency0, key.currency0) && same(k.currency1, key.currency1) && Number(k.fee) === Number(key.fee)
+    && Number(k.tickSpacing) === Number(key.tickSpacing) && same(k.hooks, key.hooks);
+}
+
+function samePath(path, route) {
+  if (!Array.isArray(route) || path.length !== route.length) return false;
+  return path.every((h, i) => same(h[0], route[i].intermediateCurrency) && Number(h[1]) === Number(route[i].fee)
+    && Number(h[2]) === Number(route[i].tickSpacing) && same(h[3], route[i].hooks) && String(h[4]).toLowerCase() === '0x');
+}
+
+function buildAllowlist({ poolInfo, tradingAddress = null, feeAddress = null, ownerAddress = null, splitter = null, gasRoute = null }) {
+  const trading = addr(tradingAddress);
+  const fee = addr(feeAddress);
+  const owner = addr(ownerAddress);
+  const split = addr(splitter);
+  const router = addr(poolInfo.addresses.router);
+  const permit2 = addr(poolInfo.addresses.permit2);
+  const universalRouter = addr(poolInfo.addresses.universalRouter);
+  const hook = addr(poolInfo.hook);
+  const token = addr(poolInfo.token);
+  const quote = poolInfo.quoteIsNative ? null : addr(poolInfo.quote);
+  const route = quote && Array.isArray(gasRoute) && gasRoute.length ? gasRoute : null;
+
+  function gasRouteRefusal(data) {
+    const a = decode(UNIVERSAL_ROUTER, 'execute', data);
+    if (!a) return 'Universal Router execute: undecodable';
+    if (String(a[0]).toLowerCase() !== V4_SWAP || a[1].length !== 1) return 'Universal Router execute: only one V4_SWAP command';
+    try {
+      const [actions, params] = coder.decode(['bytes', 'bytes[]'], a[1][0]);
+      if (String(actions).toLowerCase() !== SWAP_EXACT_IN_SETTLE_TAKE || params.length !== 3) return 'Universal Router execute: only SWAP_EXACT_IN, SETTLE_ALL, TAKE_ALL';
+      const [[currencyIn, path]] = coder.decode([EXACT_IN], params[0]);
+      const [settle] = coder.decode(['address', 'uint256'], params[1]);
+      const [take] = coder.decode(['address', 'uint256'], params[2]);
+      if (!same(currencyIn, quote) || !same(settle, quote)) return 'gas route: it must spend the quote';
+      if (getAddress(take) !== ZeroAddress) return 'gas route: it must take HYPE';
+      if (!samePath(path, route)) return 'gas route: not the configured route';
+      return null;
+    } catch {
+      return 'Universal Router execute: undecodable swap';
+    }
+  }
+
+  // null when allowed, else why not.
+  function tradingRefusal({ to, data, value }) {
+    if (isPlain(data)) {
+      return owner && to === owner && value > 0n ? null : `plain HYPE from the trading wallet goes only to OWNER_ADDRESS, not ${to}`;
+    }
+    const s = selectorOf(data);
+    if (to === router) {
+      if (s !== SEL.swapExactIn) return `LaunchRouter: only swapExactIn (got ${nameOf(s)})`;
+      const a = decode(ROUTER, 'swapExactIn', data);
+      if (!a) return 'LaunchRouter.swapExactIn: undecodable';
+      const p = a[0];
+      if (!sameKey(p.key, poolInfo.key)) return 'swapExactIn: not this token\'s pool';
+      if (!same(p.recipient, trading)) return 'swapExactIn: the recipient must be the trading wallet';
+      const hypeIn = poolInfo.quoteIsNative && Boolean(p.zeroForOne) === Boolean(poolInfo.quoteIsCurrency0);
+      if (value !== (hypeIn ? BigInt(p.amountIn) : 0n)) return 'swapExactIn: value must equal amountIn on a HYPE buy and be 0 otherwise';
+      return null;
+    }
+    if (value !== 0n) return `HYPE sent with a call to ${to}`;
+    if (to === token) {
+      if (s === SEL.distribute) return null;
+      if (s === SEL.approve) {
+        const a = decode(ERC20, 'approve', data);
+        return a && same(a[0], router) ? null : 'token approve: only to LaunchRouter';
+      }
+      return `token: only approve(LaunchRouter) and distribute() (got ${nameOf(s)})`;
+    }
+    if (quote && to === quote) {
+      if (s === SEL.approve) {
+        const a = decode(ERC20, 'approve', data);
+        if (a && same(a[0], router)) return null;
+        if (a && route && same(a[0], permit2)) return null;
+        return route ? 'quote approve: only to LaunchRouter or Permit2' : 'quote approve: only to LaunchRouter';
+      }
+      if (s === SEL.transfer) {
+        const a = decode(ERC20, 'transfer', data);
+        return a && owner && same(a[0], owner) ? null : 'quote transfer from the trading wallet: only to OWNER_ADDRESS';
+      }
+      return `quote: only approve and transfer (got ${nameOf(s)})`;
+    }
+    if (split && to === split) {
+      if (s === SEL.distribute) return null;
+      if (s === SEL.collect) {
+        const a = decode(SPLITTER, 'collect', data);
+        return a && same(a[0], trading) ? null : 'FeeSplitter.collect: only to the trading wallet';
+      }
+      return `FeeSplitter: only distribute() and collect(tradingWallet, …) (got ${nameOf(s)})`;
+    }
+    if (route && to === permit2) {
+      if (s !== SEL.permit2Approve) return `Permit2: only approve (got ${nameOf(s)})`;
+      const a = decode(PERMIT2, 'approve', data);
+      return a && same(a[0], quote) && same(a[1], universalRouter) ? null : 'Permit2.approve: only the quote, for the Universal Router';
+    }
+    if (route && to === universalRouter) {
+      if (s !== SEL.execute) return `Universal Router: only execute (got ${nameOf(s)})`;
+      return gasRouteRefusal(data);
+    }
+    return `the trading wallet may not call ${to} (${nameOf(s)})`;
+  }
+
+  function feeRefusal({ to, data, value }) {
+    const payee = same(to, trading) || (owner && same(to, owner));
+    if (isPlain(data)) {
+      return payee && value > 0n ? null : `plain HYPE from the fee wallet goes only to the trading wallet or OWNER_ADDRESS, not ${to}`;
+    }
+    if (value !== 0n) return `HYPE sent with a call to ${to}`;
+    const s = selectorOf(data);
+    if (to === hook) {
+      if (s !== SEL.claim) return `LaunchHook: the fee wallet may only claim (got ${nameOf(s)})`;
+      const a = decode(HOOK, 'claim', data);
+      return a && String(a[0]).toLowerCase() === String(poolInfo.poolId).toLowerCase() && same(a[1], fee)
+        ? null : 'LaunchHook.claim: only this pool, paid to the fee wallet';
+    }
+    if (quote && to === quote && s === SEL.transfer) {
+      const a = decode(ERC20, 'transfer', data);
+      return a && (same(a[0], trading) || (owner && same(a[0], owner))) ? null : 'quote transfer from the fee wallet: only to the trading wallet or OWNER_ADDRESS';
+    }
+    return `the fee wallet may not call ${to} (${nameOf(s)})`;
+  }
+
+  // Throws NotAllowedError unless `from` may send `tx` ({ to, data, value }).
+  function check(from, tx) {
+    if (!tx || typeof tx !== 'object') throw new NotAllowedError('a transaction must be a plain { to, data, value } object');
+    if (!tx.to) throw new NotAllowedError('no contract creation');
+    const f = addr(from);
+    const body = { to: addr(tx.to), data: tx.data, value: BigInt(tx.value ?? 0) };
+    let why;
+    if (trading && f === trading) why = tradingRefusal(body);
+    else if (fee && f === fee) why = feeRefusal(body);
+    else why = `${f} is neither the trading wallet nor the fee wallet`;
+    if (why) throw new NotAllowedError(why);
+  }
+
+  return {
+    check,
+    allows(from, tx) {
+      try { check(from, tx); return true; } catch { return false; }
+    },
+  };
+}
+
+// The sender, with the allowlist checked before anything is signed: send() checks the body it is
+// given, resend() decodes the stored signed bytes and checks those. A refusal is a rejected promise,
+// so runStep records it like any other refusal.
+function guardAllowlist(sender, allowlist) {
+  return {
+    send(args) {
+      try {
+        if (typeof args.tx === 'function') throw new NotAllowedError('a transaction built from fees cannot be checked before signing');
+        allowlist.check(args.wallet.address, args.tx);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+      return sender.send(args);
+    },
+    resend(args) {
+      try {
+        const tx = Transaction.from(args.raw);
+        if (!same(tx.from, args.address)) throw new NotAllowedError('the stored bytes were not signed by this wallet');
+        allowlist.check(tx.from, { to: tx.to, data: tx.data, value: tx.value });
+      } catch (err) {
+        return Promise.reject(err instanceof NotAllowedError ? err : new NotAllowedError(`unreadable stored bytes: ${err.message}`));
+      }
+      return sender.resend(args);
+    },
+  };
+}
+
+module.exports = { buildAllowlist, guardAllowlist, NotAllowedError };
