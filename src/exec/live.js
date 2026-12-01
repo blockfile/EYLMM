@@ -172,8 +172,13 @@ async function liveSwap({ ctx, db, poolInfo, proposal, decisionId, config }) {
     });
   } catch (err) {
     if (err instanceof SendError && err.action === 'reverted' && err.hash) {
-      const receipt = await ctx.read.call('eth_getTransactionReceipt', [err.hash]);
-      return trade(await revertedFields(ctx, { ...facts, hash: err.hash, receipt }));
+      // The send is mined: if reading it back fails, leave the trade pending so resolvePendingTrades books it.
+      try {
+        const receipt = await ctx.read.call('eth_getTransactionReceipt', [err.hash]);
+        return trade(await revertedFields(ctx, { ...facts, hash: err.hash, receipt }));
+      } catch {
+        return trade(pendingFields({ ...facts, hash: err.hash }));
+      }
     }
     if (err && err.maybeSent) {
       const row = await ctx.repo.findSend(keyOf(decisionId, 'swap'));
@@ -181,7 +186,12 @@ async function liveSwap({ ctx, db, poolInfo, proposal, decisionId, config }) {
     }
     throw refusal(err);
   }
-  return trade(await filledFields(ctx, { poolInfo, ...facts, hash: r.hash, receipt: r.receipt }));
+  try {
+    return trade(await filledFields(ctx, { poolInfo, ...facts, hash: r.hash, receipt: r.receipt }));
+  } catch {
+    // Mined, but the fill could not be read now: pending, so resolvePendingTrades re-reads and books it.
+    return trade(pendingFields({ ...facts, hash: r.hash }));
+  }
 }
 
 // Live trades left 'pending' are finished once their swap's ledger row is settled (step 2 of the

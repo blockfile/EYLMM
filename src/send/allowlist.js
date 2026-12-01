@@ -181,7 +181,7 @@ function buildAllowlist({ poolInfo, tradingAddress = null, feeAddress = null, ow
   }
 
   // Throws NotAllowedError unless `from` may send `tx` ({ to, data, value }).
-  function check(from, tx) {
+  function checkBody(from, tx) {
     if (!tx || typeof tx !== 'object') throw new NotAllowedError('a transaction must be a plain { to, data, value } object');
     if (!tx.to) throw new NotAllowedError('no contract creation');
     const f = addr(from);
@@ -191,6 +191,15 @@ function buildAllowlist({ poolInfo, tradingAddress = null, feeAddress = null, ow
     else if (fee && f === fee) why = feeRefusal(body);
     else why = `${f} is neither the trading wallet nor the fee wallet`;
     if (why) throw new NotAllowedError(why);
+  }
+
+  function check(from, tx) {
+    try {
+      checkBody(from, tx);
+    } catch (err) {
+      // Total: anything malformed is a refusal, never a plain error that runStep would treat as maybe-sent.
+      throw err instanceof NotAllowedError ? err : new NotAllowedError(`malformed transaction: ${err && err.message}`);
+    }
   }
 
   return {
@@ -211,7 +220,7 @@ function guardAllowlist(sender, allowlist) {
         if (typeof args.tx === 'function') throw new NotAllowedError('a transaction built from fees cannot be checked before signing');
         allowlist.check(args.wallet.address, args.tx);
       } catch (err) {
-        return Promise.reject(err);
+        return Promise.reject(err instanceof NotAllowedError ? err : new NotAllowedError(`malformed transaction: ${err && err.message}`));
       }
       return sender.send(args);
     },

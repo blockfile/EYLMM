@@ -204,3 +204,34 @@ test('a zero quote, a dry-run context and a wallet off the allowlist each send n
   assert.equal(c.world.attempts.length, 0, 'refused before signing');
   assert.equal((await c.ctx.repo.findSend(swapKey(decisionId))).status, 'refused');
 });
+
+test('a swap mined but unreadable afterwards is pending with its hash, and resolvePendingTrades books it', async () => {
+  const { world, config, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  const decisionId = (nextDecision += 1);
+  const p = proposal(world, 'buy', E18);
+  const real = ctx.read.call.bind(ctx.read);
+  let broken = true;
+  ctx.read.call = async (m, a) => {
+    if (broken && m === 'eth_getBlockByNumber' && a[0] !== 'latest') throw new Error('rpc down');
+    return real(m, a);
+  };
+  const trade = await liveSwap({ ctx, db, poolInfo, proposal: p, decisionId, config });
+  assert.equal(trade.status, 'pending');
+  assert.equal(trade.txHash, world.sent[0].hash);
+  broken = false;
+  await db.collection('trades').insertOne({ ...trade, id: 9003 });
+  const done = (await resolvePendingTrades({ ctx, db, poolInfo })).find((d) => d.trade.id === 9003);
+  assert.equal(done.outcome, 'live_filled');
+});
+
+test('a malformed transaction is refused before signing: a refused row, not pending', async () => {
+  const { world, config, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  const decisionId = (nextDecision += 1);
+  const inner = ctx.sender;
+  ctx.sender = { ...inner, send: (args) => inner.send({ ...args, tx: { ...args.tx, value: 1.5 } }), resend: inner.resend };
+  await assert.rejects(liveSwap({ ctx, db, poolInfo, proposal: proposal(world, 'buy', E18), decisionId, config }), NotAllowedError);
+  assert.equal(world.attempts.length, 0);
+  assert.equal((await ctx.repo.findSend(swapKey(decisionId))).status, 'refused');
+});

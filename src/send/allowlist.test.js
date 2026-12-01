@@ -190,3 +190,14 @@ test('the coder used for the route check reads what encodeExactIn writes', () =>
   assert.equal(UNIVERSAL_ROUTER.getFunction('execute').inputs.length, 3);
   assert.ok(ERC20.getFunction('transfer'));
 });
+
+test('check is total: malformed input is a NotAllowedError, never a plain error', () => {
+  const a = list(erc);
+  const good = buildSell(swapArgs(erc));
+  refused(a, trading.address, { ...good, to: '0x' + 'aB'.repeat(20) }); // bad checksum
+  refused(a, trading.address, { to: '0x', data: '0x', value: 0n });
+  refused(a, trading.address, { ...good, value: 1.5 });
+  const dirty = buildApprove({ token: W.quote, spender: W.router, amount: 1n });
+  dirty.data = dirty.data.slice(0, 10) + 'ff' + dirty.data.slice(12);
+  refused(a, trading.address, dirty);
+});
