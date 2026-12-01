@@ -108,13 +108,20 @@ function abnormal(steps, rand, { fromSec }) {
 
 // kind: 'thin' | 'selloff' | 'abnormal'. seed: the segment id. opts.fromSec: the time (seconds)
 // the random point may fall from; pass the segment's start (segment.fromSec, the time of
-// buildSteps' steps[scoredFrom]) so it never falls in the warm-up; default the first step.
-// opts.poolMeta: needed by 'selloff'. → new steps.
+// buildSteps' steps[scoredFrom]) so it never falls in the warm-up; default the first step. It must
+// lie within the steps' times, so a step index or a time in ms is refused rather than leaving the
+// scenario outside its segment. opts.poolMeta: needed by 'selloff'. → new steps.
 function applyStress(kind, steps, seed, { fromSec = null, poolMeta = null } = {}) {
   if (!STRESS_KINDS.includes(kind)) throw new Error(`applyStress: kind must be one of ${STRESS_KINDS.join(', ')}, got ${kind}`);
   if (!Array.isArray(steps)) throw new Error('applyStress: steps must be an array');
   if (typeof seed !== 'string' || !seed.length) throw new Error('applyStress: the seed must be a non-empty string (the segment id)');
   if (fromSec !== null && !Number.isFinite(fromSec)) throw new Error(`applyStress: fromSec must be a time in seconds, got ${fromSec}`);
+  if (fromSec !== null && steps.length) {
+    const first = steps[0].t;
+    const last = steps[steps.length - 1].t;
+    if (fromSec < first) throw new Error(`applyStress: fromSec ${fromSec} is before the first step (${first}); it must be a time in seconds, not a step index`);
+    if (fromSec > last) throw new Error(`applyStress: fromSec ${fromSec} is after the last step (${last}); it must be a time in seconds`);
+  }
   const from = fromSec ?? (steps.length ? steps[0].t : 0);
   const rand = seededRandom(`${seed}:${kind}`);
   if (kind === 'thin') return thin(steps);

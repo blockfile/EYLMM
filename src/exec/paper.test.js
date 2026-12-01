@@ -114,3 +114,21 @@ test('a wait proposal cannot be filled', async () => {
   const { rpc } = routerRpc({ quote: () => 1n });
   await assert.rejects(() => fillWith(rpc, { proposal: buy({ action: 'wait' }) }), /cannot fill/);
 });
+
+// The pure parts of paperFill, which the learner's replay (src/learn/replay/run.js) calls too.
+const { paperLegs, paperReverts } = require('./paper');
+
+test('paperLegs: the legs that move, and the hook\'s fee on the quote leg: off the quote in on a buy, off the quote out on a sell', () => {
+  assert.deepEqual(paperLegs({ side: 'buy', amountInRaw: E18, outRaw: 996n * E18, feePips: 10000 }), { quoteRaw: E18, tokenRaw: 996n * E18, feeRaw: E18 / 100n });
+  // A sell that received 990 after a 1 % fee: the pool paid 1000, the hook kept 10.
+  assert.deepEqual(paperLegs({ side: 'sell', amountInRaw: 5n * E18, outRaw: 990n * E18, feePips: 10000 }), { quoteRaw: 990n * E18, tokenRaw: 5n * E18, feeRaw: 10n * E18 });
+  assert.equal(paperLegs({ side: 'sell', amountInRaw: 1n, outRaw: 5n, feePips: 1_000_000 }).feeRaw, 0n);
+  assert.equal(paperLegs({ side: 'buy', amountInRaw: E18, outRaw: 1n, feePips: undefined }).feeRaw, 0n);
+});
+
+test('paperReverts: a swap that would revert at the landing block, or would deliver under its minimum out', () => {
+  assert.equal(paperReverts(null, 1n), true);
+  assert.equal(paperReverts(994n, 995n), true);
+  assert.equal(paperReverts(995n, 995n), false);
+  assert.equal(paperReverts(995n, '995'), false);
+});

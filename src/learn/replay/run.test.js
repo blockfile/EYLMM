@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { liveConfig } = require('../../../test/helpers/liveWorld');
-const { stepsFrom, midsOf, POOL_META } = require('../../../test/helpers/replaySteps');
+const { stepsFrom, midsOf, POOL_META, T0 } = require('../../../test/helpers/replaySteps');
 const { baselineParams, withParam, strategyOf } = require('../../strategy/params');
 const { quoteOut } = require('./impact');
 const { replayVersion, prepareMarket, scoreOf, statsOf } = require('./run');
@@ -92,7 +92,7 @@ test('a drawdown kill ends the segment at that step, valued there, and marks it 
   const steps = stepsFrom(midsOf(60 + 80 + H, (i) => 0.001 * (i < 60 ? 1 : 1 - (0.4 * (Math.min(i, 140) - 60)) / 80)));
   const r = replay(steps);
   assert.equal(r.breached, true);
-  assert.equal(r.breach, 'drawdown');
+  assert.equal(r.dailyLossTrips, 1, 'the daily loss tripped first');
   const last = r.trace[r.trace.length - 1];
   assert.equal(last.outcome, 'killed');
   assert.ok(r.scoredSteps < steps.length && r.scoredSteps === r.trace.length);
@@ -101,17 +101,28 @@ test('a drawdown kill ends the segment at that step, valued there, and marks it 
   assert.ok(r.trace.some((e) => e.outcome === 'paused'), 'the daily loss tripped first');
 });
 
-test('a daily loss stops trading for the rest of the UTC day and marks the segment breached; the segment is still valued to its end', () => {
+test('a daily loss stops trading for the rest of the UTC day and is counted, but is no breach (spec 7.4); the segment is still valued to its end', () => {
   // Down 14 % over 20 min, then flat for two hours: about 7 % of capital, under the 15 % drawdown.
   const steps = stepsFrom(midsOf(60 + 80 + 2 * H, (i) => 0.001 * (i < 60 ? 1 : 1 - (0.14 * (Math.min(i, 140) - 60)) / 80)));
   const r = replay(steps);
-  assert.equal(r.breach, 'daily_loss');
-  assert.equal(r.breached, true);
+  assert.equal(r.dailyLossTrips, 1);
+  assert.equal(r.breached, false);
+  assert.equal('breach' in r, false);
   assert.equal(r.scoredSteps, steps.length);
   const first = r.trace.findIndex((e) => e.outcome === 'paused');
   assert.ok(first > 60);
   assert.ok(r.trace.slice(first).every((e) => e.outcome === 'paused'), 'no decision after the trip');
   assert.ok(r.endCapitalQuote < r.startCapitalQuote);
+});
+
+test('a daily loss on each of two UTC days counts two trips, once each however long the pause', () => {
+  // From 23:00: down 14 % by 23:35, flat over midnight (a new day start), down 14 % more by 00:35.
+  const fall = (i) => (0.14 * (Math.min(Math.max(i, 60), 140) - 60)) / 80 + (0.14 * (Math.min(Math.max(i, 300), 380) - 300)) / 80;
+  const steps = stepsFrom(midsOf(500, (i) => 0.001 * (1 - fall(i))), { startSec: T0 - 3600 });
+  const r = replay(steps, { limits: { ...LIMITS, maxDrawdownPct: 25 } });
+  assert.equal(r.dailyLossTrips, 2);
+  assert.equal(r.breached, false);
+  assert.ok(r.trace.some((e) => e.t >= T0 && e.t < steps[300].t && e.outcome !== 'paused'), 'trading resumed at 00:00');
 });
 
 test('a paper fill lands PAPER_LATENCY_SEC later, on the step it lands on, and nothing is decided while it is on its way', () => {
@@ -164,6 +175,31 @@ test('the volume_share check runs as in production: a pool with little volume bl
   assert.ok(blocked.every((e) => e.failing.includes('volume_share')));
 });
 
+test('depth is probed every DEPTH_EVERY_TICKS steps, as the agent probes, and the last probe holds in between', () => {
+  // Thin liquidity at steps 1-2 and 4-5 (no tokens to value, so only the probe sees it).
+  const steps = stepsFrom(midsOf(12, () => 0.001));
+  for (const i of [1, 2, 4, 5]) steps[i] = { ...steps[i], liquidity: 10n ** 21n };
+  const states = (every) => replay(steps, { cfg: liveConfig({ DEPTH_EVERY_TICKS: every }), params: withParam(BASE, 'targetTokenPct', 0) }).trace.map((e) => e.rulesState);
+  const [C, T] = ['calm', 'thin'];
+  assert.deepEqual(states('4'), [C, C, C, C, T, T, T, T, C, C, C, C]);
+  assert.deepEqual(states('1'), [C, T, T, C, T, T, C, C, C, C, C, C]);
+});
+
+test('inventoryDevPct is time-weighted: a step that could not be read or valued holds the last share', () => {
+  // One buy (the trade gap is an hour) into a dip that then stays flat, so the share is constant
+  // after the fill: replaying with 20 of those steps unreadable gives the same time-weighted mean.
+  const limits = { ...LIMITS, minTradeGapSec: 3600 };
+  const steps = stepsFrom(stepMids(60, 20, 0.97));
+  const gappy = steps.map((s, i) => (i >= 30 && i < 50 ? { ...s, liquidity: null } : s));
+  const all = replay(steps, { limits });
+  const gap = replay(gappy, { limits });
+  assert.equal(all.fills, 1);
+  assert.equal(gap.fills, 1);
+  assert.equal(gap.scoredSteps, 40);
+  close(gap.inventoryDevPct, all.inventoryDevPct, 1e-12);
+  assert.ok(all.inventoryDevPct > 1, 'the buy moved the share');
+});
+
 test('a step the agent could not have priced (no liquidity or no pool price) is skipped', () => {
   const steps = stepsFrom(stepMids(40, 20, 0.97));
   steps[5] = { ...steps[5], liquidity: null };
@@ -188,11 +224,11 @@ test('prepareMarket: a step that could not be read leaves its swaps to the next 
 test('a step whose valuation v4 would refuse is skipped as the agent skips a failed valuation, and the replay goes on', () => {
   // Liquidity of 1: selling the inventory would run the price past v4's limit, and so would the probes.
   const steps = stepsFrom(stepMids(40, 20, 0.97));
-  steps[10] = { ...steps[10], liquidity: 1n };
+  steps[12] = { ...steps[12], liquidity: 1n };
   const r = replay(steps);
-  assert.equal(r.trace[10].outcome, 'unpriced');
-  assert.equal(r.trace[10].rulesState, 'thin', 'a refused probe reads as full impact');
-  assert.equal(r.trace[10].ref, r.trace[9].ref, 'the reference price is not moved by a step that was not valued');
+  assert.equal(r.trace[12].outcome, 'unpriced');
+  assert.equal(r.trace[12].rulesState, 'thin', 'a refused probe reads as full impact');
+  assert.equal(r.trace[12].ref, r.trace[11].ref, 'the reference price is not moved by a step that was not valued');
   assert.equal(r.scoredSteps, 39);
   assert.ok(r.fills > 0);
 });
@@ -217,11 +253,17 @@ test('the same inputs give the same result, and a prepared market shared by vers
   assert.ok(a.fills > 0);
 });
 
-test('malformed inputs are refused: scoredFrom must be a step index, a prepared market must be these steps\', capital above 0', () => {
+test('malformed inputs are refused: scoredFrom must be a step index, a prepared market must be built from these very steps, capital above 0', () => {
   const steps = stepsFrom(stepMids(10, 5, 0.97));
   const run = (over) => replayVersion({ steps, scoredFrom: 0, poolMeta: POOL_META, strategy: strategyOf(BASE), limits: LIMITS, config, capitalQuote: '1000', ...over });
   for (const scoredFrom of [-1, 11, 1.5, steps[0].t, null]) assert.throws(() => run({ scoredFrom }), /scoredFrom must be a step index/);
-  assert.throws(() => run({ prepared: prepareMarket({ steps: steps.slice(1) }) }), /prepared market has 9 steps, not 10/);
+  // A market prepared from other steps would replay those (a stress scenario silently undone).
+  const notBuilt = /the prepared market was not built from these steps/;
+  assert.throws(() => run({ prepared: prepareMarket({ steps: steps.slice(1) }) }), notBuilt);
+  assert.throws(() => run({ prepared: prepareMarket({ steps: structuredClone(steps) }) }), notBuilt, 'an equal copy is not these steps');
+  assert.throws(() => run({ prepared: prepareMarket({ steps }).slice() }), notBuilt, 'not prepareMarket\'s own output');
+  assert.throws(() => run({ steps: null, prepared: prepareMarket({ steps }) }), notBuilt, 'the steps must come with it');
+  assert.equal(run({ prepared: prepareMarket({ steps }) }).scoredSteps, 10);
   assert.throws(() => run({ capitalQuote: '0' }), /capitalQuote must be above 0/);
   assert.equal(run({ scoredFrom: 10 }).scoredSteps, 0, 'scoredFrom = steps.length: all warm-up, nothing scored');
 });

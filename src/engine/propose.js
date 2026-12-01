@@ -13,38 +13,44 @@ function waitProposal(signal, poolRead, reason = signal.reason) {
   };
 }
 
-// Spec 5.1 "The result is a proposal": the amount in, the expected out from quoteExactIn at the
-// block that was read, the minimum out after slippage, and the price impact beyond the fee.
-async function buildProposal({ rpc, poolInfo, poolRead, signal, balances, engine }) {
-  if (signal.action !== 'buy' && signal.action !== 'sell') return waitProposal(signal, poolRead);
-  const side = signal.action;
-  const { mid } = poolRead;
+// The order a buy or sell signal asks for: a buy spends sizeQuote of the quote; a sell spends
+// sizeQuote's worth of tokens at mid, at most the tokens held (tokenRaw). Pure.
+// → { amountInRaw, amountInQuote }, or { wait: reason } when there is nothing to trade or the
+// amount is under MIN_TRADE_QUOTE.
+function orderSize({ signal, mid, tokenRaw, poolInfo, engine }) {
   let amountInRaw;
   let amountInQuote;
-  if (side === 'buy') {
+  if (signal.action === 'buy') {
     amountInRaw = rawOf(signal.sizeQuote, poolInfo.quoteDecimals);
     amountInQuote = toNum(amountInRaw, poolInfo.quoteDecimals);
   } else {
     const wanted = rawOf(signal.sizeQuote / mid, poolInfo.tokenDecimals);
-    const have = BigInt(balances.tokenRaw ?? 0);
+    const have = BigInt(tokenRaw ?? 0);
     amountInRaw = wanted < have ? wanted : have;
     amountInQuote = toNum(amountInRaw, poolInfo.tokenDecimals) * mid;
   }
-  if (amountInRaw <= 0n) return waitProposal(signal, poolRead, side === 'sell' ? 'no_tokens' : 'below_min_trade');
-  if (amountInQuote < Number(engine.minTradeQuote)) return waitProposal(signal, poolRead, 'below_min_trade');
+  if (amountInRaw <= 0n) return { wait: signal.action === 'sell' ? 'no_tokens' : 'below_min_trade' };
+  if (amountInQuote < Number(engine.minTradeQuote)) return { wait: 'below_min_trade' };
+  return { amountInRaw, amountInQuote };
+}
 
-  const expectedOutRaw = await quoteExactInAt(rpc, poolInfo, { side, amountInRaw, blockTag: poolRead.blockNumber });
-  const minOutRaw = (expectedOutRaw * BigInt(10000 - engine.slippageBps)) / 10000n;
+// The minimum out after SLIPPAGE_BPS, rounded down.
+const minOutOf = (expectedOutRaw, slippageBps) => (BigInt(expectedOutRaw) * BigInt(10000 - slippageBps)) / 10000n;
+
+// The proposal for an order (orderSize's) and its quote at the block read. Pure.
+function tradeProposal({ signal, poolRead, poolInfo, order, expectedOutRaw, engine }) {
+  const side = signal.action;
+  const { mid } = poolRead;
   return {
     action: side,
     reason: signal.reason,
     d: signal.d,
     t: signal.t,
-    amountInRaw,
-    amountInQuote,
+    amountInRaw: order.amountInRaw,
+    amountInQuote: order.amountInQuote,
     expectedOutRaw,
-    minOutRaw,
-    impactBps: impactBps({ side, amountInRaw, amountOutRaw: expectedOutRaw, mid, totalFee: poolRead.totalFee, poolInfo }),
+    minOutRaw: minOutOf(expectedOutRaw, engine.slippageBps),
+    impactBps: impactBps({ side, amountInRaw: order.amountInRaw, amountOutRaw: expectedOutRaw, mid, totalFee: poolRead.totalFee, poolInfo }),
     blockNumber: poolRead.blockNumber,
     blockTime: poolRead.blockTime,
     state: signal.state,
@@ -52,4 +58,14 @@ async function buildProposal({ rpc, poolInfo, poolRead, signal, balances, engine
   };
 }
 
-module.exports = { buildProposal };
+// Spec 5.1 "The result is a proposal": the amount in, the expected out from quoteExactIn at the
+// block that was read, the minimum out after slippage, and the price impact beyond the fee.
+async function buildProposal({ rpc, poolInfo, poolRead, signal, balances, engine }) {
+  if (signal.action !== 'buy' && signal.action !== 'sell') return waitProposal(signal, poolRead);
+  const order = orderSize({ signal, mid: poolRead.mid, tokenRaw: balances.tokenRaw, poolInfo, engine });
+  if (order.wait) return waitProposal(signal, poolRead, order.wait);
+  const expectedOutRaw = await quoteExactInAt(rpc, poolInfo, { side: signal.action, amountInRaw: order.amountInRaw, blockTag: poolRead.blockNumber });
+  return tradeProposal({ signal, poolRead, poolInfo, order, expectedOutRaw, engine });
+}
+
+module.exports = { buildProposal, waitProposal, orderSize, minOutOf, tradeProposal };

@@ -92,3 +92,38 @@ test('a buy sized at exactly MAX_TRADE_QUOTE never exceeds that cap in raw units
   assert.ok(p.amountInRaw <= toRaw(cap, poolInfo.quoteDecimals), `${p.amountInRaw} exceeds the cap`);
   assert.equal(p.amountInRaw, toRaw(cap, poolInfo.quoteDecimals));
 });
+
+// The pure parts of buildProposal, which the learner's replay (src/learn/replay/run.js) calls too.
+const { orderSize, minOutOf, tradeProposal, waitProposal } = require('./propose');
+
+test('orderSize: a buy spends sizeQuote of the quote; a sell its worth in tokens at mid, at most the tokens held; nothing to trade, or under MIN_TRADE_QUOTE, waits', () => {
+  const size = (o, tokenRaw = 5000n * E18, engine = ENGINE) => orderSize({ signal: signal(o), mid: 0.001, tokenRaw, poolInfo, engine });
+  assert.deepEqual(size({}), { amountInRaw: E18, amountInQuote: 1 });
+  assert.deepEqual(size({ action: 'sell' }), { amountInRaw: 1000n * E18, amountInQuote: 1 });
+  assert.deepEqual(size({ action: 'sell' }, 400n * E18), { amountInRaw: 400n * E18, amountInQuote: 0.4 });
+  assert.deepEqual(size({ action: 'sell' }, 400n * E18, { ...ENGINE, minTradeQuote: '0.5' }), { wait: 'below_min_trade' });
+  assert.deepEqual(size({ action: 'sell' }, 0n), { wait: 'no_tokens' });
+  assert.deepEqual(size({ action: 'sell' }, '400000000000000000000'), { amountInRaw: 400n * E18, amountInQuote: 0.4 }, 'a stored decimal string');
+  assert.deepEqual(size({ sizeQuote: 0.05 }), { wait: 'below_min_trade' });
+  assert.deepEqual(size({ sizeQuote: 0 }), { wait: 'below_min_trade' });
+});
+
+test('minOutOf: the expected out less SLIPPAGE_BPS, rounded down', () => {
+  assert.equal(minOutOf(1000n, 50), 995n);
+  assert.equal(minOutOf(999n, 50), 994n);
+  assert.equal(minOutOf('1000', 0), 1000n);
+});
+
+test('buildProposal is orderSize, the quote at the read block, then tradeProposal (or waitProposal)', async () => {
+  const { rpc } = routerRpc({ quote });
+  for (const s of [signal(), signal({ action: 'sell' })]) {
+    const order = orderSize({ signal: s, mid: poolRead.mid, tokenRaw: balances().tokenRaw, poolInfo, engine: ENGINE });
+    const expectedOutRaw = quote(s.action, order.amountInRaw);
+    assert.deepEqual(await propose(rpc, { signal: s }), tradeProposal({ signal: s, poolRead, poolInfo, order, expectedOutRaw, engine: ENGINE }));
+  }
+  const sell = tradeProposal({ signal: signal({ action: 'sell' }), poolRead: { ...poolRead, buyFee: 30000 }, poolInfo, order: { amountInRaw: E18, amountInQuote: 0.001 }, expectedOutRaw: 1000n, engine: ENGINE });
+  assert.equal(sell.feePips, 10000, 'a sell pays the total fee, never the buy fee');
+  assert.equal(sell.minOutRaw, 995n);
+  const w = signal({ action: 'wait', reason: 'inside_band', sizeQuote: 0 });
+  assert.deepEqual(await propose(rpc, { signal: w }), waitProposal(w, poolRead));
+});

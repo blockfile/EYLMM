@@ -29,6 +29,19 @@ test('the three kinds, and an unknown kind or a missing seed refused', () => {
   assert.throws(() => applyStress('selloff', steps, 'seg'), /poolMeta/);
 });
 
+test('fromSec must be a time in seconds within the steps, so a scenario can never silently miss its segment', () => {
+  const steps = stepsFrom(wave(3 * H));
+  const opts = (fromSec) => ({ fromSec, poolMeta: POOL_META });
+  for (const kind of STRESS_KINDS) {
+    for (const bad of [NaN, Infinity, '100', {}]) assert.throws(() => applyStress(kind, steps, 'seg', opts(bad)), /fromSec must be a time in seconds/);
+    assert.throws(() => applyStress(kind, steps, 'seg', opts(H)), /fromSec \d+ is before the first step/, 'a step index, not a time');
+    assert.throws(() => applyStress(kind, steps, 'seg', opts(steps[H].t * 1000)), /fromSec \d+ is after the last step/, 'milliseconds, not seconds');
+    assert.doesNotThrow(() => applyStress(kind, steps, 'seg', opts(steps[0].t)));
+    assert.doesNotThrow(() => applyStress(kind, steps, 'seg', opts(steps[steps.length - 1].t)));
+  }
+  assert.deepEqual(applyStress('selloff', [], 'seg', opts(12345)), [], 'no steps, nothing to stress');
+});
+
 test('thin: every recorded liquidity halved, in its own type, prices and fees unchanged, so a trade\'s impact doubles', () => {
   const steps = stepsFrom(wave(20), { lpFeePips: 3000 });
   const before = structuredClone(steps);

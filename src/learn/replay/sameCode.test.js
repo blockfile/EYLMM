@@ -71,13 +71,14 @@ test('the agent\'s tick and replayVersion over the same recorded market make the
   // linear pricing nor the replay's v4 math moves a decision, its recorded liquidity the v4 range
   // of that depth (liquidityForDepth); a paper start of 500 quote and 500,000 tokens, which is the
   // replay's 1000 split at the baseline's 50 % at the first mid; every size capped by
-  // MAX_TRADE_QUOTE; a paper fill landing on the next tick (PAPER_LATENCY_SEC = the step).
+  // MAX_TRADE_QUOTE; a paper fill landing on the next tick (PAPER_LATENCY_SEC = the step); depth
+  // probed at the default DEPTH_EVERY_TICKS, by both.
   const world = liveWorld({ now: clock.now, quote: 'erc20', mid: 0.001, depthQuote: DEPTH_QUOTE });
   const pool = world.poolInfo();
   world.state.activeLiquidity = liquidityForDepth({ sqrtPriceX96: sqrtOf(0.001, pool), depthQuote: DEPTH_QUOTE, quoteDecimals: pool.quoteDecimals, quoteIsCurrency0: pool.quoteIsCurrency0 });
   const config = liveConfig({
     PAPER_START_QUOTE: '500', PAPER_START_TOKEN: '500000', PAPER_LATENCY_SEC: String(STEP_SEC),
-    MAX_TRADE_QUOTE: '10', DEPTH_EVERY_TICKS: '1',
+    MAX_TRADE_QUOTE: '10',
   });
   for (const p of PATH) {
     market.at(START_MS + p.tick * STEP_SEC * 1000, () => {

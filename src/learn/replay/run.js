@@ -7,9 +7,11 @@ const { toNum, toRaw, impactBps } = require('../../market/price');
 const { REFUSED_BPS } = require('../../market/depth');
 const { classifyByRules } = require('../../intel/rules');
 const { mergeStates } = require('../../intel/merge');
+const { waitProposal, orderSize, tradeProposal } = require('../../engine/propose');
 const { runChecks } = require('../../risk');
 const { paperBalances, lossEffects } = require('../../agent/checkContext');
 const { newPortfolio, applyFill, valuation, rollDay, utcDay } = require('../../exec/portfolio');
+const { paperLegs, paperReverts } = require('../../exec/paper');
 const { quoteOut, MIN_SQRT_PRICE, MAX_SQRT_PRICE } = require('./impact');
 
 // Spec 7.3 and 7.4: one strategy version over one recorded segment, through the agent's own pure
@@ -19,6 +21,9 @@ const DAY = 86400;
 const PIPS = 1_000_000n;
 const NONE = Object.freeze([]);
 const NO_PAUSES = Object.freeze({ pauses: Object.freeze({ operator: null, daily_loss: null, barred: null, claude: null }), kill: null });
+// Each prepareMarket output and the steps array it was built from, so a replay never runs one
+// segment's (or stress variant's) market under another's steps.
+const PREPARED_FROM = new WeakMap();
 
 const big = (x) => BigInt(x ?? 0);
 const present = (x) => x !== null && x !== undefined;
@@ -102,6 +107,7 @@ function prepareMarket({ steps }) {
     points = points.filter((p) => p.blockTime >= t - HOUR);
     points.push({ blockTime: t, mid: step.mid });
   }
+  PREPARED_FROM.set(out, steps);
   return out;
 }
 
@@ -143,24 +149,30 @@ function statsOf(trades, nowSec) {
 // Spec 7.3: one version over one segment.
 // - steps, scoredFrom: buildSteps' output (Task 10); scoredFrom is the index of the first scored
 //   step. prepared: prepareMarket({ steps }), passed when several versions replay the same steps
-//   (computed here when absent; it must have one entry per step).
+//   (computed here when absent). It must be prepareMarket's output for this very steps array: one
+//   built from other steps (another segment, or the unstressed ones) is refused.
 // - poolMeta: poolMetaOf's output, plus quoteIsNative: true when the quote is HYPE (the balance
 //   check's gas reserve); absent means an ERC-20 quote.
 // - strategy: a runtime view (strategyOf). limits: the operator's runtime limits (state.limits).
 // - capitalQuote (number or decimal string): split at the version's targetTokenPct at the first
 //   scored step's mid. Warm-up steps (before scoredFrom) move the reference price, the metric
-//   windows and the anomaly TTLs; they neither trade nor score.
+//   windows and the anomaly TTLs; they neither trade nor score. Depth is probed every
+//   DEPTH_EVERY_TICKS steps, counted from the first, as the agent counts its ticks (a step that could
+//   not be read uses its turn, as a tick whose read failed does), and the last probe holds between.
 // - trace: also return one entry per usable step: { t, mid, ref, rulesState, state, outcome,
 //   d?, action?, reason?, failing?, amountInRaw?, fill? }. Trace-only outcomes: warmup, paused,
 //   pending (a paper fill on its way), killed, unpriced (v4 would refuse the valuation's sale).
-// → { score, returnPct, maxDrawdownPct, inventoryDevPct, breached, breach: 'drawdown' |
-//     'daily_loss' | null, fills, outcomes: { [outcome]: n }, scoredSteps, startCapitalQuote,
-//     endCapitalQuote, trace? }. outcomes counts wait, blocked, paper_filled, paper_reverted,
-//     unfilled (decided too near the end to land) and error (a quote v4 would refuse).
+// → { score, returnPct, maxDrawdownPct, inventoryDevPct, breached, dailyLossTrips, fills,
+//     outcomes: { [outcome]: n }, scoredSteps, startCapitalQuote, endCapitalQuote, trace? }.
+//     breached: the drawdown kill tripped (spec 7.4); dailyLossTrips: how many times the daily
+//     loss paused trading (once per UTC day at most), which is no breach. outcomes counts wait,
+//     blocked, paper_filled, paper_reverted, unfilled (decided too near the end to land) and error
+//     (a quote v4 would refuse).
 function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, config, capitalQuote, prepared = null, trace = false }) {
+  if (prepared !== null && PREPARED_FROM.get(prepared) !== steps) {
+    throw new Error('replayVersion: the prepared market was not built from these steps (pass prepareMarket({ steps }) with the same steps array)');
+  }
   const market = prepared || prepareMarket({ steps });
-  if (!Array.isArray(market)) throw new Error('replayVersion: prepared must be prepareMarket\'s output');
-  if (Array.isArray(steps) && steps.length !== market.length) throw new Error(`replayVersion: the prepared market has ${market.length} steps, not ${steps.length}`);
   if (!Number.isInteger(scoredFrom) || scoredFrom < 0 || scoredFrom > market.length) {
     throw new Error(`replayVersion: scoredFrom must be a step index from 0 to ${market.length}, got ${scoredFrom}`);
   }
@@ -173,6 +185,8 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
   const latencySec = Number(config.paper.latencySec) || 0;
   const decaySec = (Number(config.learn.impactDecayMin) || 0) * 60;
   const target = strategy.targetTokenPct / 100;
+  const depthEvery = config.depthEveryTicks;
+  if (!(Number.isInteger(depthEvery) && depthEvery >= 1)) throw new Error(`replayVersion: config.depthEveryTicks must be a whole number >= 1, got ${depthEvery}`);
 
   const ours = []; // our trades, as statsOf reads them, plus each fill's own model impact
   const outcomes = {};
@@ -184,9 +198,21 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
   let portfolio = null;
   let pending = null; // { landSec, proposal, entry }: a paper fill on its way
   let pausedUntilMs = -Infinity;
-  let breach = null;
+  let killed = false;
+  let dailyLossTrips = 0;
   let fills = 0;
-  const sc = { start: null, end: null, peak: null, maxDd: 0, invSum: 0, n: 0 };
+  const sc = { start: null, end: null, peak: null, maxDd: 0, n: 0 };
+  // Spec 7.4's time-weighted inventory deviation: each scored step holds the last valued share for
+  // its span (until the next step; the last step, as long as the one before it), so a step that
+  // could not be read or valued carries the share before it.
+  const inv = { dev: null, sum: 0, time: 0 };
+  const spanOf = (i) => (i + 1 < market.length ? market[i + 1].t - market[i].t : i > 0 ? market[i].t - market[i - 1].t : 1);
+  function holdInventory(i) {
+    if (inv.dev === null) return;
+    const span = spanOf(i);
+    inv.sum += inv.dev * span;
+    inv.time += span;
+  }
 
   // What the replayed pool delivers for amountInRaw: Task 10's quoteOut at the step's price,
   // liquidity, hook fee and LP fee. null when v4 would refuse the trade (the price would run past
@@ -229,38 +255,22 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
     return [{ mult: 1, buyImpactBps: at('buy', toRaw(probeQuote, qd)), sellImpactBps: at('sell', toRaw(probeQuote / step.mid, td)) }];
   }
 
-  // buildProposal (src/engine/propose.js), priced on the replayed pool. → the proposal, or null
-  // when v4 would refuse the quote (the agent's decision is then an error).
-  function proposalAt(signal, step, index) {
-    const base = { d: signal.d, t: signal.t, blockNumber: index, blockTime: step.t, state: signal.state, feePips: totalFeeOf(step) };
-    const wait = (reason) => ({ action: 'wait', reason, ...base, amountInRaw: 0n, amountInQuote: 0, expectedOutRaw: 0n, minOutRaw: 0n, impactBps: 0 });
-    if (signal.action !== 'buy' && signal.action !== 'sell') return wait(signal.reason);
-    const side = signal.action;
-    let amountInRaw;
-    let amountInQuote;
-    if (side === 'buy') {
-      amountInRaw = toRaw(signal.sizeQuote, qd);
-      amountInQuote = toNum(amountInRaw, qd);
-    } else {
-      const wanted = toRaw(signal.sizeQuote / step.mid, td);
-      const have = big(portfolio.tokenRaw);
-      amountInRaw = wanted < have ? wanted : have;
-      amountInQuote = toNum(amountInRaw, td) * step.mid;
-    }
-    if (amountInRaw <= 0n) return wait(side === 'sell' ? 'no_tokens' : 'below_min_trade');
-    if (amountInQuote < Number(config.engine.minTradeQuote)) return wait('below_min_trade');
-    const model = outAt(step, side, amountInRaw);
+  // buildProposal (src/engine/propose.js) through its own pure parts, the quote priced on the
+  // replayed pool (less our carried impact) in place of quoteExactIn. → the proposal, or null when
+  // v4 would refuse the quote (the agent's decision is then an error).
+  function proposalAt(signal, step, poolRead) {
+    if (signal.action !== 'buy' && signal.action !== 'sell') return waitProposal(signal, poolRead);
+    const order = orderSize({ signal, mid: step.mid, tokenRaw: portfolio.tokenRaw, poolInfo: poolMeta, engine: config.engine });
+    if (order.wait) return waitProposal(signal, poolRead, order.wait);
+    const model = outAt(step, signal.action, order.amountInRaw);
     if (model === null) return null;
-    const expectedOutRaw = carried(model, carryBps(side, step.t));
-    return {
-      action: side, reason: signal.reason, ...base, amountInRaw, amountInQuote, expectedOutRaw,
-      minOutRaw: (expectedOutRaw * BigInt(10000 - config.engine.slippageBps)) / 10000n,
-      impactBps: bpsOf(step, side, amountInRaw, expectedOutRaw),
-    };
+    const expectedOutRaw = carried(model, carryBps(signal.action, step.t));
+    return tradeProposal({ signal, poolRead, poolInfo: poolMeta, order, expectedOutRaw, engine: config.engine });
   }
 
-  // paperFill (src/exec/paper.js) on the step the order lands on: a revert below minOut (or when
-  // v4 would refuse the swap), the hook's fee booked on the quote leg. A replay pays no gas.
+  // paperFill (src/exec/paper.js) on the step the order lands on, through its own pure parts: its
+  // revert rule (v4 would refuse the swap, or it delivers under minOut) and its legs, with the
+  // hook's fee on the quote leg. A replay pays no gas.
   function land(order, step) {
     const { proposal } = order;
     const side = proposal.action;
@@ -269,13 +279,10 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
     const outRaw = model === null ? null : carried(model, carryBps(side, step.t));
     const common = { side, blockTime: step.t, amountInRaw: amountInRaw.toString(), expectedOutRaw: big(proposal.expectedOutRaw).toString(), impactBps: proposal.impactBps, gasWei: '0' };
     let trade;
-    if (outRaw === null || outRaw < big(proposal.minOutRaw)) {
+    if (paperReverts(outRaw, proposal.minOutRaw)) {
       trade = { ...common, status: 'reverted', amountOutRaw: '0', quoteRaw: '0', tokenRaw: '0', feeRaw: '0', quote: 0, modelImpactBps: 0 };
     } else {
-      const feePips = BigInt(Math.round(Number(proposal.feePips) || 0));
-      const [quoteRaw, tokenRaw] = side === 'buy' ? [amountInRaw, outRaw] : [outRaw, amountInRaw];
-      // The hook takes its fee on the quote leg: off the input on a buy, off the output on a sell.
-      const feeRaw = side === 'buy' ? (amountInRaw * feePips) / PIPS : feePips < PIPS ? (outRaw * feePips) / (PIPS - feePips) : 0n;
+      const { quoteRaw, tokenRaw, feeRaw } = paperLegs({ side, amountInRaw, outRaw, feePips: proposal.feePips });
       trade = {
         ...common, status: 'filled', amountOutRaw: outRaw.toString(), quoteRaw: quoteRaw.toString(), tokenRaw: tokenRaw.toString(), feeRaw: feeRaw.toString(),
         quote: toNum(quoteRaw, qd), modelImpactBps: bpsOf(step, side, amountInRaw, model),
@@ -292,32 +299,36 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
   }
 
   // The loss limits' effects, as the agent's applyEffects applies them: a daily-loss pause until
-  // 00:00 UTC, a kill. → true when the drawdown kill tripped.
+  // 00:00 UTC (a pause already in force to that time is left as it is, so each is counted once), a
+  // kill. → true when the drawdown kill tripped.
   function trip(effects) {
-    let kill = false;
     for (const e of effects) {
-      if (e.pause === 'daily_loss') {
-        pausedUntilMs = Math.max(pausedUntilMs, new Date(e.until).getTime());
-        if (!breach) breach = 'daily_loss';
+      const until = e.pause === 'daily_loss' ? new Date(e.until).getTime() : null;
+      if (until !== null && until > pausedUntilMs) {
+        pausedUntilMs = until;
+        dailyLossTrips += 1;
       }
-      if (e.kill) {
-        kill = true;
-        breach = 'drawdown';
-      }
+      if (e.kill) killed = true;
     }
-    return kill;
+    return killed;
   }
 
   for (let i = 0; i < market.length; i += 1) {
     const step = market[i];
-    if (!step.usable) continue;
+    if (!step.usable) {
+      if (i >= scoredFrom) holdInventory(i);
+      continue;
+    }
     const { t } = step;
     const nowMs = t * 1000;
 
-    // 5. Depth, from the last valued capital, capped as the agent caps its probe.
-    let probeQuote = ((lastCapital ?? startQuote) * limits.maxTradePct) / 100;
-    if (present(limits.maxTradeQuote)) probeQuote = Math.min(probeQuote, Number(limits.maxTradeQuote));
-    if (probeQuote > 0) depth = probe(step, probeQuote);
+    // 5. Depth every DEPTH_EVERY_TICKS steps, from the last valued capital, capped as the agent
+    // caps its probe; the last probe holds in between, as the agent's does.
+    if (i % depthEvery === 0) {
+      let probeQuote = ((lastCapital ?? startQuote) * limits.maxTradePct) / 100;
+      if (present(limits.maxTradeQuote)) probeQuote = Math.min(probeQuote, Number(limits.maxTradeQuote));
+      if (probeQuote > 0) depth = probe(step, probeQuote);
+    }
     // 7. The reference price, with the version's half-life; kept only once the step is valued (the
     // agent stores it with the snapshot, after step 9).
     const nextRef = updateRef(ref, step.mid, t, strategy.refHalflifeMin);
@@ -350,6 +361,7 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
     const tokenRaw = big(portfolio.tokenRaw);
     const liquidationQuoteRaw = tokenRaw > 0n ? outAt(step, 'sell', tokenRaw) : 0n;
     if (liquidationQuoteRaw === null) {
+      holdInventory(i);
       if (entry) Object.assign(entry, { ref: ref ? ref.value : null, outcome: 'unpriced' });
       continue;
     }
@@ -362,7 +374,8 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
     if (sc.start === null) sc.start = capMid;
     sc.peak = Math.max(sc.peak ?? capMid, capMid);
     sc.maxDd = Math.max(sc.maxDd, ((sc.peak - capMid) / sc.start) * 100);
-    sc.invSum += Math.abs(val.tokenValueShare - target) * 100;
+    inv.dev = Math.abs(val.tokenValueShare - target) * 100;
+    holdInventory(i);
     sc.n += 1;
     sc.end = capMid;
 
@@ -381,12 +394,14 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
       continue;
     }
 
-    // 12. Propose, check, and send the paper fill on its way.
+    // 12. Propose, check, and send the paper fill on its way. The pool read the proposal and the
+    // checks see: stale_data, anti_snipe and band_in_range pass by construction (spec 7.3 step 6).
+    const poolRead = { blockNumber: i, blockTime: t, mid: step.mid, totalFee: totalFeeOf(step), buyFee: totalFeeOf(step), earlyBuyFeeUntil: 0 };
     const signal = decideSignal({
       mid: step.mid, ref, totalFee: totalFeeOf(step), capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare,
       effective, engine: config.engine, limits, strategy,
     });
-    const proposal = proposalAt(signal, step, i);
+    const proposal = proposalAt(signal, step, poolRead);
     if (proposal === null) {
       count('error');
       if (entry) Object.assign(entry, { d: signal.d, action: signal.action, reason: 'quote refused', failing: [], outcome: 'error' });
@@ -400,8 +415,7 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
     }
     const checks = runChecks({
       now: nowMs,
-      // stale_data, anti_snipe and band_in_range pass by construction (spec 7.3 step 6).
-      poolRead: { blockNumber: i, blockTime: t, mid: step.mid, totalFee: totalFeeOf(step), buyFee: totalFeeOf(step), earlyBuyFeeUntil: 0 },
+      poolRead,
       snapshotAt: new Date(nowMs),
       proposal,
       limits,
@@ -418,7 +432,7 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
       bandInRange: false,
       stateTable: strategy.table,
     });
-    const killed = trip(checks.effects);
+    trip(checks.effects);
     if (!checks.ok) {
       count('blocked');
       if (entry) Object.assign(entry, { outcome: 'blocked', failing: checks.results.filter((r) => !r.ok).map((r) => r.code) });
@@ -436,14 +450,14 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
 
   const returnPct = sc.n ? ((sc.end - sc.start) / sc.start) * 100 : 0;
   const maxDrawdownPct = sc.maxDd;
-  const inventoryDevPct = sc.n ? sc.invSum / sc.n : 0;
+  const inventoryDevPct = inv.time > 0 ? inv.sum / inv.time : 0;
   const out = {
     score: scoreOf({ returnPct, maxDrawdownPct, inventoryDevPct }, config),
     returnPct,
     maxDrawdownPct,
     inventoryDevPct,
-    breached: breach !== null,
-    breach,
+    breached: killed,
+    dailyLossTrips,
     fills,
     outcomes,
     scoredSteps: sc.n,

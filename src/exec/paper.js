@@ -11,6 +11,20 @@ const PIPS = 1000000n;
 const big = (x) => BigInt(x ?? 0);
 const isRevert = (err) => Boolean(err && (err.revert || err.code === 3));
 
+// A paper swap reverts when the swap itself would revert at the landing block (outRaw null: no
+// quote) or would deliver less than its minimum out.
+const paperReverts = (outRaw, minOutRaw) => outRaw === null || outRaw < big(minOutRaw);
+
+// A filled paper swap's legs: the quote and the token that moved, and the hook's fee, which it
+// takes on the quote leg: off the input on a buy, off the output on a sell (feePips: the
+// proposal's, the fee the swap pays).
+function paperLegs({ side, amountInRaw, outRaw, feePips }) {
+  const fee = BigInt(Math.round(Number(feePips) || 0));
+  const [quoteRaw, tokenRaw] = side === 'buy' ? [amountInRaw, outRaw] : [outRaw, amountInRaw];
+  const feeRaw = side === 'buy' ? (amountInRaw * fee) / PIPS : fee < PIPS ? (outRaw * fee) / (PIPS - fee) : 0n;
+  return { quoteRaw, tokenRaw, feeRaw };
+}
+
 async function swapGas(rpc, poolInfo, { side, amountInRaw, minOutRaw, from, block }) {
   if (!from) return GAS.swapCap; // a router swap cannot be estimated without a sender
   const common = {
@@ -49,15 +63,12 @@ async function paperFill({ rpc, poolInfo, proposal, latencySec, waitForBlock, fr
     slippageBps, impactBps: proposal.impactBps, txHash: null, at: new Date(block.timestamp * 1000),
   };
 
-  if (outRaw === null || outRaw < minOutRaw) {
+  if (paperReverts(outRaw, minOutRaw)) {
     return { ...base, status: 'reverted', amountOutRaw: '0', quoteRaw: '0', tokenRaw: '0', price: null, feeRaw: '0', gasWei: (REVERT_GAS * baseFee).toString() };
   }
 
   const gas = await swapGas(rpc, poolInfo, { side, amountInRaw, minOutRaw, from, block });
-  const feePips = BigInt(Math.round(Number(proposal.feePips) || 0));
-  const [quoteRaw, tokenRaw] = side === 'buy' ? [amountInRaw, outRaw] : [outRaw, amountInRaw];
-  // The hook takes its fee on the quote leg: off the input on a buy, off the output on a sell.
-  const feeRaw = side === 'buy' ? (amountInRaw * feePips) / PIPS : feePips < PIPS ? (outRaw * feePips) / (PIPS - feePips) : 0n;
+  const { quoteRaw, tokenRaw, feeRaw } = paperLegs({ side, amountInRaw, outRaw, feePips: proposal.feePips });
   const tokens = toNum(tokenRaw, poolInfo.tokenDecimals);
   return {
     ...base,
@@ -71,4 +82,4 @@ async function paperFill({ rpc, poolInfo, proposal, latencySec, waitForBlock, fr
   };
 }
 
-module.exports = { paperFill, REVERT_GAS };
+module.exports = { paperFill, paperLegs, paperReverts, REVERT_GAS };
