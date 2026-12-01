@@ -234,10 +234,11 @@ test('on a timeout the request is aborted, and one read stays in flight until it
   const { intel, client } = setup([(req, opts) => new Promise((_, reject) => {
     signal = opts.signal;
     settle = () => reject(new Error('aborted'));
-    opts.signal.addEventListener('abort', () => setTimeout(settle, 10));
+    // The aborted call settles well after the abort, so the in-flight check below never races it.
+    opts.signal.addEventListener('abort', () => setTimeout(settle, 200));
   })], { timeoutMs: 30 });
   const p = mustRead(intel, args());
-  await new Promise((r) => setTimeout(r, 35));
+  for (let i = 0; i < 200 && !(signal && signal.aborted); i += 1) await new Promise((r) => setTimeout(r, 5));
   assert.equal(signal.aborted, true);
   assert.equal(intel.inFlight(), true, 'still in flight until the aborted call settles');
   assert.equal(intel.maybeRead(args({ trigger: 'operator' })), null);
