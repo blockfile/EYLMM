@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { loadConfig } = require('./config');
+const { loadConfig, redactUrl } = require('./config');
 
 const TOKEN = '0x7a11000000000000000000000000000000007a11';
 const OWNER = '0x00000000000000000000000000000000000000AA';
@@ -39,7 +39,7 @@ test('the minimal env gives every default of the shared config shape', () => {
     model: 'claude-opus-5-5', everyMin: 10, minGapSec: 120, minConfidence: 0.5, timeoutMs: 60000,
     dailyBudgetUsd: 10, priceInPerMtok: 4, priceOutPerMtok: 20, volHigh: 0.03, thinImpactBps: 100, trendPct: 10,
   });
-  assert.deepEqual(c.api, { port: 3200, corsOrigins: [], operatorApiKey: null, publicRatePerMin: 120 });
+  assert.deepEqual(c.api, { port: 3200, corsOrigins: [], operatorApiKey: null, publicRatePerMin: 120, sseMaxPerIp: 5, sseMaxStreams: 200 });
   assert.deepEqual(c.send, { perMin: 9, gapMs: 6500, approvalsPerMin: 4, transfersPerMin: 9, receiptPollMs: 750, receiptTimeoutMs: 180000 });
 });
 
@@ -67,7 +67,7 @@ test('each env name sets its leaf', () => {
     INTEL_MODEL: 'claude-test', INTEL_EVERY_MIN: '5', INTEL_MIN_GAP_SEC: '60', INTEL_MIN_CONFIDENCE: '0.7', INTEL_TIMEOUT_MS: '30000',
     INTEL_DAILY_BUDGET_USD: '2.5', INTEL_PRICE_IN_PER_MTOK: '3', INTEL_PRICE_OUT_PER_MTOK: '15', VOL_HIGH: '0.05',
     THIN_IMPACT_BPS: '150', TREND_PCT: '8', PORT: '8080', CORS_ORIGINS: 'https://a.example, https://b.example,',
-    OPERATOR_API_KEY: 'op-key', PUBLIC_RATE_PER_MIN: '60', SEND_PER_MIN: '8', SEND_GAP_MS: '7000', APPROVALS_PER_MIN: '3',
+    OPERATOR_API_KEY: 'op-key-0123456789abcdefghij', PUBLIC_RATE_PER_MIN: '60', SSE_MAX_PER_IP: '3', SSE_MAX_STREAMS: '50', SEND_PER_MIN: '8', SEND_GAP_MS: '7000', APPROVALS_PER_MIN: '3',
     TRANSFERS_PER_MIN: '5', RECEIPT_POLL_MS: '500', RECEIPT_TIMEOUT_MS: '120000',
   });
   assert.equal(c.mongoDb, 'elymm_x');
@@ -95,7 +95,7 @@ test('each env name sets its leaf', () => {
     model: 'claude-test', everyMin: 5, minGapSec: 60, minConfidence: 0.7, timeoutMs: 30000,
     dailyBudgetUsd: 2.5, priceInPerMtok: 3, priceOutPerMtok: 15, volHigh: 0.05, thinImpactBps: 150, trendPct: 8,
   });
-  assert.deepEqual(c.api, { port: 8080, corsOrigins: ['https://a.example', 'https://b.example'], operatorApiKey: 'op-key', publicRatePerMin: 60 });
+  assert.deepEqual(c.api, { port: 8080, corsOrigins: ['https://a.example', 'https://b.example'], operatorApiKey: 'op-key-0123456789abcdefghij', publicRatePerMin: 60, sseMaxPerIp: 3, sseMaxStreams: 50 });
   assert.deepEqual(c.send, { perMin: 8, gapMs: 7000, approvalsPerMin: 3, transfersPerMin: 5, receiptPollMs: 500, receiptTimeoutMs: 120000 });
 });
 
@@ -117,6 +117,39 @@ test('a malformed number, bool, address, amount, URL or enum throws with its env
   throwsFor({ READ_RPC_URL: 'ftp://x' }, /^ConfigError: READ_RPC_URL: not an http\(s\) URL/);
   throwsFor({ FUNDING_MODE: 'auto' }, /^ConfigError: FUNDING_MODE: must be one of off \| splitter \| recipient, got "auto"$/);
   throwsFor({ PORT: '70000' }, /^ConfigError: PORT: must be between 1 and 65535/);
+});
+
+test('item 7: SSE_MAX_PER_IP and SSE_MAX_STREAMS are whole numbers of at least 1', () => {
+  throwsFor({ SSE_MAX_PER_IP: '0' }, /^ConfigError: SSE_MAX_PER_IP: must be at least 1, got 0$/);
+  throwsFor({ SSE_MAX_STREAMS: '2.5' }, /^ConfigError: SSE_MAX_STREAMS: must be a whole number/);
+  throwsFor({ SSE_MAX_STREAMS: 'many' }, /^ConfigError: SSE_MAX_STREAMS: not a number/);
+});
+
+test('item 10: a bad RPC URL is echoed as its scheme and host only: never its path, query or userinfo', () => {
+  const secret = 'ftp://user:pa55word@node.example:8545/v2/KEY123abc?apikey=s3cret#frag';
+  assert.throws(() => load({ READ_RPC_URL: secret }), (err) => {
+    assert.equal(err.message, 'READ_RPC_URL: not an http(s) URL: "ftp://node.example:8545"');
+    return true;
+  });
+  // Not parseable at all (a space in the host): nothing of it is echoed.
+  assert.throws(() => load({ MONTRA_RPC_URL: 'https://node example/KEY123' }), (err) => {
+    assert.equal(err.message, 'MONTRA_RPC_URL: not an http(s) URL: "[not a URL]"');
+    assert.doesNotMatch(err.message, /KEY|123/);
+    return true;
+  });
+  assert.throws(() => load({ READ_RPC_URL: 'node.example/KEY123' }), (err) => !/KEY123/.test(err.message));
+  assert.equal(redactUrl('https://user:pw@node.example/v2/KEY?apikey=x'), 'https://node.example');
+  assert.equal(redactUrl('not a url'), '[not a URL]');
+});
+
+test('item 15: OPERATOR_API_KEY, when set, must be at least 24 characters; the error names the variable and never echoes the key', () => {
+  assert.throws(() => load({ OPERATOR_API_KEY: 'short-key-1234567890123' }), (err) => {
+    assert.equal(err.message, 'OPERATOR_API_KEY: must be at least 24 characters (got 23)');
+    assert.doesNotMatch(err.message, /short-key/);
+    return true;
+  });
+  assert.equal(load({ OPERATOR_API_KEY: 'x'.repeat(24) }).api.operatorApiKey, 'x'.repeat(24));
+  assert.equal(load({ OPERATOR_API_KEY: '' }).api.operatorApiKey, null, 'blank: operator routes off');
 });
 
 test('funding rules: splitter needs SPLITTER; live funding needs the cap, and the owner for a split or recipient mode', () => {

@@ -175,3 +175,74 @@ test('a failing database read retries without advancing the cursor, and is logge
     assert.match(logged[0], /connection reset/);
   } finally { await srv.close(); }
 });
+
+// Final review item 7: the public stream is bounded per address and in total; a stream over a cap
+// is answered 429 and polls nothing.
+async function openStream(url) {
+  const ac = new AbortController();
+  const res = await fetch(url, { signal: ac.signal });
+  return { res, close: () => { ac.abort(); return res.body ? res.body.cancel().catch(() => {}) : null; } };
+}
+async function statusOf(url) {
+  const ac = new AbortController();
+  const res = await fetch(url, { signal: ac.signal });
+  const body = res.status === 200 ? null : await res.json();
+  ac.abort();
+  return { status: res.status, body, retryAfter: res.headers.get('retry-after') };
+}
+const until = async (check, ms = 2000) => { const end = Date.now() + ms; while (Date.now() < end && !(await check())) await sleep(20); };
+
+test('item 7: SSE_MAX_PER_IP streams per address; one more is a 429, and a closed stream frees its place', async () => {
+  const app = express();
+  app.get('/s', sseHandler({ db, config, now: () => NOW, pollMs: 50, keepAliveMs: 5000, maxPerIp: 2, maxStreams: 10 }));
+  const srv = await listen(app);
+  const open = [];
+  try {
+    open.push(await openStream(`${srv.base}/s`), await openStream(`${srv.base}/s`));
+    assert.deepEqual(open.map((o) => o.res.status), [200, 200]);
+    const over = await statusOf(`${srv.base}/s`);
+    assert.equal(over.status, 429);
+    assert.equal(over.body.error.code, 'too_many_streams');
+    assert.match(over.body.error.message, /SSE_MAX_PER_IP/);
+    assert.ok(Number(over.retryAfter) > 0);
+    await open.shift().close();
+    let again = null;
+    await until(async () => { again = await statusOf(`${srv.base}/s`); return again.status === 200; });
+    assert.equal(again.status, 200, 'the closed stream\'s place is free again');
+  } finally {
+    for (const o of open) await o.close();
+    await srv.close();
+  }
+});
+
+test('item 7: SSE_MAX_STREAMS in all; one more is a 429 naming it', async () => {
+  const app = express();
+  app.get('/s', sseHandler({ db, config, now: () => NOW, pollMs: 50, keepAliveMs: 5000, maxPerIp: 10, maxStreams: 2 }));
+  const srv = await listen(app);
+  const open = [];
+  try {
+    open.push(await openStream(`${srv.base}/s`), await openStream(`${srv.base}/s`));
+    const over = await statusOf(`${srv.base}/s`);
+    assert.equal(over.status, 429);
+    assert.equal(over.body.error.code, 'too_many_streams');
+    assert.match(over.body.error.message, /SSE_MAX_STREAMS/);
+  } finally {
+    for (const o of open) await o.close();
+    await srv.close();
+  }
+});
+
+test('item 7: the caps default to SSE_MAX_PER_IP and SSE_MAX_STREAMS from the config', async () => {
+  const app = express();
+  app.get('/s', sseHandler({ db, config: liveConfig({ SSE_MAX_PER_IP: '1' }), now: () => NOW, pollMs: 50, keepAliveMs: 5000 }));
+  const srv = await listen(app);
+  const open = [];
+  try {
+    open.push(await openStream(`${srv.base}/s`));
+    assert.equal(open[0].res.status, 200);
+    assert.equal((await statusOf(`${srv.base}/s`)).status, 429);
+  } finally {
+    for (const o of open) await o.close();
+    await srv.close();
+  }
+});

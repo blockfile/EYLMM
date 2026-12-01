@@ -5,7 +5,7 @@ const { createApp } = require('./app');
 const { ensureIndexes } = require('../db/index');
 const { startMongo } = require('../../test/helpers/mongo');
 const { listen, request } = require('../../test/helpers/http');
-const { seedApi, NOW, TRADING, STRANGER, hash } = require('../../test/helpers/apiSeed');
+const { seedApi, NOW, TRADING, STRANGER, hash, snapshot } = require('../../test/helpers/apiSeed');
 const { liveConfig, TRADING_KEY } = require('../../test/helpers/liveWorld');
 const { shortHash } = require('../market/price');
 
@@ -68,6 +68,25 @@ test('GET /api/market/history: downsampled points for a window; a bad window is 
   const bad = await get('/api/market/history?window=2h');
   assert.equal(bad.status, 400);
   assert.equal(bad.body.error.code, 'bad_request');
+});
+
+test('item 7: GET /api/market/history is cached for 5 s per window', async () => {
+  let t = NOW;
+  const srv = await listen(createApp({ db, config, now: () => t }));
+  try {
+    const first = await request(srv.base, '/api/market/history?window=1h');
+    await db.collection('snapshots').insertOne({ ...snapshot(0), at: new Date(NOW + 2000), mid: 0.0011 }); // a bucket of its own
+    t = NOW + 4000;
+    const cached = await request(srv.base, '/api/market/history?window=1h');
+    assert.deepEqual(cached.body, first.body, 'within 5 s: the same answer, no new aggregation');
+    t = NOW + 5001;
+    const fresh = await request(srv.base, '/api/market/history?window=1h');
+    assert.equal(fresh.body.points.length, first.body.points.length + 1);
+    assert.equal(fresh.body.to, new Date(NOW + 5001).toISOString());
+  } finally {
+    await db.collection('snapshots').deleteOne({ mid: 0.0011 });
+    await srv.close();
+  }
 });
 
 test('GET /api/swaps: newest first, ours flagged, traders as short hashes, never a full address', async () => {

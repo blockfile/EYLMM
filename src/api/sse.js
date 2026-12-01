@@ -21,17 +21,42 @@ async function latestSeq(db) {
 // can be visible before N. The tailer therefore delivers only a gapless run: at a gap it holds the
 // cursor and waits up to gapMs, measured from when that gap was first seen, for the missing seq
 // to appear. After that the seq is taken as lost (an insert that never happened) and skipped.
+//
+// Each open stream polls MongoDB, so the load is bounded (final review item 7): at most maxPerIp
+// streams per client address (SSE_MAX_PER_IP) and maxStreams in all (SSE_MAX_STREAMS). One more is
+// answered 429 too_many_streams at once, before any read. The counts are this handler's (one per app).
+const RETRY_AFTER_SEC = 10;
 function sseHandler({
   db, config, now = Date.now, pollMs = 1000, keepAliveMs = 15_000, gapMs = 5000, gapClock = Date.now,
   log = null, latest = latestSeq, timers = { setInterval, clearInterval },
+  maxPerIp = config.api.sseMaxPerIp, maxStreams = config.api.sseMaxStreams,
 }) {
+  let total = 0;
+  const byIp = new Map();
+  const tooMany = (res, message) => res.status(429).set('Retry-After', String(RETRY_AFTER_SEC)).json({ error: { code: 'too_many_streams', message } });
+
   return async function stream(req, res, next) {
+    const ip = req.ip || (req.socket && req.socket.remoteAddress) || 'unknown';
+    if (total >= maxStreams) return tooMany(res, `the server already has ${maxStreams} event streams open (SSE_MAX_STREAMS): try again later`);
+    if ((byIp.get(ip) || 0) >= maxPerIp) return tooMany(res, `this address already has ${maxPerIp} event streams open (SSE_MAX_PER_IP): close one first`);
+    total += 1;
+    byIp.set(ip, (byIp.get(ip) || 0) + 1);
+    let counted = true;
+    const release = () => {
+      if (!counted) return;
+      counted = false;
+      total -= 1;
+      const n = (byIp.get(ip) || 1) - 1;
+      if (n > 0) byIp.set(ip, n); else byIp.delete(ip);
+    };
+
     // Registered before any await, so a client that leaves during set-up leaves nothing running.
     let closed = false;
     let pollTimer = null;
     let aliveTimer = null;
     const stop = () => {
       closed = true;
+      release();
       if (pollTimer) timers.clearInterval(pollTimer);
       if (aliveTimer) timers.clearInterval(aliveTimer);
       pollTimer = null;

@@ -57,6 +57,7 @@ const wrap = (fn) => (req, res, next) => Promise.resolve().then(() => fn(req, re
 
 const HISTORY = { '1h': 3_600_000, '24h': 86_400_000, '7d': 7 * 86_400_000 };
 const MAX_POINTS = 500;
+const HISTORY_CACHE_MS = 5000;
 
 // Snapshots of a window, downsampled in MongoDB to the last snapshot of each of ≤ 500 buckets.
 async function historyPoints(db, { since, windowMs }) {
@@ -100,13 +101,20 @@ function publicRouter({ db, config, now = Date.now, log = null }) {
     res.json(marketView(snap, { depth: probe }));
   }));
 
+  // Each window's answer is kept for HISTORY_CACHE_MS: the 7-day aggregation is not run per request
+  // (final review item 7). A cached answer keeps its own from/to.
+  const historyCache = new Map(); // window -> { at, body }
   get('/market/history', wrap(async (req, res) => {
     const window = req.query.window === undefined ? '1h' : String(req.query.window);
     if (!Object.hasOwn(HISTORY, window)) throw new HttpError(400, 'bad_request', 'window: 1h, 24h or 7d');
     const to = now();
+    const hit = historyCache.get(window);
+    if (hit && to - hit.at < HISTORY_CACHE_MS && to >= hit.at) return res.json(hit.body);
     const since = new Date(to - HISTORY[window]);
     const points = await historyPoints(db, { since, windowMs: HISTORY[window] });
-    res.json({ window, from: since.toISOString(), to: new Date(to).toISOString(), points: points.map(historyPoint) });
+    const body = { window, from: since.toISOString(), to: new Date(to).toISOString(), points: points.map(historyPoint) };
+    historyCache.set(window, { at: to, body });
+    return res.json(body);
   }));
 
   get('/swaps', wrap(async (req, res) => {

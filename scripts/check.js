@@ -9,7 +9,7 @@ const { createRpc } = require('../src/rpc/client');
 const { guardSends } = require('../src/send/dryrun');
 const { resolvePool, readPool, quoteExactInAt } = require('../src/market/pool');
 const { toNum, toRaw } = require('../src/market/price');
-const { loadConfig } = require('../src/config');
+const { loadConfig, redactUrl } = require('../src/config');
 
 // Required settings the check does not use: it can run before the database and paper settings exist.
 const PLACEHOLDERS = { MONGODB_URI: 'mongodb://unused.invalid', PAPER_START_QUOTE: '1', MIN_TRADE_QUOTE: '1' };
@@ -36,7 +36,8 @@ async function runCheck({ config, rpc, print = (line) => process.stdout.write(`$
     sell: { in: t(sellIn), out: q(sellOut) },
     claimable: q(claimable),
   };
-  print(`ELYMM check (read-only) via ${rpc.url}`);
+  // The RPC as scheme and host only: READ_RPC_URL may carry an API key in its path or query.
+  print(`ELYMM check (read-only) via ${redactUrl(rpc.url)}`);
   print(`pool      ${report.tokenSymbol}/${report.quoteSymbol}  ${report.poolId}  hook ${report.hook}`);
   print(`block     ${report.blockNumber} at ${new Date(report.blockTime * 1000).toISOString()}`);
   print(`mid       ${report.mid} ${report.quoteSymbol} per ${report.tokenSymbol}`);

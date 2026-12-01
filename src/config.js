@@ -31,6 +31,18 @@ class ConfigError extends Error {
 }
 const fail = (name, why) => { throw new ConfigError(name, why); };
 const blank = (v) => v === undefined || v === null || String(v).trim() === '';
+const OPERATOR_KEY_MIN = 24;
+
+// A URL as it may be printed or echoed: its scheme and host only. Its path, query and userinfo
+// (where an RPC provider puts the API key) are dropped; anything that is not a URL is not echoed.
+function redactUrl(v) {
+  try {
+    const u = new URL(String(v));
+    return u.host ? `${u.protocol}//${u.host}` : '[not a URL]';
+  } catch {
+    return '[not a URL]';
+  }
+}
 
 function rangeWhy({ min = -Infinity, max = Infinity, gt }) {
   if (gt !== undefined) return max === Infinity ? `must be above ${gt}` : `must be above ${gt} and at most ${max}`;
@@ -84,9 +96,13 @@ function reader(env) {
       const v = r.decimal(name, d);
       try { return parseUnits(v, 18); } catch { return fail(name, `more than 18 decimals: "${v}"`); }
     },
+    // An RPC URL may carry an API key in its path, query or userinfo: an error echoes only its
+    // scheme and host (redactUrl), never the value as given.
     url(name, d) {
       const v = raw(name) ?? d;
-      if (!/^https?:\/\/[^\s/]+/i.test(v)) fail(name, `not an http(s) URL: "${v}"`);
+      let u = null;
+      try { u = new URL(v); } catch { u = null; }
+      if (!u || !/^https?:$/.test(u.protocol) || !u.host || /\s/.test(v)) fail(name, `not an http(s) URL: "${redactUrl(v)}"`);
       return v.replace(/\/+$/, '');
     },
     oneOf(name, d, options) {
@@ -194,6 +210,13 @@ function loadConfig(env = {}) {
     keystorePassphrase: blank(env.KEYSTORE_PASSPHRASE) ? null : String(env.KEYSTORE_PASSPHRASE),
   });
 
+  // Blank turns the operator routes off; set, it must be long enough not to be guessed. The key
+  // itself is never echoed, only its length.
+  const operatorApiKey = r.str('OPERATOR_API_KEY');
+  if (operatorApiKey !== null && operatorApiKey.length < OPERATOR_KEY_MIN) {
+    fail('OPERATOR_API_KEY', `must be at least ${OPERATOR_KEY_MIN} characters (got ${operatorApiKey.length})`);
+  }
+
   const config = {
     mongoUri,
     mongoDb: r.str('MONGODB_DB', 'elymm'),
@@ -237,8 +260,11 @@ function loadConfig(env = {}) {
     api: {
       port: r.num('PORT', 3200, INT(1, 65_535)),
       corsOrigins: r.list('CORS_ORIGINS'),
-      operatorApiKey: r.str('OPERATOR_API_KEY'),
+      operatorApiKey,
       publicRatePerMin: r.num('PUBLIC_RATE_PER_MIN', 120, INT(1)),
+      // GET /api/stream: open streams per client address, and in all (429 past either).
+      sseMaxPerIp: r.num('SSE_MAX_PER_IP', 5, INT(1)),
+      sseMaxStreams: r.num('SSE_MAX_STREAMS', 200, INT(1)),
     },
     send: {
       perMin: r.num('SEND_PER_MIN', 9, INT(1)),
@@ -254,4 +280,4 @@ function loadConfig(env = {}) {
   return deepFreeze(config);
 }
 
-module.exports = { loadConfig, ConfigError, LIMIT_ENV, DEFAULT_RPC, DEFAULT_REGISTRY };
+module.exports = { loadConfig, redactUrl, ConfigError, LIMIT_ENV, DEFAULT_RPC, DEFAULT_REGISTRY, OPERATOR_KEY_MIN };

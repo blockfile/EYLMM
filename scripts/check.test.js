@@ -29,6 +29,15 @@ test('check resolves the pool, reads it, quotes a buy and a sell, reads claimabl
   assert.equal(world.attempts.length, 0);
 });
 
+test('item 10: check prints the RPC as its scheme and host only, never a key in its path, query or userinfo', async () => {
+  const world = liveWorld({ quote: 'native' });
+  const rpc = { ...world.rpc, url: 'https://user:pa55@elysium.example/v2/KEY123abc?apikey=s3cret' };
+  const lines = [];
+  await runCheck({ config: liveConfig(), rpc, print: (l) => lines.push(l) });
+  assert.equal(lines[0], 'ELYMM check (read-only) via https://elysium.example');
+  assert.doesNotMatch(lines.join('\n'), /KEY123|s3cret|pa55|user/);
+});
+
 test('check reports an anti-snipe window', async () => {
   const world = liveWorld({ quote: 'native', totalFeePips: 10000, buyFeePips: 300000 });
   const report = await runCheck({ config: liveConfig(), rpc: world.rpc, print: () => {} });

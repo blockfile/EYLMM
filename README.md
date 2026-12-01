@@ -85,7 +85,9 @@ Under pm2, run each as its own app.
 
 Without `ANTHROPIC_API_KEY`, the agent reads the market by rules alone and says so in `GET /api/status`.
 
-Without `OPERATOR_API_KEY`, the operator routes answer 503.
+Without `OPERATOR_API_KEY`, the operator routes answer 503. When it is set, it must be at least 24 characters, or both processes refuse to start (the error names the variable, never the key).
+
+The event stream (`GET /api/stream`) is capped, because each open stream polls MongoDB once a second. One client address may hold `SSE_MAX_PER_IP` streams (default 5), and the server `SSE_MAX_STREAMS` in all (default 200). One more is answered `429 too_many_streams`.
 
 ## Going live
 
