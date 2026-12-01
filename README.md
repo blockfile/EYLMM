@@ -231,7 +231,7 @@ Stage 1 trades by a fixed table: the same market gets the same response forever.
 | --- | --- | --- |
 | `POST /api/operator/strategy/approve` | `{"versionId": "v1.3"}` | Activates a `proposed` version and starts probation |
 | `POST /api/operator/strategy/reject` | `{"versionId": "v1.3", "reason": "..."}` | Rejects a `proposed` version, or one in its shadow trial |
-| `POST /api/operator/strategy/rollback` | `{"toId": "v1.2", "reason": "..."}` (both optional) | Returns to `toId`, or the previous version |
+| `POST /api/operator/strategy/rollback` | `{"toId": "v1.2", "reason": "..."}` (both optional) | Returns to `toId`, or the previous version (the server resolves it when it takes the call, and stores it as `toId`) |
 | `POST /api/operator/learning/run` | `{}` | Starts a cycle on the learner's next check (within a minute, or once a cycle it is running ends); stays pending while no learner runs |
 | `POST /api/operator/live` | `{"learning": true}` | The runtime half of auto mode |
 

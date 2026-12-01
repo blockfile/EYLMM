@@ -313,6 +313,18 @@ function invalidParams(v, ranges) {
   return check.ok ? null : refuse('invalid_params', `${v._id} fails the agent's ranges: ${check.errors.join('; ')}`);
 }
 
+// A rollback's target when it names none: the probation's previous version while one is in force,
+// else the version retired last (the latest retiredAt, then the highest seq) among `versions`. The
+// server resolves the operator's rollback with it when it takes the command (final review item 7),
+// so the agent applies the target the operator saw. → the id, or null.
+function rollbackTargetOf(st, versions) {
+  if (st.probation && st.probation.previousId) return st.probation.previousId;
+  const last = [...versions]
+    .filter((x) => x.status === 'retired' && x._id !== st.activeId)
+    .sort((a, b) => timeOf(b.retiredAt) - timeOf(a.retiredAt) || b.seq - a.seq)[0];
+  return last ? last._id : null;
+}
+
 // strategy_rollback (stage 2 spec 4.1, 4.3): to `toId`, else the probation's previous version, else
 // the version retired last. Only to a version that was active before and is not now: it returns to
 // settings already approved, so it is allowed in any mode. A probation ends; so does a candidate's
@@ -320,10 +332,7 @@ function invalidParams(v, ranges) {
 // version is rejected too (final review item 1): it was measured against a version that is no
 // longer active, and approving it later would silently undo the rollback.
 function planRollback(st, versions, body, by, at, ranges) {
-  const lastRetired = [...versions.values()]
-    .filter((x) => x.status === 'retired' && x._id !== st.activeId)
-    .sort((a, b) => timeOf(b.retiredAt) - timeOf(a.retiredAt) || b.seq - a.seq)[0];
-  const toId = body.toId || (st.probation ? st.probation.previousId : null) || (lastRetired ? lastRetired._id : null);
+  const toId = body.toId || rollbackTargetOf(st, versions.values());
   if (!toId) return refuse('no_rollback_target', 'there is no version to roll back to: no other version was active before');
   const target = versions.get(toId);
   if (!target) return refuse('unknown_version', `there is no version ${toId}`);
@@ -572,6 +581,6 @@ async function applyRollback({ db, config, nowMs, reason = null, by = 'agent' })
 }
 
 module.exports = {
-  applyCommands, validateCommand, planCommand, limitBounds, clampLimits, modeOf, fundingLive, emitStatus, emitLearning, applyRollback,
+  applyCommands, validateCommand, planCommand, limitBounds, clampLimits, modeOf, fundingLive, emitStatus, emitLearning, applyRollback, rollbackTargetOf,
   CONFIRM_KILL, STRATEGY_TYPES, LEARNER_TYPES, LEARNING_REASONS,
 };

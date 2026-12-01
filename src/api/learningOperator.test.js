@@ -81,7 +81,7 @@ test('approve, reject, rollback and run are 202 { command: { id, status: pending
     assert.deepEqual(rows[0].body, { versionId: 'v1.2' });
     assert.deepEqual(rows[1].body, { versionId: 'v1.2', reason: 'the gain is too small to bother' }, 'the body as validateCommand normalised it');
     assert.deepEqual(rows[2].body, { toId: 'v1.0', reason: 'back to the baseline' });
-    assert.deepEqual(rows[3].body, {});
+    assert.deepEqual(rows[3].body, { toId: 'v1.0' }, 'the target the server resolved: the version retired last');
     assert.deepEqual(rows[4].body, {});
     assert.deepEqual(await everythingElse(), before, 'the server only queues commands');
   });
@@ -184,6 +184,46 @@ test('rollback then the agent\'s next tick: the named version is active again an
     assert.deepEqual([v11.body.status, v11.body.reason], ['rolled_back', 'back to the baseline']);
     const ev = await db.collection('events').findOne({ type: 'learning' });
     assert.deepEqual([ev.data.reason, ev.data.versionId, ev.data.detail.by], ['rolled_back', 'v1.0', 'operator']);
+  });
+});
+
+// Final-review item 7: a rollback with no toId named whatever the agent found when it applied it.
+// The server now resolves the target as the operator sees the state, and stores it as toId.
+test('a rollback without toId is stored with the target the server resolved: during probation the previous version, else the version retired last; 409 without one', async () => {
+  await withApp({}, async ({ op, config }) => {
+    const HOUR = 3_600_000;
+    const { params } = await db.collection('strategies').findOne({ _id: 'v1.0' });
+    const retired = (id, seq, retiredAgoMs) => ({
+      _id: id, seq, label: id, parentId: 'v1.0', source: 'learned', params, changes: [], cycleId: null, status: 'retired',
+      statusAt: new Date(NOW - retiredAgoMs), createdAt: new Date(NOW - 9 * HOUR), activatedAt: new Date(NOW - 8 * HOUR), retiredAt: new Date(NOW - retiredAgoMs),
+      evidence: { replay: null, stress: null, own: null, shadow: null }, explanation: null, reason: null,
+    });
+    await db.collection('strategies').insertOne(retired('v1.9', 10, HOUR)); // retired after v1.0
+    const stored = async (body) => {
+      const r = await op('POST', '/strategy/rollback', body);
+      assert.equal(r.status, 202, r.text);
+      return (await db.collection('commands').findOne({ id: r.body.command.id })).body;
+    };
+    assert.deepEqual(await stored({ reason: 'it felt off' }), { toId: 'v1.9', reason: 'it felt off' }, 'no probation: the version retired last');
+    assert.deepEqual(await stored({ toId: 'v1.0' }), { toId: 'v1.0' }, 'a named target is kept');
+
+    await db.collection('state').updateOne({ _id: 'agent' }, { $set: { 'strategy.shadowId': 'v1.0', 'strategy.probation': { previousId: 'v1.0', until: new Date(NOW + HOUR) } } });
+    assert.deepEqual(await stored({}), { toId: 'v1.0' }, 'during probation: the version it replaced');
+
+    // The agent applies what the operator saw, though another version was retired since.
+    await db.collection('commands').deleteMany({});
+    await db.collection('state').updateOne({ _id: 'agent' }, { $set: { 'strategy.shadowId': null, 'strategy.probation': null } });
+    await stored({});
+    await db.collection('strategies').insertOne(retired('v1.8', 9, 1000));
+    const [done] = await applyCommands({ db, config, nowMs: NOW });
+    assert.deepEqual([done.status, done.result.strategy.activeId], ['applied', 'v1.9']);
+
+    // Nothing to roll back to: 409, and nothing stored.
+    await db.collection('strategies').updateMany({ status: 'retired' }, { $set: { status: 'rejected' } });
+    await db.collection('commands').deleteMany({});
+    const none = await op('POST', '/strategy/rollback', {});
+    assert.deepEqual([none.status, none.body.error.code], [409, 'no_rollback_target']);
+    assert.equal(await db.collection('commands').countDocuments(), 0);
   });
 });
 

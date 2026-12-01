@@ -70,6 +70,7 @@ Some errors add fields. `above_ceiling` adds `limit` and `ceiling`, and `below_f
 | 401 | `unauthorized` | An operator route with a missing or wrong `x-api-key`. |
 | 404 | `not_found` | No such route, or no such strategy version (`GET /api/strategy/versions/:id`, or an operator strategy route naming a version that does not exist). |
 | 409 | `not_allowed_by_env` | An operator command the deployment forbids, such as live swaps when `LIVE_SWAPS_ALLOWED` is not true. |
+| 409 | `no_rollback_target` | A rollback with no `toId` when no other version was active before. |
 | 413 | `too_large` | A body over 16 kB. |
 | 422 | `above_ceiling` | A limit above its hard ceiling (`PUT /api/operator/limits`). |
 | 422 | `below_floor` | A gap limit below its floor (`PUT /api/operator/limits`). |
@@ -1925,6 +1926,8 @@ Body `{ "versionId": "v1.2", "reason": "…" }`. `reason` is 1 to 200 characters
 ### `POST /api/operator/strategy/rollback`
 
 Body `{ "toId": "v1.1", "reason": "…" }`. Both fields are optional. It makes an earlier version active again: `toId` if given; otherwise, during a probation, the version it replaced; otherwise the version retired last.
+- Without `toId`, the server resolves the target when it takes the command, from the state as `GET /api/strategy` shows it, and stores it as the command's `toId` (`GET /api/operator/commands` shows it). The agent then applies exactly that version, even if another one is retired before its next tick.
+- `409 no_rollback_target` when there is no target to resolve (no other version was active before); nothing is stored.
 - The target must have been active before. The agent rejects the command otherwise (`never_active`), when the target is already active (`already_active`), and when its parameters fail the agent's ranges (`invalid_params`): it would not run it.
 - The current version is marked `rolled_back`, with `reason`. Any probation ends, and so does a candidate's shadow trial: that candidate is rejected, because it was measured against the version rolled back.
 - Every `proposed` version is rejected too, with the reason `"superseded by rollback to <toId>"`: it was measured against a version that is no longer active, and approving it later would undo the rollback. The command's `result.versions` lists each change.
