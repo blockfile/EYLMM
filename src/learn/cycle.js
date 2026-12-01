@@ -397,7 +397,7 @@ function createCycleRunner({
   // Each step → { status, result, error, patch }: patch is written with the step's record.
   const steps = {
     async collect() {
-      const result = await collect({ db, rpc, config, poolInfo: await ownPool(), log, nowMs: now(), heartbeat });
+      const result = await collect({ db, rpc, config, poolInfo: await ownPool(), log, heartbeat });
       return { status: 'done', result };
     },
 

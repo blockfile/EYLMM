@@ -176,11 +176,14 @@ async function checkTrials({ db, config, nowMs }) {
         : null;
       if (trial) {
         let reason = null;
-        if (!trial.noTrades && trial.shadow.breached) reason = 'shadow breached a loss limit';
+        // Snapshots live 7 days: a trial checked later than that has no marks left, and is never
+        // passed unjudged.
+        if (trial.points < 2) reason = 'no snapshot marked the trial\'s hours: nothing to judge it on';
+        else if (!trial.noTrades && trial.shadow.breached) reason = 'shadow breached a loss limit';
         else if (!trial.noTrades && trial.shadow.score < trial.main.score - L.shadowTolerance) {
           reason = `shadow scored ${fmt(trial.shadow.score)} against ${trial.mode} ${fmt(trial.main.score)} (tolerance ${L.shadowTolerance})`;
         }
-        const evidence = { ...trial, pass: reason === null, ...(trial.noTrades ? { note: NO_TRADES } : {}), ...(reason ? { reason } : {}) };
+        const evidence = { ...trial, pass: reason === null, ...(trial.noTrades && reason === null ? { note: NO_TRADES } : {}), ...(reason ? { reason } : {}) };
         await noteVersionEvidence(db, shadowVersion._id, 'shadow', evidence);
         if (reason === null) await queue('strategy_propose', { versionId: shadowVersion._id }, evidence);
         else await queue('strategy_reject', { versionId: shadowVersion._id, reason }, evidence);

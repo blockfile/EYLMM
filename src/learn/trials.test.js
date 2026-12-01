@@ -234,6 +234,17 @@ test('no probation pass is queued while the agent\'s own rollback is due', async
   assert.equal(await db.collection('commands').countDocuments(), 0);
 });
 
+test('a shadow trial whose hours no snapshot marked (they expired while the learner was away) is rejected, never passed unjudged', async () => {
+  const config = testConfig();
+  await shadowTrial(config);
+  await db.collection('snapshots').deleteMany({});
+  const [a, ...rest] = await checkTrials({ db, config, nowMs: T0 + 8 * 24 * HOUR });
+  assert.deepEqual(rest, []);
+  assert.equal(a.type, 'strategy_reject');
+  assert.equal(a.body.reason, 'no snapshot marked the trial\'s hours: nothing to judge it on');
+  assert.equal(a.evidence.points, 0);
+});
+
 test('without a state document, or with nothing on trial, there is nothing to check', async () => {
   const config = testConfig();
   assert.deepEqual(await checkTrials({ db, config, nowMs: T0 }), []);
