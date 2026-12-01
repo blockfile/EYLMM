@@ -138,6 +138,66 @@ test('each pass checks the trials: a proposed version with both auto keys on is 
   assert.ok(t.log.lines.some((l) => l.message === `queued strategy_activate {"versionId":"${v._id}"}`));
 });
 
+// Final-review item 4: "the learner checks every minute" holds while a cycle runs for hours too.
+test('a long cycle checks the trials from its heartbeat: a proposal that comes due mid-cycle is queued before the cycle ends', async () => {
+  let v = null;
+  const queuedAtLoad = [];
+  const t = learnerFor({
+    env: { LEARN_AUTO_ALLOWED: 'true' },
+    collectOpts: {
+      // The pass has checked the trials already; then, during the collect step, a version is proposed.
+      onCall: async () => {
+        const base = baselineParams(t.config);
+        const params = withParam(base, 'edgeBps', 60);
+        v = await insertCandidate(db, { config: t.config, params, parentId: 'v1.0', cycleId: 'c0', changes: diffParams(base, params) });
+        await setVersionStatus(db, v._id, 'proposed');
+        t.clock.advance(61_000);
+      },
+    },
+    onLoad: async () => { queuedAtLoad.push(...(await pendingCommands(db, { types: ['strategy_activate'] }))); },
+  });
+  await getState(db, t.config);
+  await ensureBaseline(db, t.config);
+  await patchState(db, { 'switches.learning': true });
+  await holdLock(t);
+  await t.learner.pass();
+  assert.deepEqual(queuedAtLoad.map((c) => [c.body, c.by]), [[{ versionId: v._id }, 'learner']], 'queued by the heartbeat before the search step');
+  assert.equal((await getCycle(db, 'c1')).status, 'finished');
+  assert.equal((await pendingCommands(db, { types: ['strategy_activate'] })).length, 1, 'once');
+});
+
+test('inside a cycle the heartbeat checks the trials at most once a minute, and a failed check never fails the cycle', async () => {
+  const checks = [];
+  const t = learnerFor({
+    collectOpts: {
+      // A collect step of 5 minutes whose reads each beat the heartbeat, 10 s apart.
+      onCall: async (args) => {
+        for (let k = 0; k < 30; k += 1) {
+          t.clock.advance(10_000);
+          await args.heartbeat();
+        }
+      },
+    },
+  });
+  t.learner = createLearner({
+    config: t.config, db, rpc: null, researcher: null, now: t.clock.now, log: t.log, owner: 'learner-test',
+    sleep: async () => {},
+    trialCheck: async ({ nowMs }) => {
+      checks.push(nowMs);
+      if (checks.length === 2) throw new Error('a database blip');
+      return [];
+    },
+    cycleOptions: { poolInfo: poolInfoFixture(), collect: t.collect.collect, loadMarkets: t.markets.loadMarkets },
+  });
+  await getState(db, t.config);
+  await ensureBaseline(db, t.config);
+  await holdLock(t);
+  await t.learner.pass();
+  assert.deepEqual(checks.map((ms) => ms - NOW_MS), [0, 60_000, 120_000, 180_000, 240_000, 300_000], 'the pass\'s own, then one a minute');
+  assert.equal((await getCycle(db, 'c1')).status, 'finished', 'the failed check was logged, and the cycle went on');
+  assert.ok(t.log.lines.some((l) => l.level === 'error' && l.message === 'checking the trials failed: a database blip'));
+});
+
 test('a stop during a cycle finishes the current step and releases the lock; the next learner resumes the cycle at the next step', async () => {
   const t = learnerFor({ collectOpts: { onCall: () => { t.learner.stop(); } } });
   await getState(db, t.config);

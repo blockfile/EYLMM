@@ -221,7 +221,7 @@ Stage 1 trades by a fixed table: the same market gets the same response forever.
 - **An unjudged probation passes.** When no snapshot marked the window (they live 7 days), the learner passes the probation with the note `unjudged: no marks in the window`, which the `probation_passed` event carries.
 - **The operator can roll back at any time**, in any mode, to the previous version or to any version that was active before. It only returns to settings that were already approved.
 - **A rollback leaves no proposal standing.** Any version waiting as `proposed` is rejected with it (`superseded by rollback to <toId>`), and the agent refuses to shadow or activate a version measured against another version than the active one (`stale_parent`), whoever asks: it was never compared with what it would replace.
-- **Nothing ends a trial or probation by the agent's clock.** The learner checks every minute. With no learner running, a trial or probation simply continues, and only the agent's own loss-limit rollback applies.
+- **Nothing ends a trial or probation by the agent's clock.** The learner checks every minute, during a running cycle too (between its steps, replays and chain reads). With no learner running, a trial or probation simply continues, and only the agent's own loss-limit rollback applies.
 
 **A crash in the middle of a strategy command.** The agent saves what a strategy command will do (its plan) before it writes anything. If it is cut short, the next start finishes that saved plan as it was decided, even if the environment changed in between (`LEARN_AUTO_ALLOWED`, for instance). Only the strategy state may not have moved on: when another write came first (the agent's own rollback, applied at start before the commands), the saved plan is refused (`stale_plan`) instead of written over it.
 
@@ -232,7 +232,7 @@ Stage 1 trades by a fixed table: the same market gets the same response forever.
 | `POST /api/operator/strategy/approve` | `{"versionId": "v1.3"}` | Activates a `proposed` version and starts probation |
 | `POST /api/operator/strategy/reject` | `{"versionId": "v1.3", "reason": "..."}` | Rejects a `proposed` version, or one in its shadow trial |
 | `POST /api/operator/strategy/rollback` | `{"toId": "v1.2", "reason": "..."}` (both optional) | Returns to `toId`, or the previous version |
-| `POST /api/operator/learning/run` | `{}` | Starts a cycle on the learner's next check (within a minute); stays pending while no learner runs |
+| `POST /api/operator/learning/run` | `{}` | Starts a cycle on the learner's next check (within a minute, or once a cycle it is running ends); stays pending while no learner runs |
 | `POST /api/operator/live` | `{"learning": true}` | The runtime half of auto mode |
 
 To read it, with no key: `GET /api/strategy` (the active version, the shadow, probation, and the two auto keys), `GET /api/strategy/versions`, `GET /api/learning` and `/api/learning/latest` (each cycle's steps, candidates, scores and outcome), `GET /api/performance?mode=paper|live|shadow`, `GET /api/intel/track-record`, and the `learning` event on `GET /api/stream`. All are in `docs/API.md`.

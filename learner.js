@@ -1,7 +1,8 @@
 'use strict';
 // ELYMM's learner (stage 2 spec 1, 10): no keys, no wallet, no send context, a read-only RPC.
 // config → db → the `learner` lock → a pass every 60 s: renew the lease → take the operator's
-// learning_run requests → check due trials → resume or start a learning cycle. It writes its own
+// learning_run requests → check due trials → resume or start a learning cycle. Inside a long cycle
+// its heartbeat renews the lease and checks the trials once a minute. It writes its own
 // collections and asks the agent for every other change through `commands`; it never writes `state`.
 const os = require('os');
 const crypto = require('crypto');
@@ -16,6 +17,7 @@ const LOCK_ID = 'learner';
 const LEASE_MS = 60_000; // spec 1: the agent lock's mechanics, a 60 s lease
 const LOOP_MS = 60_000; // a pass every minute; the lease is renewed at its start
 const RENEW_MS = 20_000; // inside a long cycle, the heartbeat renews at most this often
+const TRIALS_MS = 60_000; // and checks the due trials at most this often (final review item 4)
 const LOCK_POLL_MS = 5000; // start(): how often a held lock is looked at again
 const LOCK_GRACE_MS = 5000; // start(): a lease is taken over only this long after it ended
 const HOUR_MS = 3_600_000;
@@ -25,13 +27,18 @@ const defaultOwner = () => `${os.hostname()}:${process.pid}:${crypto.randomBytes
 
 // The learner process. pass() is one pass of the loop; start() takes the lock (waiting out a
 // crashed learner's lease) and runs passes until stop() or a lost lease. cycleOptions go to
-// createCycleRunner (tests pass fakes for the collect step and the replay markets).
-function createLearner({ config, db, rpc, researcher = null, now = Date.now, sleep = defaultSleep, log, owner = defaultOwner(), cycleOptions = {} }) {
+// createCycleRunner (tests pass fakes for the collect step and the replay markets); trialCheck is
+// checkTrials unless a test passes its own.
+function createLearner({
+  config, db, rpc, researcher = null, now = Date.now, sleep = defaultSleep, log, owner = defaultOwner(), cycleOptions = {}, trialCheck = checkTrials,
+}) {
   let stopping = false;
   let lockLost = false;
   let loop = null;
   let wake = null;
   let lastRenew = -Infinity;
+  let lastTrials = -Infinity;
+  let trialsRunning = null;
 
   async function renew() {
     if (await renewLock(db, owner, LEASE_MS, { nowMs: now(), id: LOCK_ID })) {
@@ -42,10 +49,32 @@ function createLearner({ config, db, rpc, researcher = null, now = Date.now, sle
     stopping = true;
     throw new LeaseLostError(owner);
   }
-  // Between the steps of a cycle, its replays and its chain reads: a long step never outlives the lease.
+  // The due trials and probations (spec 4.3, 8.4): checked at the start of every pass, and from a
+  // running cycle's heartbeat at most every TRIALS_MS, so one comes due and is judged within about
+  // a minute even while a cycle runs for hours (final review item 4). A failed check is logged and
+  // never thrown: it must not fail the step whose heartbeat ran it. One check at a time (a Claude
+  // call's timer beats the heartbeat beside the cycle's own); a second caller waits for it.
+  function checkDueTrials() {
+    if (trialsRunning) return trialsRunning;
+    lastTrials = now();
+    trialsRunning = (async () => {
+      try {
+        for (const a of await trialCheck({ db, config, nowMs: now() })) log.info(`queued ${a.type} ${JSON.stringify(a.body)}`);
+      } catch (err) {
+        log.error(`checking the trials failed: ${err.message}`);
+      } finally {
+        trialsRunning = null;
+      }
+    })();
+    return trialsRunning;
+  }
+
+  // Between the steps of a cycle, its replays and its chain reads: a long step never outlives the
+  // lease, and never holds up a trial that comes due.
   async function heartbeat() {
     if (lockLost) throw new LeaseLostError(owner);
     if (now() - lastRenew >= RENEW_MS) await renew();
+    if (now() - lastTrials >= TRIALS_MS) await checkDueTrials();
   }
 
   const runner = createCycleRunner({ db, rpc, config, researcher, now, log, heartbeat, shouldStop: () => stopping, ...cycleOptions });
@@ -64,11 +93,7 @@ function createLearner({ config, db, rpc, researcher = null, now = Date.now, sle
     if (lockLost) throw new LeaseLostError(owner);
     await renew();
     const requests = await pendingCommands(db, { types: ['learning_run'] });
-    try {
-      for (const a of await checkTrials({ db, config, nowMs: now() })) log.info(`queued ${a.type} ${JSON.stringify(a.body)}`);
-    } catch (err) {
-      log.error(`checking the trials failed: ${err.message}`);
-    }
+    await checkDueTrials();
     if (stopping) return;
     const resumed = await runner.resume();
     if (stopping || (resumed && resumed.status === 'running')) return;
@@ -210,4 +235,4 @@ if (require.main === module) {
   );
 }
 
-module.exports = { createLearner, LEASE_MS, LOOP_MS, RENEW_MS, LOCK_ID };
+module.exports = { createLearner, LEASE_MS, LOOP_MS, RENEW_MS, TRIALS_MS, LOCK_ID };
