@@ -38,8 +38,9 @@ const { insertTradeOnce, hasPendingTrade, tradeStats } = require('../db/trades')
 const { noteCommand } = require('../db/commands');
 const { insertDecision, updateDecision, decisionsPage } = require('../db/decisions');
 const { getPortfolio, savePortfolio, upsertDaily } = require('../db/portfolio');
-const { applyCommands, modeOf, fundingLive, emitStatus, clampLimits } = require('./commands');
+const { applyCommands, modeOf, fundingLive, emitStatus, clampLimits, applyRollback } = require('./commands');
 const { recover } = require('./recover');
+const { runShadow, strategyForVersion } = require('./shadow');
 const { PARAMS, baselineParams, getParam, validateParams, strategyOf } = require('../strategy/params');
 const { ensureBaseline, baselineRanges, getVersion, strategyStateOf, BASELINE_ID } = require('../strategy/versions');
 const { version: VERSION } = require('../../package.json');
@@ -139,6 +140,10 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   let running = null;
   let refusedId = null;
   let strategyState = strategyStateOf(null);
+  // Stage 2 spec 4.2, 4.3: the loss limits applyEffects set on this tick ('daily_loss', 'drawdown'),
+  // for the probation rollback; and the shadow version's runtime view, by id (strategy null: refused).
+  let tripped = [];
+  let shadowCache = { id: null, strategy: null };
 
   // Once, before the first tick (and retried by the next tick if it failed): the pool, the startup
   // checks of spec 6.1, the send allowlist on both senders, and what the server may show.
@@ -321,7 +326,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
 
   // The risk checks' effects (spec 5.2): { pause: 'daily_loss', until } pauses until 00:00 UTC,
   // { kill: true } kills. Each is written once: a pause already in force to that time, or a kill
-  // already stored, is left as it is.
+  // already stored, is left as it is. What this tick writes is kept in `tripped` for the probation
+  // rollback (stage 2 spec 4.3).
   async function applyEffects(effects, nowMs) {
     if (!effects.length) return;
     const s = await getState(db, config);
@@ -336,6 +342,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     }
     if (!Object.keys(patch).length) return;
     await patchState(db, patch);
+    if (patch['pauses.daily_loss']) tripped.push('daily_loss');
+    if (patch.kill) tripped.push('drawdown');
     await emitStatus(db, config, { reason: 'risk' });
     log.warn(Object.values(patch).map((p) => p.reason).join('; '));
   }
@@ -743,6 +751,71 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     return portfolio;
   }
 
+  // The shadow version's runtime view (stage 2 spec 4.2), read once per id (a version's params never
+  // change) and validated as loadStrategy validates the active one: against `ranges`, built around
+  // the stored v1.0 (spec 3.1). A version that is missing or fails is refused once, with an error
+  // log and a status event, and no shadow runs for it. → the view, or null.
+  async function loadShadow(id) {
+    if (shadowCache.id === id) return shadowCache.strategy;
+    const out = strategyForVersion(await getVersion(db, id), ranges);
+    shadowCache = { id, strategy: out.ok ? out.strategy : null };
+    if (!out.ok) {
+      log.error(`shadow version ${id} refused: ${out.errors.join('; ')}; no shadow runs`);
+      await emitStatus(db, config, { reason: 'strategy_invalid' });
+    }
+    return shadowCache.strategy;
+  }
+
+  // Stage 2 spec 4.2: the shadow's decision on this tick's market read and effective state, on
+  // paper. It gets the read RPC only, never a send context. A failure is logged and never stops the
+  // tick; a lost lock does. The state is read again: step 12 may have paused the agent.
+  async function shadowStep({ state, mode, nowMs, m }) {
+    if (!strategyStateOf(state).shadowId) return null;
+    await lockOrStop();
+    if (stopping) return null;
+    const current = await getState(db, config);
+    const { shadowId, shadowStartedAt } = strategyStateOf(current);
+    if (!shadowId) return null;
+    try {
+      const shadowStrategy = await loadShadow(shadowId);
+      if (!shadowStrategy) return null;
+      return await runShadow({
+        db, config, poolInfo, read: m.read, readAt: m.readAt, effective: m.effective, shadowStrategy, versionId: shadowId, startedAt: shadowStartedAt,
+        limits: current.limits, paused: activePauses(current, nowMs).length > 0 || m.effective.suggest.pause_minutes > 0,
+        seedCapitalQuote: mode === 'paper' ? m.val.capitalQuote : null, nowMs, now, readRpc, waitForBlock, from: tradingAddress,
+      });
+    } catch (err) {
+      log.warn(`shadow ${shadowId}: ${err.message}`);
+      return null;
+    }
+  }
+
+  // Stage 2 spec 4.3: during probation, a daily-loss pause or a drawdown kill that this tick set on
+  // the paper or live row (applyEffects keeps it in `tripped`; the shadow's own limits never get
+  // there) rolls the new version back at once, to probation.previousId, through applyRollback,
+  // which also emits learning `rolled_back`. applyRollback does not check for a probation itself
+  // (it would roll back to the version retired last), so it is called only while one is in force.
+  // → the state as it now is.
+  async function rollbackOnLoss({ state, mode, nowMs }) {
+    const trips = tripped;
+    tripped = [];
+    if (!trips.length) return state;
+    const { activeId, probation } = strategyStateOf(state);
+    if (!probation) return state;
+    const what = `${trips.join(' and ')} on the ${mode} row during ${activeId}'s probation`;
+    let out;
+    try {
+      out = await applyRollback({ db, config, nowMs, reason: 'loss_limit', by: 'agent' });
+    } catch (err) {
+      log.error(`${what}: rolling back to ${probation.previousId} failed: ${err.message}`);
+      return getState(db, config);
+    }
+    const after = await getState(db, config);
+    if (out.status === 'applied') log.warn(`${what}: rolled back to ${strategyStateOf(after).activeId}`);
+    else log.error(`${what}: the rollback to ${probation.previousId} was refused: ${out.result.message}`);
+    return after;
+  }
+
   // One pass of the tick.
   async function tick() {
     if (lockLost) throw new LockLostError(owner);
@@ -751,6 +824,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     await init();
     ticks += 1;
     const nowMs = now();
+    tripped = []; // what applyEffects sets on this tick (stage 2 spec 4.3)
 
     // 1. Operator commands.
     await applyCommands({ db, config, nowMs });
@@ -782,6 +856,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // 3-10.
     const m = await market({ state, mode, nowMs, strategy });
     state = await getState(db, config);
+    // Stage 2 spec 4.3: a loss limit step 9 set during probation rolls the new version back now,
+    // before any decision.
+    state = await rollbackOnLoss({ state, mode, nowMs });
 
     // 11.
     const moved = await funding({ state, mode, nowMs, m, sendsBlocked });
@@ -795,6 +872,11 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       const portfolio = await trade({ state, mode, nowMs, m, strategy });
       if (portfolio !== m.portfolio) await savePortfolio(db, mode, portfolio);
     }
+
+    // A loss limit that step 12's checks set rolls back as well, before the shadow decides; then the
+    // shadow (stage 2 spec 4.2), on paper, on this tick's read and effective state.
+    state = await rollbackOnLoss({ state, mode, nowMs });
+    if (m && !stopping) await shadowStep({ state, mode, nowMs, m });
 
     // 13.
     await patchState(db, { lastTickAt: new Date(nowMs) });

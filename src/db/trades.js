@@ -48,12 +48,15 @@ async function tradesPage(db, { mode = null, limit = 50, before = null } = {}) {
 // The inputs of the integrity checks, on the chain's clock (blockTimeNow). A pending trade may
 // land at any moment, so it counts as landing now. A reverted trade moved nothing: it counts only
 // as an attempt (tradesLastHour, lastTradeAt). nowMs is accepted for the skeleton's signature.
-async function tradeStats(db, { mode, nowMs, blockTimeNow, quoteDecimals }) {
+// Only trades of `mode` count, so the paper and live checks never see a shadow trade (stage 2 spec
+// 4.2); the shadow passes its `versionId` as well, and counts only that version's trades.
+async function tradeStats(db, { mode, versionId = null, nowMs, blockTimeNow, quoteDecimals }) {
   const col = db.collection('trades');
+  const scope = versionId === null || versionId === undefined ? { mode } : { mode, versionId };
   const at = (sec) => new Date(sec * 1000);
   async function lastOf(filter, settled) {
-    if (await col.findOne({ mode, ...filter, status: 'pending' })) return at(blockTimeNow);
-    const t = await col.findOne({ mode, ...filter, status: { $in: settled } }, { sort: { blockTime: -1, id: -1 } });
+    if (await col.findOne({ ...scope, ...filter, status: 'pending' })) return at(blockTimeNow);
+    const t = await col.findOne({ ...scope, ...filter, status: { $in: settled } }, { sort: { blockTime: -1, id: -1 } });
     return t ? at(t.blockTime) : null;
   }
   const quoteOf = (t) => {
@@ -62,7 +65,7 @@ async function tradeStats(db, { mode, nowMs, blockTimeNow, quoteDecimals }) {
     return toNum(t.side === 'buy' ? big(t.amountInRaw) : big(t.expectedOutRaw), quoteDecimals);
   };
 
-  const recent = await col.find({ mode, $or: [{ status: 'pending' }, { blockTime: { $gt: blockTimeNow - 86400 } }] }).toArray();
+  const recent = await col.find({ ...scope, $or: [{ status: 'pending' }, { blockTime: { $gt: blockTimeNow - 86400 } }] }).toArray();
   let tradesLastHour = 0;
   let ourImpact60mBps = 0;
   let ourVol60mQuote = 0;

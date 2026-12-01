@@ -15,9 +15,10 @@ function plain(v) {
   return v;
 }
 
+// A page lists the paper and live rows; shadow rows (stage 2 spec 4.2) only when `mode` asks for
+// them, so nothing that pages without a mode (the API, Claude's input) ever shows or counts the shadow.
 function pageFilter({ mode, before }, what) {
-  const filter = {};
-  if (mode) filter.mode = mode;
+  const filter = { mode: mode || { $ne: 'shadow' } };
   if (before !== null && before !== undefined) {
     if (!Number.isInteger(Number(before))) throw new Error(`before: not a ${what} id`);
     filter.id = { $lt: Number(before) };

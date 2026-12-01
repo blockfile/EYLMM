@@ -119,3 +119,30 @@ test('hasPendingTrade says whether a mode has a trade still pending', async () =
   await insertTrade(db, trade({ mode: 'live', status: 'pending' }));
   assert.equal(await hasPendingTrade(db, 'live'), true);
 });
+
+test('tradeStats counts only its own mode, and with a versionId only that version\'s trades', async () => {
+  await insertTrade(db, trade({ mode: 'shadow', versionId: 'v1.1', side: 'sell', blockTime: NOW - 100, quoteRaw: q(3), impactBps: 5 }));
+  await insertTrade(db, trade({ mode: 'shadow', versionId: 'v1.2', blockTime: NOW - 50, quoteRaw: q(9), impactBps: 7 }));
+  await insertTrade(db, trade({ mode: 'paper', versionId: 'v1.0', blockTime: NOW - 200, quoteRaw: q(2), impactBps: 1 }));
+  assert.deepEqual(await stats(), {
+    lastBuyAt: new Date((NOW - 200) * 1000), lastSellAt: null, lastTradeAt: new Date((NOW - 200) * 1000),
+    tradesLastHour: 1, ourImpact60mBps: 1, ourVol60mQuote: 2, netBuy24hQuote: 2,
+  });
+  const shadow = await tradeStats(db, { mode: 'shadow', versionId: 'v1.1', nowMs: NOW * 1000, blockTimeNow: NOW, quoteDecimals: 18 });
+  assert.deepEqual(shadow, {
+    lastBuyAt: null, lastSellAt: new Date((NOW - 100) * 1000), lastTradeAt: new Date((NOW - 100) * 1000),
+    tradesLastHour: 1, ourImpact60mBps: 5, ourVol60mQuote: 3, netBuy24hQuote: -3,
+  });
+});
+
+test('tradesPage without a mode lists paper and live trades only, mode shadow lists the shadow\'s; a shadow trade is never a pending paper or live one', async () => {
+  const p = await insertTrade(db, trade({ mode: 'paper' }));
+  const s = await insertTrade(db, trade({ mode: 'shadow', versionId: 'v1.1' }));
+  const l = await insertTrade(db, trade({ mode: 'live' }));
+  assert.deepEqual((await tradesPage(db, {})).map((t) => t.id), [l.id, p.id]);
+  assert.deepEqual((await tradesPage(db, { limit: 1, before: l.id })).map((t) => t.id), [p.id]);
+  assert.deepEqual((await tradesPage(db, { mode: 'shadow' })).map((t) => t.id), [s.id]);
+  await insertTrade(db, trade({ mode: 'shadow', versionId: 'v1.1', status: 'pending' }));
+  assert.equal(await hasPendingTrade(db, 'paper'), false);
+  assert.equal(await hasPendingTrade(db, 'live'), false);
+});

@@ -27,9 +27,11 @@ async function ensureIndexes(db) {
     c('intel').createIndex({ id: 1 }, { unique: true }),
     c('intel').createIndex({ at: -1 }), // the day's Claude spend (spentToday)
     c('decisions').createIndex({ id: 1 }, { unique: true }),
+    c('decisions').createIndex({ mode: 1, versionId: 1, at: -1 }), // stage 2 spec 12: one version's decisions (shadow trials)
     c('trades').createIndex({ id: 1 }, { unique: true }),
     c('trades').createIndex({ mode: 1, status: 1 }), // hasPendingTrade, tradeStats, resolvePendingTrades
     c('trades').createIndex({ mode: 1, blockTime: -1 }), // tradeStats' windows and last trade
+    c('trades').createIndex({ mode: 1, markouts: 1 }), // stage 2 spec 12: the learner's trades still to measure
     // One trade per decision (insertTradeOnce). Partial: a trade without a decision id (null or
     // absent) is not constrained; `$type: 'number'` because `$exists` would also match a null.
     c('trades').createIndex({ decisionId: 1 }, { unique: true, partialFilterExpression: { decisionId: { $type: 'number' } } }),

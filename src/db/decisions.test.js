@@ -50,3 +50,14 @@ test('decisionsPage is newest first, filters by mode and pages with before', asy
   assert.deepEqual((await decisionsPage(db, { limit: 2, before: ids[2] })).map((d) => d.id), [ids[1], ids[0]]);
   assert.deepEqual((await decisionsPage(db, { mode: 'paper' })).map((d) => d.id), [ids[3], ids[2], ids[0]]);
 });
+
+test('decisionsPage without a mode leaves shadow decisions out; mode shadow lists only them', async () => {
+  const p = await insertDecision(db, decision({ mode: 'paper' }));
+  const s = await insertDecision(db, decision({ mode: 'shadow', versionId: 'v1.1', outcome: 'shadow_filled' }));
+  const w = await insertDecision(db, decision({ mode: 'shadow', versionId: 'v1.1', outcome: 'wait' }));
+  const l = await insertDecision(db, decision({ mode: 'live', outcome: 'live_filled' }));
+  assert.deepEqual((await decisionsPage(db, {})).map((d) => d.id), [l.id, p.id]);
+  assert.deepEqual((await decisionsPage(db, { limit: 1 })).map((d) => d.id), [l.id]);
+  assert.deepEqual((await decisionsPage(db, { before: l.id })).map((d) => d.id), [p.id]);
+  assert.deepEqual((await decisionsPage(db, { mode: 'shadow' })).map((d) => d.id), [w.id, s.id]);
+});

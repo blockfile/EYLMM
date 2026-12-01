@@ -63,6 +63,13 @@ test('ensureIndexes creates the indexes the hot queries need (final review item 
   assert.deepEqual(byDecision.partialFilterExpression, { decisionId: { $type: 'number' } });
 });
 
+test('ensureIndexes creates stage 2 spec 12\'s indexes for the shadow and the learner: trades {mode, markouts} and decisions {mode, versionId, at}', async () => {
+  const { db } = mongo;
+  await ensureIndexes(db);
+  assert.ok(find(await indexes(db, 'trades'), { mode: 1, markouts: 1 }), 'trades {mode:1,markouts:1}');
+  assert.ok(find(await indexes(db, 'decisions'), { mode: 1, versionId: 1, at: -1 }), 'decisions {mode:1,versionId:1,at:-1}');
+});
+
 test('latestSnapshot\'s sort is served by an index, not a collection scan', async () => {
   const { db } = mongo;
   await ensureIndexes(db);

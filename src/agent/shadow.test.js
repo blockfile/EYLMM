@@ -1,0 +1,205 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { startMongo } = require('../../test/helpers/mongo');
+const { fakeClock } = require('../../test/helpers/clock');
+const { liveWorld, liveConfig } = require('../../test/helpers/liveWorld');
+const { ensureIndexes } = require('../db/index');
+const { getPortfolio } = require('../db/portfolio');
+const { readPool } = require('../market/pool');
+const { toNum } = require('../market/price');
+const { latestBlock } = require('../montra/call');
+const { updateRef } = require('../engine/reference');
+const { NEUTRAL_SUGGEST } = require('../intel/merge');
+const { baselineParams, rangesFor, withParam, strategyOf } = require('../strategy/params');
+const { ensureBaseline, baselineRanges } = require('../strategy/versions');
+const { SHADOW, seedShadow, runShadow, strategyForVersion } = require('./shadow');
+
+const E18 = 10n ** 18n;
+const START = Date.parse('2026-12-01T12:00:00Z');
+const CALM = Object.freeze({ state: 'calm', source: 'rules', reasons: [], suggest: { ...NEUTRAL_SUGGEST }, intelId: null });
+let mongo;
+let db;
+test.before(async () => { mongo = await startMongo(); db = mongo.db; });
+test.beforeEach(async () => { await db.dropDatabase(); await ensureIndexes(db); });
+test.after(async () => { await mongo.stop(); });
+
+// One pool on the fake chain (mid 0.001, 0.2% fee, a HYPE quote) and what runShadow takes besides
+// its strategy. Its waitForBlock moves the clock to the landing block at once.
+function harness(env = {}) {
+  const clock = fakeClock(START);
+  const world = liveWorld({ now: clock.now });
+  const config = liveConfig(env);
+  const poolInfo = world.poolInfo();
+  const waitForBlock = async (minTime) => {
+    if (clock.now() < minTime * 1000) clock.advance(minTime * 1000 - clock.now());
+    return latestBlock(world.rpc);
+  };
+  // One shadow tick of v1.1 (trial started at START) at the pool's current mid → { decision, row, read }.
+  const step = async (strategy, over = {}) => {
+    const read = await readPool(world.rpc, poolInfo);
+    const decision = await runShadow({
+      db, config, poolInfo, read, readAt: clock.now(), effective: CALM, shadowStrategy: strategy, versionId: 'v1.1', startedAt: new Date(START),
+      limits: { ...config.limits }, paused: false, seedCapitalQuote: null, nowMs: clock.now(), now: clock.now, readRpc: world.rpc, waitForBlock, from: null,
+      ...over,
+    });
+    return { decision, row: await getPortfolio(db, SHADOW), read };
+  };
+  return { clock, world, config, poolInfo, waitForBlock, step };
+}
+
+// The runtime view of the baseline with `changes` applied.
+const strategyWith = (config, changes = {}) => strategyOf(Object.entries(changes).reduce((p, [name, value]) => withParam(p, name, value), baselineParams(config)));
+const failing = (d) => d.checks.filter((c) => !c.ok).map((c) => c.code);
+
+test('seedShadow splits the capital it is given at the version\'s targetTokenPct at mid, and falls back to PAPER_START_QUOTE', async () => {
+  const h = harness();
+  const row = await seedShadow({
+    db, config: h.config, poolInfo: h.poolInfo, versionId: 'v1.1', startedAt: new Date(START - 60_000), targetTokenPct: 30, mid: 0.002, nowMs: START, startQuoteRaw: 2000n * E18,
+  });
+  assert.equal(row.quoteRaw, String(1400n * E18));
+  assert.equal(row.tokenRaw, String(300000n * E18), '600 quote of the token at 0.002');
+  assert.equal(row.avgCost, 0.002);
+  assert.equal(row.day, '2026-12-01');
+  assert.deepEqual([row.mode, row.versionId, row.startedAt, row.seededAt], [SHADOW, 'v1.1', new Date(START - 60_000), new Date(START)]);
+  assert.deepEqual([row.ref, row.pause, row.kill, row.lastWritten, row.trial], [null, null, null, null, null]);
+  assert.equal((await db.collection('portfolio').findOne({ _id: 'shadow' })).quoteRaw, row.quoteRaw);
+
+  const again = await seedShadow({ db, config: h.config, poolInfo: h.poolInfo, versionId: 'v1.2', startedAt: null, targetTokenPct: 50, mid: 0.001, nowMs: START + 1000 });
+  assert.equal(again.quoteRaw, String(500n * E18), 'PAPER_START_QUOTE 1000, half of it kept in quote');
+  assert.equal(again.tokenRaw, String(500000n * E18));
+  assert.deepEqual([again.versionId, again.startedAt], ['v1.2', new Date(START + 1000)]);
+  assert.equal(await db.collection('portfolio').countDocuments(), 1, 'one shadow row: a new trial replaces the last');
+});
+
+test('strategyForVersion validates a stored version against the ranges: a good one gives its runtime view, a bad or missing one is refused with reasons', () => {
+  const config = liveConfig();
+  const ranges = rangesFor(config, baselineParams(config));
+  const params = withParam(baselineParams(config), 'edgeBps', 80);
+  const ok = strategyForVersion({ _id: 'v1.1', params }, ranges);
+  assert.equal(ok.ok, true);
+  assert.deepEqual(ok.strategy, strategyOf(params));
+  const outOfRange = strategyForVersion({ _id: 'v1.2', params: { ...params, edgeBps: 5000 } }, ranges);
+  assert.deepEqual([outOfRange.ok, outOfRange.strategy], [false, null]);
+  assert.ok(outOfRange.errors.length > 0);
+  assert.equal(strategyForVersion({ _id: 'v1.3', params: { ...params, maxTradePct: 9 } }, ranges).ok, false, 'a risk limit is never a version\'s');
+  assert.equal(strategyForVersion(null, ranges).ok, false);
+});
+
+test('strategyForVersion with baselineRanges validates around the stored v1.0, not the current environment (the Task 3 ruling)', async () => {
+  // v1.0 was seeded with EDGE_BPS 400, outside the built-in 10 to 300: its range widens to 400.
+  await ensureBaseline(db, liveConfig({ EDGE_BPS: '400' }));
+  const config = liveConfig(); // EDGE_BPS 50 now
+  const params = withParam(baselineParams(config), 'edgeBps', 350);
+  const stored = strategyForVersion({ _id: 'v1.1', params }, await baselineRanges(db, config));
+  assert.equal(stored.ok, true, stored.errors.join('; '));
+  assert.equal(strategyForVersion({ _id: 'v1.1', params }, rangesFor(config, baselineParams(config))).ok, false, 'the environment\'s ranges would refuse it');
+});
+
+test('runShadow without a shadow version does nothing: no row, no decision, no read', async () => {
+  const h = harness();
+  const read = await readPool(h.world.rpc, h.poolInfo);
+  const calls = h.world.rpc.calls.length;
+  const out = await runShadow({
+    db, config: h.config, poolInfo: h.poolInfo, read, readAt: h.clock.now(), effective: CALM, shadowStrategy: null, versionId: null,
+    limits: { ...h.config.limits }, nowMs: h.clock.now(), readRpc: h.world.rpc, waitForBlock: h.waitForBlock,
+  });
+  assert.equal(out, null);
+  assert.equal(h.world.rpc.calls.length, calls);
+  assert.equal(await db.collection('portfolio').countDocuments(), 0);
+  assert.equal(await db.collection('decisions').countDocuments(), 0);
+});
+
+test('runShadow keeps its own reference price, an EMA with the shadow version\'s half-life seeded from the first mid it sees, decides on it, and checks it against the pool', async () => {
+  const h = harness();
+  const strategy = strategyWith(h.config, { refHalflifeMin: 5 });
+  const first = await h.step(strategy);
+  assert.deepEqual(first.row.ref, { value: first.read.mid, blockTime: first.read.blockTime });
+  assert.deepEqual([first.decision.mode, first.decision.versionId, first.decision.outcome], [SHADOW, 'v1.1', 'wait']);
+
+  h.clock.advance(60_000);
+  h.world.setMid(0.000985);
+  const second = await h.step(strategy);
+  const expected = updateRef(first.row.ref, second.read.mid, second.read.blockTime, 5);
+  assert.deepEqual(second.row.ref, expected);
+  assert.notDeepEqual(expected, updateRef(first.row.ref, second.read.mid, second.read.blockTime, 30), 'not the active version\'s 30 min');
+  assert.equal(second.decision.ref, expected.value);
+  assert.equal(second.decision.proposal.action, 'buy');
+  assert.ok(Math.abs(second.decision.proposal.d - (second.read.mid - expected.value) / expected.value) < 1e-12);
+  // Every check ran: with no pool volume recorded, only the volume share blocks it.
+  assert.equal(second.decision.outcome, 'blocked');
+  assert.deepEqual(failing(second.decision), ['volume_share']);
+  assert.equal(await db.collection('trades').countDocuments(), 0);
+});
+
+test('runShadow\'s state check reads the shadow version\'s table: a side it turns back on passes there, though stage 1\'s table has it off', async () => {
+  const h = harness();
+  // Stage 1's trending_down row allows no buys; this shadow's does.
+  const strategy = strategyWith(h.config, { refHalflifeMin: 5, 'states.trending_down.allowBuys': true });
+  const down = { ...CALM, state: 'trending_down' };
+  await h.step(strategy, { effective: down });
+  h.clock.advance(60_000);
+  h.world.setMid(0.000975);
+  const { decision } = await h.step(strategy, { effective: down });
+  assert.equal(decision.proposal.action, 'buy');
+  const state = decision.checks.find((c) => c.code === 'state');
+  assert.deepEqual([state.ok, state.detail], [true, 'trending_down']);
+  assert.deepEqual(failing(decision), ['volume_share'], 'only the missing pool volume blocks it');
+});
+
+test('runShadow values its row at liquidation and keeps the trial\'s measures: start, peak, worst drawdown, time-weighted inventory deviation', async () => {
+  const h = harness();
+  const strategy = strategyWith(h.config, { targetTokenPct: 40 });
+  const a = await h.step(strategy, { seedCapitalQuote: 1000 });
+  assert.equal(a.row.quoteRaw, String(600n * E18));
+  const t1 = a.row.trial;
+  assert.equal(t1.capitalQuote, 600 + toNum(h.world.outFor('sell', BigInt(a.row.tokenRaw)), 18), 'the token at what selling it all brings, never at mid');
+  assert.equal(t1.startCapitalQuote, t1.capitalQuote);
+  assert.deepEqual([t1.ms, t1.inventoryDevPctMs, t1.maxDrawdownPct, t1.breaches], [0, 0, 0, []]);
+
+  h.clock.advance(30_000);
+  h.world.setMid(0.00095);
+  const b = await h.step(strategy);
+  const t2 = b.row.trial;
+  assert.equal(t2.ms, 30_000);
+  assert.equal(t2.startCapitalQuote, t1.capitalQuote);
+  assert.equal(t2.peakCapitalQuote, t1.capitalQuote);
+  assert.ok(t2.capitalQuote < t1.capitalQuote);
+  assert.ok(Math.abs(t2.maxDrawdownPct - ((t1.capitalQuote - t2.capitalQuote) / t1.capitalQuote) * 100) < 1e-9);
+  assert.ok(Math.abs(t2.inventoryDevPctMs - Math.abs(t2.tokenValueShare - 0.4) * 100 * 30_000) < 1e-6);
+});
+
+test('the shadow\'s own loss limits trip on its own row only: kept as pause, kill and trial.breaches, never in state, and they stop its decisions', async () => {
+  const h = harness();
+  const strategy = strategyWith(h.config);
+  await h.step(strategy);
+  await db.collection('portfolio').updateOne({ _id: 'shadow' }, { $set: { peakCapitalQuote: 1250, dayStartCapitalQuote: 1100 } });
+  h.clock.advance(5000);
+  const { decision, row } = await h.step(strategy);
+  assert.equal(decision, null, 'no decision once its own limits stop it');
+  assert.match(row.kill.reason, /drawdown/);
+  assert.deepEqual(row.pause.until, new Date('2026-12-02T00:00:00Z'));
+  assert.deepEqual(row.trial.breaches.map((x) => x.code), ['daily_loss', 'drawdown']);
+  assert.equal(await db.collection('state').countDocuments(), 0, 'the agent\'s state is never written');
+  assert.equal(await db.collection('events').countDocuments(), 0);
+
+  h.clock.advance(5000);
+  h.world.setMid(0.00097);
+  const later = await h.step(strategy);
+  assert.equal(later.decision, null);
+  assert.equal(later.row.trial.breaches.length, 2, 'each trip recorded once');
+  assert.equal(await db.collection('decisions').countDocuments(), 1, 'only the first tick\'s wait');
+});
+
+test('while the agent itself is paused the shadow writes no decision, but it is still valued and its reference price moves', async () => {
+  const h = harness();
+  const strategy = strategyWith(h.config);
+  await h.step(strategy);
+  h.clock.advance(60_000);
+  h.world.setMid(0.00097);
+  const { decision, row, read } = await h.step(strategy, { paused: true });
+  assert.equal(decision, null);
+  assert.equal(await db.collection('decisions').countDocuments(), 1);
+  assert.equal(row.trial.ms, 60_000);
+  assert.equal(row.ref.blockTime, read.blockTime);
+});

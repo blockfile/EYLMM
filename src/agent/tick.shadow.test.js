@@ -1,0 +1,351 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { Wallet } = require('ethers');
+const { deferredAllowlist } = require('../send/allowlist');
+const { createSendContext } = require('../send/context');
+const { createSendsRepo } = require('../db/sends');
+const { acquireLock } = require('../db/lock');
+const { getState, patchState } = require('../db/state');
+const { insertTrade } = require('../db/trades');
+const { decisionsPage } = require('../db/decisions');
+const { getPortfolio, savePortfolio } = require('../db/portfolio');
+const { ensureIndexes } = require('../db/index');
+const { newPortfolio } = require('../exec/portfolio');
+const { baselineParams, withParam, diffParams } = require('../strategy/params');
+const { ensureBaseline, insertCandidate, setVersionStatus, getVersion, strategyStateOf } = require('../strategy/versions');
+const { seedShadow } = require('./shadow');
+const { createAgent } = require('./tick');
+const { startMongo } = require('../../test/helpers/mongo');
+const { fakeClock } = require('../../test/helpers/clock');
+const { TRADING_KEY, liveWorld, liveConfig, quietLog } = require('../../test/helpers/liveWorld');
+
+const trading = new Wallet(TRADING_KEY);
+const E18 = 10n ** 18n;
+const OWNER = 'test-agent';
+const HOUR_MS = 3_600_000;
+const traderA = '0xa11ce00000000000000000000000000000000a11';
+const traderB = '0xb0b0000000000000000000000000000000000b0b';
+let mongo;
+let db;
+test.before(async () => { mongo = await startMongo(); db = mongo.db; });
+test.beforeEach(async () => { await db.dropDatabase(); await ensureIndexes(db); });
+test.after(async () => { await mongo.stop(); });
+
+const fresh = async () => { await db.dropDatabase(); await ensureIndexes(db); };
+const failing = (d) => d.checks.filter((c) => !c.ok).map((c) => c.code);
+const reasons = async (type) => (await db.collection('events').find({ type }).toArray()).map((e) => e.data.reason);
+
+// One agent on the fake chain, as tick.test.js builds it: its trading context dry unless
+// LIVE_SWAPS_ALLOWED, guarded by the deferred allowlist init() sets, its sender wrapped in a spy
+// that keeps every send in `sends`. The agent lock is taken for the test's ticks.
+async function agentFor({ env = {}, switches = null } = {}) {
+  const clock = fakeClock(Date.parse('2026-12-01T12:00:00Z'));
+  const world = liveWorld({ now: clock.now });
+  const config = liveConfig(env);
+  const log = quietLog();
+  const ctx = createSendContext({
+    config, wallet: trading, repo: createSendsRepo(db), dryRun: !config.live.swapsAllowed, allowlist: deferredAllowlist(),
+    read: world.rpc, sendRpc: world.rpc, now: clock.now, sleep: clock.sleep,
+  });
+  const sends = [];
+  const inner = ctx.sender;
+  ctx.sender = { send: (x) => { sends.push(x); return inner.send(x); }, resend: (x) => inner.resend(x) };
+  const agent = createAgent({
+    config, db, readRpc: world.rpc, sendCtxs: { trading: ctx, fee: null }, wallets: { trading, fee: null },
+    now: clock.now, sleep: clock.sleep, log, owner: OWNER,
+  });
+  await getState(db, config);
+  if (switches) await patchState(db, { switches });
+  await acquireLock(db, OWNER, 60_000, { nowMs: clock.now() });
+  return { clock, world, config, log, ctx, sends, agent };
+}
+
+// Three quiet ticks with two other traders' swaps (pool volume for the volume-share check), then
+// the price dips 1.5% under the reference and a fourth tick runs: the baseline buys, at calm.
+async function dipAndTick(a) {
+  await a.agent.tick();
+  a.clock.advance(5000);
+  a.world.externalSwap({ trader: traderA, side: 'buy', quote: 150 });
+  a.world.externalSwap({ trader: traderB, side: 'sell', quote: 150 });
+  await a.agent.tick();
+  a.clock.advance(5000);
+  await a.agent.tick();
+  a.clock.advance(5000);
+  a.world.setMid(0.000985);
+  await a.agent.tick();
+}
+
+// A candidate built from the baseline with `changes`, made the shadow as Task 4's strategy_shadow
+// does: its status, and state.strategy.shadowId / shadowStartedAt.
+async function startShadow(a, { changes = {} } = {}) {
+  await ensureBaseline(db, a.config);
+  const base = baselineParams(a.config);
+  const params = Object.entries(changes).reduce((p, [name, value]) => withParam(p, name, value), base);
+  const v = await insertCandidate(db, { config: a.config, params, parentId: 'v1.0', cycleId: null, changes: diffParams(base, params) });
+  await setVersionStatus(db, v._id, 'shadow');
+  await patchState(db, { strategy: { activeId: 'v1.0', shadowId: v._id, shadowStartedAt: new Date(a.clock.now()), probation: null } });
+  return v;
+}
+
+// A learned version active on probation, the baseline retired and running as its shadow: the state
+// Task 4's strategy_activate leaves.
+async function startProbation(a) {
+  await ensureBaseline(db, a.config);
+  const base = baselineParams(a.config);
+  const params = withParam(base, 'edgeBps', 60);
+  const v = await insertCandidate(db, { config: a.config, params, parentId: 'v1.0', cycleId: null, changes: diffParams(base, params) });
+  for (const status of ['shadow', 'proposed', 'active']) await setVersionStatus(db, v._id, status);
+  await setVersionStatus(db, 'v1.0', 'retired');
+  const now = a.clock.now();
+  await patchState(db, { strategy: { activeId: v._id, shadowId: 'v1.0', shadowStartedAt: new Date(now), probation: { previousId: 'v1.0', until: new Date(now + 48 * HOUR_MS) } } });
+  return v;
+}
+
+// A paper portfolio of 1000 quote and no token, against a day start and a peak of our choosing.
+const seedPaper = (over) => savePortfolio(db, 'paper', { ...newPortfolio({ startQuoteRaw: 1000n * E18, day: '2026-12-01', avgCost: 0.001 }), ...over });
+
+// A filled sell of 1 quote, landed at the chain time when it is called (before the first tick).
+const sellAt = (a, over) => insertTrade(db, {
+  decisionId: null, side: 'sell', status: 'filled', blockNumber: a.world.head(), blockTime: a.world.timeOf(a.world.head()),
+  amountInRaw: String(1000n * E18), amountOutRaw: String(E18), quoteRaw: String(E18), tokenRaw: String(1000n * E18), price: 0.001,
+  expectedOutRaw: String(E18), minOutRaw: '0', slippageBps: 0, impactBps: 0, feeRaw: '0', gasWei: '0', txHash: null, at: new Date(a.clock.now()), ...over,
+});
+
+test('a shadow trades on paper beside the active version in rows of its own, and the paper rows are exactly what they are without it', async () => {
+  const run = async (shadow) => {
+    await fresh();
+    const a = await agentFor();
+    const v = shadow ? await startShadow(a) : null;
+    await dipAndTick(a);
+    const paperDecisions = (await db.collection('decisions').find({ mode: 'paper' }).sort({ id: 1 }).toArray()).map(({ _id, id, tradeId, ...d }) => d);
+    const { _id, id, decisionId, ...paperTrade } = await db.collection('trades').findOne({ mode: 'paper' });
+    const { _id: rowId, updatedAt, ...paperRow } = await getPortfolio(db, 'paper');
+    return { v, paperDecisions, paperTrade, paperRow };
+  };
+  const without = await run(false);
+  assert.equal(without.paperTrade.status, 'filled');
+  assert.equal(await getPortfolio(db, 'shadow'), null, 'no shadow: nothing of one is written');
+  assert.equal(await db.collection('decisions').countDocuments({ mode: 'shadow' }), 0);
+  assert.equal(await db.collection('trades').countDocuments({ mode: 'shadow' }), 0);
+
+  const withShadow = await run(true);
+  assert.deepEqual(withShadow.paperTrade, without.paperTrade);
+  assert.deepEqual(withShadow.paperRow, without.paperRow);
+  assert.deepEqual(withShadow.paperDecisions, without.paperDecisions);
+
+  const { v } = withShadow;
+  const st = await db.collection('trades').findOne({ mode: 'shadow' });
+  assert.deepEqual([st.versionId, st.side, st.status, st.txHash], [v._id, 'buy', 'filled', null]);
+  const sd = await db.collection('decisions').findOne({ id: st.decisionId });
+  assert.deepEqual([sd.mode, sd.versionId, sd.outcome, sd.tradeId], ['shadow', v._id, 'shadow_filled', st.id]);
+  assert.ok(sd.checks.length >= 16 && sd.checks.every((c) => c.ok), 'every check ran, and passed');
+  const pd = await db.collection('decisions').findOne({ mode: 'paper', outcome: 'paper_filled' });
+  assert.deepEqual(sd.effective, pd.effective, 'on the same effective state');
+  const row = await getPortfolio(db, 'shadow');
+  assert.equal(row.versionId, v._id);
+  assert.equal(BigInt(row.quoteRaw), 500n * E18 - BigInt(st.quoteRaw) - BigInt(st.gasWei), 'seeded with half the paper row\'s 1000, less the buy and its gas (HYPE is the quote)');
+  assert.equal(row.today.trades, 1);
+  const feed = await db.collection('events').find({ type: { $in: ['decision', 'trade'] } }).toArray();
+  assert.ok(feed.length >= 2 && feed.every((e) => e.data.mode !== 'shadow'), 'no SSE event carries a shadow row');
+  assert.ok((await decisionsPage(db, { limit: 200 })).every((d) => d.mode !== 'shadow'));
+});
+
+test('the shadow\'s checks run on its own history: its own recent sell blocks its buy, while the paper buy beside it goes through', async () => {
+  const a = await agentFor();
+  const v = await startShadow(a);
+  await sellAt(a, { mode: 'shadow', versionId: v._id });
+  await dipAndTick(a);
+  const shadow = await db.collection('decisions').findOne({ mode: 'shadow', outcome: { $ne: 'wait' } });
+  assert.equal(shadow.outcome, 'blocked');
+  assert.ok(failing(shadow).includes('opposite_side_gap'));
+  assert.ok(failing(shadow).includes('min_trade_gap'));
+  assert.equal(await db.collection('trades').countDocuments({ mode: 'shadow' }), 1, 'only the sell it was given');
+  const t = await db.collection('trades').findOne({ mode: 'paper' });
+  assert.deepEqual([t.side, t.status], ['buy', 'filled']);
+  assert.deepEqual(failing(await db.collection('decisions').findOne({ id: t.decisionId })), []);
+});
+
+test('a paper sell blocks the paper buy but not the shadow\'s, and another version\'s shadow sell does not count for this one', async () => {
+  const a = await agentFor();
+  const v = await startShadow(a);
+  await sellAt(a, { mode: 'paper', versionId: 'v1.0' });
+  await sellAt(a, { mode: 'shadow', versionId: 'v1.9' });
+  await dipAndTick(a);
+  const paper = await db.collection('decisions').findOne({ mode: 'paper', outcome: { $ne: 'wait' } });
+  assert.equal(paper.outcome, 'blocked');
+  assert.ok(failing(paper).includes('opposite_side_gap'));
+  const shadow = await db.collection('decisions').findOne({ mode: 'shadow', outcome: { $ne: 'wait' } });
+  assert.deepEqual([shadow.outcome, shadow.versionId], ['shadow_filled', v._id]);
+  assert.deepEqual(failing(shadow), []);
+});
+
+test('the shadow\'s own drawdown kill stops only the shadow: the agent is not killed, no status event, and the paper buy goes through', async () => {
+  const a = await agentFor();
+  const v = await startShadow(a);
+  const { shadowStartedAt } = strategyStateOf(await getState(db, a.config));
+  await seedShadow({ db, config: a.config, poolInfo: a.world.poolInfo(), versionId: v._id, startedAt: shadowStartedAt, targetTokenPct: 50, mid: 0.001, nowMs: a.clock.now() });
+  await db.collection('portfolio').updateOne({ _id: 'shadow' }, { $set: { peakCapitalQuote: 1250 } });
+  await dipAndTick(a);
+  const state = await getState(db, a.config);
+  assert.equal(state.kill, null);
+  assert.equal(state.pauses.daily_loss, null);
+  assert.deepEqual((await reasons('status')).filter((r) => r === 'risk'), []);
+  const row = await getPortfolio(db, 'shadow');
+  assert.equal(row.versionId, v._id, 'this trial\'s row: not seeded again');
+  assert.match(row.kill.reason, /drawdown/);
+  assert.deepEqual(row.trial.breaches.map((x) => x.code), ['drawdown']);
+  assert.equal(await db.collection('decisions').countDocuments({ mode: 'shadow' }), 0, 'killed on its first tick: it never decided');
+  assert.equal((await db.collection('trades').findOne({ mode: 'paper' })).status, 'filled');
+});
+
+test('the shadow never sends: with live swaps on, an agent with a shadow sends exactly what it sends without one', async () => {
+  const run = async (shadow) => {
+    await fresh();
+    const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true' }, switches: { swaps: true, funding: false } });
+    a.world.setHype(trading.address, 1000n * E18);
+    if (shadow) await startShadow(a);
+    await dipAndTick(a);
+    return {
+      sends: a.sends.length,
+      attempts: a.world.attempts.length,
+      raw: a.world.rpc.calls.filter((c) => c.method === 'eth_sendRawTransaction').length,
+      sent: a.world.sent.map((s) => [s.tx.to, s.tx.data, String(s.tx.value)]),
+    };
+  };
+  const without = await run(false);
+  assert.equal(without.sends, 1, 'the live buy');
+  const withShadow = await run(true);
+  assert.deepEqual(withShadow, without);
+  assert.equal(await db.collection('trades').countDocuments({ mode: 'live' }), 1);
+  const st = await db.collection('trades').findOne({ mode: 'shadow' });
+  assert.deepEqual([st.side, st.status, st.txHash], ['buy', 'filled', null], 'the shadow bought too, on paper');
+});
+
+test('a fresh shadow is seeded once per trial: on its first tick, not again, then afresh for a new shadowId and for the same version in a new trial', async () => {
+  const a = await agentFor();
+  const v = await startShadow(a, { changes: { targetTokenPct: 30 } });
+  const started = strategyStateOf(await getState(db, a.config)).shadowStartedAt;
+  await a.agent.tick();
+  const { mid } = await db.collection('snapshots').findOne();
+  let row = await getPortfolio(db, 'shadow');
+  assert.deepEqual([row.mode, row.versionId, row.startedAt], ['shadow', v._id, started]);
+  assert.equal(row.quoteRaw, String(700n * E18), 'the paper row\'s capital of 1000, 30% of it in the token');
+  assert.ok(Math.abs((Number(BigInt(row.tokenRaw)) / 1e18) * mid - 300) < 1e-6);
+  assert.equal(row.avgCost, mid);
+
+  const mark = () => db.collection('portfolio').updateOne({ _id: 'shadow' }, { $set: { quoteRaw: String(650n * E18) } });
+  await mark();
+  a.clock.advance(5000);
+  await a.agent.tick();
+  assert.equal((await getPortfolio(db, 'shadow')).quoteRaw, String(650n * E18), 'not seeded again');
+
+  const base = baselineParams(a.config);
+  const params = withParam(base, 'targetTokenPct', 40);
+  const w = await insertCandidate(db, { config: a.config, params, parentId: 'v1.0', cycleId: null, changes: diffParams(base, params) });
+  await setVersionStatus(db, w._id, 'shadow');
+  const next = new Date(a.clock.now() + 5000);
+  await patchState(db, { strategy: { activeId: 'v1.0', shadowId: w._id, shadowStartedAt: next, probation: null } });
+  a.clock.advance(5000);
+  await a.agent.tick();
+  row = await getPortfolio(db, 'shadow');
+  assert.deepEqual([row.versionId, row.startedAt, row.quoteRaw], [w._id, next, String(600n * E18)]);
+  assert.ok(await db.collection('decisions').countDocuments({ mode: 'shadow', versionId: v._id }) >= 1, 'the earlier trial\'s decisions stay');
+
+  await mark();
+  const again = new Date(a.clock.now() + 5000);
+  await patchState(db, { 'strategy.shadowStartedAt': again });
+  a.clock.advance(5000);
+  await a.agent.tick();
+  row = await getPortfolio(db, 'shadow');
+  assert.deepEqual([row.versionId, row.startedAt, row.quoteRaw], [w._id, again, String(600n * E18)]);
+});
+
+test('a shadow version that fails validation is refused once, with an error log and a status event: no shadow runs, and paper trading goes on', async () => {
+  const a = await agentFor();
+  await ensureBaseline(db, a.config);
+  const now = new Date(a.clock.now());
+  await db.collection('strategies').insertOne({
+    _id: 'v1.1', seq: 2, label: 'v1.1', parentId: 'v1.0', source: 'learned', params: { ...baselineParams(a.config), edgeBps: 5000 },
+    changes: [{ param: 'edgeBps', from: 50, to: 5000 }], cycleId: null, status: 'shadow', statusAt: now, createdAt: now, activatedAt: null, retiredAt: null,
+    evidence: { replay: null, stress: null, own: null, shadow: null }, explanation: null, reason: null,
+  });
+  await patchState(db, { strategy: { activeId: 'v1.0', shadowId: 'v1.1', shadowStartedAt: now, probation: null } });
+  await dipAndTick(a);
+  assert.equal(await getPortfolio(db, 'shadow'), null);
+  assert.equal(await db.collection('decisions').countDocuments({ mode: 'shadow' }), 0);
+  assert.equal(a.log.lines.filter((l) => l.level === 'error' && /shadow version v1\.1 refused/.test(l.message)).length, 1);
+  assert.deepEqual((await reasons('status')).filter((r) => r === 'strategy_invalid'), ['strategy_invalid']);
+  assert.equal((await db.collection('trades').findOne({ mode: 'paper' })).status, 'filled');
+});
+
+test('the shadow version is validated against the stored v1.0\'s ranges, as the active one is: a value only the environment\'s ranges would refuse runs', async () => {
+  const a = await agentFor();
+  // v1.0 was seeded when EDGE_BPS was 400 (outside the built-in 10 to 300: its range widens to
+  // 400); the environment now says 50.
+  await ensureBaseline(db, liveConfig({ EDGE_BPS: '400' }));
+  const v = await startShadow(a, { changes: { edgeBps: 350 } });
+  await a.agent.tick();
+  assert.deepEqual(a.log.lines.filter((l) => l.level === 'error').map((l) => l.message), []);
+  const row = await getPortfolio(db, 'shadow');
+  assert.equal(row.versionId, v._id);
+  assert.equal(await db.collection('decisions').countDocuments({ mode: 'shadow', versionId: v._id }), 1);
+});
+
+test('probation: a daily-loss pause this tick sets on the paper row rolls the new version back at once, before any decision', async () => {
+  const a = await agentFor();
+  const v = await startProbation(a);
+  await seedPaper({ dayStartCapitalQuote: 1100, peakCapitalQuote: 1100 }); // 9% down today
+  await a.agent.tick();
+  const state = await getState(db, a.config);
+  assert.ok(state.pauses.daily_loss, 'the pause is set');
+  const s = strategyStateOf(state);
+  assert.deepEqual([s.activeId, s.shadowId, s.probation], ['v1.0', null, null]);
+  assert.equal((await getVersion(db, v._id)).status, 'rolled_back');
+  assert.equal((await getVersion(db, 'v1.0')).status, 'active');
+  assert.deepEqual(await reasons('learning'), ['rolled_back']);
+  assert.ok(a.log.lines.some((l) => l.level === 'warn' && /daily_loss on the paper row .*rolled back to v1\.0/.test(l.message)));
+  assert.equal(await getPortfolio(db, 'shadow'), null, 'the probation shadow never ran: the rollback came first');
+});
+
+test('probation: a drawdown kill this tick sets on the live row rolls back too', async () => {
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true' }, switches: { swaps: true, funding: false } });
+  a.world.setHype(trading.address, 1000n * E18);
+  await savePortfolio(db, 'live', { ...newPortfolio({ startQuoteRaw: 1000n * E18, day: '2026-12-01' }), dayStartCapitalQuote: 1000, peakCapitalQuote: 1250 });
+  const v = await startProbation(a);
+  await a.agent.tick();
+  const state = await getState(db, a.config);
+  assert.equal(state.kill.by, 'agent');
+  assert.deepEqual([strategyStateOf(state).activeId, strategyStateOf(state).probation], ['v1.0', null]);
+  assert.equal((await getVersion(db, v._id)).status, 'rolled_back');
+  assert.deepEqual(await reasons('learning'), ['rolled_back']);
+  assert.ok(a.log.lines.some((l) => /drawdown on the live row/.test(l.message)));
+  assert.equal(a.sends.length, 0);
+});
+
+test('no rollback without probation, nor for a loss-limit pause that was already in force', async () => {
+  // A shadow trial, no probation: the paper row's daily loss pauses the agent; the versions stay.
+  const a = await agentFor();
+  const v = await startShadow(a);
+  await seedPaper({ dayStartCapitalQuote: 1100, peakCapitalQuote: 1100 });
+  await a.agent.tick();
+  let state = await getState(db, a.config);
+  assert.ok(state.pauses.daily_loss);
+  assert.deepEqual([strategyStateOf(state).activeId, strategyStateOf(state).shadowId], ['v1.0', v._id]);
+  assert.deepEqual(await reasons('learning'), []);
+  assert.ok(await getPortfolio(db, 'shadow'), 'the shadow is seeded and valued');
+  assert.equal(await db.collection('decisions').countDocuments({ mode: 'shadow' }), 0, 'but while the agent is paused it does not decide');
+
+  // Probation, with the daily-loss pause already in force before the tick: this tick sets nothing.
+  await fresh();
+  const b = await agentFor();
+  const w = await startProbation(b);
+  await patchState(db, { 'pauses.daily_loss': { reason: 'the daily loss limit was reached', at: new Date(b.clock.now() - 60_000), until: new Date('2026-12-02T00:00:00Z') } });
+  await seedPaper({ dayStartCapitalQuote: 1100, peakCapitalQuote: 1100 });
+  await b.agent.tick();
+  state = await getState(db, b.config);
+  assert.equal(strategyStateOf(state).activeId, w._id);
+  assert.ok(strategyStateOf(state).probation);
+  assert.equal((await getVersion(db, w._id)).status, 'active');
+  assert.deepEqual(await reasons('learning'), []);
+});
