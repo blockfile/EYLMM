@@ -216,3 +216,13 @@ test('with no portfolio row yet there is nothing to re-baseline: the first valua
   assert.deepEqual(r.result, { cleared: ['kill'] });
   assert.equal((await getState(db, config)).rebaseline, undefined);
 });
+
+test('validateCommand limits: Object.prototype names, an empty body and bad values are all 400, never an empty or polluted command', () => {
+  const config = liveConfig();
+  const bodies = [{ constructor: 5 }, { toString: 1 }, { valueOf: 1 }, { hasOwnProperty: 1 }, JSON.parse('{"__proto__":5}'), {}, [], { maxTradePct: { x: 1 } }, JSON.parse('{"maxTradePct":1e999}')];
+  for (const body of bodies) {
+    const v = validateCommand('limits', body, config);
+    assert.equal(v.ok, false, JSON.stringify(body));
+    assert.deepEqual([v.status, v.code], [400, 'bad_request'], JSON.stringify(body));
+  }
+});

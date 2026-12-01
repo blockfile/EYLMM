@@ -127,3 +127,20 @@ test('GET /api/operator/commands scrubs free text in a stored body or result, an
     assert.equal(r.body.items[0].by, BY);
   });
 });
+
+test('malformed bodies are 4xx in the JSON error format and never stored', async () => {
+  await withApp({}, async ({ op, base }) => {
+    const put = (body) => request(base, '/api/operator/limits', { method: 'PUT', body, headers: { 'x-api-key': KEY } });
+    for (const raw of ['{"constructor":5}', '{"toString":1}', '{"__proto__":5}', '{}', '[]', '{"maxTradePct":{"x":1}}', '{"maxTradePct":1e999}']) {
+      const r = await put(raw);
+      assert.equal(r.status, 400, raw);
+      assert.equal(r.body.error.code, 'bad_request', raw);
+    }
+    const badJson = await request(base, '/api/operator/pause', { method: 'POST', body: '{"reason":', headers: { 'x-api-key': KEY } });
+    assert.deepEqual([badJson.status, badJson.body.error.code], [400, 'bad_json']);
+    const big = await request(base, '/api/operator/pause', { method: 'POST', body: JSON.stringify({ reason: 'x'.repeat(20000) }), headers: { 'x-api-key': KEY } });
+    assert.deepEqual([big.status, big.body.error.code], [413, 'too_large']);
+    assert.equal(await db.collection('commands').countDocuments(), 0);
+    assert.equal((await op('GET', '/commands')).body.items.length, 0);
+  });
+});

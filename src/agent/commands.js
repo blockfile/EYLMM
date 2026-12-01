@@ -54,7 +54,7 @@ function validateLimits(body, config) {
   if (!keys.length) return bad('send at least one limit');
   const out = {};
   for (const k of keys) {
-    const b = bounds[k];
+    const b = Object.hasOwn(bounds, k) ? bounds[k] : null;
     if (!b) return bad(`unknown limit "${k}"`);
     const v = body[k];
     if (v === null) {
