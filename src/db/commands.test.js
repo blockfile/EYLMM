@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { insertCommand, pendingCommands, finishCommand, noteCommand, listCommands } = require('./commands');
+const { insertCommand, pendingCommands, setCommandPlan, finishCommand, noteCommand, listCommands } = require('./commands');
 const { startMongo } = require('../../test/helpers/mongo');
 
 let mongo;
@@ -59,4 +59,36 @@ test('noteCommand adds fields to a finished command\'s result and keeps the rest
   assert.equal(noted.status, 'applied');
   assert.equal(noted._id, undefined);
   assert.equal(await noteCommand(db, 9999, { x: 1 }), null);
+});
+
+test('the strategy and learning commands are accepted; pendingCommands keeps only some types, or leaves some out', async () => {
+  const { db } = mongo;
+  const learn = await insertCommand(db, { type: 'learning_run', by: 'ab12cd34' });
+  const shadow = await insertCommand(db, { type: 'strategy_shadow', body: { versionId: 'v1.1' }, by: 'learner' });
+  for (const type of ['strategy_propose', 'strategy_activate', 'strategy_reject', 'strategy_probation_pass', 'strategy_rollback']) {
+    assert.equal((await insertCommand(db, { type, by: 'learner' })).status, 'pending', type);
+  }
+  assert.deepEqual((await pendingCommands(db, { types: ['learning_run'] })).map((c) => c.id), [learn.id]);
+  const agentSide = (await pendingCommands(db, { excludeTypes: ['learning_run'] })).map((c) => c.id);
+  assert.ok(agentSide.includes(shadow.id), 'the strategy command is the agent\'s');
+  assert.ok(!agentSide.includes(learn.id), 'learning_run is left out');
+  assert.deepEqual((await pendingCommands(db, { types: ['learning_run', 'strategy_shadow'], excludeTypes: ['strategy_shadow'] })).map((c) => c.id), [learn.id]);
+  const all = (await pendingCommands(db)).map((c) => c.id);
+  assert.ok(all.includes(learn.id) && all.includes(shadow.id), 'no option: every pending command');
+  assert.deepEqual(all, [...all].sort((a, b) => a - b), 'oldest first');
+});
+
+test('setCommandPlan saves a plan on a pending command only, and the command carries it', async () => {
+  const { db } = mongo;
+  const c = await insertCommand(db, { type: 'strategy_propose', body: { versionId: 'v1.4' }, by: 'learner' });
+  const plan = {
+    patch: { strategy: { activeId: 'v1.0', shadowId: null, shadowStartedAt: null, probation: null } },
+    writes: [{ id: 'v1.4', from: 'shadow', to: 'proposed', extra: {} }],
+  };
+  assert.equal(await setCommandPlan(db, c.id, plan), true);
+  assert.deepEqual((await pendingCommands(db)).find((x) => x.id === c.id).plan, plan);
+  await finishCommand(db, c.id, { status: 'applied', result: {} });
+  assert.equal(await setCommandPlan(db, c.id, { patch: {}, writes: [] }), false, 'finished: left as it was');
+  assert.deepEqual((await listCommands(db, { limit: 1 }))[0].plan, plan);
+  assert.equal(await setCommandPlan(db, 9999, plan), false, 'no such command');
 });

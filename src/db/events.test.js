@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { emitEvent, eventsAfter } = require('./events');
+const { emitEvent, eventsAfter, EVENT_TYPES } = require('./events');
 const { startMongo } = require('../../test/helpers/mongo');
 
 let mongo;
@@ -25,4 +25,12 @@ test('events get increasing seqs and are read back after a seq, oldest first', a
 
 test('an unknown event type is refused', async () => {
   await assert.rejects(emitEvent(mongo.db, 'trades', {}), /unknown event type "trades"/);
+});
+
+test('learning is an event type: a version or a cycle that moved on', async () => {
+  const { db } = mongo;
+  assert.ok(EVENT_TYPES.includes('learning'));
+  const seq = await emitEvent(db, 'learning', { reason: 'proposed', versionId: 'v1.2', cycleId: null, detail: null });
+  const [e] = await eventsAfter(db, seq - 1);
+  assert.deepEqual([e.seq, e.type, e.data], [seq, 'learning', { reason: 'proposed', versionId: 'v1.2', cycleId: null, detail: null }]);
 });

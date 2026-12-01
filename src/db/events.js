@@ -1,7 +1,8 @@
 'use strict';
 const { nextSeq } = require('./counters');
 
-const EVENT_TYPES = ['tick', 'decision', 'trade', 'intel', 'anomaly', 'funding', 'status'];
+// `learning` (stage 2 spec 11): a version or a cycle moved on; its data is emitLearning's.
+const EVENT_TYPES = ['tick', 'decision', 'trade', 'intel', 'anomaly', 'funding', 'status', 'learning'];
 
 // The SSE feed (spec 8): each event gets the next `seq`; the server tails by seq. `data` is the
 // JSON the matching REST route returns for one item (already serialized: no bigint).

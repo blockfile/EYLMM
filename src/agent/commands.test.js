@@ -1,8 +1,10 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { applyCommands, validateCommand, limitBounds, clampLimits, modeOf, fundingLive } = require('./commands');
-const { insertCommand, listCommands } = require('../db/commands');
+const { applyCommands, validateCommand, planCommand, limitBounds, clampLimits, modeOf, fundingLive, applyRollback, emitLearning } = require('./commands');
+const { insertCommand, listCommands, pendingCommands, finishCommand } = require('../db/commands');
+const { ensureBaseline } = require('../strategy/versions');
+const { baselineParams, withParam } = require('../strategy/params');
 const { getState, patchState } = require('../db/state');
 const { savePortfolio } = require('../db/portfolio');
 const { newPortfolio } = require('../exec/portfolio');
@@ -250,4 +252,421 @@ test('validateCommand limits: Object.prototype names, an empty body and bad valu
     assert.equal(v.ok, false, JSON.stringify(body));
     assert.deepEqual([v.status, v.code], [400, 'bad_request'], JSON.stringify(body));
   }
+});
+
+// ---- stage 2: validating strategy commands and live.learning, the learning event ----
+
+test('validateCommand: strategy command bodies name a version as v1.<n>, a reject says why, a rollback may name its target', () => {
+  const config = liveConfig();
+  for (const type of ['strategy_shadow', 'strategy_propose', 'strategy_activate', 'strategy_probation_pass']) {
+    assert.deepEqual(validateCommand(type, { versionId: 'v1.12' }, config), { ok: true, body: { versionId: 'v1.12' } }, type);
+    for (const versionId of [undefined, 'v2.1', 'v1.', 'v1.1234567', 'V1.1', ' v1.1', 1.1]) {
+      const r = validateCommand(type, { versionId }, config);
+      assert.deepEqual([r.status, r.code], [400, 'bad_request'], `${type} ${versionId}`);
+    }
+    assert.equal(validateCommand(type, { versionId: 'v1.1', reason: 'x' }, config).code, 'bad_request', `${type}: unknown field`);
+    assert.equal(validateCommand(type, JSON.parse('{"__proto__":{"versionId":"v1.1"}}'), config).code, 'bad_request', `${type}: __proto__`);
+  }
+  assert.deepEqual(validateCommand('strategy_reject', { versionId: 'v1.3', reason: '  worse on fees ' }, config), { ok: true, body: { versionId: 'v1.3', reason: 'worse on fees' } });
+  assert.equal(validateCommand('strategy_reject', { versionId: 'v1.3' }, config).code, 'bad_request', 'a reject says why');
+  assert.equal(validateCommand('strategy_reject', { versionId: 'v1.3', reason: '   ' }, config).code, 'bad_request');
+  assert.equal(validateCommand('strategy_reject', { versionId: 'v1.3', reason: 'x'.repeat(201) }, config).code, 'bad_request');
+  assert.deepEqual(validateCommand('strategy_rollback', undefined, config), { ok: true, body: {} });
+  assert.deepEqual(validateCommand('strategy_rollback', { toId: 'v1.0', reason: ' loss ' }, config), { ok: true, body: { toId: 'v1.0', reason: 'loss' } });
+  assert.equal(validateCommand('strategy_rollback', { toId: 'previous' }, config).code, 'bad_request');
+  assert.equal(validateCommand('strategy_rollback', { reason: '' }, config).code, 'bad_request');
+  assert.equal(validateCommand('strategy_rollback', { versionId: 'v1.0' }, config).code, 'bad_request', 'a rollback names toId');
+  assert.deepEqual(validateCommand('learning_run', {}, config), { ok: true, body: {} });
+  assert.equal(validateCommand('learning_run', { now: true }, config).code, 'bad_request');
+});
+
+test('validateCommand live.learning: true needs LEARN_AUTO_ALLOWED, false always passes', () => {
+  const off = liveConfig();
+  const r = validateCommand('live', { learning: true }, off);
+  assert.deepEqual([r.status, r.code], [409, 'not_allowed_by_env']);
+  assert.match(r.message, /LEARN_AUTO_ALLOWED/);
+  assert.deepEqual(validateCommand('live', { learning: false }, off), { ok: true, body: { learning: false } });
+  assert.equal(validateCommand('live', { learning: 'yes' }, off).code, 'bad_request');
+  const on = liveConfig({ LEARN_AUTO_ALLOWED: 'true' });
+  assert.deepEqual(validateCommand('live', { swaps: false, learning: true }, on), { ok: true, body: { swaps: false, learning: true } });
+});
+
+test('emitLearning writes a learning event with every field, and refuses a reason it does not know', async () => {
+  const seq = await emitLearning(db, { reason: 'cycle_finished', cycleId: 'c7' });
+  const [e] = await eventsAfter(db, seq - 1);
+  assert.deepEqual([e.type, e.data], ['learning', { reason: 'cycle_finished', versionId: null, cycleId: 'c7', detail: null }]);
+  await assert.rejects(emitLearning(db, { reason: 'promoted', versionId: 'v1.1' }), /unknown reason "promoted"/);
+  assert.equal((await eventsAfter(db, 0)).length, 1);
+});
+
+test('live.learning: applied when LEARN_AUTO_ALLOWED is true, rejected at the agent when the environment forbids it; off always applies', async () => {
+  const off = liveConfig();
+  const [refused] = await run(off, ['live', { learning: true }]);
+  assert.deepEqual([refused.status, refused.result.code], ['rejected', 'not_allowed_by_env']);
+  assert.equal((await getState(db, off)).switches.learning, false);
+  const on = liveConfig({ LEARN_AUTO_ALLOWED: 'true' });
+  const [applied] = await run(on, ['live', { learning: true }]);
+  assert.equal(applied.status, 'applied');
+  assert.deepEqual(applied.result, { switches: { swaps: false, funding: false, learning: true } });
+  assert.equal((await getState(db, on)).switches.learning, true);
+  const [offAgain] = await run(off, ['live', { learning: false }]);
+  assert.equal(offAgain.status, 'applied');
+  assert.equal((await getState(db, off)).switches.learning, false);
+});
+
+// ---- stage 2: applying strategy commands ----
+
+const HOUR = 3_600_000;
+const NO_STRATEGY = { activeId: 'v1.0', shadowId: null, shadowStartedAt: null, probation: null };
+
+// The state, and the baseline v1.0 active, as the agent's init leaves them.
+async function strategyWorld(env = {}) {
+  const config = liveConfig(env);
+  await getState(db, config);
+  await ensureBaseline(db, config);
+  return config;
+}
+
+// A learned version as Task 2 stores one (spec 3.2), in the status given; edgeBps 60 unless `params`.
+async function putVersion(config, id, { status = 'candidate', params = null, activatedAt = null, retiredAt = null } = {}) {
+  await db.collection('strategies').insertOne({
+    _id: id, seq: Number(id.slice(3)) + 1, label: id, parentId: 'v1.0', source: 'learned',
+    params: params || withParam(baselineParams(config), 'edgeBps', 60), changes: [{ param: 'edgeBps', from: 50, to: 60 }], cycleId: 'c1',
+    status, statusAt: new Date(NOW - HOUR), createdAt: new Date(NOW - 2 * HOUR), activatedAt, retiredAt,
+    evidence: { replay: null, stress: null, own: null, shadow: null }, explanation: null, reason: null,
+  });
+}
+
+const retire = (id, atMs) => db.collection('strategies').updateOne({ _id: id }, { $set: { status: 'retired', retiredAt: new Date(atMs) } });
+const setStrategy = (over) => patchState(db, { strategy: { ...NO_STRATEGY, ...over } });
+const strategyNow = async (config) => (await getState(db, config)).strategy;
+const versionOf = (id) => db.collection('strategies').findOne({ _id: id });
+const statusOf = async (id) => (await versionOf(id)).status;
+const learningEvents = async () => (await eventsAfter(db, 0)).filter((e) => e.type === 'learning').map((e) => e.data);
+const codes = (done) => done.map((c) => [c.status, c.result.code]);
+
+async function runAs(by, config, ...commands) {
+  await getState(db, config);
+  for (const [type, body] of commands) await insertCommand(db, { type, body, by });
+  return applyCommands({ db, config, nowMs: NOW });
+}
+
+// v1.1 active on probation since an hour ago; v1.0 retired, running as its shadow.
+async function onProbation(config) {
+  await retire('v1.0', NOW - HOUR);
+  await putVersion(config, 'v1.1', { status: 'active', activatedAt: new Date(NOW - HOUR) });
+  await setStrategy({ activeId: 'v1.1', shadowId: 'v1.0', shadowStartedAt: new Date(NOW - HOUR), probation: { previousId: 'v1.0', until: new Date(NOW + 47 * HOUR) } });
+}
+
+// `db` as the agent sees it, except that every write to the collection `name` throws: the process dies there.
+function failingWrites(realDb, name) {
+  const WRITE = /^(insert|update|replace|delete|bulkWrite|findOneAnd)/;
+  return new Proxy(realDb, {
+    get(target, prop) {
+      if (prop !== 'collection') {
+        const v = Reflect.get(target, prop);
+        return typeof v === 'function' ? v.bind(target) : v;
+      }
+      return (n, ...rest) => {
+        const coll = target.collection(n, ...rest);
+        if (n !== name) return coll;
+        return new Proxy(coll, {
+          get(c, p) {
+            const v = Reflect.get(c, p);
+            if (typeof v !== 'function') return v;
+            return WRITE.test(String(p)) ? () => Promise.reject(new Error('the process died here')) : v.bind(c);
+          },
+        });
+      };
+    },
+  });
+}
+
+test('a candidate is shadowed, proposed, approved by the operator and passes probation: statuses, state.strategy and one learning event each', async () => {
+  const config = await strategyWorld();
+  await putVersion(config, 'v1.1');
+  const [shadow] = await runAs('learner', config, ['strategy_shadow', { versionId: 'v1.1' }]);
+  assert.deepEqual(shadow, {
+    id: 1, type: 'strategy_shadow', status: 'applied',
+    result: { versions: [{ id: 'v1.1', from: 'candidate', to: 'shadow' }], strategy: { ...NO_STRATEGY, shadowId: 'v1.1', shadowStartedAt: new Date(NOW) } },
+  });
+  assert.deepEqual(await strategyNow(config), { ...NO_STRATEGY, shadowId: 'v1.1', shadowStartedAt: new Date(NOW) });
+  assert.equal(await statusOf('v1.1'), 'shadow');
+
+  const [proposed] = await runAs('learner', config, ['strategy_propose', { versionId: 'v1.1' }]);
+  assert.equal(proposed.status, 'applied');
+  assert.deepEqual(await strategyNow(config), NO_STRATEGY, 'the trial is over');
+  assert.equal(await statusOf('v1.1'), 'proposed');
+
+  const [approved] = await run(config, ['strategy_activate', { versionId: 'v1.1' }]);
+  const until = new Date(NOW + 48 * HOUR);
+  assert.equal(approved.status, 'applied');
+  assert.deepEqual(approved.result.versions, [{ id: 'v1.0', from: 'active', to: 'retired' }, { id: 'v1.1', from: 'proposed', to: 'active' }]);
+  assert.deepEqual(await strategyNow(config), { activeId: 'v1.1', shadowId: 'v1.0', shadowStartedAt: new Date(NOW), probation: { previousId: 'v1.0', until } });
+  const [v0, v1] = [await versionOf('v1.0'), await versionOf('v1.1')];
+  assert.deepEqual([v0.status, v1.status], ['retired', 'active']);
+  assert.ok(v0.retiredAt instanceof Date && v1.activatedAt instanceof Date);
+
+  const [passed] = await runAs('learner', config, ['strategy_probation_pass', { versionId: 'v1.1' }]);
+  assert.equal(passed.status, 'applied');
+  assert.deepEqual(passed.result.versions, []);
+  assert.deepEqual(await strategyNow(config), { ...NO_STRATEGY, activeId: 'v1.1' }, 'the shadow stops');
+  assert.equal(await statusOf('v1.0'), 'retired', 'the previous version stays retired');
+
+  assert.deepEqual(await learningEvents(), [
+    { reason: 'shadow_started', versionId: 'v1.1', cycleId: null, detail: null },
+    { reason: 'proposed', versionId: 'v1.1', cycleId: null, detail: null },
+    { reason: 'activated', versionId: 'v1.1', cycleId: null, detail: { previousId: 'v1.0', probationUntil: until, by: 'operator' } },
+    { reason: 'probation_passed', versionId: 'v1.1', cycleId: null, detail: { previousId: 'v1.0' } },
+  ]);
+  const status = (await eventsAfter(db, 0)).filter((e) => e.type === 'status');
+  assert.deepEqual(status.map((e) => e.data.command.type), ['strategy_shadow', 'strategy_propose', 'strategy_activate', 'strategy_probation_pass']);
+  assert.equal(status[2].data.state.strategy.activeId, 'v1.1', 'each status event carries the new state.strategy');
+});
+
+test('strategy_shadow needs a candidate, and is refused during a trial, during probation and while a version waits as proposed', async () => {
+  const config = await strategyWorld();
+  await putVersion(config, 'v1.1');
+  await putVersion(config, 'v1.2', { status: 'rejected' });
+  const shadow = (versionId) => runAs('learner', config, ['strategy_shadow', { versionId }]);
+  const first = await runAs('learner', config,
+    ['strategy_shadow', { versionId: 'v1.9' }],
+    ['strategy_shadow', { versionId: 'v1.2' }],
+    ['strategy_shadow', { versionId: 'v1.0' }],
+    ['strategy_shadow', { versionId: '1.1' }]);
+  assert.deepEqual(codes(first), [['rejected', 'unknown_version'], ['rejected', 'wrong_status'], ['rejected', 'wrong_status'], ['rejected', 'bad_request']]);
+  assert.match(first[1].result.message, /v1\.2 is rejected/);
+
+  await putVersion(config, 'v1.3', { status: 'shadow' });
+  await setStrategy({ shadowId: 'v1.3', shadowStartedAt: new Date(NOW - HOUR) });
+  assert.deepEqual(codes(await shadow('v1.1')), [['rejected', 'trial_running']]);
+
+  // Probation: the version replaced runs as the shadow (the check reads state.strategy alone).
+  await setStrategy({ activeId: 'v1.4', shadowId: 'v1.0', shadowStartedAt: new Date(NOW - HOUR), probation: { previousId: 'v1.0', until: new Date(NOW + HOUR) } });
+  assert.deepEqual(codes(await shadow('v1.1')), [['rejected', 'probation_running']]);
+
+  await setStrategy({});
+  await putVersion(config, 'v1.5', { status: 'proposed' });
+  const [waiting] = await shadow('v1.1');
+  assert.deepEqual([waiting.status, waiting.result.code], ['rejected', 'proposal_waiting']);
+  assert.match(waiting.result.message, /v1\.5 is proposed/);
+
+  assert.equal(await statusOf('v1.1'), 'candidate');
+  assert.deepEqual(await strategyNow(config), NO_STRATEGY);
+  assert.deepEqual(await learningEvents(), [], 'no learning event for a refusal');
+  assert.equal((await eventsAfter(db, 0)).filter((e) => e.type === 'status').length, 7, 'a status event for each, as for every command');
+});
+
+test('strategy_propose needs the version in the running shadow trial', async () => {
+  const config = await strategyWorld();
+  await putVersion(config, 'v1.1');
+  await putVersion(config, 'v1.2', { status: 'shadow' });
+  const done = await runAs('learner', config, ['strategy_propose', { versionId: 'v1.1' }], ['strategy_propose', { versionId: 'v1.2' }]);
+  assert.deepEqual(codes(done), [['rejected', 'wrong_status'], ['rejected', 'not_the_shadow']]);
+  assert.deepEqual([await statusOf('v1.1'), await statusOf('v1.2')], ['candidate', 'shadow']);
+});
+
+test('strategy_reject rejects a proposed version, or one in its shadow trial and ends the trial, with its reason', async () => {
+  const config = await strategyWorld();
+  await putVersion(config, 'v1.1', { status: 'proposed' });
+  await putVersion(config, 'v1.2', { status: 'shadow' });
+  await putVersion(config, 'v1.3');
+  await setStrategy({ shadowId: 'v1.2', shadowStartedAt: new Date(NOW - HOUR) });
+  const [proposed, shadow, candidate, active, noReason] = await run(config,
+    ['strategy_reject', { versionId: 'v1.1', reason: '  not convinced by the stress results ' }],
+    ['strategy_reject', { versionId: 'v1.2', reason: 'the shadow lost to paper' }],
+    ['strategy_reject', { versionId: 'v1.3', reason: 'x' }],
+    ['strategy_reject', { versionId: 'v1.0', reason: 'x' }],
+    ['strategy_reject', { versionId: 'v1.3' }]);
+  assert.equal(proposed.status, 'applied');
+  assert.deepEqual(proposed.result.versions, [{ id: 'v1.1', from: 'proposed', to: 'rejected' }]);
+  assert.equal(proposed.result.strategy.shadowId, 'v1.2', 'another version\'s trial goes on');
+  assert.equal(shadow.status, 'applied');
+  assert.deepEqual(shadow.result.strategy, NO_STRATEGY, 'its own trial ends');
+  assert.deepEqual(codes([candidate, active, noReason]), [['rejected', 'wrong_status'], ['rejected', 'wrong_status'], ['rejected', 'bad_request']]);
+  const [v1, v2] = [await versionOf('v1.1'), await versionOf('v1.2')];
+  assert.deepEqual([v1.status, v1.reason], ['rejected', 'not convinced by the stress results']);
+  assert.deepEqual([v2.status, v2.reason], ['rejected', 'the shadow lost to paper']);
+  assert.deepEqual([await statusOf('v1.3'), await statusOf('v1.0')], ['candidate', 'active']);
+  assert.deepEqual(await strategyNow(config), NO_STRATEGY);
+  assert.deepEqual(await learningEvents(), [
+    { reason: 'rejected', versionId: 'v1.1', cycleId: null, detail: { reason: 'not convinced by the stress results' } },
+    { reason: 'rejected', versionId: 'v1.2', cycleId: null, detail: { reason: 'the shadow lost to paper' } },
+  ]);
+});
+
+test('the learner activates only with LEARN_AUTO_ALLOWED and the learning switch both on, and never a version that switches a side back on', async () => {
+  const off = await strategyWorld();
+  const sideOn = withParam(baselineParams(off), 'states.trending_down.allowBuys', true); // false in the baseline
+  await putVersion(off, 'v1.1', { status: 'proposed' });
+  await putVersion(off, 'v1.2', { status: 'proposed', params: sideOn });
+  const activate = async (config, versionId) => codes(await runAs('learner', config, ['strategy_activate', { versionId }]))[0];
+  await patchState(db, { 'switches.learning': true });
+  assert.deepEqual(await activate(off, 'v1.1'), ['rejected', 'not_allowed_by_env'], 'the environment forbids it');
+  const on = liveConfig({ LEARN_AUTO_ALLOWED: 'true' });
+  await patchState(db, { 'switches.learning': false });
+  assert.deepEqual(await activate(on, 'v1.1'), ['rejected', 'learning_off'], 'the runtime switch is off');
+  await patchState(db, { 'switches.learning': true });
+  assert.deepEqual(await activate(on, 'v1.2'), ['rejected', 'needs_operator'], 'trending_down buys back on: the operator decides');
+  assert.deepEqual([(await strategyNow(on)).activeId, await statusOf('v1.1'), await statusOf('v1.2')], ['v1.0', 'proposed', 'proposed'], 'nothing changed so far');
+  assert.deepEqual((await activate(on, 'v1.1'))[0], 'applied', 'both keys on, no side switched back on');
+  assert.equal((await strategyNow(on)).activeId, 'v1.1');
+  assert.deepEqual((await learningEvents()).map((e) => [e.reason, e.versionId, e.detail.by]), [['activated', 'v1.1', 'learner']]);
+});
+
+test('the operator approves any proposed version, one that switches a side back on too, with the auto keys off; probation lasts LEARN_PROBATION_HOURS', async () => {
+  const config = await strategyWorld({ LEARN_PROBATION_HOURS: '12' });
+  await putVersion(config, 'v1.1', { status: 'proposed', params: withParam(baselineParams(config), 'states.trending_down.allowBuys', true) });
+  const [approved, again] = await run(config, ['strategy_activate', { versionId: 'v1.1' }], ['strategy_activate', { versionId: 'v1.1' }]);
+  assert.equal(approved.status, 'applied');
+  assert.deepEqual([again.status, again.result.code], ['rejected', 'wrong_status'], 'active now, not proposed');
+  assert.deepEqual(await strategyNow(config), { activeId: 'v1.1', shadowId: 'v1.0', shadowStartedAt: new Date(NOW), probation: { previousId: 'v1.0', until: new Date(NOW + 12 * HOUR) } });
+  assert.deepEqual([await statusOf('v1.0'), await statusOf('v1.1')], ['retired', 'active']);
+});
+
+test('strategy_probation_pass needs a probation, and the version on it', async () => {
+  const config = await strategyWorld();
+  assert.deepEqual(codes(await runAs('learner', config, ['strategy_probation_pass', { versionId: 'v1.0' }])), [['rejected', 'no_probation']]);
+  await onProbation(config);
+  const before = await strategyNow(config);
+  assert.deepEqual(codes(await runAs('learner', config, ['strategy_probation_pass', { versionId: 'v1.0' }])), [['rejected', 'not_on_probation']]);
+  assert.deepEqual(await strategyNow(config), before);
+  assert.deepEqual(await learningEvents(), []);
+});
+
+test('strategy_rollback during probation returns to the previous version and ends the probation', async () => {
+  const config = await strategyWorld();
+  await onProbation(config);
+  const [r] = await run(config, ['strategy_rollback', {}]);
+  assert.equal(r.status, 'applied');
+  assert.deepEqual(r.result.versions, [{ id: 'v1.1', from: 'active', to: 'rolled_back' }, { id: 'v1.0', from: 'retired', to: 'active' }]);
+  assert.deepEqual(await strategyNow(config), NO_STRATEGY);
+  assert.deepEqual([await statusOf('v1.0'), await statusOf('v1.1')], ['active', 'rolled_back']);
+  assert.deepEqual(await learningEvents(), [{ reason: 'rolled_back', versionId: 'v1.0', cycleId: null, detail: { fromId: 'v1.1', reason: null, by: 'operator' } }]);
+});
+
+test('strategy_rollback to toId returns to any version active before; without one or a probation, to the version retired last', async () => {
+  const config = await strategyWorld();
+  await retire('v1.0', NOW - 3 * DAY);
+  await putVersion(config, 'v1.1', { status: 'retired', activatedAt: new Date(NOW - 3 * DAY), retiredAt: new Date(NOW - DAY) });
+  await putVersion(config, 'v1.2', { status: 'active', activatedAt: new Date(NOW - DAY) });
+  await setStrategy({ activeId: 'v1.2' });
+  const [to] = await run(config, ['strategy_rollback', { toId: 'v1.0', reason: 'back to the baseline' }]);
+  assert.deepEqual(to.result.versions, [{ id: 'v1.2', from: 'active', to: 'rolled_back' }, { id: 'v1.0', from: 'retired', to: 'active' }]);
+  assert.equal((await versionOf('v1.2')).reason, 'back to the baseline');
+  assert.equal(await statusOf('v1.1'), 'retired', 'untouched');
+  const [last] = await run(config, ['strategy_rollback', {}]);
+  assert.deepEqual(last.result.versions, [{ id: 'v1.0', from: 'active', to: 'rolled_back' }, { id: 'v1.1', from: 'retired', to: 'active' }]);
+  const [back] = await run(config, ['strategy_rollback', { toId: 'v1.2' }]);
+  assert.equal(back.status, 'applied', 'a version rolled back was active before: it can be returned to');
+  assert.deepEqual(await strategyNow(config), { ...NO_STRATEGY, activeId: 'v1.2' });
+  assert.deepEqual((await learningEvents()).map((e) => [e.versionId, e.detail.fromId, e.detail.reason]), [['v1.0', 'v1.2', 'back to the baseline'], ['v1.1', 'v1.0', null], ['v1.2', 'v1.1', null]]);
+});
+
+test('strategy_rollback is refused with nothing to return to, and for a version never active, the active one or an unknown one', async () => {
+  const config = await strategyWorld();
+  await putVersion(config, 'v1.1');
+  const done = await run(config,
+    ['strategy_rollback', {}],
+    ['strategy_rollback', { toId: 'v1.1' }],
+    ['strategy_rollback', { toId: 'v1.0' }],
+    ['strategy_rollback', { toId: 'v1.7' }],
+    ['strategy_rollback', { toId: 'latest' }]);
+  assert.deepEqual(codes(done), [['rejected', 'no_rollback_target'], ['rejected', 'never_active'], ['rejected', 'already_active'], ['rejected', 'unknown_version'], ['rejected', 'bad_request']]);
+  assert.deepEqual(await strategyNow(config), NO_STRATEGY);
+  assert.deepEqual([await statusOf('v1.0'), await statusOf('v1.1')], ['active', 'candidate']);
+});
+
+test('a rollback during a candidate\'s shadow trial ends the trial: the candidate is rejected', async () => {
+  const config = await strategyWorld();
+  await retire('v1.0', NOW - DAY);
+  await putVersion(config, 'v1.1', { status: 'active', activatedAt: new Date(NOW - DAY) });
+  await putVersion(config, 'v1.2', { status: 'shadow' });
+  await setStrategy({ activeId: 'v1.1', shadowId: 'v1.2', shadowStartedAt: new Date(NOW - HOUR) });
+  const [r] = await run(config, ['strategy_rollback', {}]);
+  assert.deepEqual(r.result.versions, [
+    { id: 'v1.1', from: 'active', to: 'rolled_back' },
+    { id: 'v1.2', from: 'shadow', to: 'rejected' },
+    { id: 'v1.0', from: 'retired', to: 'active' },
+  ]);
+  assert.deepEqual(await strategyNow(config), NO_STRATEGY);
+  assert.match((await versionOf('v1.2')).reason, /rolled back during its shadow trial/);
+});
+
+test('applyRollback: the agent\'s own rollback during probation, by the agent with its trigger, with no command', async () => {
+  const config = await strategyWorld();
+  await onProbation(config);
+  const out = await applyRollback({ db, config, nowMs: NOW, reason: 'loss_limit', by: 'agent' });
+  assert.equal(out.status, 'applied');
+  assert.deepEqual(out.result.strategy, NO_STRATEGY);
+  assert.deepEqual(await strategyNow(config), NO_STRATEGY);
+  assert.deepEqual([await statusOf('v1.0'), await statusOf('v1.1')], ['active', 'rolled_back']);
+  assert.equal((await versionOf('v1.1')).reason, 'loss_limit');
+  assert.deepEqual(await learningEvents(), [{ reason: 'rolled_back', versionId: 'v1.0', cycleId: null, detail: { fromId: 'v1.1', reason: 'loss_limit', by: 'agent' } }]);
+  assert.deepEqual((await eventsAfter(db, 0)).filter((e) => e.type === 'status').map((e) => e.data.reason), ['strategy_rollback']);
+  assert.equal(await db.collection('commands').countDocuments(), 0, 'it queues nothing');
+  // No probation now, and nothing retired: there is nothing to return to.
+  const again = await applyRollback({ db, config, nowMs: NOW + 5000, reason: 'loss_limit', by: 'agent' });
+  assert.deepEqual([again.status, again.result.code], ['rejected', 'no_rollback_target']);
+  assert.equal((await learningEvents()).length, 1);
+});
+
+test('the agent leaves learning_run pending for the learner and applies the commands around it', async () => {
+  const config = liveConfig();
+  const done = await run(config, ['pause', { reason: 'x' }], ['learning_run', {}], ['resume', {}]);
+  assert.deepEqual(done.map((c) => [c.type, c.status]), [['pause', 'applied'], ['resume', 'applied']]);
+  const [learn] = await pendingCommands(db, { types: ['learning_run'] });
+  assert.equal(learn.status, 'pending');
+  assert.deepEqual(await applyCommands({ db, config, nowMs: NOW + 5000 }), [], 'never applied, however often the agent looks');
+  assert.equal(planCommand(learn, { state: await getState(db, config), config, nowMs: NOW }).reject.code, 'learner_only');
+});
+
+test('a strategy command cut short after the state was written is finished from its saved plan on the next pass', async () => {
+  const config = await strategyWorld();
+  await putVersion(config, 'v1.1', { status: 'proposed' });
+  const cmd = await insertCommand(db, { type: 'strategy_activate', body: { versionId: 'v1.1' }, by: 'ab12cd34' });
+  // The process dies at its first version write: the state is written, no version is relabelled.
+  await assert.rejects(applyCommands({ db: failingWrites(db, 'strategies'), config, nowMs: NOW }), /the process died here/);
+  const [stuck] = await pendingCommands(db);
+  assert.equal(stuck.id, cmd.id);
+  assert.ok(stuck.plan, 'the plan was saved before anything was written');
+  assert.equal((await strategyNow(config)).activeId, 'v1.1');
+  assert.deepEqual([await statusOf('v1.0'), await statusOf('v1.1')], ['active', 'proposed']);
+  // The next pass does the same writes: no new plan from the half-written documents.
+  const [done] = await applyCommands({ db, config, nowMs: NOW + 5000 });
+  assert.equal(done.status, 'applied');
+  assert.deepEqual([await statusOf('v1.0'), await statusOf('v1.1')], ['retired', 'active']);
+  assert.deepEqual(await strategyNow(config), { activeId: 'v1.1', shadowId: 'v1.0', shadowStartedAt: new Date(NOW), probation: { previousId: 'v1.0', until: new Date(NOW + 48 * HOUR) } });
+  assert.deepEqual((await learningEvents()).map((e) => e.reason), ['activated']);
+});
+
+test('a strategy command finished by someone else before its plan is saved is left alone: nothing is written', async () => {
+  const config = await strategyWorld();
+  await putVersion(config, 'v1.1');
+  await insertCommand(db, { type: 'strategy_shadow', body: { versionId: 'v1.1' }, by: 'learner' });
+  // `db` as the agent sees it, except that the command is finished elsewhere just before its plan is saved.
+  const racing = new Proxy(db, {
+    get(target, prop) {
+      const v = Reflect.get(target, prop);
+      if (prop !== 'collection') return typeof v === 'function' ? v.bind(target) : v;
+      return (n, ...rest) => {
+        const coll = target.collection(n, ...rest);
+        if (n !== 'commands') return coll;
+        return new Proxy(coll, {
+          get(c, p) {
+            const f = Reflect.get(c, p);
+            if (p !== 'updateOne') return typeof f === 'function' ? f.bind(c) : f;
+            return async (filter, ...args) => {
+              await finishCommand(db, filter.id, { status: 'rejected', result: { code: 'elsewhere' } });
+              return f.call(c, filter, ...args);
+            };
+          },
+        });
+      };
+    },
+  });
+  assert.deepEqual(await applyCommands({ db: racing, config, nowMs: NOW }), []);
+  assert.equal(await statusOf('v1.1'), 'candidate');
+  assert.deepEqual(await strategyNow(config), NO_STRATEGY);
+  assert.deepEqual(await eventsAfter(db, 0), [], 'no status event, no learning event');
 });

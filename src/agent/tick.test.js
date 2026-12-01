@@ -943,3 +943,24 @@ test('item 5: stop() while start() waits for the lock: start() returns without t
   assert.equal(a.world.rpc.calls.length, 0, 'no pool read, no recovery');
   assert.ok(a.clock.now() - t0 < 30_000, 'it stopped waiting at once');
 });
+
+test('a tick applies the operator\'s approval before it reads the market, and leaves learning_run to the learner', async () => {
+  const { ensureBaseline } = require('../strategy/versions');
+  const { baselineParams, withParam } = require('../strategy/params');
+  const a = await agentFor();
+  await lock(a);
+  const t0 = a.clock.now();
+  await ensureBaseline(db, a.config);
+  await db.collection('strategies').insertOne({
+    _id: 'v1.1', seq: 2, label: 'v1.1', parentId: 'v1.0', source: 'learned', params: withParam(baselineParams(a.config), 'edgeBps', 60),
+    changes: [{ param: 'edgeBps', from: 50, to: 60 }], cycleId: 'c1', status: 'proposed', statusAt: new Date(t0), createdAt: new Date(t0),
+    activatedAt: null, retiredAt: null, evidence: { replay: null, stress: null, own: null, shadow: null }, explanation: null, reason: null,
+  });
+  const learn = await insertCommand(db, { type: 'learning_run', body: {}, by: 'ab12cd34' });
+  const approve = await insertCommand(db, { type: 'strategy_activate', body: { versionId: 'v1.1' }, by: 'ab12cd34' });
+  await a.agent.tick();
+  const statusById = Object.fromEntries((await listCommands(db)).map((c) => [c.id, c.status]));
+  assert.deepEqual([statusById[approve.id], statusById[learn.id]], ['applied', 'pending']);
+  assert.equal(a.agent.strategyView().activeId, 'v1.1', 'this tick already runs the approved version');
+  assert.deepEqual((await getState(db, a.config)).strategy.probation, { previousId: 'v1.0', until: new Date(t0 + 48 * 3_600_000) });
+});

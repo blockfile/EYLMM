@@ -1,9 +1,11 @@
 'use strict';
-const { pendingCommands, finishCommand } = require('../db/commands');
+const { pendingCommands, finishCommand, setCommandPlan } = require('../db/commands');
 const { getState, patchState } = require('../db/state');
 const { emitEvent } = require('../db/events');
 const { latestSnapshot } = require('../db/market');
 const { getPortfolio } = require('../db/portfolio');
+const { getVersions, versionsWithStatus, setVersionStatus, strategyStateOf } = require('../strategy/versions');
+const { switchesSideOn } = require('../strategy/params');
 
 // Operator commands (spec 7, 8). The server validates what needs no agent state (body shape,
 // ceilings, env switches) with validateCommand and inserts a `commands` row; the agent applies
@@ -12,9 +14,16 @@ const { getPortfolio } = require('../db/portfolio');
 
 const CONFIRM_KILL = 'resume-after-kill';
 const REASON_MAX = 200;
+const HOUR_MS = 3_600_000;
 const GAPS = ['oppositeSideGapSec', 'minTradeGapSec'];
 const WHOLE = ['oppositeSideGapSec', 'minTradeGapSec', 'maxTradesPerHour'];
 const envName = (key) => key.replace(/([a-z])([A-Z0-9])/g, '$1_$2').toUpperCase(); // maxNetBuyPct24h → MAX_NET_BUY_PCT_24H
+// Stage 2 (its spec 4.1, 11): a version id is v1.<n>; the reasons a `learning` event gives.
+const VERSION_ID = /^v1\.\d{1,6}$/;
+const LEARNING_REASONS = ['cycle_finished', 'shadow_started', 'proposed', 'activated', 'rejected', 'rolled_back', 'probation_passed'];
+// The commands the agent applies with the version documents, and the one it leaves to the learner.
+const STRATEGY_TYPES = ['strategy_shadow', 'strategy_propose', 'strategy_activate', 'strategy_reject', 'strategy_probation_pass', 'strategy_rollback'];
+const LEARNER_TYPES = ['learning_run'];
 
 // `mode` is 'live' only when both halves of the swaps switch are on and there is a trading key.
 function modeOf({ config, state, tradingAddress }) {
@@ -81,6 +90,15 @@ function clampLimits(stored, config) {
 const bad = (message) => ({ ok: false, status: 400, code: 'bad_request', message });
 const notAllowed = (message) => ({ ok: false, status: 409, code: 'not_allowed_by_env', message });
 const onlyKeys = (body, keys) => Object.keys(body).find((k) => !keys.includes(k));
+const isVersionId = (x) => typeof x === 'string' && VERSION_ID.test(x);
+const needVersionId = (key) => bad(`${key}: a version id like "v1.3" is required`);
+
+// A reason: a non-empty string of at most REASON_MAX characters. → what is wrong with it, or null.
+function reasonError(r) {
+  if (typeof r !== 'string' || !r.trim()) return 'reason: a non-empty string is required';
+  if (r.length > REASON_MAX) return `reason: at most ${REASON_MAX} characters`;
+  return null;
+}
 
 function validateLimits(body, config) {
   const bounds = limitBounds(config);
@@ -132,17 +150,20 @@ function validateCommand(type, body, config) {
       return { ok: true, body: b.confirm ? { confirm: CONFIRM_KILL } : {} };
     }
     case 'live': {
-      const extra = onlyKeys(b, ['swaps', 'funding']);
+      const keys = ['swaps', 'funding', 'learning'];
+      const extra = onlyKeys(b, keys);
       if (extra) return bad(`unknown field "${extra}"`);
       const picked = {};
-      for (const k of ['swaps', 'funding']) {
+      for (const k of keys) {
         if (b[k] === undefined) continue;
         if (typeof b[k] !== 'boolean') return bad(`${k}: true or false`);
         picked[k] = b[k];
       }
-      if (!Object.keys(picked).length) return bad('send "swaps" and/or "funding"');
+      if (!Object.keys(picked).length) return bad('send "swaps", "funding" and/or "learning"');
       if (picked.swaps === true && !config.live.swapsAllowed) return notAllowed('LIVE_SWAPS_ALLOWED is not true on this deployment');
       if (picked.funding === true && !fundingAllowed) return notAllowed('live funding needs LIVE_FUNDING_ALLOWED=true and a FUNDING_MODE other than off');
+      // The auto mode's runtime key (stage 2 spec 9): its other key is the environment's.
+      if (picked.learning === true && !config.learn.autoAllowed) return notAllowed('LEARN_AUTO_ALLOWED is not true on this deployment: each proposal waits for the operator');
       return { ok: true, body: picked };
     }
     case 'limits':
@@ -153,6 +174,43 @@ function validateCommand(type, body, config) {
     case 'funding_run':
       if (!fundingAllowed) return notAllowed('funding needs LIVE_FUNDING_ALLOWED=true and a FUNDING_MODE other than off');
       return { ok: true, body: {} };
+    case 'strategy_shadow':
+    case 'strategy_propose':
+    case 'strategy_activate':
+    case 'strategy_probation_pass': {
+      const extra = onlyKeys(b, ['versionId']);
+      if (extra) return bad(`unknown field "${extra}"`);
+      if (!isVersionId(b.versionId)) return needVersionId('versionId');
+      return { ok: true, body: { versionId: b.versionId } };
+    }
+    case 'strategy_reject': {
+      const extra = onlyKeys(b, ['versionId', 'reason']);
+      if (extra) return bad(`unknown field "${extra}"`);
+      if (!isVersionId(b.versionId)) return needVersionId('versionId');
+      const why = reasonError(b.reason);
+      if (why) return bad(why);
+      return { ok: true, body: { versionId: b.versionId, reason: b.reason.trim() } };
+    }
+    case 'strategy_rollback': {
+      const extra = onlyKeys(b, ['toId', 'reason']);
+      if (extra) return bad(`unknown field "${extra}"`);
+      const out = {};
+      if (b.toId !== undefined) {
+        if (!isVersionId(b.toId)) return bad('toId: a version id like "v1.3", or leave it out for the version active before');
+        out.toId = b.toId;
+      }
+      if (b.reason !== undefined) {
+        const why = reasonError(b.reason);
+        if (why) return bad(why);
+        out.reason = b.reason.trim();
+      }
+      return { ok: true, body: out };
+    }
+    case 'learning_run': {
+      const extra = onlyKeys(b, []);
+      if (extra) return bad(`unknown field "${extra}"`);
+      return { ok: true, body: {} };
+    }
     default:
       return bad(`unknown command "${type}"`);
   }
@@ -160,12 +218,116 @@ function validateCommand(type, body, config) {
 
 // A pause in force: set, and with no end or an end still ahead (the rule activePauses uses).
 const inForce = (p, nowMs) => Boolean(p) && (!p.until || new Date(p.until).getTime() > nowMs);
+const refuse = (code, message) => ({ reject: { code, message } });
+// Who did it, as public data shows it: never the operator key's fingerprint.
+const actor = (by) => (by === 'learner' || by === 'agent' ? by : 'operator');
+const timeOf = (d) => (d ? new Date(d).getTime() : 0);
+// One version's status change; `extra` is what setVersionStatus sets with it (a `reason`).
+const move = (v, to, extra = {}) => ({ id: v._id, from: v.status, to, extra });
 
-// What one command does to the state: { patch, result } or { reject: { code, message } }.
-// `portfolioModes` lists the portfolio rows there are ('paper', 'live'): a resume re-baselines those.
-function planCommand(cmd, { state, config, nowMs, portfolioModes = [] }) {
+// A strategy command's plan: the state.strategy it leaves (written whole, so a stage 1 state
+// document gets one too; `changes` null leaves the state alone), each version's status change, the
+// command's result, and its `learning` event.
+function strategyPlan(st, writes, changes, learning) {
+  const strategy = { ...st, ...(changes || {}) };
+  return {
+    patch: changes ? { strategy } : {},
+    writes,
+    result: { versions: writes.map(({ id, from, to }) => ({ id, from, to })), strategy },
+    learning: { versionId: null, cycleId: null, detail: null, ...learning },
+  };
+}
+
+// strategy_rollback (stage 2 spec 4.1, 4.3): to `toId`, else the probation's previous version, else
+// the version retired last. Only to a version that was active before and is not now: it returns to
+// settings already approved, so it is allowed in any mode. A probation ends; so does a candidate's
+// shadow trial, rejected, since it was measured against the version rolled back.
+function planRollback(st, versions, body, by) {
+  const lastRetired = [...versions.values()]
+    .filter((x) => x.status === 'retired' && x._id !== st.activeId)
+    .sort((a, b) => timeOf(b.retiredAt) - timeOf(a.retiredAt) || b.seq - a.seq)[0];
+  const toId = body.toId || (st.probation ? st.probation.previousId : null) || (lastRetired ? lastRetired._id : null);
+  if (!toId) return refuse('no_rollback_target', 'there is no version to roll back to: no other version was active before');
+  const target = versions.get(toId);
+  if (!target) return refuse('unknown_version', `there is no version ${toId}`);
+  if (toId === st.activeId) return refuse('already_active', `${toId} is the active version`);
+  if (!target.activatedAt) return refuse('never_active', `${toId} was never active: a rollback only returns to settings that were active before`);
+  const reason = body.reason || null;
+  const writes = [];
+  const current = versions.get(st.activeId);
+  if (current) writes.push(move(current, 'rolled_back', reason ? { reason } : {}));
+  const trial = !st.probation && st.shadowId ? versions.get(st.shadowId) : null;
+  if (trial && trial.status === 'shadow') writes.push(move(trial, 'rejected', { reason: 'the active version was rolled back during its shadow trial' }));
+  writes.push(move(target, 'active'));
+  return strategyPlan(st, writes, { activeId: toId, shadowId: null, shadowStartedAt: null, probation: null },
+    { reason: 'rolled_back', versionId: toId, detail: { fromId: st.activeId, reason, by: actor(by) } });
+}
+
+// What a strategy command does (stage 2 spec 4.1, 4.3, 9), from the state and `versions`
+// (strategyContext): a strategyPlan, or { reject }. Pure.
+function planStrategy(type, body, { by, state, config, nowMs, versions }) {
+  const st = strategyStateOf(state);
+  const at = new Date(nowMs);
+  if (type === 'strategy_rollback') return planRollback(st, versions, body, by);
+  if (type === 'strategy_probation_pass') {
+    if (!st.probation) return refuse('no_probation', 'no probation is running');
+    if (st.activeId !== body.versionId) return refuse('not_on_probation', `${body.versionId} is not the version on probation (${st.activeId} is)`);
+    return strategyPlan(st, [], { shadowId: null, shadowStartedAt: null, probation: null },
+      { reason: 'probation_passed', versionId: st.activeId, detail: { previousId: st.probation.previousId } });
+  }
+  const v = versions.get(body.versionId);
+  if (!v) return refuse('unknown_version', `there is no version ${body.versionId}`);
+  switch (type) {
+    case 'strategy_shadow': {
+      if (v.status !== 'candidate') return refuse('wrong_status', `${v._id} is ${v.status}: only a candidate starts a shadow trial`);
+      if (st.probation) return refuse('probation_running', `${st.activeId} is on probation until ${new Date(st.probation.until).toISOString()}: no shadow trial before it ends`);
+      if (st.shadowId) return refuse('trial_running', `the shadow trial of ${st.shadowId} is running: one trial at a time`);
+      const proposed = [...versions.values()].find((x) => x.status === 'proposed');
+      if (proposed) return refuse('proposal_waiting', `${proposed._id} is proposed and waits for the operator: no shadow trial until it is approved or rejected`);
+      return strategyPlan(st, [move(v, 'shadow')], { shadowId: v._id, shadowStartedAt: at }, { reason: 'shadow_started', versionId: v._id });
+    }
+    case 'strategy_propose':
+      if (v.status !== 'shadow') return refuse('wrong_status', `${v._id} is ${v.status}: only a version in its shadow trial can be proposed`);
+      if (st.shadowId !== v._id) return refuse('not_the_shadow', `${v._id} is not the version in the shadow trial (that is ${st.shadowId || 'none'})`);
+      return strategyPlan(st, [move(v, 'proposed')], { shadowId: null, shadowStartedAt: null }, { reason: 'proposed', versionId: v._id });
+    case 'strategy_reject': {
+      if (v.status !== 'proposed' && v.status !== 'shadow') return refuse('wrong_status', `${v._id} is ${v.status}: only a proposed version or one in its shadow trial can be rejected`);
+      const endsTrial = st.shadowId === v._id;
+      return strategyPlan(st, [move(v, 'rejected', { reason: body.reason })], endsTrial ? { shadowId: null, shadowStartedAt: null } : null,
+        { reason: 'rejected', versionId: v._id, detail: { reason: body.reason } });
+    }
+    case 'strategy_activate': {
+      if (v.status !== 'proposed') return refuse('wrong_status', `${v._id} is ${v.status}: only a proposed version can be activated`);
+      const active = versions.get(st.activeId);
+      if (!active) return refuse('unknown_version', `the active version ${st.activeId} is not in strategies`);
+      // Auto mode (spec 9): the learner's activation needs both keys, and leaves a side switched back on to the operator.
+      if (actor(by) === 'learner') {
+        if (!config.learn.autoAllowed) return refuse('not_allowed_by_env', 'auto activation needs LEARN_AUTO_ALLOWED=true: on this deployment the operator approves each proposal');
+        if (!(state.switches && state.switches.learning)) return refuse('learning_off', 'auto activation needs the runtime learning switch: POST /api/operator/live {"learning": true}');
+        if (switchesSideOn(active.params, v.params)) return refuse('needs_operator', `${v._id} switches a side back on for a state: only the operator can approve it`);
+      }
+      // Probation (spec 4.3): the version replaced is retired and runs as the shadow until `until`.
+      const until = new Date(nowMs + config.learn.probationHours * HOUR_MS);
+      return strategyPlan(st, [move(active, 'retired'), move(v, 'active')],
+        { activeId: v._id, shadowId: active._id, shadowStartedAt: at, probation: { previousId: active._id, until } },
+        { reason: 'activated', versionId: v._id, detail: { previousId: active._id, probationUntil: until, by: actor(by) } });
+    }
+    default:
+      return refuse('bad_request', `unknown command "${type}"`);
+  }
+}
+
+// What one command does to the state: { patch, result } or { reject: { code, message } }. A
+// strategy command needs `versions` (strategyContext), and its plan also has `writes` (version
+// status changes) and `learning` (its event). `portfolioModes` lists the portfolio rows there are
+// ('paper', 'live'): a resume re-baselines those.
+function planCommand(cmd, { state, config, nowMs, portfolioModes = [], versions = null }) {
   const v = validateCommand(cmd.type, cmd.body, config);
   if (!v.ok) return { reject: { code: v.code, message: v.message } };
+  if (STRATEGY_TYPES.includes(cmd.type)) {
+    if (!versions) throw new Error(`planCommand: ${cmd.type} needs the version documents (strategyContext)`);
+    return planStrategy(cmd.type, v.body, { by: cmd.by, state, config, nowMs, versions });
+  }
   const at = new Date(nowMs);
   switch (cmd.type) {
     case 'pause':
@@ -219,9 +381,28 @@ function planCommand(cmd, { state, config, nowMs, portfolioModes = [] }) {
         return { reject: { code: 'funding_off', message: 'the runtime funding switch is off: POST /api/operator/live {"funding": true} first' } };
       }
       return { patch: { fundingRequested: true }, result: { requested: true } };
+    case 'learning_run':
+      return { reject: { code: 'learner_only', message: 'learning_run is the learner\'s: the agent never applies it' } };
     default:
       return { reject: { code: 'bad_request', message: `unknown command "${cmd.type}"` } };
   }
+}
+
+// The versions a strategy command may need: those it names, the active one, the shadow, the
+// probation's previous one, and every proposed and retired version. → Map<id, version>.
+async function strategyContext(db, body, state) {
+  const st = strategyStateOf(state);
+  const b = body && typeof body === 'object' ? body : {};
+  const ids = [b.versionId, b.toId, st.activeId, st.shadowId, st.probation && st.probation.previousId].filter((x) => typeof x === 'string');
+  const [versions, waiting] = await Promise.all([getVersions(db, [...new Set(ids)]), versionsWithStatus(db, ['proposed', 'retired'])]);
+  for (const x of waiting) if (!versions.has(x._id)) versions.set(x._id, x);
+  return versions;
+}
+
+// A plan's writes: the state first, since it decides what the agent trades; then the versions.
+async function writePlan(db, out) {
+  await patchState(db, out.patch);
+  for (const w of out.writes || []) await setVersionStatus(db, w.id, w.to, w.extra || {});
 }
 
 // A `status` event: the state as stored, the latest effective state, and what changed it.
@@ -232,29 +413,63 @@ async function emitStatus(db, config, { command = null, reason = null } = {}) {
   return emitEvent(db, 'status', { state, effectiveState: snap ? snap.effectiveState ?? null : null, command, reason });
 }
 
-// Applies every pending command, oldest first, and finishes each applied or rejected.
+// The `learning` SSE event (stage 2 spec 11): why (one of LEARNING_REASONS) and the version or
+// cycle it is about. Every field is always there, null when it does not apply. → its seq.
+async function emitLearning(db, { reason, versionId = null, cycleId = null, detail = null }) {
+  if (!LEARNING_REASONS.includes(reason)) throw new Error(`emitLearning: unknown reason "${reason}"`);
+  return emitEvent(db, 'learning', { reason, versionId, cycleId, detail });
+}
+
+// Applies every pending command but the learner's, oldest first, and finishes each applied or
+// rejected. A strategy command writes the state and several versions with no transaction around
+// them, so its plan is saved on it first (setCommandPlan): one still pending with a plan was cut
+// short by a crash, and gets the same writes again instead of a new plan made from half-written
+// documents. A plan that cannot be saved means the command is no longer pending: nothing is written.
 async function applyCommands({ db, config, nowMs }) {
   const done = [];
-  const pending = await pendingCommands(db);
+  const pending = await pendingCommands(db, { excludeTypes: LEARNER_TYPES });
   if (!pending.length) return done;
   const portfolioModes = [];
   for (const mode of ['paper', 'live']) if (await getPortfolio(db, mode)) portfolioModes.push(mode);
   for (const cmd of pending) {
     const state = await getState(db, config);
-    const out = planCommand(cmd, { state, config, nowMs, portfolioModes });
+    let out = cmd.plan;
+    if (!out) {
+      const versions = STRATEGY_TYPES.includes(cmd.type) ? await strategyContext(db, cmd.body, state) : null;
+      out = planCommand(cmd, { state, config, nowMs, portfolioModes, versions });
+      if (!out.reject && out.writes && !(await setCommandPlan(db, cmd.id, out))) continue;
+    }
     let status = 'rejected';
     let result = out.reject;
     if (!out.reject) {
-      await patchState(db, out.patch);
+      await writePlan(db, out);
       status = 'applied';
       result = out.result;
     }
     if (!(await finishCommand(db, cmd.id, { status, result }))) continue;
     const command = { id: cmd.id, type: cmd.type, status, result };
     await emitStatus(db, config, { command });
+    if (status === 'applied' && out.learning) await emitLearning(db, out.learning);
     done.push(command);
   }
   return done;
 }
 
-module.exports = { applyCommands, validateCommand, planCommand, limitBounds, clampLimits, modeOf, fundingLive, emitStatus, CONFIRM_KILL };
+// The agent's own rollback (stage 2 spec 4.3: a loss limit tripped during probation):
+// strategy_rollback with no target, applied on the spot. It queues nothing.
+// → { status: 'applied' | 'rejected', result } (result as a command's).
+async function applyRollback({ db, config, nowMs, reason = null, by = 'agent' }) {
+  const state = await getState(db, config);
+  const cmd = { type: 'strategy_rollback', body: reason ? { reason } : {}, by };
+  const out = planCommand(cmd, { state, config, nowMs, versions: await strategyContext(db, cmd.body, state) });
+  if (out.reject) return { status: 'rejected', result: out.reject };
+  await writePlan(db, out);
+  await emitStatus(db, config, { reason: 'strategy_rollback' });
+  await emitLearning(db, out.learning);
+  return { status: 'applied', result: out.result };
+}
+
+module.exports = {
+  applyCommands, validateCommand, planCommand, limitBounds, clampLimits, modeOf, fundingLive, emitStatus, emitLearning, applyRollback,
+  CONFIRM_KILL, STRATEGY_TYPES, LEARNER_TYPES, LEARNING_REASONS,
+};

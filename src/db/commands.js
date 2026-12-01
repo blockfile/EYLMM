@@ -1,9 +1,14 @@
 'use strict';
 const { nextSeq } = require('./counters');
 
-// Operator commands (spec 1, 8): the server inserts them; the agent applies each on its next tick
-// and finishes it applied or rejected.
-const COMMAND_TYPES = ['pause', 'resume', 'kill', 'live', 'limits', 'intel_run', 'funding_run'];
+// Commands (spec 1, 8; stage 2 spec 4.1): the server and the learner insert them; the agent applies
+// each on its next tick and finishes it applied or rejected. learning_run is the learner's own: the
+// agent leaves it pending, and the learner finishes it.
+const COMMAND_TYPES = [
+  'pause', 'resume', 'kill', 'live', 'limits', 'intel_run', 'funding_run',
+  'strategy_shadow', 'strategy_propose', 'strategy_activate', 'strategy_reject', 'strategy_probation_pass', 'strategy_rollback',
+  'learning_run',
+];
 const FINAL = ['applied', 'rejected'];
 const NO_ID = { projection: { _id: 0 } };
 const clampLimit = (n) => Math.min(200, Math.max(1, Number.isInteger(n) ? n : 50));
@@ -15,8 +20,24 @@ async function insertCommand(db, { type, body = {}, by }) {
   return command;
 }
 
-// Pending commands, oldest first: the agent applies them in the order they were made.
-const pendingCommands = (db) => db.collection('commands').find({ status: 'pending' }, NO_ID).sort({ id: 1 }).toArray();
+// Pending commands, oldest first: they are applied in the order they were made. `types` keeps only
+// those types (the learner reads its learning_run this way); `excludeTypes` leaves some to another
+// process (the agent leaves learning_run to the learner).
+function pendingCommands(db, { types = null, excludeTypes = [] } = {}) {
+  const filter = { status: 'pending' };
+  if (types) filter.type = { $in: types };
+  if (excludeTypes.length) filter.type = { ...filter.type, $nin: excludeTypes };
+  return db.collection('commands').find(filter, NO_ID).sort({ id: 1 }).toArray();
+}
+
+// Saves on a pending command what the agent is about to write for it, before it writes anything: a
+// strategy command writes the state and several versions, with no transaction to hold them
+// together, so a crash between them leaves the command pending with its plan, and the agent's next
+// pass does the same writes again (applyCommands). → true when the command was still pending.
+async function setCommandPlan(db, id, plan) {
+  const r = await db.collection('commands').updateOne({ id, status: 'pending' }, { $set: { plan } });
+  return r.matchedCount === 1;
+}
 
 // Finishes a pending command. Returns the finished command, or null if it was not pending.
 async function finishCommand(db, id, { status, result = null }) {
@@ -42,4 +63,4 @@ async function listCommands(db, { limit = 50, before = null } = {}) {
   return db.collection('commands').find(filter, NO_ID).sort({ id: -1 }).limit(clampLimit(limit)).toArray();
 }
 
-module.exports = { insertCommand, pendingCommands, finishCommand, noteCommand, listCommands, COMMAND_TYPES };
+module.exports = { insertCommand, pendingCommands, setCommandPlan, finishCommand, noteCommand, listCommands, COMMAND_TYPES };
