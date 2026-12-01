@@ -1,0 +1,218 @@
+'use strict';
+const { activePauses } = require('../db/state');
+const { rowFor } = require('../engine/states');
+
+// Spec 5.2. One pure function per check. Each fails closed: a missing or malformed input blocks.
+const ORDER = Object.freeze([
+  'paused', 'stale_data', 'anti_snipe', 'opposite_side_gap', 'min_trade_gap', 'trades_per_hour',
+  'trade_size', 'price_impact', 'window_move', 'volume_share', 'net_buy', 'balance',
+  'daily_loss', 'drawdown', 'state', 'band_in_range',
+]);
+const STALE_MS = 30000;
+const MIN_OPPOSITE_GAP_SEC = 600; // spec 5.2 and 7: never below 10 minutes, whatever the limits say
+
+const pass = (code, detail = 'ok') => ({ ok: true, code, detail });
+const fail = (code, detail, effect) => (effect ? { ok: false, code, detail, effect } : { ok: false, code, detail });
+const num = (x) => (typeof x === 'number' ? x : x === null || x === undefined || x === '' ? NaN : Number(x));
+const finite = (...xs) => xs.every(Number.isFinite);
+const msOf = (d) => (d === null || d === undefined ? null : new Date(d).getTime());
+// The chain's clock. A trade lands at or after the block that was read, so a gap measured from
+// that block's time is the shortest the chain will show.
+const chainNowMs = (ctx) => num(ctx.poolRead && ctx.poolRead.blockTime) * 1000;
+
+function paused(ctx) {
+  const code = 'paused';
+  const state = ctx.state || {};
+  if (state.kill) return fail(code, `killed: ${state.kill.reason || 'no reason given'}`);
+  const active = activePauses(state, ctx.now);
+  if (active.length) return fail(code, `paused by ${active.map((p) => p.by).join(', ')}`);
+  const claudePause = num(ctx.effective && ctx.effective.suggest && ctx.effective.suggest.pause_minutes);
+  if (claudePause > 0) return fail(code, `Claude asks for a ${claudePause} min pause`);
+  return pass(code);
+}
+
+function stale_data(ctx) {
+  const code = 'stale_data';
+  const at = msOf(ctx.snapshotAt);
+  if (at === null || !Number.isFinite(at)) return fail(code, 'no snapshot');
+  const age = ctx.now - at;
+  if (!(age <= STALE_MS)) return fail(code, `latest snapshot is ${Math.round(age / 1000)} s old`);
+  const read = ctx.poolRead ? ctx.poolRead.blockNumber : undefined;
+  if (!Number.isInteger(read) || ctx.proposal.blockNumber !== read) return fail(code, `quoted at block ${ctx.proposal.blockNumber}, latest read is ${read}`);
+  return pass(code, `snapshot ${Math.round(age / 1000)} s old`);
+}
+
+function anti_snipe(ctx) {
+  const code = 'anti_snipe';
+  if (ctx.proposal.action !== 'buy') return pass(code, 'sales never pay the anti-snipe fee');
+  const p = ctx.poolRead || {};
+  const buyFee = num(p.buyFee);
+  const totalFee = num(p.totalFee);
+  const until = num(p.earlyBuyFeeUntil ?? 0);
+  const blockTime = num(p.blockTime);
+  if (!finite(buyFee, totalFee, until, blockTime)) return fail(code, 'fee reading incomplete');
+  if (buyFee > totalFee) return fail(code, `buy fee ${buyFee} pips > total ${totalFee}: anti-snipe window open`);
+  if (until > blockTime) return fail(code, `anti-snipe window open until ${until}, block time ${blockTime}`);
+  return pass(code);
+}
+
+function gapCheck(code, ctx, last, minSec, what) {
+  const nowMs = chainNowMs(ctx);
+  if (!Number.isFinite(nowMs)) return fail(code, 'no chain time');
+  const lastMs = msOf(last);
+  if (lastMs === null) return pass(code, `no ${what} yet`);
+  const gapSec = (nowMs - lastMs) / 1000;
+  if (!(gapSec >= minSec)) return fail(code, `${what} ${Math.floor(gapSec)} s ago < ${minSec} s`);
+  return pass(code, `${what} ${Math.floor(gapSec)} s ago`);
+}
+
+function opposite_side_gap(ctx) {
+  const limit = num(ctx.limits.oppositeSideGapSec);
+  const minSec = Math.max(MIN_OPPOSITE_GAP_SEC, Number.isFinite(limit) ? limit : 0);
+  const isBuy = ctx.proposal.action === 'buy';
+  return gapCheck('opposite_side_gap', ctx, isBuy ? ctx.lastSellAt : ctx.lastBuyAt, minSec, isBuy ? 'last sell' : 'last buy');
+}
+
+function min_trade_gap(ctx) {
+  return gapCheck('min_trade_gap', ctx, ctx.lastTradeAt, num(ctx.limits.minTradeGapSec), 'last trade');
+}
+
+function trades_per_hour(ctx) {
+  const code = 'trades_per_hour';
+  const count = num(ctx.tradesLastHour);
+  const max = num(ctx.limits.maxTradesPerHour);
+  if (!finite(count, max)) return fail(code, 'trade count unknown');
+  if (count >= max) return fail(code, `${count} trades in the last hour, max ${max}`);
+  return pass(code, `${count} of ${max}`);
+}
+
+function trade_size(ctx) {
+  const code = 'trade_size';
+  const capital = num(ctx.capitalQuote);
+  const pct = num(ctx.limits.maxTradePct);
+  const amount = num(ctx.proposal.amountInQuote);
+  if (!finite(capital, pct, amount) || !(capital > 0) || amount < 0) return fail(code, 'capital or size unknown');
+  if (amount * 100 > capital * pct) return fail(code, `${amount} > ${pct}% of capital ${capital}`);
+  const capQuote = ctx.limits.maxTradeQuote;
+  if (capQuote !== null && capQuote !== undefined && !(amount <= num(capQuote))) return fail(code, `${amount} > MAX_TRADE_QUOTE ${capQuote}`);
+  return pass(code, `${amount} of max ${(capital * pct) / 100}`);
+}
+
+function price_impact(ctx) {
+  const code = 'price_impact';
+  const impact = num(ctx.proposal.impactBps);
+  const max = num(ctx.limits.maxImpactBps);
+  if (!finite(impact, max)) return fail(code, 'impact unknown');
+  if (impact > max) return fail(code, `impact ${impact.toFixed(2)} bps > ${max}`);
+  return pass(code, `impact ${impact.toFixed(2)} bps`);
+}
+
+function window_move(ctx) {
+  const code = 'window_move';
+  const past = num(ctx.ourImpact60mBps);
+  const now = num(ctx.proposal.impactBps);
+  const max = num(ctx.limits.maxWindowMoveBps);
+  if (!finite(past, now, max)) return fail(code, 'impact history unknown');
+  const total = Math.max(0, past) + Math.max(0, now); // a negative impact never offsets the hour
+  if (total > max) return fail(code, `our impact over 60 min would be ${total.toFixed(2)} bps > ${max}`);
+  return pass(code, `${total.toFixed(2)} of ${max} bps`);
+}
+
+function volume_share(ctx) {
+  const code = 'volume_share';
+  const pool = num(ctx.poolVol60mQuote);
+  const ours = num(ctx.ourVol60mQuote);
+  const x = num(ctx.proposal.amountInQuote);
+  const pct = num(ctx.limits.maxVolumeSharePct);
+  if (!finite(pool, ours, x, pct) || pool < 0 || ours < 0 || x < 0) return fail(code, 'volume unknown');
+  if ((ours + x) * 100 > pct * (pool + x)) {
+    const share = pool + x > 0 ? (100 * (ours + x)) / (pool + x) : 100;
+    return fail(code, `our share of 60 min volume would be ${share.toFixed(2)}% > ${pct}%`);
+  }
+  return pass(code, `share within ${pct}%`);
+}
+
+function net_buy(ctx) {
+  const code = 'net_buy';
+  if (ctx.proposal.action !== 'buy') return pass(code, 'a sale reduces net buying');
+  const capital = num(ctx.capitalQuote);
+  const net = num(ctx.netBuy24hQuote) + num(ctx.proposal.amountInQuote);
+  const pct = num(ctx.limits.maxNetBuyPct24h);
+  if (!finite(capital, net, pct) || !(capital > 0)) return fail(code, 'net buying or capital unknown');
+  if (net * 100 > capital * pct) return fail(code, `net buying over 24 h would be ${net} > ${pct}% of capital ${capital}`);
+  return pass(code, `net ${net} of ${(capital * pct) / 100}`);
+}
+
+function balance(ctx) {
+  const code = 'balance';
+  const b = ctx.balances || {};
+  const quote = BigInt(b.quoteRaw ?? 0);
+  const token = BigInt(b.tokenRaw ?? 0);
+  const hype = BigInt(b.hypeRaw ?? 0);
+  const reserve = BigInt(ctx.gasReserveHype ?? 0);
+  const amount = BigInt(ctx.proposal.amountInRaw);
+  if (amount <= 0n) return fail(code, 'nothing to trade');
+  if (ctx.proposal.action === 'buy') {
+    const spendable = ctx.quoteIsNative ? quote - reserve : quote;
+    if (spendable < amount) return fail(code, `quote ${quote} short of ${amount}${ctx.quoteIsNative ? ' after the gas reserve' : ''}`);
+  } else if (token < amount) {
+    return fail(code, `token ${token} short of ${amount}`);
+  }
+  const gasHype = ctx.quoteIsNative ? quote : hype;
+  if (gasHype < reserve) return fail(code, `HYPE ${gasHype} below the gas reserve ${reserve}`);
+  return pass(code);
+}
+
+function nextUtcMidnight(nowMs) {
+  const d = new Date(nowMs);
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1));
+}
+
+function daily_loss(ctx) {
+  const code = 'daily_loss';
+  const start = num(ctx.dayStartCapitalQuote);
+  const capital = num(ctx.capitalQuote);
+  const pct = num(ctx.limits.maxDailyLossPct);
+  if (!finite(capital, pct)) return fail(code, 'capital unknown');
+  if (!(start > 0)) return pass(code, 'no day-start capital yet');
+  const pnl = capital - start;
+  if (pnl * 100 <= -start * pct) {
+    return fail(code, `today's P&L ${pnl.toFixed(6)} <= -${pct}% of ${start}`, { pause: 'daily_loss', until: nextUtcMidnight(ctx.now) });
+  }
+  return pass(code, `today's P&L ${pnl.toFixed(6)}`);
+}
+
+function drawdown(ctx) {
+  const code = 'drawdown';
+  const peak = num(ctx.peakCapitalQuote);
+  const capital = num(ctx.capitalQuote);
+  const pct = num(ctx.limits.maxDrawdownPct);
+  if (!finite(capital, peak, pct)) return fail(code, 'capital unknown');
+  if (!(peak > 0)) return pass(code, 'no peak yet');
+  if (capital * 100 <= peak * (100 - pct)) return fail(code, `capital ${capital} <= peak ${peak} less ${pct}%`, { kill: true });
+  return pass(code, `capital ${capital}, peak ${peak}`);
+}
+
+function state(ctx) {
+  const code = 'state';
+  const eff = ctx.effective || {};
+  const s = eff.state;
+  if (!s || s === 'manipulated' || s === 'unknown') return fail(code, `state ${s || 'missing'}`);
+  const row = rowFor(s);
+  const suggest = eff.suggest || {};
+  if (ctx.proposal.action === 'buy' && !(row.allowBuys && suggest.allow_buys !== false)) return fail(code, `buys are off (${s})`);
+  if (ctx.proposal.action === 'sell' && !(row.allowSells && suggest.allow_sells !== false)) return fail(code, `sells are off (${s})`);
+  return pass(code, s);
+}
+
+// Stage 3 sets bandInRange when one of our bands covers the current tick. Stage 1 passes false.
+function band_in_range(ctx) {
+  return ctx.bandInRange ? fail('band_in_range', 'one of our bands covers the current tick') : pass('band_in_range', 'no band in range');
+}
+
+const CHECKS = Object.freeze({
+  paused, stale_data, anti_snipe, opposite_side_gap, min_trade_gap, trades_per_hour, trade_size, price_impact,
+  window_move, volume_share, net_buy, balance, daily_loss, drawdown, state, band_in_range,
+});
+
+module.exports = { ...CHECKS, CHECKS, ORDER };

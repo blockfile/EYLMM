@@ -1,0 +1,214 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const C = require('./checks');
+const { riskCtx, ago, NOW_MS, BLOCK_TIME, E18 } = require('../../test/helpers/riskCtx');
+
+const ok = (r, code) => {
+  assert.equal(r.code, code);
+  assert.equal(r.ok, true, r.detail);
+};
+const blocked = (r, code) => {
+  assert.equal(r.code, code);
+  assert.equal(r.ok, false, `expected ${code} to block`);
+  assert.equal(typeof r.detail, 'string');
+};
+const sell = (o = {}) => ({ action: 'sell', ...o });
+const pauses = (o) => ({ pauses: { operator: null, daily_loss: null, barred: null, claude: null, ...o } });
+
+test('ORDER is the spec 5.2 order and every code has a function', () => {
+  assert.deepEqual([...C.ORDER], ['paused', 'stale_data', 'anti_snipe', 'opposite_side_gap', 'min_trade_gap', 'trades_per_hour', 'trade_size', 'price_impact', 'window_move', 'volume_share', 'net_buy', 'balance', 'daily_loss', 'drawdown', 'state', 'band_in_range']);
+  for (const code of C.ORDER) assert.equal(typeof C[code], 'function', code);
+});
+
+// paused
+test('paused: passes with no pause, no kill and no Claude pause', () => {
+  ok(C.paused(riskCtx()), 'paused');
+});
+test('paused: an operator pause, a kill, a daily-loss pause or a Claude pause blocks', () => {
+  blocked(C.paused(riskCtx({ state: pauses({ operator: { reason: 'maintenance', at: new Date(NOW_MS), until: null } }) })), 'paused');
+  blocked(C.paused(riskCtx({ state: { kill: { reason: 'drawdown', at: new Date(NOW_MS), by: 'agent' } } })), 'paused');
+  blocked(C.paused(riskCtx({ state: pauses({ daily_loss: { reason: 'loss', at: new Date(NOW_MS), until: new Date(NOW_MS + 3600000) } }) })), 'paused');
+  blocked(C.paused(riskCtx({ effective: { suggest: { pause_minutes: 15 } } })), 'paused');
+});
+test('paused: a pause whose until has passed no longer blocks', () => {
+  ok(C.paused(riskCtx({ state: pauses({ barred: { reason: 'barred', at: new Date(NOW_MS - 7200000), until: new Date(NOW_MS - 3600000) } }) })), 'paused');
+});
+
+// stale_data
+test('stale_data: a snapshot exactly 30 s old passes, 30.001 s blocks, none blocks', () => {
+  ok(C.stale_data(riskCtx({ snapshotAt: new Date(NOW_MS - 30000) })), 'stale_data');
+  blocked(C.stale_data(riskCtx({ snapshotAt: new Date(NOW_MS - 30001) })), 'stale_data');
+  blocked(C.stale_data(riskCtx({ snapshotAt: null })), 'stale_data');
+});
+test('stale_data: a quote from another block than the latest read blocks', () => {
+  blocked(C.stale_data(riskCtx({ proposal: { blockNumber: 4999 } })), 'stale_data');
+});
+
+// anti_snipe
+test('anti_snipe: a buy passes once the window is over (until == block time, fees equal)', () => {
+  ok(C.anti_snipe(riskCtx({ poolRead: { buyFee: 10000, totalFee: 10000, earlyBuyFeeUntil: BLOCK_TIME } })), 'anti_snipe');
+});
+test('anti_snipe: a buy fee one pip above the total blocks a buy', () => {
+  blocked(C.anti_snipe(riskCtx({ poolRead: { buyFee: 10001 } })), 'anti_snipe');
+});
+test('anti_snipe: a buy cannot slip in on an equal fee reading while the window is still open', () => {
+  blocked(C.anti_snipe(riskCtx({ poolRead: { buyFee: 10000, earlyBuyFeeUntil: BLOCK_TIME + 1 } })), 'anti_snipe');
+});
+test('anti_snipe: a missing fee reading blocks a buy; a sell inside the window passes', () => {
+  blocked(C.anti_snipe(riskCtx({ poolRead: { buyFee: undefined } })), 'anti_snipe');
+  ok(C.anti_snipe(riskCtx({ proposal: sell(), poolRead: { buyFee: 500000, earlyBuyFeeUntil: BLOCK_TIME + 900 } })), 'anti_snipe');
+});
+
+// opposite_side_gap
+test('opposite_side_gap: a buy passes when the last sell landed exactly 600 s ago on chain', () => {
+  ok(C.opposite_side_gap(riskCtx({ lastSellAt: ago(600) })), 'opposite_side_gap');
+  ok(C.opposite_side_gap(riskCtx()), 'opposite_side_gap');
+});
+test('opposite_side_gap: 599 s blocks either way round, and a pending opposite trade blocks', () => {
+  blocked(C.opposite_side_gap(riskCtx({ lastSellAt: ago(599) })), 'opposite_side_gap');
+  blocked(C.opposite_side_gap(riskCtx({ proposal: sell(), lastBuyAt: ago(599) })), 'opposite_side_gap');
+  blocked(C.opposite_side_gap(riskCtx({ lastSellAt: ago(0) })), 'opposite_side_gap');
+});
+test('opposite_side_gap: lowering or corrupting the limit cannot shorten the 600 s floor', () => {
+  blocked(C.opposite_side_gap(riskCtx({ lastSellAt: ago(599), limits: { oppositeSideGapSec: 60 } })), 'opposite_side_gap');
+  blocked(C.opposite_side_gap(riskCtx({ lastSellAt: ago(599), limits: { oppositeSideGapSec: NaN } })), 'opposite_side_gap');
+  blocked(C.opposite_side_gap(riskCtx({ lastSellAt: ago(599), limits: { oppositeSideGapSec: -1 } })), 'opposite_side_gap');
+});
+test('opposite_side_gap: a wall clock running ahead cannot open the gap; the chain clock decides', () => {
+  blocked(C.opposite_side_gap(riskCtx({ lastSellAt: ago(300), now: NOW_MS + 3_600_000 })), 'opposite_side_gap');
+});
+test('opposite_side_gap: a raised limit is honoured, a same-side trade is not its concern, no chain time blocks', () => {
+  blocked(C.opposite_side_gap(riskCtx({ lastSellAt: ago(1000), limits: { oppositeSideGapSec: 1200 } })), 'opposite_side_gap');
+  ok(C.opposite_side_gap(riskCtx({ lastBuyAt: ago(1) })), 'opposite_side_gap');
+  blocked(C.opposite_side_gap(riskCtx({ lastSellAt: ago(5000), poolRead: { blockTime: undefined } })), 'opposite_side_gap');
+});
+
+// min_trade_gap
+test('min_trade_gap: 60 s after any trade passes, 59 s blocks', () => {
+  ok(C.min_trade_gap(riskCtx({ lastTradeAt: ago(60) })), 'min_trade_gap');
+  ok(C.min_trade_gap(riskCtx()), 'min_trade_gap');
+  blocked(C.min_trade_gap(riskCtx({ lastTradeAt: ago(59) })), 'min_trade_gap');
+});
+
+// trades_per_hour
+test('trades_per_hour: 19 passes, 20 blocks, unknown blocks', () => {
+  ok(C.trades_per_hour(riskCtx({ tradesLastHour: 19 })), 'trades_per_hour');
+  blocked(C.trades_per_hour(riskCtx({ tradesLastHour: 20 })), 'trades_per_hour');
+  blocked(C.trades_per_hour(riskCtx({ tradesLastHour: undefined })), 'trades_per_hour');
+});
+
+// trade_size
+test('trade_size: exactly 5% of capital passes, a hair more blocks', () => {
+  ok(C.trade_size(riskCtx({ proposal: { amountInQuote: 5 } })), 'trade_size');
+  blocked(C.trade_size(riskCtx({ proposal: { amountInQuote: 5.0001 } })), 'trade_size');
+});
+test('trade_size: MAX_TRADE_QUOTE caps below the percentage; no capital blocks', () => {
+  ok(C.trade_size(riskCtx({ proposal: { amountInQuote: 2 }, limits: { maxTradeQuote: 2 } })), 'trade_size');
+  blocked(C.trade_size(riskCtx({ proposal: { amountInQuote: 3 }, limits: { maxTradeQuote: 2 } })), 'trade_size');
+  blocked(C.trade_size(riskCtx({ capitalQuote: 0 })), 'trade_size');
+});
+
+// price_impact
+test('price_impact: 100 bps passes, 100.01 blocks, unknown blocks', () => {
+  ok(C.price_impact(riskCtx({ proposal: { impactBps: 100 } })), 'price_impact');
+  blocked(C.price_impact(riskCtx({ proposal: { impactBps: 100.01 } })), 'price_impact');
+  blocked(C.price_impact(riskCtx({ proposal: { impactBps: NaN } })), 'price_impact');
+});
+
+// window_move
+test('window_move: 200 + 100 = 300 passes; 200 + 100.01 blocks', () => {
+  ok(C.window_move(riskCtx({ ourImpact60mBps: 200, proposal: { impactBps: 100 } })), 'window_move');
+  blocked(C.window_move(riskCtx({ ourImpact60mBps: 200, proposal: { impactBps: 100.01 } })), 'window_move');
+});
+test('window_move: small trades add up; at 300 even a 0.01 bps trade is blocked', () => {
+  blocked(C.window_move(riskCtx({ ourImpact60mBps: 300, proposal: { impactBps: 0.01 } })), 'window_move');
+});
+test('window_move: a negative impact cannot offset the hour, and unknown history blocks', () => {
+  blocked(C.window_move(riskCtx({ ourImpact60mBps: 310, proposal: { impactBps: -20 } })), 'window_move');
+  blocked(C.window_move(riskCtx({ ourImpact60mBps: NaN })), 'window_move');
+});
+
+// volume_share
+test('volume_share: exactly 20% of the hour including this trade passes; a hair more blocks', () => {
+  ok(C.volume_share(riskCtx({ poolVol60mQuote: 400, ourVol60mQuote: 0, proposal: { amountInQuote: 100 } })), 'volume_share');
+  blocked(C.volume_share(riskCtx({ poolVol60mQuote: 400, ourVol60mQuote: 0, proposal: { amountInQuote: 100.01 } })), 'volume_share');
+});
+test('volume_share: splitting into small trades does not help; our earlier volume counts', () => {
+  blocked(C.volume_share(riskCtx({ poolVol60mQuote: 400, ourVol60mQuote: 90, proposal: { amountInQuote: 15 } })), 'volume_share');
+});
+test('volume_share: a pool with no other volume blocks any trade', () => {
+  blocked(C.volume_share(riskCtx({ poolVol60mQuote: 0, ourVol60mQuote: 0, proposal: { amountInQuote: 0.01 } })), 'volume_share');
+});
+test('volume_share: a negative or unknown volume cannot shrink the share', () => {
+  blocked(C.volume_share(riskCtx({ poolVol60mQuote: 400, ourVol60mQuote: -1000, proposal: { amountInQuote: 100 } })), 'volume_share');
+  blocked(C.volume_share(riskCtx({ poolVol60mQuote: NaN })), 'volume_share');
+});
+
+// net_buy
+test('net_buy: a buy landing exactly on 20% of capital passes; 0.001 more blocks', () => {
+  ok(C.net_buy(riskCtx({ capitalQuote: 1000, netBuy24hQuote: 150, proposal: { amountInQuote: 50 } })), 'net_buy');
+  blocked(C.net_buy(riskCtx({ capitalQuote: 1000, netBuy24hQuote: 150, proposal: { amountInQuote: 50.001 } })), 'net_buy');
+});
+test('net_buy: at the cap even a tiny buy is blocked', () => {
+  blocked(C.net_buy(riskCtx({ capitalQuote: 1000, netBuy24hQuote: 200, proposal: { amountInQuote: 0.0001 } })), 'net_buy');
+});
+test('net_buy: unknown history or no capital blocks a buy; a sell passes even far over the cap', () => {
+  blocked(C.net_buy(riskCtx({ netBuy24hQuote: NaN })), 'net_buy');
+  blocked(C.net_buy(riskCtx({ capitalQuote: 0 })), 'net_buy');
+  ok(C.net_buy(riskCtx({ netBuy24hQuote: 10000, proposal: sell() })), 'net_buy');
+});
+
+// balance
+test('balance: a native-quote buy passes while the gas reserve stays untouched, and blocks one wei into it', () => {
+  ok(C.balance(riskCtx({ balances: { quoteRaw: E18 + 5n * 10n ** 16n } })), 'balance');
+  blocked(C.balance(riskCtx({ balances: { quoteRaw: E18 + 5n * 10n ** 16n - 1n } })), 'balance');
+});
+test('balance: an ERC-20 quote buy needs the quote and HYPE for gas', () => {
+  ok(C.balance(riskCtx({ quoteIsNative: false, balances: { quoteRaw: E18, hypeRaw: 5n * 10n ** 16n } })), 'balance');
+  blocked(C.balance(riskCtx({ quoteIsNative: false, balances: { quoteRaw: E18, hypeRaw: 5n * 10n ** 16n - 1n } })), 'balance');
+  blocked(C.balance(riskCtx({ quoteIsNative: false, balances: { quoteRaw: E18 - 1n } })), 'balance');
+});
+test('balance: a sell needs the tokens and HYPE for gas', () => {
+  ok(C.balance(riskCtx({ proposal: sell({ amountInRaw: 1000n * E18 }), balances: { tokenRaw: 1000n * E18 } })), 'balance');
+  blocked(C.balance(riskCtx({ proposal: sell({ amountInRaw: 1000n * E18 }), balances: { tokenRaw: 1000n * E18 - 1n } })), 'balance');
+  blocked(C.balance(riskCtx({ proposal: sell(), balances: { quoteRaw: 0n } })), 'balance');
+});
+
+// daily_loss
+test('daily_loss: -4.99% passes', () => {
+  ok(C.daily_loss(riskCtx({ dayStartCapitalQuote: 100, capitalQuote: 95.01 })), 'daily_loss');
+});
+test('daily_loss: -5% blocks and pauses until 00:00 UTC', () => {
+  const r = C.daily_loss(riskCtx({ dayStartCapitalQuote: 100, capitalQuote: 95 }));
+  blocked(r, 'daily_loss');
+  assert.deepEqual(r.effect, { pause: 'daily_loss', until: new Date(Date.UTC(2026, 11, 2)) });
+});
+
+// drawdown
+test('drawdown: just above peak x 0.85 passes', () => {
+  ok(C.drawdown(riskCtx({ peakCapitalQuote: 100, capitalQuote: 85.01 })), 'drawdown');
+});
+test('drawdown: at peak x 0.85 blocks and sets kill', () => {
+  const r = C.drawdown(riskCtx({ peakCapitalQuote: 100, capitalQuote: 85 }));
+  blocked(r, 'drawdown');
+  assert.deepEqual(r.effect, { kill: true });
+});
+
+// state
+test('state: a calm buy passes, and a trending_down sell passes', () => {
+  ok(C.state(riskCtx()), 'state');
+  ok(C.state(riskCtx({ proposal: sell(), effective: { state: 'trending_down' } })), 'state');
+});
+test('state: manipulated and unknown block; a buy in trending_down blocks; a side Claude switched off blocks', () => {
+  blocked(C.state(riskCtx({ effective: { state: 'manipulated' } })), 'state');
+  blocked(C.state(riskCtx({ proposal: sell(), effective: { state: 'unknown' } })), 'state');
+  blocked(C.state(riskCtx({ effective: { state: 'trending_down' } })), 'state');
+  blocked(C.state(riskCtx({ proposal: sell(), effective: { suggest: { allow_sells: false } } })), 'state');
+});
+
+// band_in_range
+test('band_in_range: stage 1 passes; the hook point blocks when a band covers the tick', () => {
+  ok(C.band_in_range(riskCtx()), 'band_in_range');
+  blocked(C.band_in_range(riskCtx({ bandInRange: true })), 'band_in_range');
+});
