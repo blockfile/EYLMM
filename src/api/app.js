@@ -2,12 +2,13 @@
 const express = require('express');
 const cors = require('cors');
 const { publicRouter, HttpError } = require('./public');
+const { operatorRouter } = require('./operator');
 
 // The API (spec 8): JSON only, CORS from CORS_ORIGINS, public routes rate-limited per IP, errors
 // as { error: { code, message } }. It holds no key and loads no sender. `log` is optional.
-// `operator` is Task 16's router, mounted at /api/operator beside the public one and never rate-limited
+// `operator` defaults to Task 16's router, mounted at /api/operator beside the public one and never rate-limited
 // by the public limiter (it has its own key check).
-function createApp({ db, config, now = Date.now, log = null, operator = null }) {
+function createApp({ db, config, now = Date.now, log = null, operator = operatorRouter({ db, config }) }) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 'loopback'); // behind a local nginx: req.ip is the client's

@@ -319,8 +319,8 @@ function fundingView(f, pool) {
 
 function commandView(c) {
   return {
-    id: c.id, type: c.type, body: toJson(c.body ?? {}), by: c.by ?? null, at: iso(c.at),
-    status: c.status, result: toJson(c.result ?? null), appliedAt: iso(c.appliedAt),
+    id: c.id, type: c.type, body: safeDeep(toJson(c.body ?? {})), by: c.by ?? null, at: iso(c.at),
+    status: c.status, result: safeDeep(toJson(c.result ?? null)), appliedAt: iso(c.appliedAt),
   };
 }
 
