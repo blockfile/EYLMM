@@ -64,6 +64,19 @@ const toJson = (data) => scrub(JSON.stringify(data, (k, v) => (typeof v === 'big
 const finite = (x) => typeof x === 'number' && Number.isFinite(x);
 const fmt = (x) => (finite(x) ? String(Number(x.toFixed(4))) : String(x));
 
+// What a timed-out call may still cost (final review item 5). Aborting stops our wait, not the
+// API's work: the call may be processed and billed in full, and a failed cycle is retried every
+// hour, so a timeout counts against LEARN_DAILY_BUDGET_USD at an upper bound. Input: one token per
+// UTF-8 byte of the system prompt, the message and the output schema (a token is at least one
+// byte), at the full input price; output: the call's max_tokens (thinking included) at the output price.
+const bytesOf = (x) => Buffer.byteLength(typeof x === 'string' ? x : JSON.stringify(x), 'utf8');
+function timeoutCostUsd(request, intelConfig) {
+  const inputTokens = request.system.reduce((n, b) => n + bytesOf(b.text), 0)
+    + request.messages.reduce((n, m) => n + bytesOf(m.content), 0)
+    + bytesOf(request.output_config);
+  return costOf({ input_tokens: inputTokens, output_tokens: request.max_tokens }, intelConfig);
+}
+
 async function learnSpentToday(db, nowMs) {
   const d = new Date(nowMs);
   const start = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
@@ -132,7 +145,7 @@ function createResearcher({ client, db, config, now = Date.now, log }) {
   }
 
   // One call: the budget gate, the request, one attempt with abort on timeout, the reply read and
-  // validated, and the cost. Never throws for a model or network failure.
+  // validated, and the cost (for a timeout, its upper bound). Never throws for a model or network failure.
   async function callModel({ system, schema, validate, user }) {
     const spent = await learnSpentToday(db, now());
     if (spent >= lc.dailyBudgetUsd) return { parsed: null, costUsd: 0, error: `budget_spent: ${spent.toFixed(4)} of ${lc.dailyBudgetUsd} USD today` };
@@ -151,7 +164,7 @@ function createResearcher({ client, db, config, now = Date.now, log }) {
     } catch (err) {
       error = describeError(err);
     }
-    if (!res) return { parsed: null, costUsd: 0, error };
+    if (!res) return { parsed: null, costUsd: error === 'timeout' ? timeoutCostUsd(request, config.intel) : 0, error };
     const reply = readJsonReply(res, validate);
     return { parsed: reply.parsed, costUsd: costOf(pickUsage(res.usage), config.intel), error: reply.error };
   }

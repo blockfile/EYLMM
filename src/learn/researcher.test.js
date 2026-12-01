@@ -172,6 +172,26 @@ test('a call that does not answer in time is aborted and degrades as a timeout',
   assert.equal(client.options[0].maxRetries, 0);
 });
 
+// Final-review item 5: a timed-out call may still be processed and billed in full, and failed
+// cycles retry hourly, so it counts against LEARN_DAILY_BUDGET_USD at an upper bound.
+test('a timed-out call is booked at an upper bound: every input byte as a token at the input price, plus max_tokens at the output price', async () => {
+  const bytes = (x) => Buffer.byteLength(typeof x === 'string' ? x : JSON.stringify(x), 'utf8');
+  const bound = (req) => costOf({
+    input_tokens: req.system.reduce((n, b) => n + bytes(b.text), 0) + req.messages.reduce((n, m) => n + bytes(m.content), 0) + bytes(req.output_config),
+    output_tokens: req.max_tokens,
+  }, base.intel);
+  const { r, client } = setup([hang, hang], config({ timeoutMs: 50 }));
+  const researched = await r.research(input());
+  const explained = await r.explain({ changes: [{ param: 'edgeBps', from: 50, to: 60 }], evidence: { gain: 0.3 } });
+  assert.deepEqual([researched.error, explained.error], ['timeout', 'timeout']);
+  assert.equal(researched.costUsd, bound(client.calls[0]));
+  assert.equal(explained.costUsd, bound(client.calls[1]));
+  assert.ok(researched.costUsd >= (16000 * base.intel.priceOutPerMtok) / 1e6, 'at least max_tokens of output');
+  // A call refused before it was processed (an API error) still costs nothing.
+  const { r: r2 } = setup([Object.assign(new Error('overloaded'), { status: 529 })]);
+  assert.equal((await r2.research(input())).costUsd, 0);
+});
+
 test('with the day\'s budget spent there is no call and the cycle goes on without Claude', async () => {
   await db.collection('learning_cycles').insertOne({ _id: 'c1', seq: 1, status: 'finished', startedAt: new Date(T0 - 3600000), costUsd: 5 });
   const { r, client } = setup([okReply(REPLY)]);

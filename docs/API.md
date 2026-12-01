@@ -1310,7 +1310,7 @@ The learner's cycles, newest first, paged by `seq`. A cycle collects history, me
 - `research`: Claude's diagnosis sentences, its proposals as made (`applied` are the changes that survived the clamp), a `note` it left for the next cycle, an `error` when the call failed, and its cost. `null` when there was no call.
 - `winner`: the candidate that won and the version it became (`versionId` is `null` when it was only recorded), or `null`.
 - `explanation`: Claude's text for the winner, or the template.
-- `costUsd`: what the cycle's Claude calls cost.
+- `costUsd`: what the cycle's Claude calls cost. A call that timed out is counted at an upper bound (its whole input at the input price, plus its whole output allowance), since it may still have been billed in full.
 - Claude's text and the error texts are cleaned like any stored text (see Conventions). Claude's `explanation`, `hypothesis`, `expected` and `research` text keep up to 1000 characters.
 
 ### `GET /api/learning/latest`
