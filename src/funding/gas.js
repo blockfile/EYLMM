@@ -6,6 +6,7 @@ const { tokenView, buildApprove } = require('../montra/trade');
 const { PERMIT2, MAX_UINT160, gasPath, encodeExactIn, buildExecute, quoteRoute } = require('../montra/universal');
 const { runStep, LegError, ZERO_QUOTE } = require('../send/steps');
 const { getState, patchState } = require('../db/state');
+const { toRaw } = require('../market/price');
 const { nextSeq } = require('../db/counters');
 
 // Gas top-up (spec 6.2): with a quote that is not HYPE, when the trading wallet's HYPE falls under
@@ -50,6 +51,12 @@ async function topUpGas({ ctxTrading: ctx, poolInfo, config, db, balances }) {
   if (perUnit === 0n) throw new LegError(ZERO_QUOTE);
   const amountIn = (config.gas.topupHype * unit * 102n) / (perUnit * 100n);
   if (BigInt(balances.quoteRaw) < amountIn) throw new LegError(`a gas top-up needs ${amountIn} raw quote and the wallet holds ${balances.quoteRaw}`);
+  // A ceiling on what one top-up may spend: GAS_TOPUP_MAX_QUOTE, else 1% of the wallet's quote. A thin or
+  // skewed route must not drain the wallet unattended. lastGasTopupAt is already patched: no retry this hour.
+  const ceiling = config.gas.topupMaxQuote ? toRaw(config.gas.topupMaxQuote.toFixed(poolInfo.quoteDecimals), poolInfo.quoteDecimals) : BigInt(balances.quoteRaw) / 100n;
+  if (amountIn > ceiling) {
+    throw new LegError(`gas top-up refused: it would spend ${amountIn} raw quote, over the ${config.gas.topupMaxQuote ? 'GAS_TOPUP_MAX_QUOTE' : '1% of the quote balance'} ceiling of ${ceiling}`);
+  }
   const expectedOut = await quoteRoute(ctx.read, quoter, { currencyIn: quote, path, amountIn });
   if (expectedOut === 0n) throw new LegError(ZERO_QUOTE);
   const minOut = (expectedOut * BigInt(10000 - config.engine.slippageBps)) / 10000n;

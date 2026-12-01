@@ -27,7 +27,7 @@ test('the minimal env gives every default of the shared config shape', () => {
   assert.deepEqual({ ...c.keys }, { tradingKeystore: null, tradingPrivateKey: null, feeKeystore: null, feePrivateKey: null, keystorePassphrase: null });
   assert.equal(c.ownerAddress, null);
   assert.deepEqual(c.funding, { mode: 'off', aiPct: 100, everyMin: 60, minClaim: '0', aiMaxCapitalQuote: null, splitter: null });
-  assert.deepEqual(c.gas, { reserveHype: 50000000000000000n, topupHype: 200000000000000000n, route: null });
+  assert.deepEqual(c.gas, { reserveHype: 50000000000000000n, topupHype: 200000000000000000n, topupMaxQuote: null, route: null });
   assert.equal(c.approveUnlimited, false);
   assert.deepEqual(c.engine, { refHalflifeMin: 30, edgeBps: 50, targetTokenPct: 50, minTradeQuote: '5', slippageBps: 50, deadlineSec: 60 });
   assert.deepEqual(c.limits, {
@@ -58,7 +58,7 @@ test('each env name sets its leaf', () => {
     ANTHROPIC_API_KEY: 'sk-test', TICK_MS: '7000', DEPTH_EVERY_TICKS: '3',
     PAPER_START_TOKEN: '12.5', PAPER_LATENCY_SEC: '4', LIVE_SWAPS_ALLOWED: 'true', LIVE_FUNDING_ALLOWED: 'yes',
     OWNER_ADDRESS: OWNER, FUNDING_MODE: 'Splitter', SPLITTER, FUNDING_AI_PCT: '80', FUNDING_EVERY_MIN: '30',
-    FUNDING_MIN_CLAIM: '1.5', AI_MAX_CAPITAL_QUOTE: '5000', GAS_RESERVE_HYPE: '0.1', GAS_TOPUP_HYPE: '1', APPROVE_UNLIMITED: 'on',
+    FUNDING_MIN_CLAIM: '1.5', AI_MAX_CAPITAL_QUOTE: '5000', GAS_RESERVE_HYPE: '0.1', GAS_TOPUP_HYPE: '1', GAS_TOPUP_MAX_QUOTE: '2.5', APPROVE_UNLIMITED: 'on',
     REF_HALFLIFE_MIN: '15', EDGE_BPS: '25', TARGET_TOKEN_PCT: '40', SLIPPAGE_BPS: '75', DEADLINE_SEC: '90',
     MAX_TRADE_PCT: '4', MAX_TRADE_QUOTE: '250', MAX_IMPACT_BPS: '80', MAX_WINDOW_MOVE_BPS: '200', MAX_VOLUME_SHARE_PCT: '10',
     MAX_NET_BUY_PCT_24H: '15', OPPOSITE_SIDE_GAP_SEC: '900', MIN_TRADE_GAP_SEC: '120', MAX_TRADES_PER_HOUR: '6',
@@ -83,6 +83,7 @@ test('each env name sets its leaf', () => {
   assert.deepEqual(c.funding, { mode: 'splitter', aiPct: 80, everyMin: 30, minClaim: '1.5', aiMaxCapitalQuote: 5000, splitter: SPLITTER.toLowerCase() });
   assert.equal(c.gas.reserveHype, 100000000000000000n);
   assert.equal(c.gas.topupHype, 1000000000000000000n);
+  assert.equal(c.gas.topupMaxQuote, 2.5);
   assert.equal(c.approveUnlimited, true);
   assert.deepEqual(c.engine, { refHalflifeMin: 15, edgeBps: 25, targetTokenPct: 40, minTradeQuote: '5', slippageBps: 75, deadlineSec: 90 });
   assert.deepEqual(c.limits, {
@@ -100,6 +101,7 @@ test('each env name sets its leaf', () => {
 
 test('a malformed number, bool, address, amount, URL or enum throws with its env name', () => {
   throwsFor({ TICK_MS: '5s' }, /^ConfigError: TICK_MS: not a number: "5s"$/);
+  throwsFor({ GAS_TOPUP_MAX_QUOTE: '0' }, /^ConfigError: GAS_TOPUP_MAX_QUOTE: must be above 0/);
   throwsFor({ MAX_TRADE_PCT: '1e1' }, /^ConfigError: MAX_TRADE_PCT: not a number/);
   throwsFor({ DEPTH_EVERY_TICKS: '2.5' }, /^ConfigError: DEPTH_EVERY_TICKS: must be a whole number/);
   throwsFor({ MAX_IMPACT_BPS: '0' }, /^ConfigError: MAX_IMPACT_BPS: must be above 0/);

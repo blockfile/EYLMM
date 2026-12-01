@@ -24,7 +24,7 @@ test.after(async () => { await mongo.stop(); });
 async function setup({ quote = 'erc20', env = {} } = {}) {
   const clock = fakeClock(1_800_000_000_000);
   const world = liveWorld({ now: clock.now, quote });
-  const config = liveConfig({ LIVE_SWAPS_ALLOWED: 'true', ...env });
+  const config = liveConfig({ LIVE_SWAPS_ALLOWED: 'true', GAS_TOPUP_MAX_QUOTE: '50', ...env });
   const poolInfo = world.poolInfo();
   const gasRoute = await gasRouteFor({ rpc: world.rpc, poolInfo, config });
   const ctx = createSendContext({ config, wallet: trading, repo: createSendsRepo(db), dryRun: false, read: world.rpc, sendRpc: world.rpc, now: clock.now, sleep: clock.sleep });
@@ -85,4 +85,32 @@ test('topUpGas runs at most once an hour, never for a HYPE quote, and not above 
   const n = await setup({ quote: 'native' });
   assert.equal(await topUpGas({ ctxTrading: n.ctx, poolInfo: n.poolInfo, config: n.config, db, balances: low }), null);
   await patchState(db, { lastGasTopupAt: null });
+});
+
+test('topUpGas refuses to spend over GAS_TOPUP_MAX_QUOTE, sends nothing and does not retry within the hour', async () => {
+  const s = await setup({ env: { GAS_TOPUP_MAX_QUOTE: '10' } }); // the top-up needs about 20.4
+  s.world.setBalance(W.quote, trading.address, 100n * E18);
+  const balances = { quoteRaw: 100n * E18, tokenRaw: 0n, hypeRaw: 0n };
+  await assert.rejects(topUpGas({ ctxTrading: s.ctx, poolInfo: s.poolInfo, config: s.config, db, balances }), /GAS_TOPUP_MAX_QUOTE/);
+  assert.equal(s.world.sent.length, 0);
+  assert.ok((await getState(db, s.config)).lastGasTopupAt instanceof Date);
+  assert.equal(await topUpGas({ ctxTrading: s.ctx, poolInfo: s.poolInfo, config: s.config, db, balances }), null);
+});
+
+test('topUpGas under GAS_TOPUP_MAX_QUOTE sends; with it unset the ceiling is 1% of the quote balance', async () => {
+  const ok = await setup({ env: { GAS_TOPUP_MAX_QUOTE: '25' } });
+  ok.world.setBalance(W.quote, trading.address, 100n * E18);
+  assert.ok(await topUpGas({ ctxTrading: ok.ctx, poolInfo: ok.poolInfo, config: ok.config, db, balances: { quoteRaw: 100n * E18, tokenRaw: 0n, hypeRaw: 0n } }));
+  assert.equal(ok.world.sent.length, 3);
+
+  await db.collection('state').deleteMany({});
+  const d = await setup({ env: { GAS_TOPUP_MAX_QUOTE: '' } });
+  assert.equal(d.config.gas.topupMaxQuote, null);
+  d.world.setBalance(W.quote, trading.address, 100n * E18);
+  await assert.rejects(topUpGas({ ctxTrading: d.ctx, poolInfo: d.poolInfo, config: d.config, db, balances: { quoteRaw: 100n * E18, tokenRaw: 0n, hypeRaw: 0n } }), /1% of the quote balance/);
+  assert.equal(d.world.sent.length, 0);
+  await db.collection('state').deleteMany({});
+  const big = await setup({ env: { GAS_TOPUP_MAX_QUOTE: '' } });
+  big.world.setBalance(W.quote, trading.address, 5000n * E18);
+  assert.ok(await topUpGas({ ctxTrading: big.ctx, poolInfo: big.poolInfo, config: big.config, db, balances: { quoteRaw: 5000n * E18, tokenRaw: 0n, hypeRaw: 0n } }));
 });

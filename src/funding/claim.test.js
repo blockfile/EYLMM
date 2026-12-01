@@ -7,7 +7,8 @@ const { RpcError } = require('../rpc/client');
 const { createSendContext } = require('../send/context');
 const { buildAllowlist, guardAllowlist } = require('../send/allowlist');
 const { createSendsRepo } = require('../db/sends');
-const { getPortfolio } = require('../db/portfolio');
+const { getPortfolio, savePortfolio } = require('../db/portfolio');
+const { newPortfolio } = require('../exec/portfolio');
 const { eventsAfter } = require('../db/events');
 const { runFunding, fundingDue, checkFundingSetup, RECIPIENT_RISK } = require('./claim');
 const { BarredError } = require('../exec/live');
@@ -78,7 +79,7 @@ test('splitter mode: what a collect brings over AI_MAX_CAPITAL_QUOTE goes to OWN
   const s = setup({ env: { ...SPLIT_ENV, AI_MAX_CAPITAL_QUOTE: '1' }, world: splitWorld });
   s.world.setHype(trading.address, E18 / 2n); // 0.5 HYPE before; 2.5 after the collect; cap 1
   const doc = await runFunding({ ctxTrading: s.ctxTrading, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
-  assert.deepEqual(sentNames(s.world).slice(-1), [`hype->${W.owner}`]);
+  assert.deepEqual(sentNames(s.world), ['splitter.distribute', 'splitter.collect', `hype->${W.owner}`, 'token.distribute']);
   assert.equal(doc.toOwnerRaw, String(3n * E18 / 2n));
   assert.equal(doc.toTradingRaw, String(E18 / 2n));
   assert.equal(s.world.balanceOf(s.world.quoteAddr, W.owner), 3n * E18 / 2n);
@@ -163,4 +164,67 @@ test('checkFundingSetup refuses a recipient that is not the fee wallet, and a sp
   await assert.rejects(checkFundingSetup(sargs), /does not list the trading wallet/);
   sp.world.state.split.recipients = [HOLDERS, trading.address];
   assert.deepEqual(await checkFundingSetup(sargs), { warnings: [], tradingShareBps: 2000 });
+});
+
+// A read that fails once the first two sends (distribute, collect) are out.
+function readDownAfter(ctx, world, sends) {
+  const state = { armed: true };
+  ctx.read = new Proxy(world.rpc, {
+    get(target, key) {
+      if (state.armed && world.sent.length >= sends && (key === 'call' || key === 'batch')) return async () => { throw new Error('rpc down'); };
+      return typeof target[key] === 'function' ? target[key].bind(target) : target[key];
+    },
+  });
+  return state;
+}
+
+test('a read that fails after the collect still books it, and the next cycle returns the stranded excess to the owner', async () => {
+  const s = setup({ env: { ...SPLIT_ENV, AI_MAX_CAPITAL_QUOTE: '1' }, world: splitWorld });
+  s.world.setHype(trading.address, E18 / 2n);
+  const state = readDownAfter(s.ctxTrading, s.world, 2);
+  const first = await runFunding({ ctxTrading: s.ctxTrading, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+  assert.equal(first.status, 'failed');
+  assert.equal(first.claimedRaw, String(2n * E18), 'the collected amount is on the document');
+  assert.equal((await getPortfolio(db, 'live')).fundingQuote, 2, 'and booked');
+  state.armed = false;
+  const second = await runFunding({ ctxTrading: s.ctxTrading, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+  assert.equal(second.status, 'done');
+  assert.equal(second.toOwnerRaw, String(3n * E18 / 2n), 'the whole excess over the cap, not just what was newly collected');
+  assert.equal(s.world.balanceOf(s.world.quoteAddr, W.owner), 3n * E18 / 2n);
+  assert.equal((await getPortfolio(db, 'live')).fundingQuote, 0.5, 'the return is booked out again');
+});
+
+test('recipient mode: to-owner failing after to-trading mined still books what reached the trading wallet', async () => {
+  const s = setup({ quote: 'erc20', env: { ...RECIPIENT_ENV, FUNDING_AI_PCT: '70' }, world: { recipient: fee.address, claimable: 10n * E18 } });
+  const strict = buildAllowlist({ poolInfo: s.poolInfo, tradingAddress: trading.address, feeAddress: fee.address });
+  s.ctxFee.sender = guardAllowlist(s.ctxFee.sender, strict); // the owner is not on it: to-owner is refused
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, ctxFee: s.ctxFee, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+  assert.equal(doc.status, 'failed');
+  assert.deepEqual(doc.steps.map((x) => x.name), ['claim', 'to-trading']);
+  assert.equal(doc.claimedRaw, String(10n * E18));
+  assert.equal(doc.toTradingRaw, String(7n * E18));
+  assert.equal((await getPortfolio(db, 'live')).fundingQuote, 7);
+});
+
+test('a failing holders distribute() does not fail the cycle', async () => {
+  const s = setup({ env: SPLIT_ENV, world: splitWorld });
+  const inner = s.ctxTrading.sender;
+  s.ctxTrading.sender = {
+    send: (a) => (String(a.tx.to).toLowerCase() === W.token.toLowerCase() ? Promise.reject(new Error('holders down')) : inner.send(a)),
+    resend: (a) => inner.resend(a),
+  };
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+  assert.equal(doc.status, 'done');
+  assert.ok(doc.error.includes("holders' distribute() did not go through: holders down"));
+  assert.equal((await getPortfolio(db, 'live')).fundingQuote, 2);
+});
+
+test('funding is added to the starting capital of the day and the peak, so it hides no loss', async () => {
+  const s = setup({ env: SPLIT_ENV, world: splitWorld });
+  await savePortfolio(db, 'live', { ...newPortfolio({ startQuoteRaw: 0n, startTokenRaw: 0n, day: '2027-01-15' }), dayStartCapitalQuote: 100, peakCapitalQuote: 120 });
+  await runFunding({ ctxTrading: s.ctxTrading, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+  const p = await getPortfolio(db, 'live');
+  assert.equal(p.fundingQuote, 2);
+  assert.equal(p.dayStartCapitalQuote, 102);
+  assert.equal(p.peakCapitalQuote, 122);
 });

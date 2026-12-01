@@ -94,72 +94,102 @@ const payment = (poolInfo, to, amount) => (poolInfo.quoteIsNative
   ? buildHypeTransfer({ to: getAddress(to), amount })
   : buildTransfer({ token: poolInfo.quote, to: getAddress(to), amount }));
 
-// The trading wallet's capital in raw quote: its quote plus what its whole token balance would sell for.
+// The trading wallet's quote and its capital in raw quote: its quote plus what its whole token
+// balance would sell for.
 async function capitalRaw(ctx, poolInfo, address) {
   const b = await readBalances(ctx.read, poolInfo, address);
   const liquidation = b.tokenRaw > 0n ? await quoteExactInAt(ctx.read, poolInfo, { side: 'sell', amountInRaw: b.tokenRaw }) : 0n;
-  return b.quoteRaw + liquidation;
+  return { quoteRaw: b.quoteRaw, capital: b.quoteRaw + liquidation };
 }
 
-async function splitterCycle({ ctx, poolInfo, config, step, record }) {
+// Keep the holders' stream moving when they hold a slot (docs 1458, 1463). Best effort: a failure is
+// noted, never fatal; only Montra's bar propagates.
+async function nudgeHolders({ ctx, poolInfo, splitter, step, record }) {
+  try {
+    const [recipients] = await callView(ctx.read, { to: splitter, iface: SPLITTER, fn: 'recipients' });
+    const slot = [...recipients].find((r) => isHoldersSlot(r, poolInfo));
+    if (!slot) return;
+    const [owed] = await callView(ctx.read, { to: splitter, iface: SPLITTER, fn: 'owed', args: [slot] });
+    if (BigInt(owed) > 0n) {
+      await step(ctx, 'holders', 'trade', 400_000n, async () => ({ to: poolInfo.token, data: TOKEN.encodeFunctionData('distribute'), value: 0n }));
+    }
+  } catch (err) {
+    if (err instanceof SendError && err.code === 'barred') throw err;
+    await record({ error: `the holders' distribute() did not go through: ${err.message}` });
+  }
+}
+
+async function splitterCycle({ ctx, poolInfo, config, step, record, book }) {
   const me = ctx.wallet.address;
   const splitter = getAddress(config.funding.splitter);
-  const view = (fn, args = []) => callView(ctx.read, { to: splitter, iface: SPLITTER, fn, args });
   const [claimable] = await callView(ctx.read, { to: poolInfo.addresses.lens, iface: LENS, fn: 'creatorClaimable', args: [poolInfo.hook, poolInfo.poolId] });
   if (BigInt(claimable) > 0n) {
     await step(ctx, 'distribute', 'trade', 400_000n, async () => ({ to: splitter, data: SPLITTER.encodeFunctionData('distribute'), value: 0n }));
   }
   // Exactly what is owed: the docs (1458) do not say collect(to, 0) means "all of it".
-  const [owed] = await view('owed', [me]);
+  const [owed] = await callView(ctx.read, { to: splitter, iface: SPLITTER, fn: 'owed', args: [me] });
   const collect = await step(ctx, 'collect', 'trade', 300_000n, async () => (BigInt(owed) > 0n
     ? { to: splitter, data: SPLITTER.encodeFunctionData('collect', [me, BigInt(owed)]), value: 0n }
     : null));
   const collected = collect && collect.receipt ? collectedAmount(collect.receipt, { splitter, me }) : 0n;
-  // Keep the holders' stream moving when they hold a slot (docs 1458, 1463).
-  const [recipients] = await view('recipients');
-  const slot = [...recipients].find((r) => isHoldersSlot(r, poolInfo));
-  if (slot && BigInt((await view('owed', [slot]))[0]) > 0n) {
-    await step(ctx, 'holders', 'trade', 400_000n, async () => ({ to: poolInfo.token, data: TOKEN.encodeFunctionData('distribute'), value: 0n }));
-  }
-  // Over AI_MAX_CAPITAL_QUOTE: the excess of what was just collected goes to OWNER_ADDRESS.
+  // The money is in the trading wallet: record and book it before anything that can fail.
+  await record({ claimedRaw: String(collected), toTradingRaw: String(collected), toOwnerRaw: '0' });
+  if (collected > 0n) await book(collected);
+  // Over AI_MAX_CAPITAL_QUOTE (spec 6.2): the wallet's whole excess goes to OWNER_ADDRESS, capped by its
+  // quote, so a cycle that failed earlier is healed by the next one.
   let toOwner = 0n;
-  if (collected > 0n) {
-    const excess = (await capitalRaw(ctx, poolInfo, me)) - rawOfNumber(config.funding.aiMaxCapitalQuote, poolInfo.quoteDecimals);
-    toOwner = excess > 0n ? (excess < collected ? excess : collected) : 0n;
+  const { quoteRaw, capital } = await capitalRaw(ctx, poolInfo, me);
+  const excess = capital - rawOfNumber(config.funding.aiMaxCapitalQuote, poolInfo.quoteDecimals);
+  if (excess > 0n) {
+    toOwner = excess < quoteRaw ? excess : quoteRaw;
     if (toOwner > 0n && !config.ownerAddress) {
       await record({ error: 'over AI_MAX_CAPITAL_QUOTE, but OWNER_ADDRESS is not set: the excess stays in the trading wallet' });
       toOwner = 0n;
     }
   }
-  await record({ claimedRaw: String(collected), toTradingRaw: String(collected - toOwner), toOwnerRaw: String(toOwner) });
-  if (toOwner > 0n) await step(ctx, 'to-owner', 'transfer', 200_000n, async () => payment(poolInfo, config.ownerAddress, toOwner));
+  if (toOwner > 0n) {
+    await record({ toTradingRaw: String(collected - toOwner), toOwnerRaw: String(toOwner) });
+    const sent = await step(ctx, 'to-owner', 'transfer', 200_000n, async () => payment(poolInfo, config.ownerAddress, toOwner));
+    if (sent) await book(-toOwner);
+  }
+  await nudgeHolders({ ctx, poolInfo, splitter, step, record });
   return { claimedRaw: collected, toTradingRaw: collected - toOwner, toOwnerRaw: toOwner };
 }
 
-async function recipientCycle({ ctxTrading, ctxFee, poolInfo, config, step, record }) {
+async function recipientCycle({ ctxTrading, ctxFee, poolInfo, config, step, record, book }) {
   const fee = ctxFee.wallet.address;
   const trading = ctxTrading.wallet.address;
   const claim = await step(ctxFee, 'claim', 'trade', 300_000n, async () => ({ to: poolInfo.hook, data: HOOK.encodeFunctionData('claim', [poolInfo.poolId, fee]), value: 0n }));
   const claimed = claim && claim.receipt ? claimedAmount(claim.receipt, { hook: poolInfo.hook, poolId: poolInfo.poolId, to: fee }) : 0n;
   if (claimed === 0n) return { claimedRaw: 0n, toTradingRaw: 0n, toOwnerRaw: 0n };
+  await record({ claimedRaw: String(claimed) }); // before anything that can fail
   // FUNDING_AI_PCT to the trading wallet, never past AI_MAX_CAPITAL_QUOTE; the rest to OWNER_ADDRESS.
   let toTrading = (claimed * BigInt(Math.round(config.funding.aiPct * 100))) / 10000n;
-  const room = rawOfNumber(config.funding.aiMaxCapitalQuote, poolInfo.quoteDecimals) - (await capitalRaw(ctxTrading, poolInfo, trading));
+  const room = rawOfNumber(config.funding.aiMaxCapitalQuote, poolInfo.quoteDecimals) - (await capitalRaw(ctxTrading, poolInfo, trading)).capital;
   if (toTrading > room) toTrading = room > 0n ? room : 0n;
   const toOwner = claimed - toTrading;
   // The split is written before any transfer, so the record says what was meant even if one fails.
   await record({ claimedRaw: String(claimed), toTradingRaw: String(toTrading), toOwnerRaw: String(toOwner) });
-  if (toTrading > 0n) await step(ctxFee, 'to-trading', 'transfer', 200_000n, async () => payment(poolInfo, trading, toTrading));
+  if (toTrading > 0n) {
+    const sent = await step(ctxFee, 'to-trading', 'transfer', 200_000n, async () => payment(poolInfo, trading, toTrading));
+    if (sent) await book(toTrading);
+  }
   if (toOwner > 0n) await step(ctxFee, 'to-owner', 'transfer', 200_000n, async () => payment(poolInfo, config.ownerAddress, toOwner));
   return { claimedRaw: claimed, toTradingRaw: toTrading, toOwnerRaw: toOwner };
 }
 
-// What reached the trading wallet is booked as fundingQuote in the live portfolio (spec 5.3).
-async function bookFunding(db, poolInfo, toTradingRaw, nowMs) {
+// What reaches (or, negative, leaves) the trading wallet as funding is booked into the live portfolio
+// (spec 5.3) as fundingQuote, and added to the day's starting capital and the peak, so that daily P&L
+// and drawdown compare like with like.
+async function bookFunding(db, poolInfo, signedRaw, nowMs) {
   const day = new Date(nowMs).toISOString().slice(0, 10);
   const found = await getPortfolio(db, 'live');
   const { _id, ...p } = found || newPortfolio({ startQuoteRaw: 0n, startTokenRaw: 0n, day });
-  await savePortfolio(db, 'live', { ...p, fundingQuote: (Number(p.fundingQuote) || 0) + toNum(toTradingRaw, poolInfo.quoteDecimals), updatedAt: new Date(nowMs) });
+  const amount = (signedRaw < 0n ? -1 : 1) * toNum(signedRaw < 0n ? -signedRaw : signedRaw, poolInfo.quoteDecimals);
+  const out = { ...p, fundingQuote: (Number(p.fundingQuote) || 0) + amount, updatedAt: new Date(nowMs) };
+  if (p.dayStartCapitalQuote > 0) out.dayStartCapitalQuote = p.dayStartCapitalQuote + amount;
+  if (p.peakCapitalQuote > 0) out.peakCapitalQuote = p.peakCapitalQuote + amount;
+  await savePortfolio(db, 'live', out);
 }
 
 // One funding cycle, recorded in `funding` and emitted as a `funding` event. Returns the document:
@@ -183,13 +213,13 @@ async function runFunding({ ctxTrading, ctxFee = null, db, poolInfo, config, fun
     }
     return r;
   };
+  const book = (signedRaw) => bookFunding(db, poolInfo, signedRaw, nowMs);
   try {
     const out = mode === 'splitter'
-      ? await splitterCycle({ ctx: ctxTrading, poolInfo, config, step, record })
-      : await recipientCycle({ ctxTrading, ctxFee, poolInfo, config, step, record });
-    if (out.toTradingRaw > 0n) await bookFunding(db, poolInfo, out.toTradingRaw, nowMs);
+      ? await splitterCycle({ ctx: ctxTrading, poolInfo, config, step, record, book })
+      : await recipientCycle({ ctxTrading, ctxFee, poolInfo, config, step, record, book });
     await record({
-      status: out.claimedRaw > 0n ? 'done' : 'empty',
+      status: out.claimedRaw > 0n || out.toOwnerRaw > 0n ? 'done' : 'empty',
       claimedRaw: String(out.claimedRaw), toTradingRaw: String(out.toTradingRaw), toOwnerRaw: String(out.toOwnerRaw), steps,
     });
   } catch (err) {

@@ -209,7 +209,7 @@ function loadConfig(env = {}) {
     live,
     ownerAddress,
     funding,
-    gas: { reserveHype: r.wei('GAS_RESERVE_HYPE', '0.05'), topupHype: r.wei('GAS_TOPUP_HYPE', '0.2'), route: gasRoute(env) },
+    gas: { reserveHype: r.wei('GAS_RESERVE_HYPE', '0.05'), topupHype: r.wei('GAS_TOPUP_HYPE', '0.2'), topupMaxQuote: r.num('GAS_TOPUP_MAX_QUOTE', null, { gt: 0 }), route: gasRoute(env) },
     approveUnlimited: r.bool('APPROVE_UNLIMITED', false),
     engine: {
       refHalflifeMin: r.num('REF_HALFLIFE_MIN', 30, { gt: 0 }),
