@@ -152,9 +152,13 @@ function staleData(lastGoodReadAt, nowMs) {
   const last = new Date(lastGoodReadAt).getTime();
   const ageMs = nowMs - last;
   if (!(ageMs >= RULES.staleSec * 1000)) return [];
-  // One key per 5-minute bucket: a long outage gets a fresh anomaly, and so a fresh TTL, each bucket.
-  const bucket = Math.floor(nowMs / (TTL_SEC.stale_data * 1000));
-  return [make('stale_data', `stale_data:${last}:${bucket}`, { lastGoodReadAt: new Date(last), ageSec: Math.floor(ageMs / 1000) }, nowMs)];
+  // One key per 5-minute bucket, so a long outage gets a fresh row each bucket. A row lives until
+  // the end of the NEXT bucket: the next bucket's row is written at its first detection, which is
+  // within one tick of its start, so the row never expires before its successor exists.
+  const bucketMs = TTL_SEC.stale_data * 1000;
+  const bucket = Math.floor(nowMs / bucketMs);
+  const a = make('stale_data', `stale_data:${last}:${bucket}`, { lastGoodReadAt: new Date(last), ageSec: Math.floor(ageMs / 1000) }, nowMs);
+  return [{ ...a, expiresAt: new Date((bucket + 2) * bucketMs) }];
 }
 
 // snapshot === null means this tick's read failed: only stale_data can be judged.

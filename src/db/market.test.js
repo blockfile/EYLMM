@@ -65,3 +65,15 @@ test('stale_data stays live through a 6-minute outage that is still going on', a
   const live = await M.liveAnomalies(db, new Date(nowMs));
   assert.ok(live.some((a) => a.type === 'stale_data'), 'stale_data should still be live');
 });
+
+test('stale_data is live at every step of a 7 s tick across 3 buckets of one outage', async () => {
+  const { detectAnomalies } = require('../market/anomalies');
+  const lastGood = T;
+  const endMs = lastGood + 30000 + 3 * 300000 + 60000;
+  for (let nowMs = lastGood + 30000; nowMs <= endMs; nowMs += 7000) {
+    const found = detectAnomalies({ newSwaps: [], recentSwaps: [], prevSnapshot: null, snapshot: null, lastGoodReadAt: new Date(lastGood), nowMs });
+    await M.insertAnomalies(db, found);
+    const live = await M.liveAnomalies(db, new Date(nowMs));
+    assert.ok(live.some((a) => a.type === 'stale_data'), `no live stale_data at ${nowMs}`);
+  }
+});
