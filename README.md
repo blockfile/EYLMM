@@ -36,12 +36,16 @@ Three rules hold throughout:
 
 ## Setup
 
-You need Node.js 20 or later, and MongoDB.
+You need Node.js 22 or later, and MongoDB. (The test script's quoted globs need Node 21 or later, and Node 20 has been end-of-life since 2026-04-30.)
 
 ```bash
 npm install
 cp .env.example .env
 ```
+
+**One `.env` for both processes.** `agent.js` and `server.js` each read `.env` from the directory they start in, so run both from the repository root with the same file. The server checks operator commands against the same ceilings and switches the agent applies them with; two different files would make them disagree.
+
+**One `MONGODB_DB` per token.** A database belongs to the token it was first started with. The agent refuses to start when `TOKEN` is not the token its database was used for. To run a second token, give it its own `MONGODB_DB`, and its own agent and server.
 
 Fill in `.env`. These four are required:
 
@@ -66,8 +70,10 @@ Then check the setup, read-only, against the real RPC:
 
 ```bash
 npm run check   # resolves the pool, reads it, quotes a buy and a sell, reads claimable fees; never signs
-npm test        # every test; nothing touches a network
+npm test        # every test, on a fake chain and an in-memory MongoDB
 ```
+
+The tests never touch the chain, Anthropic or a real database. On its first run, though, `mongodb-memory-server` downloads a MongoDB binary (about 100 MB) into its cache. Later runs use the cached copy. On a machine without internet access, point `MONGOMS_SYSTEM_BINARY` at a local `mongod` instead.
 
 ## Running
 
@@ -120,19 +126,35 @@ Every live action needs two keys turned on: one in the environment and one at ru
   - **Setup.** The fee wallet is the pool's sole recipient.
   - **Each cycle.** ELYMM claims, then splits the claimed amount, read from the claim's own event: `FUNDING_AI_PCT` to the trading wallet and the rest to `OWNER_ADDRESS`.
   - **Risk.** The fee wallet's key on the server could redirect the fee stream. ELYMM never sends such a call, but a stolen key is not bound by that. The agent logs this risk at start.
+  - **The fee wallet needs its own HYPE.** It pays the gas of each claim and of the two transfers after it. ELYMM forwards the whole claimed amount and never tops the fee wallet up, so keep some HYPE in it.
+  - **Funds can be stranded in the fee wallet.** If a cycle is abandoned after its claim lands but before both transfers do (a crash, a refusal, a read that fails), whatever was claimed and not forwarded stays in the fee wallet. Later cycles split only what they claim themselves, so move it by hand. `GET /api/funding` shows such a cycle as `failed`, with `claimed` set and `toTrading` or `toOwner` missing.
 
-**In both funding modes:**
-- **The cap.** The trading wallet's capital may not pass `AI_MAX_CAPITAL_QUOTE`. Anything over it goes to `OWNER_ADDRESS`.
-- **Gas.** With a quote that is not HYPE, the agent tops up its HYPE for gas, at most once an hour, through `GAS_ROUTE`. One top-up may spend at most `GAS_TOPUP_MAX_QUOTE` in quote units; left blank, the limit is 1% of the trading wallet's quote balance. A top-up that would cost more is refused and sends nothing.
+**The cap, in both funding modes.** The trading wallet's capital may not pass `AI_MAX_CAPITAL_QUOTE`.
+- **Recipient mode.** The split sends the trading wallet only the room under the cap. The rest goes to `OWNER_ADDRESS`.
+- **Splitter mode.** After each collect, the trading wallet's whole excess over the cap goes to `OWNER_ADDRESS`, so a cycle that failed earlier is made good by the next one. The transfer is capped by the wallet's quote, less what the wallet keeps to go on trading:
+  - with a HYPE quote, `GAS_RESERVE_HYPE` plus the transfer's own gas;
+  - with any other quote, one gas top-up's worth: `GAS_TOPUP_MAX_QUOTE`, or 1% of its quote when that is blank.
+  - If nothing is left to send after that, the transfer is skipped and the cycle's `error` says why.
+- **Set `GAS_TOPUP_MAX_QUOTE` when the quote is not HYPE.** Left blank, the sweep keeps only 1% of the quote back, and a later top-up's own 1% ceiling is measured on what is left.
+
+**The gas top-up** (only when the quote is not HYPE). When the trading wallet's HYPE falls under `GAS_RESERVE_HYPE`, the agent swaps quote for `GAS_TOPUP_HYPE` through `GAS_ROUTE`, at most once an hour.
+- **It belongs to the live swaps switch, not the funding one.** It runs only while swaps are live: `LIVE_SWAPS_ALLOWED`, the runtime swaps switch and a trading key. `FUNDING_MODE` and the funding switch make no difference.
+- **When it does not run.** Never while the agent is paused or killed, or while a send is still unsettled.
+- **The spend cap.** One top-up may spend at most `GAS_TOPUP_MAX_QUOTE` in quote units. Left blank, the cap is 1% of the trading wallet's quote balance. A top-up that would cost more is refused, sends nothing, and is tried again an hour later.
 
 ## Operating
 
 All of this is in `docs/API.md`:
-- **Pause and resume.** `POST /api/operator/pause` stops trading and funding; `POST /api/operator/resume` restarts them.
+- **Pause and resume.** `POST /api/operator/pause` stops new trades, funding cycles and gas top-ups; `POST /api/operator/resume` restarts them.
+- **A pause does not stop settling.** Each tick still settles the sends already out (live trades, funding and gas sends). It reads their receipts and books what landed, and it re-broadcasts already-signed bytes while that send's own switch is fully on. It never signs anything new. To make settling observe-only (receipts and drop checks, no re-broadcast), turn that send's switch off, or kill.
 - **Kill.** `POST /api/operator/kill` stops them until a `resume` with `{"confirm":"resume-after-kill"}`. The drawdown limit sets the kill by itself.
 - **Limits.** `PUT /api/operator/limits` changes the runtime limits. A change toward careful is always allowed. A change the other way may go only as far as the `HARD_*` ceilings, or the environment's value where there is no ceiling.
+- **The environment only seeds the limits.** On the agent's first start with a new database, the runtime limits are copied from the environment. After that, the stored limits are what the agent uses.
+- **The limits are re-clamped on every start.** A limit above its `HARD_*` ceiling (or above the environment's value where there is no ceiling) comes down to it. A gap below its floor goes up to it. A missing limit is filled from the environment. A log line and a `status` event (`reason` `limits_clamped`) say what changed. `GET /api/limits` shows the clamped values even before the agent restarts. So lowering a ceiling in a redeploy takes effect at once.
 - **Resume re-baselines.** A confirmed `resume` that clears a kill or a daily-loss pause moves the drawdown peak, or the day's starting capital, to the current capital, so the limit does not trip again on the same numbers. Each confirmed resume after a kill therefore allows a further `MAX_DRAWDOWN_PCT`. The command's result records it (`rebaselined`).
 - **Montra's bar.** When Montra bars the account after repeated dropped sends, the agent pauses itself for an hour.
+- **The fee recipient never trades.** With live swaps allowed, the agent refuses to start while the pool's fee recipient (`LaunchHook.recipientOf`) is the trading wallet. It reads the recipient again at least every 10 minutes, and kills itself if it becomes the trading wallet.
+- **A stuck live trade.** A live trade whose fill still cannot be read after 10 tries is marked `stuck` (`GET /api/trades` shows `stuck` and `error`), and a `status` event says so (`reason` `trade_stuck`). It stays pending, so trading stays blocked until it settles. Look up its `txHash`.
 
 ## Layout
 

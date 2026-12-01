@@ -39,7 +39,7 @@ The quote asset is named by `quoteSymbol`; it is `HYPE` when the pool trades aga
 - Trades, P&L and daily rows are kept per mode: pass `?mode=paper` or `?mode=live`.
 - Paper fills do not move the real pool, so paper results leave out our own price impact. `paper_bias` in the status says so.
 
-**Free text is cleaned.** The error and detail fields hold text that came from an exception, so the API cleans it before it leaves: `decision.error`, a check's `detail`, `funding.error`, `intel.error`, and an operator command's `body` and `result`. In those fields:
+**Free text is cleaned.** The error and detail fields hold text that came from an exception, and the market state's reasons hold Claude's free text, so the API cleans it before it leaves: `decision.error`, a check's `detail`, `funding.error`, `intel.error`, `trade.error`, an operator command's `body` and `result`, and every `reasons` list (the market's and a decision's `effective.reasons`, and an intel read's `reasons` and `risk_flags`). In those fields:
 - a URL becomes `[url]`;
 - a run of more than 64 hex characters (such as signed transaction bytes) becomes `[hex]`;
 - an address becomes a short hash (`t_` plus 10 hex characters);
@@ -70,6 +70,7 @@ Some errors add fields. `above_ceiling` adds `limit` and `ceiling`, and `below_f
 | 422 | `above_ceiling` | A limit above its hard ceiling (`PUT /api/operator/limits`). |
 | 422 | `below_floor` | A gap limit below its floor (`PUT /api/operator/limits`). |
 | 429 | `rate_limited` | Too many public requests from one address in a minute. Wait for the `retry-after` header (seconds). |
+| 429 | `too_many_streams` | `GET /api/stream` only: this address already has `SSE_MAX_PER_IP` streams open (default 5), or the server has `SSE_MAX_STREAMS` (default 200). Close a stream, or wait for the `retry-after` header (seconds). |
 | 500 | `internal` | Something went wrong on the server. The message never says what. |
 | 503 | `no_data` | Nothing to show yet, for example before the agent's first tick. |
 | 503 | `operator_disabled` | Operator routes are off: the server has no `OPERATOR_API_KEY`. |
@@ -96,6 +97,8 @@ The cursor depends on the route:
 ## Limits on callers
 
 - **Rate limit.** Each client address may make `PUBLIC_RATE_PER_MIN` public requests a minute (default 120). Past that, it gets `429` with `retry-after`. Opening the stream counts as one request. Operator routes are not rate-limited.
+- **Stream caps.** One client address may hold `SSE_MAX_PER_IP` open streams (default 5), and the server `SSE_MAX_STREAMS` in all (default 200). One more is answered `429 too_many_streams` with `retry-after`, before anything is streamed. A closed stream frees its place at once. Open one stream per page, not one per component.
+- **Market history** answers are kept for 5 seconds per `window`: a repeat within that time gets the same answer.
 - **CORS.** Only the origins in the deployment's `CORS_ORIGINS` get `access-control-allow-origin`. Allowed request headers are `content-type`, `x-api-key` and `last-event-id`.
 
 ---
@@ -157,6 +160,8 @@ What the agent is doing and why.
   - `runtime`: the operator's switch;
   - `live`: both are on.
 - `switches.funding`: the same three fields for automatic funding, plus `mode`, which is `"off"`, `"splitter"` or `"recipient"`.
+  - `env` is true only when the deployment allows live funding **and** sets a funding mode: it is `false` whenever `mode` is `"off"`, even with `LIVE_FUNDING_ALLOWED=true`.
+  - `live` also needs a trading key.
 - `paused` and `pauses`: what stops trading now. `by` is one of:
   - `"operator"`, until it is resumed;
   - `"daily_loss"`, until 00:00 UTC;
@@ -164,7 +169,7 @@ What the agent is doing and why.
   - `"claude"`, Claude's suggested pause, until `until`.
 
   `until` is `null` when only a command can clear the pause.
-- `killed` and `kill`: a stop that only an operator's `resume` with `{"confirm":"resume-after-kill"}` clears. `kill.by` is `"operator"`, or `"agent"` when the drawdown limit set it.
+- `killed` and `kill`: a stop that only an operator's `resume` with `{"confirm":"resume-after-kill"}` clears. `kill.by` is `"operator"`, or `"agent"` when the agent set it: the drawdown limit, or the pool's fee recipient becoming the trading wallet (`kill.reason` says which).
 - `token`, `pool`, `quoteSymbol`: the token and its Montra pool. `pool` is `null` until the agent has run once.
 - `tradingWallet`: ELYMM's own trading wallet. It is `null` when no trading key is loaded (paper only).
 - `effectiveState`: the market state the agent is acting on. See [Market states](#market-states).
@@ -632,7 +637,9 @@ Fills and reverts, newest first, paged by `id`. `mode` defaults to the current m
       "fee": "0.082777777777777777",
       "feeRaw": "82777777777777777",
       "gasWei": "30000000000000",
-      "gasHype": "0.00003"
+      "gasHype": "0.00003",
+      "stuck": false,
+      "error": null
     }
   ],
   "next": null
@@ -640,6 +647,7 @@ Fills and reverts, newest first, paged by `id`. `mode` defaults to the current m
 ```
 
 - `status`: `"filled"`, `"reverted"`, or `"pending"` (live: sent, with no receipt seen yet).
+- `stuck` and `error`: a live trade still `"pending"` whose fill could not be read after 10 tries (for example a receipt without its `Swap` log) is marked `stuck: true`, and `error` says why. It stays pending, and no new trade is made until it settles: look up its `txHash`. A `status` event with `reason` `"trade_stuck"` comes with it. Every other trade has `stuck: false` and `error: null`.
 - `amountIn` and `amountOut`: what was paid and received. `quote` and `token` are the same two amounts by asset.
 - `price`: quote per token, fee included.
 - `expectedOut` and `slippageBps`: what the decision expected, and how far short the fill fell (negative is better).
@@ -781,7 +789,7 @@ Automatic funding cycles, newest first, paged by `id`. A cycle claims the token'
   - `"failed"`: see `error`.
 - `claimed`: what came in.
 - `toTrading`: what reached the trading wallet.
-- `toOwner`: what went to the owner, as the owner's share or because it was over the trading wallet's cap.
+- `toOwner`: what went to the owner, as the owner's share or because it was over the trading wallet's cap. In splitter mode the trading wallet keeps back what it needs to go on trading (its gas reserve when the quote is HYPE, one gas top-up's worth otherwise); when that leaves nothing to return, `toOwner` is `"0"` and `error` says why, on a cycle that is otherwise `"done"`.
 - `steps`: each send, in order, with its Elysium transaction hash. The step names are:
   - `distribute`, `collect` and `holders` in splitter mode;
   - `claim` and `to-trading` in recipient mode;
@@ -811,6 +819,7 @@ The runtime risk limits and how far an operator may move each one. They are publ
 
 - `moreCareful: "lower"`: the operator may lower the limit freely, and raise it up to `ceiling`. `ceiling` is set in the deployment (`ceilingEnv`), and `null` means no cap.
 - `moreCareful: "higher"` (the two gaps): the operator may raise it freely, and lower it down to `floor`.
+- `value` is the limit in force. The deployment's values only seed the limits when the agent first starts with a new database; after that the operator's values stand. But a `value` is never past its `ceiling` (or under its `floor`): the agent re-clamps the stored limits on every start, and this route shows them clamped to the current deployment even before the agent has restarted.
 
 | Limit | Blocks a trade when |
 | --- | --- |
@@ -847,6 +856,8 @@ The stream also sends:
 - a `retry: 3000` line first;
 - a comment line (`: keep-alive`) every 15 seconds.
 
+**Caps.** Each open stream costs the server a database read a second, so streams are capped: `SSE_MAX_PER_IP` per client address (default 5) and `SSE_MAX_STREAMS` in all (default 200). One more is answered at once with `429`, a JSON error `{"error": {"code": "too_many_streams", "message": "…"}}` and a `retry-after` header, never an event stream. The browser's `EventSource` does not retry after a `429`: its `onerror` fires with `readyState` `CLOSED`, so reconnect yourself after `retry-after` seconds. Share one `EventSource` per page.
+
 **Resuming.** A client that reconnects with the `Last-Event-ID` header gets every event after that `id`. The browser's `EventSource` sends that header by itself. A client that cannot send headers may pass `?lastEventId=` instead.
 
 Events are kept for a day. If an event with a lower `id` is not in the database yet when a later one is, the stream holds for it, up to 5 seconds, so that `id`s arrive in order; it then moves on and the missing one is skipped. Without either, a client starts at the newest event and gets only what happens after it connects.
@@ -866,13 +877,21 @@ es.addEventListener('status', (e) => showStatus(JSON.parse(e.data)));
 | `anomaly` | a new anomaly | one `GET /api/anomalies` item |
 | `intel` | every Claude read, including failed ones | one `GET /api/intel` item |
 | `funding` | a funding cycle ends, fails, is left waiting on a send, or is abandoned | one `GET /api/funding` item |
-| `status` | at agent start, on each operator command, when the agent pauses, kills or is barred by itself, and when a resume re-baselines a limit | a `GET /api/status` object plus `command` and `reason` |
+| `status` | at agent start, on each operator command, when the agent pauses, kills or is barred by itself, when a resume re-baselines a limit, when the stored limits are re-clamped at start, and when a pending live trade becomes stuck | a `GET /api/status` object plus `command` and `reason` |
 
 In a `tick` event, `depth` is that tick's probe, or `null` on a tick that did not probe. `GET /api/market` always shows the latest probe.
 
 In a `status` event:
 - `command` is the operator command that caused it, `{ id, type, status, result }`, or `null`;
-- `reason` is set when the agent caused it: `"started"`, `"risk"`, `"barred"`, `"claude_pause"` or `"rebaseline"`. For `"rebaseline"`, `command.result` carries `rebaselined` (see [`POST /api/operator/resume`](#post-apioperatorresume)).
+- `reason` is set when the agent caused it:
+  - `"started"`: the agent started;
+  - `"risk"`: the daily-loss limit paused it, or the drawdown limit killed it;
+  - `"barred"`: Montra barred the account, a pause for an hour;
+  - `"claude_pause"`: Claude suggested a pause;
+  - `"rebaseline"`: a resume re-baselined a limit. `command.result` carries `rebaselined` (see [`POST /api/operator/resume`](#post-apioperatorresume));
+  - `"limits_clamped"`: at start, stored limits were brought within this deployment's ceilings and floors, or a missing one was filled (`GET /api/limits` shows the values);
+  - `"recipient_is_trading"`: the pool's fee recipient became the trading wallet, and the agent killed itself;
+  - `"trade_stuck"`: a pending live trade's fill could not be read after 10 tries (the matching `trade` event has `stuck: true`).
 
 Examples of `data`, one per type:
 
@@ -1071,7 +1090,9 @@ Examples of `data`, one per type:
   "fee": "0.082777777777777777",
   "feeRaw": "82777777777777777",
   "gasWei": "30000000000000",
-  "gasHype": "0.00003"
+  "gasHype": "0.00003",
+  "stuck": false,
+  "error": null
 }
 ```
 
@@ -1159,6 +1180,7 @@ Examples of `data`, one per type:
 These routes need `x-api-key: <OPERATOR_API_KEY>`.
 - When the deployment has no key, every one of them answers `503 operator_disabled`.
 - A missing or wrong key gets `401 unauthorized`.
+- The deployment's key is at least 24 characters: a shorter one stops the server and the agent at start.
 
 **How a command works:**
 1. The server checks the request at once: body shape, ceilings, and what the deployment allows. A bad request gets a 4xx and is not stored.
@@ -1177,7 +1199,7 @@ Each command records `by`, the first 8 hex characters of the key's SHA-256, neve
 
 ### `POST /api/operator/pause`
 
-Body `{ "reason": "maintenance" }`. `reason` is 1 to 200 characters. It stops trading and funding until a `resume`.
+Body `{ "reason": "maintenance" }`. `reason` is 1 to 200 characters. It stops new trades, funding cycles and gas top-ups until a `resume`. It does not stop the agent settling sends already out: their receipts are still read and what landed is booked, and already-signed bytes are re-broadcast while that send's own switch is on. Nothing new is signed. Turn the switch off, or kill, to make that observe-only.
 
 ### `POST /api/operator/resume`
 

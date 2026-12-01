@@ -26,7 +26,7 @@ ELYMM is its own project. It shares no runtime with `moontra`. It copies moontra
 | API access | **Public read endpoints, no key. Operator controls behind an API key.** |
 | Funding | **Automatic.** ELYMM claims the token's creator fees itself and funds its own trading wallet (section 6). |
 | Wallets | **One trading wallet.** Stage 3 adds one band wallet that only holds liquidity. Never several wallets trading the same token. |
-| Stack | Node.js ≥ 20, CommonJS, ethers 6, MongoDB, Express, `@anthropic-ai/sdk`, `node --test`. Same shape as moontra. |
+| Stack | Node.js ≥ 22 (the test script's quoted globs need ≥ 21; Node 20 is end-of-life since 2026-04-30), CommonJS, ethers 6, MongoDB, Express, `@anthropic-ai/sdk`, `node --test`. Same shape as moontra. |
 | Tokens per instance | One. Run a second instance for a second token. |
 
 ## Build stages
@@ -63,11 +63,11 @@ src/send/                 copied from moontra: sender, scheduler, nonces, receip
 src/db/                   connect, indexes, repository functions per collection, lock
 src/market/               pool.js (resolve + reads), price.js, ingest.js (logs), metrics.js, anomalies.js, depth.js
 src/intel/                rules.js (rule classifier), schema.js, claude.js, budget.js, merge.js
-src/engine/               reference.js (EMA), signal.js (decide), sizing.js
+src/engine/               reference.js (EMA), signal.js (decide and size), propose.js (the proposal), states.js
 src/risk/                 checks.js (one function per check), index.js (runs all)
 src/exec/                 paper.js, live.js, portfolio.js (balances, cost basis, P&L)
 src/funding/              claim.js (recipient + splitter modes), gas.js (top-up)
-src/agent/                tick.js (one tick), commands.js, recover.js, events.js
+src/agent/                tick.js (one tick), commands.js, recover.js   (the SSE feed's events are src/db/events.js)
 src/api/                  app.js, public.js, operator.js, sse.js, auth.js, ratelimit.js
 docs/API.md               the frontend developer's reference
 scripts/check.js          read-only smoke test against the real RPC
@@ -235,7 +235,7 @@ Every proposal runs every check, and one failure blocks it. Each check returns `
 | Code | Blocks when (defaults) |
 | --- | --- |
 | `paused` | Operator pause, kill, auto-pause or a Claude `pause_minutes` is in force |
-| `stale_data` | Latest snapshot older than 30 s, or the quote's block is not the latest read |
+| `stale_data` | The tick's successful pool read is more than 30 s old when the checks run, or the quote's block is not that read's block |
 | `anti_snipe` | A buy while `poolView.buyFee > poolView.totalFee` (the pool's anti-snipe window) |
 | `opposite_side_gap` | The other side traded less than `OPPOSITE_SIDE_GAP_SEC` (600) ago |
 | `min_trade_gap` | Any trade less than `MIN_TRADE_GAP_SEC` (60) ago |
@@ -309,7 +309,10 @@ Each one has a test that tries to break it.
 **Startup refuses to run** when:
 - the fee wallet equals the trading wallet;
 - in `recipient` mode, `LaunchHook.recipientOf(poolId)` is not the fee wallet;
-- in `splitter` mode, the splitter's `recipients()` does not include the trading wallet.
+- in `splitter` mode, the splitter's `recipients()` does not include the trading wallet;
+- with a trading key and `LIVE_SWAPS_ALLOWED=true`, `LaunchHook.recipientOf(poolId)` is the trading wallet (section 5.2: never let the fee-recipient wallet trade).
+
+While it runs, the agent reads `recipientOf(poolId)` again at least every 10 minutes. If it becomes the trading wallet, the agent sets **kill** itself (`by: "agent"`), with that reason, and emits a `status` event.
 
 ### 6.2 Funding modes (`FUNDING_MODE`)
 
@@ -321,13 +324,17 @@ Each one has a test that tries to break it.
 
 **The funding cycle:**
 - **When.** Every `FUNDING_EVERY_MIN` (default 60), when `LaunchLens.creatorClaimable` (or the splitter's `owed`) ≥ `FUNDING_MIN_CLAIM` (default 0, meaning any non-zero amount).
-- **The cap.** The trading wallet's capital may not exceed `AI_MAX_CAPITAL_QUOTE` (required when funding is on). Anything that would go over is sent to `OWNER_ADDRESS` instead: in recipient mode at the split, in splitter mode by a transfer after collecting.
+- **The cap.** The trading wallet's capital may not exceed `AI_MAX_CAPITAL_QUOTE` (required when funding is on). Anything that would go over is sent to `OWNER_ADDRESS` instead.
+  - **Recipient mode,** at the split: the trading wallet gets only the room under the cap.
+  - **Splitter mode,** by a transfer after collecting. As built, the transfer is the trading wallet's **whole excess** over the cap: its capital, valued as section 5.3 values it, less the cap. It is not just what this cycle collected, so a cycle that failed earlier is made good by the next one.
+  - **What the sweep keeps.** The transfer is capped by the wallet's quote less what the wallet keeps to go on trading. With a HYPE quote that is `GAS_RESERVE_HYPE` plus the transfer's own gas (its gas cap at the latest max fee). With an ERC-20 quote it is one gas top-up's worth: `GAS_TOPUP_MAX_QUOTE` when set, else 1% of its quote. When nothing is left to send, the transfer is skipped and the cycle's `error` says why.
 - **Ledger.** Each step is a `runStep` with its own ledger key (`funding:<cycleId>:<step>`), so a crash mid-cycle resumes instead of repeating.
 
 **Gas top-up** (`gas.js`):
 - **When the quote is HYPE,** fees are already gas. Nothing to do.
 - **Otherwise,** when the trading wallet's HYPE < `GAS_RESERVE_HYPE`, it swaps quote for `GAS_TOPUP_HYPE` (default 0.2) through the Universal Router route `GAS_ROUTE`. moontra's `universal.js` encodes this. For a MONTRA quote the default route is MONTRA → KNTQ → HYPE.
-- **Cap.** At most once per hour.
+- **Cap.** At most once per hour, counted from the attempt, so a refusal also waits the hour. One top-up may spend at most `GAS_TOPUP_MAX_QUOTE` in quote units, or 1% of the trading wallet's quote balance when that is blank. A top-up that would cost more is refused and sends nothing.
+- **Switch.** The top-up belongs to the live swaps switch. It runs only while swaps are live (both halves on, with a trading key), whatever the funding switch says. It never runs while the agent is paused or killed, or while a send is unsettled.
 
 ### 6.3 Send allowlist (`src/send/allowlist.js`)
 
@@ -358,11 +365,14 @@ No `updateRecipient`, fee lowering, `rotate`, or any other contract or call is e
 - the operator may change them with `PUT /api/operator/limits`;
 - each is bounded by a `HARD_*` ceiling from the environment (`HARD_MAX_TRADE_PCT`, `HARD_MAX_IMPACT_BPS`, `HARD_MAX_VOLUME_SHARE_PCT`, `HARD_MAX_NET_BUY_PCT_24H`, `HARD_MAX_DAILY_LOSS_PCT`, `HARD_MAX_DRAWDOWN_PCT`);
 - a value above its ceiling is rejected with 422, and the response names the ceiling;
-- `OPPOSITE_SIDE_GAP_SEC` may only be raised, never lowered below 600.
+- `OPPOSITE_SIDE_GAP_SEC` may only be raised, never lowered below 600;
+- **the environment only seeds them,** on the first start with a new database. After that the stored limits are the ones in force;
+- **the stored limits are re-clamped on every start.** Each is brought to the bound this environment gives it: down to its `HARD_*` ceiling (or the environment's own value where there is no ceiling), or up to its floor for the two gaps. A missing or malformed one is filled from the environment. The agent saves the result, logs each change and emits a `status` event (`reason: "limits_clamped"`); `GET /api/limits` shows the clamped values even before the agent restarts. So a redeploy that lowers a ceiling takes effect at once.
 
 **Pause and kill:**
 - **Pause** stops trading and funding until resumed.
-- **Kill** stops them, and only `POST /api/operator/resume {"confirm":"resume-after-kill"}` clears it. Kill is set automatically by the drawdown check.
+- **Kill** stops them, and only `POST /api/operator/resume {"confirm":"resume-after-kill"}` clears it. Kill is set automatically by the drawdown check, and by the fee-recipient check (section 6.1).
+- **Resume re-baselines.** A resume that clears a kill, or a daily-loss pause still in force, re-baselines that limit so it does not trip again at once on the same numbers. Each portfolio row's drawdown peak (after a kill) or day start (after a daily-loss pause) becomes its capital at its own next valuation. The command's result records each change (`rebaselined`, per mode, old and new value), and a `status` event follows (`reason: "rebaseline"`). Each confirmed resume after a kill therefore allows a further `MAX_DRAWDOWN_PCT`.
 - **Shutdown.** On SIGINT/SIGTERM the agent finishes the current tick, stops before starting a send, releases its lock and exits.
 
 ## 8. API (`server.js`, `src/api/`)
@@ -398,6 +408,7 @@ No `updateRecipient`, fee lowering, `rotate`, or any other contract or call is e
 - Each event's `data` is the same JSON object the matching REST route returns for one item.
 - The server tails the `events` collection by its increasing `seq`: a counter document, polled every 1 s. Events have a TTL of 1 day.
 - `Last-Event-ID` resumes from a `seq`. Keep-alive comment every 15 s.
+- Streams are capped, since each one polls: `SSE_MAX_PER_IP` (default 5) per client address and `SSE_MAX_STREAMS` (default 200) in all. One more is answered `429 too_many_streams`.
 
 **Operator** (`x-api-key: <OPERATOR_API_KEY>`, timing-safe compare; missing or wrong → 401; unset in env → every operator route 503):
 
@@ -442,7 +453,7 @@ Indexes are created at startup.
 
 - **Reads.**
   - moontra's RPC client retries rate limits with backoff, including Montra's per-item `-32005` busy reply.
-  - A tick whose reads fail writes no snapshot. Two in a row emit `stale_data`, and the risk check blocks trading until reads return.
+  - A tick whose reads fail writes no snapshot. Stale data follows section 3's rule: no successful pool read for 30 s emits the `stale_data` anomaly. The `stale_data` risk check (section 5.2) blocks a trade when more than 30 s have passed between the tick's successful pool read and the check itself, so a tick whose later steps were slow cannot trade on its old read.
   - An optional `READ_RPC_URL` (for example a dedicated Elysium endpoint) takes the read load; sends always go to `MONTRA_RPC_URL`.
 - **Claude.** Section 4, rule 4.
 - **Sends.**
@@ -454,7 +465,9 @@ Indexes are created at startup.
   - finish or abandon unfinished funding cycles from the ledger;
   - re-read balances;
   - leave pause and kill as stored.
+- **A pending live trade whose fill cannot be read** (a receipt without its `Swap` log, a node error) never stops the tick. It stays pending, so no trade is made behind it, and its attempts are counted on the trade. After 10 failed attempts it is marked `stuck: true` with an `error`, and a `status` event follows (`reason: "trade_stuck"`).
 - **Lock lost.** If the lease can't be renewed, the agent stops trading at once and exits non-zero. pm2 restarts it.
+- **Restart after a hard crash.** The dead agent's lease is still stored. On start, the agent waits until it has been over for 5 s, looking again every 5 s, and then takes the lock. If another agent keeps renewing it for two leases (120 s), it gives up with a clear error.
 - **Logs.** One line per tick at debug level; decisions, trades, refusals and errors at info and above. No key material is ever logged.
 
 ## 11. Testing
@@ -488,12 +501,14 @@ Required always: `MONGODB_URI`, `TOKEN`, `MONTRA_RPC_URL` (default `https://rpc.
 
 Paper: `PAPER_START_QUOTE` (required), `PAPER_START_TOKEN`, `PAPER_LATENCY_SEC`.
 
-Live: `LIVE_SWAPS_ALLOWED`, `LIVE_FUNDING_ALLOWED`, `TRADING_KEYSTORE` or `TRADING_PRIVATE_KEY`, `FEE_KEYSTORE` or `FEE_PRIVATE_KEY`, `KEYSTORE_PASSPHRASE`, `OWNER_ADDRESS`, `FUNDING_MODE`, `FUNDING_AI_PCT`, `FUNDING_EVERY_MIN`, `FUNDING_MIN_CLAIM`, `AI_MAX_CAPITAL_QUOTE`, `SPLITTER` (splitter mode), `GAS_RESERVE_HYPE`, `GAS_TOPUP_HYPE`, `GAS_ROUTE`, `APPROVE_UNLIMITED`.
+Live: `LIVE_SWAPS_ALLOWED`, `LIVE_FUNDING_ALLOWED`, `TRADING_KEYSTORE` or `TRADING_PRIVATE_KEY`, `FEE_KEYSTORE` or `FEE_PRIVATE_KEY`, `KEYSTORE_PASSPHRASE`, `OWNER_ADDRESS`, `FUNDING_MODE`, `FUNDING_AI_PCT`, `FUNDING_EVERY_MIN`, `FUNDING_MIN_CLAIM`, `AI_MAX_CAPITAL_QUOTE`, `SPLITTER` (splitter mode), `GAS_RESERVE_HYPE`, `GAS_TOPUP_HYPE`, `GAS_TOPUP_MAX_QUOTE`, `GAS_ROUTE`, `APPROVE_UNLIMITED`.
 
 Engine and risk: every name in sections 5.1 and 5.2, with the defaults given there, plus `DEPTH_EVERY_TICKS` (6), `TICK_MS` (5000), `MIN_TRADE_QUOTE` (required, in quote units), `MAX_TRADE_QUOTE` (optional), `SLIPPAGE_BPS` (50), `DEADLINE_SEC` (60); `HARD_*` ceilings default to twice the default limit, except `HARD_MAX_DRAWDOWN_PCT` (25) and `HARD_MAX_DAILY_LOSS_PCT` (10).
 
 Intel: `INTEL_MODEL`, `INTEL_EVERY_MIN`, `INTEL_MIN_GAP_SEC`, `INTEL_MIN_CONFIDENCE`, `INTEL_TIMEOUT_MS`, `INTEL_DAILY_BUDGET_USD`, `INTEL_PRICE_IN_PER_MTOK`, `INTEL_PRICE_OUT_PER_MTOK`, `VOL_HIGH` (0.03 per 1-min return stdev over 15 min), `THIN_IMPACT_BPS` (100), `TREND_PCT` (10).
 
-API: `PORT` (3200), `CORS_ORIGINS`, `OPERATOR_API_KEY`, `PUBLIC_RATE_PER_MIN`.
+API: `PORT` (3200), `CORS_ORIGINS`, `OPERATOR_API_KEY` (at least 24 characters when set), `PUBLIC_RATE_PER_MIN`, `SSE_MAX_PER_IP` (5), `SSE_MAX_STREAMS` (200).
 
-Every number is parsed strictly. A malformed value stops startup with the variable's name, as moontra's config does.
+Every number is parsed strictly. A malformed value stops startup with the variable's name, as moontra's config does. An RPC URL is echoed in such an error as its scheme and host only, never its path, query or userinfo.
+
+One database per token: `MONGODB_DB` (default `elymm`) holds one token's data, and the agent refuses to start when `TOKEN` is not the token its database was used for.
