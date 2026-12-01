@@ -1,0 +1,226 @@
+'use strict';
+// The learner's trial checks (stage 2 spec 4.3, 8.4, 9), run on every pass. The agent never ends
+// a shadow trial or a probation on its own clock: these checks queue the command that does, once.
+// A trial is scored with spec 7.4's formula over its own hours, for the shadow row and for the row
+// the active version traded (paper, or live when the agent made live decisions in the window),
+// both marked at the snapshots' mids. The scores are made of returns, drawdowns and inventory
+// deviations, all in percent, so rows of different sizes compare (in live mode the shadow is
+// seeded from PAPER_START_QUOTE). Nothing here writes `state`; every change is a command.
+const { insertCommand, pendingCommands } = require('../db/commands');
+const { getPortfolio } = require('../db/portfolio');
+const { utcDay } = require('../exec/portfolio');
+const { toNum } = require('../market/price');
+const { switchesSideOn } = require('../strategy/params');
+const { getVersion, versionsWithStatus, strategyStateOf } = require('../strategy/versions');
+const { scoreOf } = require('./replay/run');
+const { stateForLearner, noteVersionEvidence, trialFills, midPoints, lossLimitBlocked, liveInWindow } = require('../db/learning');
+
+const HOUR_MS = 3_600_000;
+const TRIAL_TYPES = ['strategy_propose', 'strategy_reject', 'strategy_activate', 'strategy_probation_pass', 'strategy_rollback'];
+const NO_TRADES = 'no trades by either side: passed on the replay evidence alone';
+const big = (x) => BigInt(x ?? 0);
+const fmt = (x) => (Number.isFinite(x) ? x.toFixed(2) : String(x));
+const timeOf = (d) => (d === null || d === undefined ? null : new Date(d).getTime());
+const finite = (x) => typeof x === 'number' && Number.isFinite(x);
+
+// What a settled trade changed in its row, as applyFill books it: the quote and token legs of a
+// fill, and the gas when the quote is HYPE.
+function deltaOf(trade, quoteIsNative) {
+  let quote = 0n;
+  let token = 0n;
+  if (trade.status === 'filled') {
+    if (trade.side === 'buy') {
+      quote -= big(trade.quoteRaw);
+      token += big(trade.tokenRaw);
+    } else {
+      quote += big(trade.quoteRaw);
+      token -= big(trade.tokenRaw);
+    }
+  }
+  if (quoteIsNative) quote -= big(trade.gasWei);
+  return { quote, token };
+}
+
+// Capital and token share at each point, from the row's holdings now, undoing the fills that came
+// after the point. Money that reached the row other than by a fill (live funding) is in every
+// point alike, so it never counts as a return.
+function markSeries({ row, fills, points, pool }) {
+  let quote = big(row.quoteRaw);
+  let token = big(row.tokenRaw);
+  let i = fills.length - 1;
+  const out = [];
+  for (let k = points.length - 1; k >= 0; k -= 1) {
+    const p = points[k];
+    while (i >= 0 && fills[i].blockTime > p.blockTime) {
+      const d = deltaOf(fills[i], pool.quoteIsNative);
+      quote -= d.quote;
+      token -= d.token;
+      i -= 1;
+    }
+    const tokenValue = toNum(token, pool.tokenDecimals) * p.mid;
+    const capital = toNum(quote, pool.quoteDecimals) + tokenValue;
+    out.push({ atMs: new Date(p.at).getTime(), capital, share: capital > 0 ? tokenValue / capital : 0 });
+  }
+  return out.reverse();
+}
+
+// Spec 7.4's three measures over a series, in percent of the first point's capital, and whether
+// the series crossed a loss limit (the runtime drawdown or daily-loss limit, per UTC day).
+function seriesMeasures(series, targetPct, limits) {
+  if (!series.length) return { returnPct: 0, maxDrawdownPct: 0, inventoryDevPct: 0, breached: false };
+  const first = series[0];
+  const last = series[series.length - 1];
+  const returnPct = first.capital > 0 ? ((last.capital - first.capital) / first.capital) * 100 : 0;
+  let peak = -Infinity;
+  let maxDrawdownPct = 0;
+  let day = null;
+  let dayStart = 0;
+  let worstDayLossPct = 0;
+  for (const s of series) {
+    peak = Math.max(peak, s.capital);
+    if (peak > 0) maxDrawdownPct = Math.max(maxDrawdownPct, ((peak - s.capital) / peak) * 100);
+    const d = utcDay(s.atMs);
+    if (d !== day) {
+      day = d;
+      dayStart = s.capital;
+    }
+    if (dayStart > 0) worstDayLossPct = Math.max(worstDayLossPct, ((dayStart - s.capital) / dayStart) * 100);
+  }
+  const dev = (s) => Math.abs(s.share - targetPct / 100) * 100;
+  const span = last.atMs - first.atMs;
+  let inventoryDevPct = dev(first);
+  if (span > 0) {
+    let sum = 0;
+    for (let k = 0; k < series.length - 1; k += 1) sum += dev(series[k]) * (series[k + 1].atMs - series[k].atMs);
+    inventoryDevPct = sum / span;
+  }
+  const breached = maxDrawdownPct >= limits.maxDrawdownPct || worstDayLossPct >= limits.maxDailyLossPct;
+  return { returnPct, maxDrawdownPct, inventoryDevPct, breached };
+}
+
+async function scoreRow({ db, config, row, mode, versionId, targetPct, points, pool, limits, fromMs, toMs }) {
+  const fills = await trialFills(db, { mode, versionId, fromSec: Math.floor(fromMs / 1000) });
+  const toSec = Math.floor(toMs / 1000);
+  const m = seriesMeasures(markSeries({ row, fills, points, pool }), targetPct, limits);
+  const score = scoreOf({ returnPct: m.returnPct, maxDrawdownPct: m.maxDrawdownPct, inventoryDevPct: m.inventoryDevPct }, config);
+  return { ...m, score, fills: fills.filter((t) => t.status === 'filled' && t.blockTime <= toSec).length };
+}
+
+// The agent's own running measures of the trial (the shadow row's `trial`, Task 5: valued at
+// liquidation, kept every tick), as evidence beside the learner's, and the loss limits it recorded
+// in the window.
+function agentTrialOf(trial, fromMs, toMs) {
+  if (!trial) return { agentTrial: null, breaches: [] };
+  const breaches = (Array.isArray(trial.breaches) ? trial.breaches : [])
+    .filter((b) => b && timeOf(b.at) >= fromMs && timeOf(b.at) <= toMs)
+    .map((b) => b.code);
+  const agentTrial = {
+    returnPct: finite(trial.startCapitalQuote) && trial.startCapitalQuote > 0 && finite(trial.capitalQuote)
+      ? ((trial.capitalQuote - trial.startCapitalQuote) / trial.startCapitalQuote) * 100 : null,
+    maxDrawdownPct: finite(trial.maxDrawdownPct) ? trial.maxDrawdownPct : null,
+    inventoryDevPct: finite(trial.inventoryDevPctMs) && trial.ms > 0 ? trial.inventoryDevPctMs / trial.ms : null,
+    breaches,
+  };
+  return { agentTrial, breaches };
+}
+
+// The shadow row against the active version's row over [fromMs, toMs]. → null while there is
+// nothing to judge: no pool known yet, or the shadow row is not this trial's (another version's,
+// or an earlier trial's: a new trial replaces the row when the agent seeds it), so it waits.
+async function compareRows({ db, config, state, shadowVersion, mainVersion, startedAt, fromMs, toMs }) {
+  const pool = state.info && state.info.pool;
+  if (!pool || !shadowVersion || !mainVersion) return null;
+  const shadowRow = await getPortfolio(db, 'shadow');
+  if (!shadowRow || shadowRow.versionId !== shadowVersion._id || timeOf(shadowRow.startedAt) !== timeOf(startedAt)) return null;
+  const mode = (await liveInWindow(db, fromMs, toMs)) ? 'live' : 'paper';
+  const mainRow = await getPortfolio(db, mode);
+  if (!mainRow) return null;
+  const points = await midPoints(db, fromMs, toMs);
+  const limits = { ...config.limits, ...(state.limits || {}) };
+  const common = { db, config, points, pool, limits, fromMs, toMs };
+  const shadow = await scoreRow({ ...common, row: shadowRow, mode: 'shadow', versionId: shadowVersion._id, targetPct: shadowVersion.params.targetTokenPct });
+  const main = await scoreRow({ ...common, row: mainRow, mode, versionId: null, targetPct: mainVersion.params.targetTokenPct });
+  const { agentTrial, breaches } = agentTrialOf(shadowRow.trial, fromMs, toMs);
+  if (breaches.length || (await lossLimitBlocked(db, { versionId: shadowVersion._id, fromMs, toMs }))) shadow.breached = true;
+  return {
+    mode, from: new Date(fromMs), to: new Date(toMs), points: points.length, shadow, main, agentTrial,
+    noTrades: shadow.fills === 0 && main.fills === 0,
+  };
+}
+
+// → [{ type, body, commandId, evidence }], one per command queued on this check.
+async function checkTrials({ db, config, nowMs }) {
+  const state = await stateForLearner(db);
+  if (!state) return [];
+  const L = config.learn;
+  const s = strategyStateOf(state);
+  const queued = await pendingCommands(db, { types: TRIAL_TYPES });
+  const isQueued = (types, versionId = null) => queued.some((c) => types.includes(c.type) && (versionId === null || (c.body && c.body.versionId === versionId)));
+  const actions = [];
+  async function queue(type, body, evidence = null) {
+    const command = await insertCommand(db, { type, body, by: 'learner' });
+    actions.push({ type, body, commandId: command.id, evidence });
+  }
+
+  // 1. A shadow trial past LEARN_SHADOW_HOURS (spec 8.4): it passes when the shadow scored at least
+  // the active row's score less LEARN_SHADOW_TOLERANCE and breached no loss limit, or when neither
+  // side traded. The result is kept as the version's evidence.shadow.
+  if (s.shadowId && !s.probation && s.shadowStartedAt) {
+    const fromMs = timeOf(s.shadowStartedAt);
+    const toMs = fromMs + L.shadowHours * HOUR_MS;
+    if (nowMs >= toMs && !isQueued(['strategy_propose', 'strategy_reject'], s.shadowId)) {
+      const shadowVersion = await getVersion(db, s.shadowId);
+      const active = await getVersion(db, s.activeId);
+      const trial = shadowVersion && shadowVersion.status === 'shadow'
+        ? await compareRows({ db, config, state, shadowVersion, mainVersion: active, startedAt: s.shadowStartedAt, fromMs, toMs })
+        : null;
+      if (trial) {
+        let reason = null;
+        if (!trial.noTrades && trial.shadow.breached) reason = 'shadow breached a loss limit';
+        else if (!trial.noTrades && trial.shadow.score < trial.main.score - L.shadowTolerance) {
+          reason = `shadow scored ${fmt(trial.shadow.score)} against ${trial.mode} ${fmt(trial.main.score)} (tolerance ${L.shadowTolerance})`;
+        }
+        const evidence = { ...trial, pass: reason === null, ...(trial.noTrades ? { note: NO_TRADES } : {}), ...(reason ? { reason } : {}) };
+        await noteVersionEvidence(db, shadowVersion._id, 'shadow', evidence);
+        if (reason === null) await queue('strategy_propose', { versionId: shadowVersion._id }, evidence);
+        else await queue('strategy_reject', { versionId: shadowVersion._id, reason }, evidence);
+      }
+    }
+  }
+
+  // 2. Auto mode (spec 9): with both keys on, a proposed version is activated at once, unless it
+  // switches a side back on for a state, which is always the operator's call.
+  if (L.autoAllowed && state.switches && state.switches.learning === true) {
+    const active = await getVersion(db, s.activeId);
+    for (const v of await versionsWithStatus(db, ['proposed'])) {
+      if (!active || isQueued(['strategy_activate'], v._id)) continue;
+      if (switchesSideOn(active.params, v.params)) continue;
+      await queue('strategy_activate', { versionId: v._id });
+    }
+  }
+
+  // 3. A probation past its end (spec 4.3): roll back when the previous version, run as the
+  // shadow, beat the new one by more than LEARN_ROLLBACK_MARGIN over the probation hours. The
+  // rollback names its target (toId), so it can never land on top of the agent's own automatic
+  // rollback; while that one is due (state.strategy.rollbackDue) nothing is queued at all.
+  const rollbackDue = state.strategy && state.strategy.rollbackDue;
+  if (s.probation && !rollbackDue && nowMs >= timeOf(s.probation.until) && !isQueued(['strategy_probation_pass', 'strategy_rollback'])) {
+    const untilMs = timeOf(s.probation.until);
+    const fromMs = s.shadowStartedAt ? timeOf(s.shadowStartedAt) : untilMs - L.probationHours * HOUR_MS;
+    const previous = await getVersion(db, s.probation.previousId);
+    const active = await getVersion(db, s.activeId);
+    const cmp = await compareRows({ db, config, state, shadowVersion: previous, mainVersion: active, startedAt: s.shadowStartedAt, fromMs, toMs: untilMs });
+    if (cmp) {
+      const lead = cmp.shadow.score - cmp.main.score;
+      if (!cmp.noTrades && lead > L.rollbackMargin) {
+        const reason = `probation: ${previous._id} scored ${fmt(cmp.shadow.score)} against ${active._id} ${fmt(cmp.main.score)} (margin ${L.rollbackMargin})`;
+        await queue('strategy_rollback', { toId: previous._id, reason }, cmp);
+      } else {
+        await queue('strategy_probation_pass', { versionId: active._id }, cmp);
+      }
+    }
+  }
+  return actions;
+}
+
+module.exports = { checkTrials, markSeries, seriesMeasures };

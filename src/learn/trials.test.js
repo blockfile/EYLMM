@@ -1,0 +1,243 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { checkTrials } = require('./trials');
+const { getState, patchState } = require('../db/state');
+const { savePortfolio } = require('../db/portfolio');
+const { insertSnapshot } = require('../db/market');
+const { insertTrade } = require('../db/trades');
+const { insertDecision } = require('../db/decisions');
+const { pendingCommands } = require('../db/commands');
+const { newPortfolio } = require('../exec/portfolio');
+const { ensureBaseline, insertCandidate, setVersionStatus, getVersion } = require('../strategy/versions');
+const { baselineParams, withParam, diffParams } = require('../strategy/params');
+const { startMongo } = require('../../test/helpers/mongo');
+const { testConfig } = require('../../test/helpers/montra');
+
+const E18 = 10n ** 18n;
+const HOUR = 3_600_000;
+const T0 = Date.parse('2026-12-01T00:00:00.000Z');
+const T0S = T0 / 1000;
+// What the agent stores as state.info.pool: a HYPE quote, 18 decimals both sides.
+const POOL = { token: '0x7a11000000000000000000000000000000007a11', poolId: `0x${'aa'.repeat(32)}`, quoteIsNative: true, quoteIsCurrency0: true, quoteDecimals: 18, tokenDecimals: 18 };
+const close = (actual, expected, eps = 1e-3) => assert.ok(Math.abs(actual - expected) <= eps, `${actual} is not within ${eps} of ${expected}`);
+
+let mongo;
+let db;
+// No indexes: the snapshots' 7-day TTL index would delete these fixed-date snapshots on a later day.
+test.before(async () => { mongo = await startMongo({ indexes: false }); db = mongo.db; });
+test.after(async () => { if (mongo) await mongo.stop(); });
+async function clear() {
+  for (const c of ['state', 'strategies', 'commands', 'counters', 'portfolio', 'trades', 'decisions', 'snapshots']) await db.collection(c).deleteMany({});
+}
+test.beforeEach(clear);
+
+const row = (quote, token, extra = {}) => ({ ...newPortfolio({ startQuoteRaw: quote * E18, startTokenRaw: token * E18, day: '2026-12-01' }), ...extra });
+const buy = (mode, versionId, quote, tokens, sec) => insertTrade(db, {
+  mode, versionId, side: 'buy', status: 'filled', blockTime: T0S + sec, quoteRaw: String(quote * E18), tokenRaw: String(tokens * E18), feeRaw: '0', gasWei: '0',
+});
+// One snapshot an hour from T0, the mid flat at 1: every score below comes from the fills.
+async function flatMids(hours) {
+  for (let h = 0; h <= hours; h += 1) await insertSnapshot(db, { at: new Date(T0 + h * HOUR), blockTime: T0S + h * 3600, mid: 1 });
+}
+
+// v1.0 (the baseline, active) and v1.1 (edgeBps 60, or trending_down's buys back on), and the
+// state document a running agent leaves.
+async function versions(config, { sideOn = false } = {}) {
+  await ensureBaseline(db, config);
+  const base = baselineParams(config);
+  const params = sideOn ? withParam(base, 'states.trending_down.allowBuys', true) : withParam(base, 'edgeBps', 60);
+  await insertCandidate(db, { config, params, parentId: 'v1.0', cycleId: 'c1', changes: diffParams(base, params) });
+  await getState(db, config);
+  await patchState(db, { 'info.pool': POOL });
+}
+
+// v1.1 in its shadow trial since T0, beside paper v1.0 holding 1000 in quote. The shadow row
+// holds `shadow` [quote, token] now, after the buy `fill` [quote in, tokens out] half an hour in.
+async function shadowTrial(config, { shadow = [900n, 110n], fill = [100n, 110n], trial = null } = {}) {
+  await versions(config);
+  await setVersionStatus(db, 'v1.1', 'shadow');
+  await patchState(db, { strategy: { activeId: 'v1.0', shadowId: 'v1.1', shadowStartedAt: new Date(T0), probation: null } });
+  await flatMids(24);
+  await savePortfolio(db, 'paper', row(1000n, 0n));
+  await savePortfolio(db, 'shadow', row(shadow[0], shadow[1], { mode: 'shadow', versionId: 'v1.1', startedAt: new Date(T0), trial }));
+  if (fill) await buy('shadow', 'v1.1', fill[0], fill[1], 1800);
+}
+
+test('a shadow trial past LEARN_SHADOW_HOURS that scored within the tolerance of the paper row is proposed once, with its evidence on the version', async () => {
+  const config = testConfig();
+  await shadowTrial(config);
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 23 * HOUR }), [], 'not before 24 h');
+  const actions = await checkTrials({ db, config, nowMs: T0 + 24 * HOUR });
+  assert.deepEqual(actions.map((a) => [a.type, a.body]), [['strategy_propose', { versionId: 'v1.1' }]]);
+  const [cmd] = await pendingCommands(db, { types: ['strategy_propose'] });
+  assert.equal(cmd.by, 'learner');
+  assert.equal(cmd.id, actions[0].commandId);
+  // The shadow: 1000 → 1010 (+1 %), no drawdown, its token share 0 then 10.9 % against a 50 % target.
+  const ev = (await getVersion(db, 'v1.1')).evidence.shadow;
+  assert.equal(ev.mode, 'paper');
+  assert.equal(ev.pass, true);
+  assert.equal(ev.noTrades, false);
+  assert.equal(ev.points, 25);
+  assert.deepEqual([ev.shadow.fills, ev.main.fills], [1, 0]);
+  close(ev.shadow.returnPct, 1);
+  close(ev.shadow.maxDrawdownPct, 0);
+  close(ev.shadow.inventoryDevPct, 39.5627);
+  close(ev.shadow.score, 1 - 0.02 * 39.5627);
+  close(ev.main.returnPct, 0);
+  close(ev.main.inventoryDevPct, 50);
+  close(ev.main.score, -1);
+  assert.equal((await getVersion(db, 'v1.1')).status, 'shadow', 'the status is left to the agent');
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 24 * HOUR + 60_000 }), [], 'queued once: the next check waits for the agent');
+});
+
+test('a shadow that scored below the paper row by more than the tolerance is rejected, with the scores as the reason', async () => {
+  const config = testConfig();
+  await shadowTrial(config, { shadow: [900n, 80n], fill: [100n, 80n] });
+  const [a, ...rest] = await checkTrials({ db, config, nowMs: T0 + 24 * HOUR });
+  assert.deepEqual(rest, []);
+  assert.equal(a.type, 'strategy_reject');
+  assert.equal(a.body.versionId, 'v1.1');
+  assert.equal(a.body.reason, 'shadow scored -4.84 against paper -1.00 (tolerance 0.25)');
+  close(a.evidence.shadow.returnPct, -2);
+  close(a.evidence.shadow.maxDrawdownPct, 2);
+  assert.equal(a.evidence.shadow.breached, false, '2 % is inside the 5 % daily-loss and 15 % drawdown limits');
+  assert.equal((await getVersion(db, 'v1.1')).evidence.shadow.pass, false);
+  assert.equal((await pendingCommands(db, { types: ['strategy_reject'] }))[0].by, 'learner');
+});
+
+test('a shadow its own loss limits blocked is rejected even when it scored well', async () => {
+  const config = testConfig();
+  await shadowTrial(config);
+  await insertDecision(db, {
+    at: new Date(T0 + 2 * HOUR), mode: 'shadow', versionId: 'v1.1', blockNumber: 1, mid: 1, outcome: 'blocked', proposal: null,
+    checks: [{ code: 'daily_loss', ok: false, detail: "today's P&L -60 <= -5% of 1000" }], tradeId: null, error: null,
+  });
+  const [a] = await checkTrials({ db, config, nowMs: T0 + 24 * HOUR });
+  assert.equal(a.type, 'strategy_reject');
+  assert.equal(a.body.reason, 'shadow breached a loss limit');
+  assert.equal(a.evidence.shadow.breached, true);
+});
+
+test('a loss limit the agent recorded on the shadow row\'s trial counts as a breach, and the agent\'s own trial measures go in the evidence', async () => {
+  const config = testConfig();
+  const trial = {
+    startCapitalQuote: 1000, capitalQuote: 1004, tokenValueShare: 0.1, peakCapitalQuote: 1006, maxDrawdownPct: 0.2,
+    inventoryDevPctMs: 40 * 24 * HOUR, ms: 24 * HOUR, atMs: T0 + 24 * HOUR, breaches: [{ code: 'drawdown', at: new Date(T0 + 3 * HOUR) }],
+  };
+  await shadowTrial(config, { trial });
+  const [a] = await checkTrials({ db, config, nowMs: T0 + 24 * HOUR });
+  assert.equal(a.type, 'strategy_reject');
+  assert.equal(a.body.reason, 'shadow breached a loss limit');
+  assert.deepEqual(a.evidence.agentTrial, { returnPct: 0.4, maxDrawdownPct: 0.2, inventoryDevPct: 40, breaches: ['drawdown'] });
+});
+
+test('a trial with no trades by either side passes on the replay evidence alone and says so; one the agent has not started waits', async () => {
+  const config = testConfig();
+  await shadowTrial(config, { shadow: [500n, 500n], fill: null });
+  await savePortfolio(db, 'shadow', row(500n, 500n, { mode: 'shadow', versionId: 'v1.0', startedAt: new Date(T0 - HOUR) }));
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 24 * HOUR }), [], 'the shadow row is still an earlier version\'s');
+  await savePortfolio(db, 'shadow', row(500n, 500n, { mode: 'shadow', versionId: 'v1.1', startedAt: new Date(T0 - HOUR) }));
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 24 * HOUR }), [], 'the row is an earlier trial of this version');
+  assert.equal(await db.collection('commands').countDocuments(), 0);
+  await savePortfolio(db, 'shadow', row(500n, 500n, { mode: 'shadow', versionId: 'v1.1', startedAt: new Date(T0) }));
+  const [a] = await checkTrials({ db, config, nowMs: T0 + 24 * HOUR });
+  assert.equal(a.type, 'strategy_propose');
+  assert.equal(a.evidence.noTrades, true);
+  assert.match(a.evidence.note, /replay evidence alone/);
+  assert.match((await getVersion(db, 'v1.1')).evidence.shadow.note, /replay evidence alone/);
+});
+
+test('when the agent traded live in the trial, the shadow is judged against the live row, by returns', async () => {
+  const config = testConfig();
+  await shadowTrial(config);
+  // The live wallet holds 5000 now: 5x the shadow's capital. It bought 500 → 400 tokens (−2 %).
+  await savePortfolio(db, 'live', row(4500n, 400n));
+  await buy('live', 'v1.0', 500n, 400n, 1800);
+  await insertDecision(db, { at: new Date(T0 + HOUR), mode: 'live', versionId: 'v1.0', blockNumber: 1, mid: 1, outcome: 'wait', proposal: null, checks: [], tradeId: null, error: null });
+  const [a] = await checkTrials({ db, config, nowMs: T0 + 24 * HOUR });
+  assert.equal(a.type, 'strategy_propose');
+  assert.equal(a.evidence.mode, 'live');
+  assert.deepEqual([a.evidence.shadow.fills, a.evidence.main.fills], [1, 1]);
+  close(a.evidence.main.returnPct, -2);
+  close(a.evidence.shadow.returnPct, 1);
+});
+
+test('auto mode queues a proposed version\'s activation only with both keys on and no side switched back on', async () => {
+  const proposed = async (env, { learning, sideOn = false }) => {
+    await clear();
+    const config = testConfig(env);
+    await versions(config, { sideOn });
+    await setVersionStatus(db, 'v1.1', 'proposed');
+    await patchState(db, { 'switches.learning': learning });
+    return config;
+  };
+  let config = await proposed({ LEARN_AUTO_ALLOWED: 'true' }, { learning: true });
+  assert.deepEqual((await checkTrials({ db, config, nowMs: T0 })).map((a) => [a.type, a.body]), [['strategy_activate', { versionId: 'v1.1' }]]);
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 60_000 }), [], 'queued once');
+
+  config = await proposed({}, { learning: true });
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 }), [], 'LEARN_AUTO_ALLOWED is off');
+  config = await proposed({ LEARN_AUTO_ALLOWED: 'true' }, { learning: false });
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 }), [], 'the runtime learning switch is off');
+  config = await proposed({ LEARN_AUTO_ALLOWED: 'true' }, { learning: true, sideOn: true });
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 }), [], 'trending_down buys back on: the operator decides');
+  assert.equal(await db.collection('commands').countDocuments(), 0);
+});
+
+// v1.1 active since T0 on probation until T0 + 48 h, with v1.0 (retired) as the shadow. The paper
+// row (v1.1) and the shadow row (v1.0) each made the buy given ([quote in, tokens out]) half an
+// hour in, or none.
+async function probation(config, { paper = null, shadow = null, rollbackDue = null } = {}) {
+  await versions(config);
+  await setVersionStatus(db, 'v1.1', 'active');
+  await setVersionStatus(db, 'v1.0', 'retired');
+  await patchState(db, { strategy: { activeId: 'v1.1', shadowId: 'v1.0', shadowStartedAt: new Date(T0), probation: { previousId: 'v1.0', until: new Date(T0 + 48 * HOUR) }, ...(rollbackDue ? { rollbackDue } : {}) } });
+  await flatMids(48);
+  await savePortfolio(db, 'paper', paper ? row(1000n - paper[0], paper[1]) : row(1000n, 0n));
+  await savePortfolio(db, 'shadow', row(shadow ? 1000n - shadow[0] : 1000n, shadow ? shadow[1] : 0n, { mode: 'shadow', versionId: 'v1.0', startedAt: new Date(T0) }));
+  if (paper) await buy('paper', 'v1.1', paper[0], paper[1], 1800);
+  if (shadow) await buy('shadow', 'v1.0', shadow[0], shadow[1], 1800);
+}
+
+test('at the end of probation the learner rolls back, to the previous version by name, when it beat the new one by more than the margin', async () => {
+  const config = testConfig();
+  await probation(config, { paper: [100n, 80n], shadow: [100n, 110n] });
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 47 * HOUR }), [], 'probation still running');
+  const [a, ...rest] = await checkTrials({ db, config, nowMs: T0 + 48 * HOUR });
+  assert.deepEqual(rest, []);
+  assert.equal(a.type, 'strategy_rollback');
+  assert.deepEqual(a.body, { toId: 'v1.0', reason: 'probation: v1.0 scored 0.21 against v1.1 -4.84 (margin 0.25)' });
+  assert.equal((await pendingCommands(db, { types: ['strategy_rollback'] }))[0].by, 'learner');
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 48 * HOUR + 60_000 }), [], 'queued once');
+});
+
+test('a probation the new version held, or one with no trades, passes', async () => {
+  let config = testConfig();
+  await probation(config, { paper: [100n, 110n], shadow: [100n, 80n] });
+  let actions = await checkTrials({ db, config, nowMs: T0 + 48 * HOUR });
+  assert.deepEqual(actions.map((a) => [a.type, a.body]), [['strategy_probation_pass', { versionId: 'v1.1' }]]);
+  assert.ok(actions[0].evidence.main.score > actions[0].evidence.shadow.score);
+
+  await clear();
+  config = testConfig();
+  await probation(config);
+  actions = await checkTrials({ db, config, nowMs: T0 + 48 * HOUR });
+  assert.deepEqual(actions.map((a) => [a.type, a.body]), [['strategy_probation_pass', { versionId: 'v1.1' }]]);
+  assert.equal(actions[0].evidence.noTrades, true);
+});
+
+test('no probation pass is queued while the agent\'s own rollback is due', async () => {
+  const config = testConfig();
+  await probation(config, { paper: [100n, 110n], shadow: [100n, 80n], rollbackDue: { reason: 'loss_limit: drawdown on the paper row', at: new Date(T0 + 40 * HOUR) } });
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 48 * HOUR }), []);
+  assert.equal(await db.collection('commands').countDocuments(), 0);
+});
+
+test('without a state document, or with nothing on trial, there is nothing to check', async () => {
+  const config = testConfig();
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 }), []);
+  await versions(config);
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 100 * HOUR }), []);
+  assert.equal(await db.collection('commands').countDocuments(), 0);
+});
