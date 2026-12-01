@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Wallet } = require('ethers');
+const { Wallet, keccak256 } = require('ethers');
 const { createSendContext } = require('../send/context');
 const { runStep } = require('../send/steps');
 const { buildHypeTransfer } = require('../montra/trade');
@@ -50,7 +50,7 @@ test('recover settles a send that landed, by its own bytes, and abandons its fin
   s.world.land(hash);
 
   const log = quietLog();
-  const r = await recover({ db, ctxs: { trading: s.ctx(trading), fee: s.ctx(fee) }, log });
+  const r = await recover({ db, ctxs: { trading: s.ctx(trading), fee: s.ctx(fee) }, log, mayResend: () => true });
 
   assert.deepEqual(r, { settled: 1, unsettled: 0, abandoned: [7] });
   assert.equal((await repo.findSend({ cycleId: 'funding:7', leg: 'funding', step: 'to-owner' })).status, 'mined');
@@ -67,7 +67,7 @@ test('a send that may still land keeps its funding cycle running and is reported
   await heldSend(s, fee, 'funding:8');
   const log = quietLog();
   // Not landed: the node has the transaction but no receipt, so it is waited for, never re-signed.
-  const r = await recover({ db, ctxs: { fee: s.ctx(fee) }, log });
+  const r = await recover({ db, ctxs: { fee: s.ctx(fee) }, log, mayResend: () => true });
   assert.equal(r.unsettled, 1);
   assert.deepEqual(r.abandoned, []);
   assert.equal((await db.collection('funding').findOne({ id: 8 })).status, 'running');
@@ -85,4 +85,54 @@ test('a send from a wallet with no key here, or with sending off in the environm
   assert.equal(r.unsettled, 1);
   assert.ok(log.lines.some((l) => /cannot be settled now/.test(l.message)));
   assert.equal(s.world.sent.length, 1);
+});
+
+// Bytes signed and recorded 'sent' that never reached the node: their nonce is unused, so a resend
+// would broadcast them for the first time.
+async function unbroadcast(s, cycleId) {
+  const raw = await trading.signTransaction({ type: 2, chainId: 99901, nonce: 0, to: W.owner, value: 1n, data: '0x', gasLimit: 21000n, maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 0n });
+  await createSendsRepo(db).recordSend({ cycleId, leg: 'swap', step: 'swap', status: 'sent', raw, hash: keccak256(raw), nonce: 0, dryRun: false, from: trading.address });
+  return keccak256(raw);
+}
+
+// A context whose sender records every resend it is asked for.
+function spiedCtx(s, wallet, resends) {
+  const c = s.ctx(wallet);
+  const inner = c.sender;
+  c.sender = { send: (a) => inner.send(a), resend: (a) => { resends.push(a); return inner.resend(a); } };
+  return c;
+}
+
+test('without leave to re-send, a send that landed is settled by its receipt alone, never through the sender', async () => {
+  const s = setup();
+  await insertFunding(db, { id: 10, mode: 'recipient' });
+  const hash = await heldSend(s, fee, 'funding:10');
+  s.world.land(hash);
+  const resends = [];
+  const log = quietLog();
+  const r = await recover({ db, ctxs: { fee: spiedCtx(s, fee, resends) }, log }); // mayResend defaults to never
+  assert.deepEqual(r, { settled: 1, unsettled: 0, abandoned: [10] });
+  assert.equal((await createSendsRepo(db).findSend({ cycleId: 'funding:10', leg: 'funding', step: 'to-owner' })).status, 'mined');
+  assert.equal(resends.length, 0);
+  assert.equal(s.world.attempts.length, 1, 'only the original broadcast');
+});
+
+test('without leave to re-send, bytes whose nonce is unused are never broadcast; with leave they are', async () => {
+  const s = setup();
+  const hash = await unbroadcast(s, 'trade:5');
+  const resends = [];
+  const log = quietLog();
+  const asked = [];
+  let r = await recover({ db, ctxs: { trading: spiedCtx(s, trading, resends) }, log, mayResend: (row) => { asked.push(row.cycle_id); return false; } });
+  assert.deepEqual(asked, ['trade:5']);
+  assert.equal(r.unsettled, 1);
+  assert.equal(resends.length, 0);
+  assert.equal(s.world.attempts.length, 0);
+  assert.ok(log.lines.some((l) => /still unsettled/.test(l.message) && /never re-sent/.test(l.message)));
+  assert.equal((await createSendsRepo(db).findSend({ cycleId: 'trade:5', leg: 'swap', step: 'swap' })).status, 'sent');
+
+  r = await recover({ db, ctxs: { trading: spiedCtx(s, trading, resends) }, log, mayResend: () => true });
+  assert.equal(r.settled, 1);
+  assert.equal(resends.length, 1);
+  assert.equal(s.world.sent[0].hash, hash, 'the same bytes, broadcast once leave was given');
 });

@@ -2,7 +2,7 @@
 const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { startMongo } = require('../../test/helpers/mongo');
-const { insertTrade, insertTradeOnce, tradesPage, tradeStats } = require('./trades');
+const { insertTrade, insertTradeOnce, hasPendingTrade, tradesPage, tradeStats } = require('./trades');
 
 let mongo;
 let db;
@@ -83,4 +83,13 @@ test('insertTradeOnce keeps one trade per decision: a pending one is completed, 
   await insertTradeOnce(db, trade({ decisionId: null }));
   await insertTradeOnce(db, trade({ decisionId: null }));
   assert.equal(await db.collection('trades').countDocuments({ decisionId: null }), 2);
+});
+
+test('hasPendingTrade says whether a mode has a trade still pending', async () => {
+  assert.equal(await hasPendingTrade(db, 'live'), false);
+  await insertTrade(db, trade({ mode: 'paper', status: 'pending' }));
+  await insertTrade(db, trade({ mode: 'live', status: 'filled' }));
+  assert.equal(await hasPendingTrade(db, 'live'), false);
+  await insertTrade(db, trade({ mode: 'live', status: 'pending' }));
+  assert.equal(await hasPendingTrade(db, 'live'), true);
 });

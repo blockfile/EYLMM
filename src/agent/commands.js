@@ -139,11 +139,22 @@ function planCommand(cmd, { state, config, nowMs }) {
       }
       const cleared = ['operator', 'daily_loss', 'barred'].filter((k) => state.pauses && state.pauses[k]);
       const patch = { 'pauses.operator': null, 'pauses.daily_loss': null, 'pauses.barred': null };
+      // A cleared loss limit would trip again at once on the same numbers. So the next valuation
+      // re-baselines it to the capital then: the day start for a daily-loss pause, the peak for a
+      // kill (the agent's kill is the drawdown's). Each confirmed resume therefore allows a further
+      // MAX_DRAWDOWN_PCT, and the tick records the old and new values on this command.
+      const rebaseline = [];
+      if (state.pauses && state.pauses.daily_loss) {
+        rebaseline.push('daily');
+        patch['rebaseline.daily'] = { commandId: cmd.id, at };
+      }
       if (state.kill) {
         patch.kill = null;
         cleared.push('kill');
+        rebaseline.push('drawdown');
+        patch['rebaseline.drawdown'] = { commandId: cmd.id, at };
       }
-      return { patch, result: { cleared } };
+      return { patch, result: rebaseline.length ? { cleared, rebaseline } : { cleared } };
     }
     case 'live': {
       const patch = {};

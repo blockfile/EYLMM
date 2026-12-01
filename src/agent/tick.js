@@ -32,7 +32,8 @@ const { insertSnapshot, latestSnapshot, snapshotsSince, insertAnomalies, liveAno
 const { swapsSince, poolVolumeSince } = require('../db/swaps');
 const { latestIntel } = require('../db/intel');
 const { runningFunding } = require('../db/funding');
-const { insertTradeOnce, tradeStats } = require('../db/trades');
+const { insertTradeOnce, hasPendingTrade, tradeStats } = require('../db/trades');
+const { noteCommand } = require('../db/commands');
 const { insertDecision, updateDecision, decisionsPage } = require('../db/decisions');
 const { getPortfolio, savePortfolio, upsertDaily } = require('../db/portfolio');
 const { applyCommands, modeOf, fundingLive, emitStatus } = require('./commands');
@@ -80,6 +81,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   let points = []; // { at, blockTime, mid } of the last 24 h, for computeMetrics
   let prevSnapshot = null;
   let lastCapital = null;
+  let lastView = null; // inventory and P&L of the last valuation, for Claude's input (numbers only)
   let rebateShare = 0; // our share of the creator part of the fees our own trades pay
   let lastWritten = { sig: null, at: 0 };
   let stopping = false;
@@ -165,6 +167,53 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     await applyEffects(effects, nowMs);
   }
 
+  // A resume that cleared a kill or the daily-loss pause asked for a re-baseline (commands.js):
+  // at this valuation, after rollDay and before the loss limits, the peak (drawdown) and/or the day
+  // start (daily) become the capital now, so the limit does not trip again on the same numbers.
+  // The current mode's row only. The old and new values go on the command's result and out in a
+  // `status` event. → the portfolio, re-baselined.
+  async function rebaseline({ state, portfolio, val, nowMs }) {
+    const asked = state.rebaseline || {};
+    const kinds = ['drawdown', 'daily'].filter((k) => asked[k]);
+    if (!kinds.length || !Number.isFinite(val.capitalQuote)) return portfolio;
+    const at = new Date(nowMs);
+    const out = { ...portfolio };
+    const patch = {};
+    const byCommand = new Map();
+    for (const k of kinds) {
+      const field = k === 'drawdown' ? 'peakCapitalQuote' : 'dayStartCapitalQuote';
+      const change = { field, from: portfolio[field], to: val.capitalQuote, at };
+      out[field] = val.capitalQuote;
+      patch[`rebaseline.${k}`] = null;
+      const id = asked[k].commandId;
+      byCommand.set(id, { ...(byCommand.get(id) || {}), [k]: change });
+      log.info(`re-baselined ${field} from ${change.from} to ${change.to} after resume #${id}`);
+    }
+    await patchState(db, patch);
+    for (const [id, rebaselined] of byCommand) {
+      const cmd = await noteCommand(db, id, { rebaselined });
+      const command = cmd ? { id: cmd.id, type: cmd.type, status: cmd.status, result: cmd.result } : { id, rebaselined };
+      await emitStatus(db, config, { command, reason: 'rebaseline' });
+    }
+    return out;
+  }
+
+  // Held bytes may be re-broadcast only when their own switch is fully on and the agent is not
+  // killed: trade and gas rows need mode 'live', funding rows need live funding. Any other row is
+  // only observed (receipt, or a confirmed drop), never re-sent; recover() then leaves it unsettled.
+  function mayResendFor(state) {
+    const killed = Boolean(state.kill);
+    const swaps = modeOf({ config, state, tradingAddress }) === 'live';
+    const fund = fundingLive({ config, state });
+    return (row) => {
+      if (killed) return false;
+      const kind = String(row.cycle_id || '').split(':')[0];
+      if (kind === 'trade' || kind === 'gas') return swaps;
+      if (kind === 'funding') return fund;
+      return false;
+    };
+  }
+
   async function lockOrStop() {
     if (await renewLock(db, owner, LEASE_MS, { nowMs: now() })) return;
     lockLost = true;
@@ -194,11 +243,12 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   }
 
   // Live: the wallet is the truth for balances; the stored row keeps cost basis and P&L.
+  // → { portfolio, stored }: the row to value, and the row as stored (null when there is none).
   async function portfolioFor(mode, balances, nowMs) {
     const found = strip(await getPortfolio(db, mode));
-    if (mode === 'paper') return found;
+    if (mode === 'paper') return { portfolio: found, stored: found };
     const p = found || newPortfolio({ startQuoteRaw: balances.quoteRaw, startTokenRaw: balances.tokenRaw, day: utcDay(nowMs) });
-    return { ...p, quoteRaw: String(balances.quoteRaw), tokenRaw: String(balances.tokenRaw) };
+    return { portfolio: { ...p, quoteRaw: String(balances.quoteRaw), tokenRaw: String(balances.tokenRaw) }, stored: found };
   }
 
   // A live fill, booked: the fill itself, then our share of its creator fee as self-rebate (spec
@@ -301,7 +351,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       const trigger = state.intelRequested ? 'operator' : inserted.some((a) => a.severity !== 'info') ? 'anomaly' : 'schedule';
       // Claude sees buildSummary's output only: traders as short hashes, no full address. None of
       // metrics, limits, engine or portfolioView is keyed by an address (the sanitizer rewrites
-      // values, not keys).
+      // values, not keys). portfolioView is the last valuation's inventory and P&L (step 9 comes
+      // after this step), numbers only.
       const summaryInput = buildSummary({
         poolInfo,
         snapshot: {
@@ -309,7 +360,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
           totalFee: read.totalFee, buyFee: read.buyFee, earlyBuyFeeUntil: read.earlyBuyFeeUntil, depth,
         },
         metrics, anomalies, recentSwaps: swaps.slice(-20),
-        portfolioView: lastCapital === null ? null : { mode, capitalQuote: lastCapital }, decisions: await decisionsPage(db, { limit: 5 }),
+        portfolioView: lastView, decisions: await decisionsPage(db, { limit: 5 }),
         limits: state.limits, engine: config.engine,
       });
       const pending = intel.maybeRead({ trigger, summaryInput, rulesState: rules.state, nowMs });
@@ -329,7 +380,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     }
 
     // 9. Valuation at liquidation value (never at mid), and the UTC day.
-    let portfolio = await portfolioFor(mode, balances, nowMs);
+    const found = await portfolioFor(mode, balances, nowMs);
+    let portfolio = found.portfolio;
     const tokenRaw = BigInt(portfolio.tokenRaw);
     let liquidationQuoteRaw;
     try {
@@ -342,7 +394,17 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     const rolled = rollDay(portfolio, { day: utcDay(nowMs), capitalQuote: val.capitalQuote });
     portfolio = rolled.portfolio;
     if (rolled.closedDay) await upsertDaily(db, mode, rolled.closedDay);
+    portfolio = await rebaseline({ state, portfolio, val, nowMs });
+    // While a live trade is pending, the wallet already shows what its fill will book when it
+    // settles: the stored row keeps its own balances, and only rollDay's fields (and a re-baseline)
+    // are saved, so the fill is counted once. This is also the row step 12 books onto.
+    if (mode === 'live' && found.stored && (await hasPendingTrade(db, 'live'))) {
+      portfolio = {
+        ...found.stored, day: portfolio.day, dayStartCapitalQuote: portfolio.dayStartCapitalQuote, peakCapitalQuote: portfolio.peakCapitalQuote, today: portfolio.today,
+      };
+    }
     lastCapital = val.capitalQuote;
+    lastView = { mode, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, unrealizedQuote: val.unrealizedQuote, realizedQuote: Number(portfolio.realizedQuote) || 0 };
     // Saved before step 11: runFunding books into the stored live row, and must find this one.
     await savePortfolio(db, mode, portfolio);
     await lossLimits({ state, portfolio, val, nowMs });
@@ -367,25 +429,35 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
 
   // Step 11: funding when due, and the gas top-up when live. Pause and kill stop both, and so does
   // any unsettled send or a cycle still running. Funding is booked inside runFunding, never here.
-  // Returns true when money may have moved in or out of the trading wallet this tick.
+  // The lock is renewed just before each (outside the try: a lost lock stops the tick, it is never
+  // a funding failure). Returns true when money may have moved in or out of the trading wallet.
   async function funding({ state, mode, nowMs, m, sendsBlocked }) {
     if (stopping || sendsBlocked || activePauses(state, nowMs).length) return false;
     let moved = false;
     if (fundingLive({ config, state }) && ctxs.trading) {
+      let due = null;
       try {
-        const due = await fundingDue({ rpc: readRpc, poolInfo, config, tradingAddress, state, nowMs });
+        due = await fundingDue({ rpc: readRpc, poolInfo, config, tradingAddress, state, nowMs });
         if (due.evaluated) await patchState(db, { lastFundingAt: new Date(nowMs), fundingRequested: false });
-        if (due.due && (await runningFunding(db)).length) log.warn('funding is due, but a cycle is still running: not starting another');
-        else if (due.due) {
-          moved = true;
-          await runFunding({ ctxTrading: ctxs.trading, ctxFee: ctxs.fee, db, poolInfo, config, fundingId: await nextSeq(db, 'funding') });
-        }
       } catch (err) {
-        if (isBarred(err)) await setBarred(err, nowMs);
-        else log.warn(`funding failed: ${err.message}`);
+        log.warn(`funding check failed: ${err.message}`);
+      }
+      if (due && due.due && (await runningFunding(db)).length) log.warn('funding is due, but a cycle is still running: not starting another');
+      else if (due && due.due) {
+        await lockOrStop();
+        if (stopping) return moved;
+        moved = true;
+        try {
+          await runFunding({ ctxTrading: ctxs.trading, ctxFee: ctxs.fee, db, poolInfo, config, fundingId: await nextSeq(db, 'funding') });
+        } catch (err) {
+          if (isBarred(err)) await setBarred(err, nowMs);
+          else log.warn(`funding failed: ${err.message}`);
+        }
       }
     }
     if (mode === 'live' && m && ctxs.trading) {
+      await lockOrStop();
+      if (stopping) return moved;
       try {
         if (await topUpGas({ ctxTrading: ctxs.trading, poolInfo, config, db, balances: m.balances })) moved = true;
       } catch (err) {
@@ -466,6 +538,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // One pass of the tick.
   async function tick() {
     if (lockLost) throw new LockLostError(owner);
+    // Spec 10: without the lease the agent stops at once, before any command, recovery or send.
+    await lockOrStop();
     await init();
     ticks += 1;
     const nowMs = now();
@@ -475,10 +549,11 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     let state = await getState(db, config);
     const mode = modeOf({ config, state, tradingAddress });
 
-    // 2. Live: settle anything that may still be on its way; no new trade until it is.
+    // 2. Live: settle anything that may still be on its way; no new trade until it is. Held bytes
+    // are re-sent only under their own switch (mayResendFor); the rest are only observed.
     let sendsBlocked = false;
     if (mode === 'live' || fundingLive({ config, state })) {
-      const r = await recover({ db, ctxs, log });
+      const r = await recover({ db, ctxs, log, mayResend: mayResendFor(state) });
       sendsBlocked = r.unsettled > 0;
       if (!sendsBlocked && ctxs.trading) await finishPendingTrades();
     }
@@ -531,7 +606,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     if (!(await acquireLock(db, owner, LEASE_MS, { nowMs: now() }))) throw new Error('another ELYMM agent holds the lock; stop it first');
     try {
       await init();
-      await recover({ db, ctxs, log });
+      // The same rule as step 2, from the state as stored: re-send only under a switch fully on.
+      await recover({ db, ctxs, log, mayResend: mayResendFor(await getState(db, config)) });
       await patchState(db, { startedAt: new Date(now()) });
       await emitStatus(db, config, { reason: 'started' });
     } catch (err) {

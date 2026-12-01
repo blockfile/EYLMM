@@ -28,10 +28,18 @@ async function finishCommand(db, id, { status, result = null }) {
   );
 }
 
+// Adds fields to a finished command's result: what the agent did later on its account (the
+// re-baseline after a resume). Returns the command, or null when there is no such command.
+async function noteCommand(db, id, fields) {
+  const $set = {};
+  for (const [k, v] of Object.entries(fields)) $set[`result.${k}`] = v;
+  return db.collection('commands').findOneAndUpdate({ id }, { $set }, { returnDocument: 'after', projection: { _id: 0 } });
+}
+
 // Newest first; `before` is an id: only commands with a smaller id. limit 1..200, default 50.
 async function listCommands(db, { limit = 50, before = null } = {}) {
   const filter = before === null || before === undefined ? {} : { id: { $lt: Number(before) } };
   return db.collection('commands').find(filter, NO_ID).sort({ id: -1 }).limit(clampLimit(limit)).toArray();
 }
 
-module.exports = { insertCommand, pendingCommands, finishCommand, listCommands, COMMAND_TYPES };
+module.exports = { insertCommand, pendingCommands, finishCommand, noteCommand, listCommands, COMMAND_TYPES };

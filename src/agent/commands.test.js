@@ -125,7 +125,9 @@ test('kill holds until resume confirms it: a plain resume is rejected and change
   assert.ok((await getState(db, config)).kill);
   const [confirmed] = await run(config, ['resume', { confirm: 'resume-after-kill' }]);
   assert.equal(confirmed.status, 'applied');
-  assert.deepEqual(confirmed.result, { cleared: ['kill'] });
+  // Clearing a kill re-baselines the drawdown peak at the next valuation, so it does not come straight back.
+  assert.deepEqual(confirmed.result, { cleared: ['kill'], rebaseline: ['drawdown'] });
+  assert.deepEqual((await getState(db, config)).rebaseline, { drawdown: { commandId: confirmed.id, at: new Date(NOW) } });
   assert.equal((await getState(db, config)).kill, null);
 });
 
@@ -169,4 +171,16 @@ test('intel_run and funding_run set their request flags; funding_run needs the r
   const state = await getState(db, config);
   assert.equal(state.intelRequested, true);
   assert.equal(state.fundingRequested, true);
+});
+
+test('a resume that clears the daily-loss pause asks for the day start to be re-baselined; one that clears neither asks nothing', async () => {
+  const config = liveConfig();
+  await getState(db, config);
+  await patchState(db, { 'pauses.daily_loss': { reason: 'the daily loss limit was reached', at: new Date(NOW), until: new Date(NOW + 3600_000) } });
+  const [r] = await run(config, ['resume', {}]);
+  assert.deepEqual(r.result, { cleared: ['daily_loss'], rebaseline: ['daily'] });
+  assert.deepEqual((await getState(db, config)).rebaseline, { daily: { commandId: r.id, at: new Date(NOW) } });
+  const [plain] = await run(config, ['pause', { reason: 'x' }], ['resume', {}]).then((x) => x.slice(1));
+  assert.deepEqual(plain.result, { cleared: ['operator'] });
+  assert.deepEqual((await getState(db, config)).rebaseline, { daily: { commandId: r.id, at: new Date(NOW) } }, 'unchanged');
 });

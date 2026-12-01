@@ -163,6 +163,27 @@ async function settleSend(ctx, row) {
   return settleHeld(ctx, key, row, { kind: 'trade', persist: persistFor(ctx, key) });
 }
 
+// The same row settled by looking only, for when it may not be re-sent (its switch is off, or the
+// agent is killed): its receipt marks it mined or reverted, and the two-phase drop rule (reads
+// only) can mark it dropped. It never broadcasts and never builds. → { hash, receipt } once
+// settled, { dropped: true } once a drop is confirmed, else null: still unsettled.
+async function observeSend(ctx, row) {
+  const key = { cycleId: row.cycle_id, leg: row.leg, step: row.step };
+  const receipt = await ctx.read.call('eth_getTransactionReceipt', [row.hash]);
+  if (receipt) {
+    const ok = receipt.status === '0x1' || receipt.status === 1 || receipt.status === 1n;
+    await ctx.repo.recordSend({ ...key, status: ok ? 'mined' : 'reverted', hash: row.hash, nonce: row.nonce, dryRun: false, from: row.from });
+    if (row.drop_suspect) await ctx.repo.markDropSuspect(key, null);
+    return { hash: row.hash, receipt };
+  }
+  const v = await dropVerdict(ctx, key, row);
+  if (v.act !== 'drop') return null;
+  const note = `dropped: the bytes ${row.hash} at nonce ${row.nonce} can never land; suspected at ${v.suspect.at} and confirmed with the account's mined count at ${v.count}, no receipt and no such transaction`;
+  await ctx.repo.recordSend({ ...key, status: 'dropped', hash: row.hash, nonce: row.nonce, dryRun: false, from: row.from, note });
+  await ctx.repo.markDropSuspect(key, null);
+  return { dropped: true };
+}
+
 // A live send for this step that is signed or sent, so may still be on its way. A leg settles such
 // a row (its approvals) before anything that could stop the leg: a quote, a ceiling, a zero check.
 async function heldRow(ctx, key) {
@@ -170,4 +191,4 @@ async function heldRow(ctx, key) {
   return row && !row.dry_run && (row.status === 'signed' || row.status === 'sent') ? row : null;
 }
 
-module.exports = { runStep, settleSend, heldRow, ledgerSignature, findLogs, gasLimitFor, LegError, movedNothing, refuseZeroQuote, ZERO_QUOTE, DROP_CONFIRM_MS };
+module.exports = { runStep, settleSend, observeSend, heldRow, ledgerSignature, findLogs, gasLimitFor, LegError, movedNothing, refuseZeroQuote, ZERO_QUOTE, DROP_CONFIRM_MS };

@@ -1,8 +1,9 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Wallet } = require('ethers');
-const { HOLDERS, HOOK } = require('../montra/abi');
+const { Wallet, keccak256 } = require('ethers');
+const { HOLDERS, HOOK, LENS } = require('../montra/abi');
+const { RpcError } = require('../rpc/client');
 const { buildHypeTransfer } = require('../montra/trade');
 const { shortHash } = require('../market/price');
 const { DryRunError } = require('../send/dryrun');
@@ -15,7 +16,7 @@ const { getState, patchState } = require('../db/state');
 const { insertDecision } = require('../db/decisions');
 const { insertTrade } = require('../db/trades');
 const { getPortfolio, savePortfolio } = require('../db/portfolio');
-const { insertCommand } = require('../db/commands');
+const { insertCommand, listCommands } = require('../db/commands');
 const { insertFunding } = require('../db/funding');
 const { nextSeq } = require('../db/counters');
 const { ensureIndexes } = require('../db/index');
@@ -42,17 +43,18 @@ test.after(async () => { await mongo.stop(); });
 
 // One agent on the fake chain. Each context's sender is wrapped in a spy before the agent wraps it
 // again in the allowlist, so `sends` (trading) and `feeSends` hold every send that reached the real
-// sender. The contexts are dry unless the environment allows a live action, as agent.js builds them.
+// sender, and `resends` every re-send of held bytes from either. The contexts are dry unless the environment allows a live action, as agent.js builds them.
 async function agentFor({ env = {}, world: worldOpts = {}, switches = null, anthropicClient = null, readRpc = null, sleep = null, withFee = false } = {}) {
   const clock = fakeClock(Date.parse('2026-12-01T12:00:00Z'));
   const world = liveWorld({ now: clock.now, ...worldOpts });
   const config = liveConfig(env);
   const log = quietLog();
   const dryRun = !(config.live.swapsAllowed || (config.live.fundingAllowed && config.funding.mode !== 'off'));
+  const resends = [];
   const spied = (wallet, into) => {
     const c = createSendContext({ config, wallet, repo: createSendsRepo(db), dryRun, read: world.rpc, sendRpc: world.rpc, now: clock.now, sleep: clock.sleep });
     const inner = c.sender;
-    c.sender = { send: (a) => { into.push(a); return inner.send(a); }, resend: (a) => inner.resend(a) };
+    c.sender = { send: (a) => { into.push(a); return inner.send(a); }, resend: (a) => { resends.push(a); return inner.resend(a); } };
     return c;
   };
   const sends = [];
@@ -65,7 +67,7 @@ async function agentFor({ env = {}, world: worldOpts = {}, switches = null, anth
   });
   await getState(db, config);
   if (switches) await patchState(db, { switches });
-  return { clock, world, config, log, ctx, feeCtx, sends, feeSends, agent };
+  return { clock, world, config, log, ctx, feeCtx, sends, feeSends, resends, agent };
 }
 
 // Three quiet ticks with two other traders' swaps (pool volume for the volume-share check), then
@@ -413,4 +415,232 @@ test('a live swap whose approval may have gone out is recorded as an error, neve
   await a.agent.tick();
   assert.equal(await db.collection('decisions').countDocuments({ outcome: { $ne: 'wait' } }), 1, 'no new proposal behind the unsettled approval');
   assert.equal(a.world.sent.length, 1);
+});
+
+// ---- review fix round 1 ----
+
+// Bytes signed and recorded 'sent' that never reached the node: their nonce is unused, so a resend
+// would broadcast them for the first time.
+async function unbroadcast(cycleId) {
+  const raw = await trading.signTransaction({ type: 2, chainId: 99901, nonce: 0, to: W.owner, value: 1n, data: '0x', gasLimit: 21000n, maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 0n });
+  await createSendsRepo(db).recordSend({ cycleId, leg: 'swap', step: 'swap', status: 'sent', raw, hash: keccak256(raw), nonce: 0, dryRun: false, from: trading.address });
+  return keccak256(raw);
+}
+const swapRow = (cycleId) => createSendsRepo(db).findSend({ cycleId, leg: 'swap', step: 'swap' });
+
+// start() runs recovery and then exactly one tick: the loop's sleep stops the agent.
+async function startOnce(opts) {
+  let agent = null;
+  const a = await agentFor({ ...opts, sleep: async () => { agent.stop(); } });
+  agent = a.agent;
+  return a;
+}
+
+test('with LIVE_SWAPS_ALLOWED but the swaps switch off, held trade bytes whose nonce is unused are not re-sent on start or in a tick; with it on they are', async () => {
+  // Funding is fully on, so step 2 runs: it must not settle the swaps switch's row by re-sending it.
+  const a = await startOnce({ env: { ...FUND_ENV, LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner }, world: FUND_WORLD, switches: { swaps: false, funding: true } });
+  a.world.setHype(trading.address, 1000n * E18);
+  const hash = await unbroadcast('trade:5');
+  await a.agent.start();
+  assert.ok(a.log.lines.some((l) => /^tick 1 /.test(l.message)), 'start() ran its tick');
+  assert.equal(a.resends.length, 0);
+  assert.equal(a.world.attempts.length, 0);
+  assert.equal((await swapRow('trade:5')).status, 'sent');
+  assert.equal(await db.collection('funding').countDocuments(), 0, 'and the unsettled row holds funding back');
+
+  await patchState(db, { 'switches.swaps': true });
+  await lock(a);
+  await a.agent.tick();
+  assert.equal(a.resends.length, 1);
+  assert.equal(a.world.sent[0].hash, hash);
+  assert.equal((await swapRow('trade:5')).status, 'mined');
+});
+
+test('with its switch off, a held send whose receipt exists is settled from the receipt alone', async () => {
+  const a = await startOnce({ env: { LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner } });
+  a.world.setHype(trading.address, 1000n * E18);
+  const earlier = createSendContext({ config: a.config, wallet: trading, repo: createSendsRepo(db), dryRun: false, read: a.world.rpc, sendRpc: a.world.rpc, now: a.clock.now, sleep: a.clock.sleep });
+  a.world.state.next = { hold: true };
+  await assert.rejects(runStep(earlier, {
+    cycleId: 'trade:6', leg: 'swap', step: 'swap', kind: 'transfer', cap: 21000n,
+    build: async () => buildHypeTransfer({ to: W.owner, amount: 1n }),
+  }), (err) => err.maybeSent === true);
+  a.world.land(a.world.sent[0].hash);
+  await a.agent.start();
+  assert.equal((await swapRow('trade:6')).status, 'mined');
+  assert.equal(a.resends.length, 0, 'never through the sender');
+  assert.equal(a.world.attempts.length, 1, 'only the original broadcast');
+  assert.ok(a.log.lines.some((l) => /settled from its receipt/.test(l.message)));
+});
+
+test('while killed nothing is re-sent, even with both switches on', async () => {
+  const a = await startOnce({ env: { ...FUND_ENV, LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner }, world: FUND_WORLD, switches: { swaps: true, funding: true } });
+  a.world.setHype(trading.address, 1000n * E18);
+  await patchState(db, { kill: { reason: 'checking', at: new Date(a.clock.now()), by: 'ab12cd34' } });
+  await unbroadcast('trade:7');
+  await a.agent.start(); // recovery at start, then step 2 of a live tick
+  assert.ok(a.log.lines.some((l) => /^tick 1 live/.test(l.message)));
+  assert.equal(a.resends.length, 0);
+  assert.equal(a.world.attempts.length, 0);
+  assert.equal((await swapRow('trade:7')).status, 'sent');
+});
+
+test('a confirmed resume after a drawdown kill re-baselines the peak: the next tick does not kill again, and the agent can trade', async () => {
+  const a = await agentFor();
+  await lock(a);
+  await seedPaper({ dayStartCapitalQuote: 1000, peakCapitalQuote: 1250 });
+  await a.agent.tick();
+  assert.equal((await getState(db, a.config)).kill.by, 'agent');
+  const cmd = await insertCommand(db, { type: 'resume', body: { confirm: 'resume-after-kill' }, by: 'ab12cd34' });
+  a.clock.advance(5000);
+  a.world.externalSwap({ trader: traderA, side: 'buy', quote: 150 });
+  a.world.externalSwap({ trader: traderB, side: 'sell', quote: 150 });
+  const at = new Date(a.clock.now());
+  await a.agent.tick();
+  const state = await getState(db, a.config);
+  assert.equal(state.kill, null, 'not killed again');
+  assert.equal(state.rebaseline.drawdown, null, 'done once');
+  assert.equal((await getPortfolio(db, 'paper')).peakCapitalQuote, 1000);
+  const [row] = await listCommands(db, { limit: 1 });
+  assert.equal(row.id, cmd.id);
+  assert.deepEqual(row.result, {
+    cleared: ['kill'], rebaseline: ['drawdown'],
+    rebaselined: { drawdown: { field: 'peakCapitalQuote', from: 1250, to: 1000, at } },
+  });
+  const status = (await db.collection('events').find({ type: 'status' }).toArray()).filter((e) => e.data.reason === 'rebaseline');
+  assert.equal(status.length, 1);
+  assert.deepEqual(status[0].data.command.result.rebaselined.drawdown.to, 1000);
+
+  a.clock.advance(5000);
+  a.world.setMid(0.000985);
+  await a.agent.tick();
+  assert.equal(await db.collection('trades').countDocuments(), 1);
+  assert.equal((await getState(db, a.config)).kill, null);
+});
+
+test('each confirmed resume allows a further MAX_DRAWDOWN_PCT loss from the capital it re-baselined to', async () => {
+  const a = await agentFor({ env: { HARD_MAX_DAILY_LOSS_PCT: '50', MAX_DAILY_LOSS_PCT: '50' } }); // the daily limit stays out of the way
+  const capital = (q) => db.collection('portfolio').updateOne({ _id: 'paper' }, { $set: { quoteRaw: String(BigInt(q) * E18) } });
+  const resume = () => insertCommand(db, { type: 'resume', body: { confirm: 'resume-after-kill' }, by: 'ab12cd34' });
+  const step = async () => { a.clock.advance(5000); await a.agent.tick(); return getState(db, a.config); };
+  await lock(a);
+  await seedPaper({ dayStartCapitalQuote: 1000, peakCapitalQuote: 1250 });
+  await a.agent.tick();
+  await resume();
+  assert.equal((await step()).kill, null);
+  await capital(860); // 14% under the new peak of 1000
+  assert.equal((await step()).kill, null);
+  await capital(840); // 16%
+  assert.equal((await step()).kill.by, 'agent');
+  await resume();
+  assert.equal((await step()).kill, null);
+  assert.equal((await getPortfolio(db, 'paper')).peakCapitalQuote, 840);
+});
+
+test('a resume after a daily-loss pause re-baselines the day start: the next ticks do not pause again', async () => {
+  const a = await agentFor();
+  await lock(a);
+  await seedPaper({ dayStartCapitalQuote: 1100, peakCapitalQuote: 1100 });
+  await a.agent.tick();
+  assert.ok((await getState(db, a.config)).pauses.daily_loss);
+  const cmd = await insertCommand(db, { type: 'resume', body: {}, by: 'ab12cd34' });
+  const at = new Date(a.clock.now() + 5000);
+  for (let i = 0; i < 2; i += 1) {
+    a.clock.advance(5000);
+    await a.agent.tick();
+    assert.equal((await getState(db, a.config)).pauses.daily_loss, null);
+  }
+  assert.equal((await getPortfolio(db, 'paper')).dayStartCapitalQuote, 1000);
+  const [row] = await listCommands(db, { limit: 1 });
+  assert.equal(row.id, cmd.id);
+  assert.deepEqual(row.result.rebaselined, { daily: { field: 'dayStartCapitalQuote', from: 1100, to: 1000, at } });
+});
+
+test('a live buy pending across ticks, with its tokens already in the wallet, books avgCost once', async () => {
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true' }, switches: { swaps: true, funding: false } });
+  a.world.setHype(trading.address, 1000n * E18);
+  await dipAndTick(a);
+  a.world.state.next = { hold: true }; // the swap is taken and moves the wallet, but no receipt is seen
+  await a.agent.tick();
+  const t = await db.collection('trades').findOne();
+  assert.equal(t.status, 'pending');
+  assert.ok(a.world.balanceOf(W.token, trading.address) > 0n, 'the wallet already holds the tokens');
+  a.clock.advance(5000);
+  await a.agent.tick(); // still unsettled: the stored row keeps its own balances
+  assert.equal((await getPortfolio(db, 'live')).tokenRaw, '0');
+  a.world.land(t.txHash);
+  a.clock.advance(5000);
+  await a.agent.tick();
+  const filled = await db.collection('trades').findOne({ id: t.id });
+  assert.equal(filled.status, 'filled');
+  const live = await getPortfolio(db, 'live');
+  const price = (Number(BigInt(filled.quoteRaw)) / 1e18) / (Number(BigInt(filled.tokenRaw)) / 1e18);
+  assert.ok(Math.abs(live.avgCost - price) / price < 1e-9, `avgCost ${live.avgCost} vs fill price ${price}`);
+  assert.equal(live.today.trades, 1);
+  assert.equal(live.tokenRaw, a.world.balanceOf(W.token, trading.address).toString(), 'the wallet is the truth again');
+});
+
+test('Claude\'s input carries inventory and P&L from the last valuation: numbers only', async () => {
+  const client = fakeAnthropic([okReply(), okReply()]);
+  const a = await agentFor({ env: { ANTHROPIC_API_KEY: 'test-key', PAPER_START_TOKEN: '1000' }, anthropicClient: client });
+  await lock(a);
+  await a.agent.tick();
+  await waitFor(async () => (await db.collection('intel').countDocuments()) > 0);
+  assert.equal((await db.collection('intel').findOne({ id: 1 })).input.summary.inventory, null, 'nothing valued before the first tick');
+  const { valuation: v } = await db.collection('snapshots').findOne();
+  await insertCommand(db, { type: 'intel_run', body: {}, by: 'ab12cd34' });
+  a.clock.advance(5000);
+  await a.agent.tick();
+  await waitFor(async () => (await db.collection('intel').countDocuments()) > 1);
+  const inventory = (await db.collection('intel').findOne({ id: 2 })).input.summary.inventory;
+  assert.deepEqual(inventory, { mode: 'paper', capitalQuote: v.capitalQuote, tokenValueShare: v.tokenValueShare, unrealizedQuote: v.unrealizedQuote, realizedQuote: 0 });
+  assert.ok(v.tokenValueShare > 0 && v.unrealizedQuote < 0, 'real numbers: tokens held, valued after the fee');
+});
+
+test('a lock lost before the tick starts: no command is applied, nothing is read or sent', async () => {
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner }, switches: { swaps: true, funding: false } });
+  a.world.setHype(trading.address, 1000n * E18);
+  await unbroadcast('trade:8');
+  await insertCommand(db, { type: 'pause', body: { reason: 'checking' }, by: 'ab12cd34' });
+  await acquireLock(db, 'someone-else', 60_000, { nowMs: a.clock.now() });
+  await assert.rejects(a.agent.tick(), LockLostError);
+  assert.equal((await listCommands(db, { limit: 1 }))[0].status, 'pending');
+  assert.equal(a.resends.length, 0);
+  assert.equal(a.world.attempts.length, 0);
+  assert.equal(a.world.rpc.calls.length, 0);
+});
+
+test('a lock lost while funding is checked stops the tick before any funding send', async () => {
+  let steal = false;
+  const claimable = LENS.getFunction('creatorClaimable').selector;
+  const a = await agentFor({
+    env: FUND_ENV, world: FUND_WORLD, switches: { swaps: false, funding: true },
+    readRpc: (rpc) => overlayRpc(rpc, {
+      eth_call: async (p, next) => {
+        if (steal && String(p[0].data).startsWith(claimable)) await db.collection('locks').updateOne({ _id: 'agent' }, { $set: { owner: 'someone-else' } });
+        return next();
+      },
+    }),
+  });
+  a.world.setHype(trading.address, 1000n * E18);
+  await lock(a);
+  steal = true; // taken while fundingDue reads what is claimable
+  await assert.rejects(a.agent.tick(), LockLostError);
+  assert.equal(await db.collection('funding').countDocuments(), 0);
+  assert.equal(a.world.attempts.length, 0);
+});
+
+test('Montra\'s bar on a live swap pauses the agent for an hour and emits a status event', async () => {
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true' }, switches: { swaps: true, funding: false } });
+  a.world.setHype(trading.address, 1000n * E18);
+  await dipAndTick(a);
+  a.world.state.next = { refuse: new RpcError({ code: -32005, message: 'barred for an hour', data: { montra: 'barred' } }) };
+  const at = a.clock.now();
+  await a.agent.tick();
+  const { barred } = (await getState(db, a.config)).pauses;
+  assert.deepEqual([barred.at, barred.until], [new Date(at), new Date(at + 3_600_000)]);
+  assert.match(barred.reason, /barred/);
+  assert.deepEqual((await db.collection('events').find({ type: 'status' }).toArray()).map((e) => e.data.reason), ['barred']);
+  assert.equal((await db.collection('decisions').findOne({ outcome: { $ne: 'wait' } })).outcome, 'error');
+  assert.equal(await db.collection('trades').countDocuments(), 0);
 });

@@ -27,6 +27,11 @@ async function insertTradeOnce(db, trade) {
   return updated ? { trade: updated, changed: true } : { trade: await col.findOne({ id: prior.id }), changed: false };
 }
 
+// Whether a trade of this mode is still pending (sent, its fill not yet booked).
+async function hasPendingTrade(db, mode) {
+  return Boolean(await db.collection('trades').findOne({ mode, status: 'pending' }, { projection: { _id: 1 } }));
+}
+
 async function tradesPage(db, { mode = null, limit = 50, before = null } = {}) {
   return db.collection('trades').find(pageFilter({ mode, before }, 'trade')).sort({ id: -1 }).limit(pageSize(limit)).toArray();
 }
@@ -77,4 +82,4 @@ async function tradeStats(db, { mode, nowMs, blockTimeNow, quoteDecimals }) {
   };
 }
 
-module.exports = { insertTrade, insertTradeOnce, tradesPage, tradeStats };
+module.exports = { insertTrade, insertTradeOnce, hasPendingTrade, tradesPage, tradeStats };

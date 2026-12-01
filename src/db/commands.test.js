@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { insertCommand, pendingCommands, finishCommand, listCommands } = require('./commands');
+const { insertCommand, pendingCommands, finishCommand, noteCommand, listCommands } = require('./commands');
 const { startMongo } = require('../../test/helpers/mongo');
 
 let mongo;
@@ -47,4 +47,16 @@ test('listCommands pages newest first by id', async () => {
 
 test('an unknown command type is refused', async () => {
   await assert.rejects(insertCommand(mongo.db, { type: 'sell_everything', by: 'x' }), /unknown command type "sell_everything"/);
+});
+
+test('noteCommand adds fields to a finished command\'s result and keeps the rest', async () => {
+  const { db } = mongo;
+  const c = await insertCommand(db, { type: 'resume', body: {}, by: 'x' });
+  await finishCommand(db, c.id, { status: 'applied', result: { cleared: ['kill'], rebaseline: ['drawdown'] } });
+  const at = new Date('2026-12-01T12:00:00Z');
+  const noted = await noteCommand(db, c.id, { rebaselined: { drawdown: { field: 'peakCapitalQuote', from: 1250, to: 1000, at } } });
+  assert.deepEqual(noted.result, { cleared: ['kill'], rebaseline: ['drawdown'], rebaselined: { drawdown: { field: 'peakCapitalQuote', from: 1250, to: 1000, at } } });
+  assert.equal(noted.status, 'applied');
+  assert.equal(noted._id, undefined);
+  assert.equal(await noteCommand(db, 9999, { x: 1 }), null);
 });
