@@ -12,7 +12,7 @@
     "check": "node scripts/check.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.15.0",
