@@ -104,7 +104,7 @@ test('writeTradeMeasures: every mode, only filled trades, only what is missing, 
   const reverted = await seedFill({ mode: 'paper', status: 'reverted', price: null, blockTime: 1000 });
   const nowSec = 1000 + 1800 + DUE_GRACE_SEC;
 
-  assert.equal(await writeTradeMeasures({ db, poolInfo, nowSec }), 3);
+  assert.equal(await writeTradeMeasures({ db, poolInfo, nowSec, windowDays: 30 }), 3);
   const get = (t) => db.collection('trades').findOne({ id: t.id });
   const p = await get(paper);
   near(p.markouts.m1, 2500); near(p.markouts.m5, 5000); near(p.markouts.m30, -2500);
@@ -119,9 +119,9 @@ test('writeTradeMeasures: every mode, only filled trades, only what is missing, 
   assert.equal('costBps' in r, false);
 
   // nothing left to do, and an existing value is never overwritten
-  assert.equal(await writeTradeMeasures({ db, poolInfo, nowSec }), 0);
+  assert.equal(await writeTradeMeasures({ db, poolInfo, nowSec, windowDays: 30 }), 0);
   await db.collection('trades').updateOne({ id: paper.id }, { $set: { costBps: 7 } });
-  await writeTradeMeasures({ db, poolInfo, nowSec });
+  await writeTradeMeasures({ db, poolInfo, nowSec, windowDays: 30 });
   assert.equal((await get(paper)).costBps, 7);
 });
 
@@ -129,7 +129,7 @@ test('writeTradeMeasures: changes only markouts and costBps of a trade', async (
   await insertSwaps(db, [sw(990, 1), sw(1030, 1.25), sw(1250, 1.5), sw(2000, 0.75)]);
   const t = await seedFill({ price: 1, mid: 0.8, blockTime: 1000 });
   const before = await db.collection('trades').findOne({ id: t.id });
-  await writeTradeMeasures({ db, poolInfo, nowSec: 100000 });
+  await writeTradeMeasures({ db, poolInfo, nowSec: 100000, windowDays: 30 });
   const after = await db.collection('trades').findOne({ id: t.id });
   const { markouts, costBps, ...rest } = after;
   assert.ok(markouts && costBps !== undefined);
@@ -141,12 +141,12 @@ test('writeTradeMeasures: a trade not yet due gets its cost now and its markouts
   const t = await seedFill({ price: 1, mid: 0.8, blockTime: 1000 });
   const get = () => db.collection('trades').findOne({ id: t.id });
 
-  assert.equal(await writeTradeMeasures({ db, poolInfo, nowSec: 1000 + 1800 + DUE_GRACE_SEC - 1 }), 1);
+  assert.equal(await writeTradeMeasures({ db, poolInfo, nowSec: 1000 + 1800 + DUE_GRACE_SEC - 1, windowDays: 30 }), 1);
   let doc = await get();
   near(doc.costBps, 2500);
   assert.equal('markouts' in doc, false);
 
-  assert.equal(await writeTradeMeasures({ db, poolInfo, nowSec: 1000 + 1800 + DUE_GRACE_SEC }), 1);
+  assert.equal(await writeTradeMeasures({ db, poolInfo, nowSec: 1000 + 1800 + DUE_GRACE_SEC, windowDays: 30 }), 1);
   doc = await get();
   near(doc.markouts.m30, -2500);
   near(doc.costBps, 2500);
@@ -156,11 +156,42 @@ test('writeTradeMeasures: a trade with no swap before it keeps no markouts; a mi
   await insertSwaps(db, [sw(5000, 1)]); // everything after the fill
   const t = await seedFill({ price: 1, mid: 1, blockTime: 1000 });
   await db.collection('decisions').deleteMany({});
-  assert.equal(await writeTradeMeasures({ db, poolInfo, nowSec: 100000 }), 1);
+  assert.equal(await writeTradeMeasures({ db, poolInfo, nowSec: 100000, windowDays: 30 }), 1);
   const doc = await db.collection('trades').findOne({ id: t.id });
   assert.equal(doc.costBps, null);
   assert.equal('markouts' in doc, false);
-  assert.equal(await writeTradeMeasures({ db, poolInfo, nowSec: 100000 }), 0); // costBps null is not retried; markouts stay absent
+  assert.equal(await writeTradeMeasures({ db, poolInfo, nowSec: 100000, windowDays: 30 }), 0); // costBps null is not retried; markouts stay absent
+});
+
+// Final-review item 11: a trade whose markouts can never be computed (no swap at or before its
+// horizons) stayed unmeasured, so every cycle's swap query reached back to it, without bound.
+test('writeTradeMeasures: markouts that can never be computed are stored as null once the trade is older than the window plus a day, and never read for again', async () => {
+  await insertSwaps(db, [sw(5000, 1)]); // everything after the fill: no mid at or before its horizons
+  const t = await seedFill({ price: 1, mid: 1, blockTime: 1000 });
+  const get = () => db.collection('trades').findOne({ id: t.id });
+  const stale = 1000 + 2 * 86400; // windowDays 1, plus one day
+  assert.equal(await writeTradeMeasures({ db, poolInfo, nowSec: stale, windowDays: 1 }), 1, 'its costBps; markouts not yet given up on');
+  assert.equal('markouts' in (await get()), false);
+  const spy = spyDb(db);
+  assert.equal(await writeTradeMeasures({ db: spy.db, poolInfo, nowSec: stale + 1, windowDays: 1 }), 1);
+  assert.equal((await get()).markouts, null);
+  assert.deepEqual(spy.readsOf('swaps'), [], 'a stale trade is never what the swap query reaches back for');
+  assert.equal(await writeTradeMeasures({ db, poolInfo, nowSec: stale + 86400, windowDays: 1 }), 0, 'done with it');
+  await assert.rejects(writeTradeMeasures({ db, poolInfo, nowSec: stale }), /windowDays/);
+});
+
+test('writeTradeMeasures: the swap query reaches back no further than the window plus two days, whatever old trade is unmeasured', async () => {
+  await insertSwaps(db, [sw(990, 1), sw(1030, 1.25), sw(1250, 1.5), sw(2000, 0.75)]);
+  await seedFill({ price: 1, mid: 1, blockTime: 1000 }); // long stale by now
+  const recent = 1000 + 40 * 86400;
+  await insertSwaps(db, [sw(recent - 10, 1, 1_000_001), sw(recent + 2000, 1.1, 1_000_002)]);
+  const fresh = await seedFill({ price: 1, mid: 1, blockTime: recent });
+  const spy = spyDb(db);
+  const nowSec = recent + 1800 + DUE_GRACE_SEC;
+  await writeTradeMeasures({ db: spy.db, poolInfo, nowSec, windowDays: 30 });
+  const [read] = spy.readsOf('swaps');
+  assert.ok(read.args[0].blockTime.$gte >= nowSec - 32 * 86400, `the query starts at ${read.args[0].blockTime.$gte}`);
+  assert.ok((await db.collection('trades').findOne({ id: fresh.id })).markouts, 'the recent trade is measured');
 });
 
 async function seedPaperWindow() {

@@ -60,17 +60,24 @@ async function decisionsById(db, ids, projection = NO_ID.projection) {
 }
 
 const isDue = (t, nowSec) => finite(t.blockTime) && nowSec >= t.blockTime + 1800 + DUE_GRACE_SEC;
+const GIVE_UP_EXTRA_SEC = 86400; // markouts still missing a day past the window are never computed
 
 // Sets `markouts` / `costBps` on filled trades of every mode that lack them. costBps goes in at
 // once (null when it can never be computed, so it is not retried); markouts when all three
-// horizons are due. Returns the number of trades updated.
-async function writeTradeMeasures({ db, poolInfo, nowSec }) {
+// horizons are due. Markouts still missing once the trade is older than the window plus a day
+// (no swap at or before a horizon, say) are set to null and never tried again (final review item
+// 11): the measurement reads only the window, and each try made the swap query reach back to the
+// oldest such trade, without bound. Returns the number of trades updated.
+async function writeTradeMeasures({ db, poolInfo, nowSec, windowDays }) {
+  if (!(Number.isFinite(windowDays) && windowDays > 0)) throw new Error(`writeTradeMeasures: windowDays must be above 0, got ${windowDays}`);
+  const giveUpBefore = nowSec - windowDays * 86400 - GIVE_UP_EXTRA_SEC;
+  const givenUp = (t) => finite(t.blockTime) && t.blockTime < giveUpBefore;
   const col = db.collection('trades');
   const trades = await col.find({ status: 'filled', $or: [{ markouts: { $exists: false } }, { costBps: { $exists: false } }] }).toArray();
   if (!trades.length) return 0;
   const decisions = await decisionsById(db, trades.map((t) => t.decisionId));
 
-  const dueTimes = trades.filter((t) => !('markouts' in t) && isDue(t, nowSec)).map((t) => t.blockTime);
+  const dueTimes = trades.filter((t) => !('markouts' in t) && isDue(t, nowSec) && !givenUp(t)).map((t) => t.blockTime);
   let swaps = [];
   if (dueTimes.length) {
     const from = Math.min(...dueTimes) - 86400;
@@ -82,7 +89,9 @@ async function writeTradeMeasures({ db, poolInfo, nowSec }) {
   for (const t of trades) {
     const set = {};
     if (!('costBps' in t)) set.costBps = costBpsFor(t, decisions.get(t.decisionId));
-    if (!('markouts' in t) && isDue(t, nowSec)) {
+    if (!('markouts' in t) && givenUp(t)) {
+      set.markouts = null;
+    } else if (!('markouts' in t) && isDue(t, nowSec)) {
       const m = markoutsFor(t, swaps, poolInfo);
       if (m) set.markouts = m;
     }
@@ -163,7 +172,7 @@ async function measureMode({ db, mode, fromSec, toSec, quoteDecimals = 18 }) {
 }
 
 async function measureAll({ db, poolInfo, nowSec, windowDays }) {
-  await writeTradeMeasures({ db, poolInfo, nowSec });
+  await writeTradeMeasures({ db, poolInfo, nowSec, windowDays });
   const fromSec = nowSec - windowDays * 86400;
   const out = {};
   for (const mode of ['paper', 'live', 'shadow']) out[mode] = await measureMode({ db, mode, fromSec, toSec: nowSec, quoteDecimals: poolInfo.quoteDecimals });

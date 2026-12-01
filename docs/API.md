@@ -673,7 +673,7 @@ Fills and reverts, newest first, paged by `id`. `mode` (`paper`, `live` or `shad
 - `gasWei` and `gasHype`: the gas paid. A paper trade books what the same swap would cost.
 - `txHash`: the Elysium transaction of a live trade. It is `null` on paper.
 - `versionId`: the strategy version that made the decision. `null` on a trade from before versions existed.
-- `markouts`: how the pool's price moved after the fill, in bps, positive when good for us: `m1`, `m5` and `m30` are 1, 5 and 30 minutes later. The learner writes them in its next cycle (every `LEARN_EVERY_HOURS`, default 24) once all three are due; `null` until then.
+- `markouts`: how the pool's price moved after the fill, in bps, positive when good for us: `m1`, `m5` and `m30` are 1, 5 and 30 minutes later. The learner writes them in its next cycle (every `LEARN_EVERY_HOURS`, default 24) once all three are due; `null` until then. They stay `null` for good when they could not be computed by the time the trade is older than `LEARN_WINDOW_DAYS` plus a day (no swap recorded at or before one of the three times).
 - `costBps`: what the fill cost against the pool's mid at the decision, in bps, fee and impact included (negative when it did better than the mid). Written by the learner's next cycle; `null` until then, and when it cannot be measured.
 
 ### `GET /api/pnl?mode=`
