@@ -7,13 +7,28 @@ function toNum(raw, decimals) {
   return Number(formatUnits(BigInt(raw), decimals));
 }
 
+// The shortest round-trip digits of a finite number, written as a plain decimal string: String()
+// gives exponent form for very large and very small values, which the decimal check and parseUnits
+// reject. The digits are exactly those String() chose, so truncating them never rounds up.
+function plainDecimal(n) {
+  const s = String(n);
+  const m = /^(-?)(\d+)(?:\.(\d+))?e([+-]\d+)$/.exec(s);
+  if (!m) return s;
+  const [, sign, int, frac = '', exp] = m;
+  const digits = int + frac;
+  const point = int.length + Number(exp);
+  if (point <= 0) return `${sign}0.${'0'.repeat(-point)}${digits}`;
+  if (point >= digits.length) return `${sign}${digits}${'0'.repeat(point - digits.length)}`;
+  return `${sign}${digits.slice(0, point)}.${digits.slice(point)}`;
+}
+
 // A decimal string or a number → raw base units. Digits past `decimals` are cut (toward zero),
 // never rounded up: a raw amount must not exceed what the decimal says.
 function toRaw(value, decimals) {
   let s;
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) throw new Error(`toRaw: not a finite number: ${value}`);
-    s = value.toFixed(Math.min(decimals, 100));
+    s = plainDecimal(value);
   } else {
     s = String(value).trim();
     if (!/^-?\d+(\.\d+)?$/.test(s)) throw new Error(`toRaw: not a decimal: "${value}"`);

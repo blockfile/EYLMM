@@ -21,6 +21,20 @@ test('toNum and toRaw convert between raw units and whole units', () => {
   assert.throws(() => toRaw(NaN, 18), /not a finite number/);
 });
 
+test('toRaw cuts number input past the decimals, never rounds it up', () => {
+  assert.equal(toRaw(1.2345679, 6), 1_234_567n);
+  assert.equal(toRaw(0.9999999, 6), 999_999n);
+  assert.equal(toRaw(1.9999999, 0), 1n);
+});
+
+test('toRaw takes any finite number in plain decimal, never exponent form', () => {
+  assert.equal(toRaw(1e21, 18), 10n ** 39n);
+  assert.equal(toRaw(1.5e20, 0), 150n * 10n ** 18n);
+  assert.equal(toRaw(-2.5, 1), -25n);
+  assert.equal(toRaw(1e-7, 18), 100_000_000_000n);
+  assert.throws(() => toRaw(Infinity, 18), /not a finite number/);
+});
+
 test('midFromSqrt is quote per token, whichever currency the quote is', () => {
   // sqrtPriceX96 = 2·2⁹⁶: currency1 per currency0 is 4 in raw units.
   const sqrt = 2n * Q96;
