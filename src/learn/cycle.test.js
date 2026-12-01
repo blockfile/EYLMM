@@ -271,6 +271,32 @@ test('a failed research call degrades: the step is marked failed, the search can
   assert.ok(validated.every((c) => typeof c.pass === 'boolean'));
 });
 
+test('the heartbeat keeps beating while a Claude call is out, and a lease lost meanwhile stops the cycle once the call returns', async () => {
+  let calling = false;
+  let during = 0;
+  const researcher = fakeResearcher();
+  const research = researcher.research;
+  // A research call that takes 60 ms (Claude's take up to LEARN_TIMEOUT_MS, longer than the lease).
+  researcher.research = async (input) => {
+    calling = true;
+    try {
+      await new Promise((r) => { setTimeout(r, 60); });
+      return await research(input);
+    } finally {
+      calling = false;
+    }
+  };
+  const s = await setup({ researcher, runnerOpts: { beatMs: 5, heartbeat: async () => { if (calling) during += 1; } } });
+  const cycle = await s.runner.runCycle({ trigger: 'schedule' });
+  assert.equal(cycle.status, 'finished');
+  assert.ok(during >= 3, `${during} heartbeats while the research call was out`);
+
+  // A lease lost during the call: the cycle stops at research, left for the next learner.
+  const lost = s.make({ beatMs: 5, heartbeat: async () => { if (calling) throw new LeaseLostError('learner-1'); } });
+  await assert.rejects(lost.runCycle({ trigger: 'schedule' }), LeaseLostError);
+  assert.deepEqual(Object.keys((await unfinishedCycle(db)).steps), ['collect', 'measure', 'search']);
+});
+
 test('a stop between steps leaves the cycle running; resume carries on at the next step', async () => {
   let stop = false;
   const s = await setup({ collectOpts: { onCall: () => { stop = true; } }, runnerOpts: { shouldStop: () => stop } });

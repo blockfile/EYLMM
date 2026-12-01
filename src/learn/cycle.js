@@ -277,12 +277,14 @@ function explainEvidence(w, validated) {
 // createCycleRunner → { runCycle({ trigger, onStart }), resume() }.
 // - heartbeat(): called before each step, between replays and before every chain read of the
 //   collect step; the learner renews its lease there and throws LeaseLostError when it is gone.
+// - beatMs: how often the heartbeat is called while a Claude call is out (a call may take up to
+//   LEARN_TIMEOUT_MS, longer than the lease).
 // - shouldStop(): checked between steps; true leaves the cycle running, to be resumed.
 // - poolInfo: the own pool (resolved through `rpc` when not given). collect and loadMarkets
 //   replace the default collect step and replay markets (tests pass fakes).
 function createCycleRunner({
   db, rpc, config, researcher = null, now = Date.now, log,
-  poolInfo = null, heartbeat = async () => {}, shouldStop = () => false,
+  poolInfo = null, heartbeat = async () => {}, shouldStop = () => false, beatMs = 10_000,
   collect = collectHistory, loadMarkets = loadReplayMarkets,
 }) {
   const L = config.learn;
@@ -310,6 +312,34 @@ function createCycleRunner({
     const w = cycle.candidates.find((c) => c.id === cycle.winner.candidateId);
     if (!w) throw new Error(`the winner ${cycle.winner.candidateId} is not among the cycle's candidates`);
     return w;
+  }
+
+  // Awaits one of Claude's calls with the heartbeat beating every beatMs meanwhile. → { value, lost }:
+  // lost is the LeaseLostError of a lease lost during the call, for the caller to throw once it
+  // has booked the call's cost.
+  async function withBeats(call) {
+    let stopped = false;
+    let timer = null;
+    let lost = null;
+    const schedule = () => {
+      timer = setTimeout(async () => {
+        try {
+          await heartbeat();
+        } catch (err) {
+          lost = err;
+          return;
+        }
+        if (!stopped) schedule();
+      }, beatMs);
+      if (timer.unref) timer.unref();
+    };
+    schedule();
+    try {
+      return { value: await call(), lost };
+    } finally {
+      stopped = true;
+      clearTimeout(timer);
+    }
   }
 
   // One replay, remembered for the cycle: the evaluation asks again for what the search replayed.
@@ -429,13 +459,15 @@ function createCycleRunner({
         searchTop: top.map((c) => ({ id: c.id, changes: plainChanges(c.changes), training: c.training })),
       });
       let r;
+      let lost = null;
       try {
-        r = await researcher.research(input);
+        ({ value: r, lost } = await withBeats(() => researcher.research(input)));
       } catch (err) {
         if (err instanceof LeaseLostError) throw err;
         r = { diagnosis: [], candidates: [], discarded: [], note: null, error: err.message, costUsd: 0 };
       }
       await addCycleCost(db, cycle._id, r.costUsd);
+      if (lost) throw lost;
       const proposed = Array.isArray(r.candidates) ? r.candidates : [];
       const discarded = Array.isArray(r.discarded) ? r.discarded : [];
       const claude = proposed.filter((c) => Array.isArray(c.applied) && c.applied.length > 0).map((c) => candidateDoc(c, null, true));
@@ -515,13 +547,15 @@ function createCycleRunner({
       let error = null;
       if (researcher) {
         let r;
+        let lost = null;
         try {
-          r = await researcher.explain(scrubIds({ changes, evidence }));
+          ({ value: r, lost } = await withBeats(() => researcher.explain(scrubIds({ changes, evidence }))));
         } catch (err) {
           if (err instanceof LeaseLostError) throw err;
           r = { text: null, error: err.message, costUsd: 0 };
         }
         await addCycleCost(db, cycle._id, r.costUsd);
+        if (lost) throw lost;
         error = r.error || null;
         if (!error && typeof r.text === 'string' && r.text.trim()) text = r.text.trim();
       }
