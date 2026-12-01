@@ -1,5 +1,6 @@
 'use strict';
 const { shortHash } = require('../market/price');
+const { STATE_ORDER } = require('./merge');
 
 // Spec section 4 "Input": a compact, JSON-safe market summary with no full addresses.
 const MAX_SWAPS = 20;
@@ -20,7 +21,25 @@ function sanitize(v) {
   return v;
 }
 
-function buildSummary({ poolInfo, snapshot, metrics, anomalies = [], recentSwaps = [], portfolioView = null, decisions = [], limits = null, engine = null }) {
+const TRACK_FIELDS = ['confirmedPct', 'meanVol', 'meanChangePct', 'pnlQuote'];
+
+// Claude's own track record (src/learn/trackRecord.js) as numbers only: the states in STATE_ORDER
+// with a positive count and finite figures, and the window in hours. null when nothing is usable.
+function trackRecordView(tr) {
+  const by = tr && typeof tr === 'object' && tr.byState && typeof tr.byState === 'object' ? tr.byState : null;
+  if (!by) return null;
+  const byState = {};
+  for (const state of STATE_ORDER) {
+    const row = by[state];
+    if (!row || !Number.isInteger(row.n) || row.n < 1 || !TRACK_FIELDS.every((k) => Number.isFinite(row[k]))) continue;
+    byState[state] = { n: row.n, ...Object.fromEntries(TRACK_FIELDS.map((k) => [k, row[k]])) };
+  }
+  if (!Object.keys(byState).length) return null;
+  const hours = Math.round((tr.to - tr.from) / 3_600_000);
+  return { windowHours: Number.isFinite(hours) && hours > 0 ? hours : null, byState };
+}
+
+function buildSummary({ poolInfo, snapshot, metrics, anomalies = [], recentSwaps = [], portfolioView = null, decisions = [], limits = null, engine = null, trackRecord = null }) {
   const s = snapshot || null;
   return sanitize({
     pool: { tokenSymbol: poolInfo.tokenSymbol, quoteSymbol: poolInfo.quoteSymbol, quoteIsNative: poolInfo.quoteIsNative },
@@ -64,6 +83,7 @@ function buildSummary({ poolInfo, snapshot, metrics, anomalies = [], recentSwaps
     })),
     limits,
     engine,
+    trackRecord: trackRecordView(trackRecord) || undefined,
   });
 }
 

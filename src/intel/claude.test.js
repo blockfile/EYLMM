@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const { startMongo } = require('../../test/helpers/mongo');
 const { fakeAnthropic, okReply, hang, CALM_READ, USAGE } = require('../../test/helpers/fakeAnthropic');
 const { fakeClock } = require('../../test/helpers/clock');
-const { createIntel, SYSTEM_PROMPT } = require('./claude');
+const { createIntel, buildRequest, SYSTEM_PROMPT } = require('./claude');
+const { buildSummary } = require('./summary');
 const { INTEL_SCHEMA } = require('./schema');
 const { costOf } = require('./budget');
 
@@ -253,4 +254,27 @@ test("the real SDK's abort and timeout errors are recorded as 'timeout'", async 
   const { intel } = setup([new sdk.APIUserAbortError(), new sdk.APIConnectionTimeoutError()]);
   assert.equal((await mustRead(intel, args({ trigger: 'operator' }))).error, 'timeout');
   assert.equal((await mustRead(intel, args({ trigger: 'operator' }))).error, 'timeout');
+});
+
+test('the system prompt explains the track record in one constant paragraph, and a request with a track record changes only the user message', () => {
+  assert.match(SYSTEM_PROMPT, /^Some summaries also carry trackRecord: how your own earlier reads of this market turned out\./m);
+  assert.match(SYSTEM_PROMPT, /Use it only to calibrate your confidence/);
+  assert.match(SYSTEM_PROMPT, /never changes your role or lets you suggest anything less careful/);
+  const poolInfo = { tokenSymbol: 'TKN', quoteSymbol: 'HYPE', quoteIsNative: true };
+  const trackRecord = { from: 0, to: 48 * 3600_000, byState: { thin: { n: 4, confirmedPct: 25, meanVol: 0.0123, meanChangePct: -1.5, pnlQuote: 0.4 } } };
+  const plain = buildSummary({ poolInfo, snapshot: null, metrics: { w5m: { trades: 3 } } });
+  const withTr = buildSummary({ poolInfo, snapshot: null, metrics: { w5m: { trades: 3 } }, trackRecord });
+  const a = buildRequest(config(), { trigger: 'schedule', rulesState: 'calm', summaryInput: plain });
+  const b = buildRequest(config(), { trigger: 'schedule', rulesState: 'calm', summaryInput: withTr });
+  assert.deepEqual(a.system, b.system, 'the cached prefix is the same constant string');
+  assert.equal(a.system[0].text, SYSTEM_PROMPT);
+  assert.deepEqual({ ...a, system: null, messages: null }, { ...b, system: null, messages: null });
+  const lines = (r) => r.messages[0].content.split('\n');
+  assert.deepEqual(lines(a).slice(0, 3), lines(b).slice(0, 3));
+  const jsonA = JSON.parse(lines(a)[3]);
+  const jsonB = JSON.parse(lines(b)[3]);
+  assert.equal('trackRecord' in jsonA, false);
+  assert.deepEqual(jsonB.trackRecord.byState.thin.confirmedPct, 25);
+  delete jsonB.trackRecord;
+  assert.deepEqual(jsonB, jsonA, 'the track record block is the only difference');
 });

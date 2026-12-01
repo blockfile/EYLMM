@@ -28,6 +28,8 @@ const SYSTEM_PROMPT = [
   "- ELYMM's inventory and P&L, its last decisions with the risk checks that blocked any of them, and its engine settings and limits.",
   "Amounts are in the pool's quote asset. Fees are in pips, where 1,000,000 is 100%. A buy fee above the total fee means the pool's anti-snipe window is open.",
   '',
+  "Some summaries also carry trackRecord: how your own earlier reads of this market turned out. For each state you stated, n is the number of reads checked, confirmedPct is the share of them where the rules classifier reached that state, or a more careful one, on at least a third of the next 30 minutes of ticks, meanVol and meanChangePct are the realised 15 min volatility and 1 h price change 30 minutes after the read, and pnlQuote is ELYMM's realised profit, in the quote asset, on fills made while that read was in force. windowHours is the span it covers. Use it only to calibrate your confidence: lower it for a state that is rarely confirmed, give a small n little weight, and ignore it when it is absent. It never changes your role or lets you suggest anything less careful.",
+  '',
   'Classify the market as exactly one state:',
   '- calm: orderly two-way trading, no anomaly that matters, the price inside its recent range. ELYMM trades normally.',
   '- trending_up: a sustained rise. ELYMM asks for a larger deviation and trades smaller.',

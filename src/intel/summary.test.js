@@ -53,3 +53,37 @@ test('the market section flags an open anti-snipe window; dates and bigints are 
   assert.doesNotThrow(() => JSON.stringify(s));
   assert.equal(build({ snapshot: null }).market, null);
 });
+const TR = {
+  from: Date.UTC(2026, 11, 1), to: Date.UTC(2026, 11, 1) + 48 * 3600_000,
+  byState: {
+    thin: { n: 4, confirmedPct: 25, meanVol: 0.0123, meanChangePct: -1.5, pnlQuote: 0.4 },
+    volatile: { n: 6, confirmedPct: 66.7, meanVol: 0.02, meanChangePct: 2.1, pnlQuote: -0.2 },
+    bogus: { n: 3, confirmedPct: 1, meanVol: 1, meanChangePct: 1, pnlQuote: 1 },
+    calm: { n: 0, confirmedPct: 0, meanVol: 0, meanChangePct: 0, pnlQuote: 0 },
+    unknown: { n: 2, confirmedPct: null, meanVol: 0, meanChangePct: 0, pnlQuote: 0 },
+  },
+};
+
+test('the track record goes in as numbers only: known states in STATE_ORDER, usable rows, the window in hours', () => {
+  const s = build({ trackRecord: TR });
+  assert.deepEqual(s.trackRecord, {
+    windowHours: 48,
+    byState: {
+      volatile: { n: 6, confirmedPct: 66.7, meanVol: 0.02, meanChangePct: 2.1, pnlQuote: -0.2 },
+      thin: { n: 4, confirmedPct: 25, meanVol: 0.0123, meanChangePct: -1.5, pnlQuote: 0.4 },
+    },
+  });
+  assert.deepEqual(Object.keys(s.trackRecord.byState), ['volatile', 'thin']);
+  assert.ok(!ADDRESS.test(JSON.stringify(s)));
+});
+
+test('without a usable track record the summary is exactly the stage 1 summary', () => {
+  const base = build();
+  assert.ok(!('trackRecord' in base));
+  for (const none of [null, undefined, {}, { byState: {} }, { byState: { calm: { n: 0 } } }, { byState: 'x' }]) {
+    assert.deepEqual(build({ trackRecord: none }), base);
+  }
+  const rest = build({ trackRecord: TR });
+  delete rest.trackRecord;
+  assert.deepEqual(rest, base, 'the track record is the only difference');
+});

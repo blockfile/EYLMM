@@ -31,6 +31,7 @@ const { emitEvent } = require('../db/events');
 const { insertSnapshot, latestSnapshot, snapshotsSince, insertAnomalies, liveAnomalies } = require('../db/market');
 const { swapsSince } = require('../db/swaps');
 const { latestIntel } = require('../db/intel');
+const { latestTrackRecord } = require('../learn/trackRecord');
 const { runningFunding } = require('../db/funding');
 const { insertTradeOnce, hasPendingTrade } = require('../db/trades');
 const { noteCommand } = require('../db/commands');
@@ -557,6 +558,14 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       // metrics, limits, engine or portfolioView is keyed by an address (the sanitizer rewrites
       // values, not keys). portfolioView is the last valuation's inventory and P&L (step 9 comes
       // after this step), numbers only.
+      // Claude's own track record from the latest finished learning cycle (read-only; null when
+      // there is none, which leaves the input exactly as stage 1 built it).
+      let trackRecord = null;
+      try {
+        trackRecord = await latestTrackRecord(db);
+      } catch (err) {
+        log.warn(`track record unavailable for the intel read: ${err.message}`);
+      }
       const summaryInput = buildSummary({
         poolInfo,
         snapshot: {
@@ -565,7 +574,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
         },
         metrics, anomalies, recentSwaps: swaps.slice(-20),
         portfolioView: lastView, decisions: await decisionsPage(db, { limit: 5 }),
-        limits: state.limits, engine: engineFor(config.engine, strategy.view),
+        limits: state.limits, engine: engineFor(config.engine, strategy.view), trackRecord,
       });
       const pending = intel.maybeRead({ trigger, summaryInput, rulesState: rules.state, nowMs });
       if (pending) Promise.resolve(pending).catch((err) => log.warn(`intel read failed: ${err.message}`));

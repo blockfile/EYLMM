@@ -964,3 +964,32 @@ test('a tick applies the operator\'s approval before it reads the market, and le
   assert.equal(a.agent.strategyView().activeId, 'v1.1', 'this tick already runs the approved version');
   assert.deepEqual((await getState(db, a.config)).strategy.probation, { previousId: 'v1.0', until: new Date(t0 + 48 * 3_600_000) });
 });
+
+test('Claude\'s input carries the latest finished cycle\'s track record: numbers only, and nothing when there is no cycle', async () => {
+  const trackRecord = { from: 1, to: 1 + 48 * 3600_000, byState: { thin: { n: 4, confirmedPct: 25, meanVol: 0.0123, meanChangePct: -1.5, pnlQuote: 0.4 } } };
+  const older = { from: 1, to: 2, byState: { calm: { n: 9, confirmedPct: 99, meanVol: 0, meanChangePct: 0, pnlQuote: 0 } } };
+  await db.collection('learning_cycles').insertMany([
+    { _id: 'c1', seq: 1, status: 'finished', trackRecord: older },
+    { _id: 'c2', seq: 2, status: 'finished', trackRecord },
+    { _id: 'c3', seq: 3, status: 'running', trackRecord: older },
+  ]);
+  const client = fakeAnthropic([okReply(), okReply()]);
+  const a = await agentFor({ env: { ANTHROPIC_API_KEY: 'test-key' }, anthropicClient: client });
+  await lock(a);
+  a.world.externalSwap({ trader: traderA, side: 'buy', quote: 150 });
+  await a.agent.tick();
+  await waitFor(async () => (await db.collection('intel').countDocuments()) > 0);
+  const summary = (await db.collection('intel').findOne({ id: 1 })).input.summary;
+  assert.deepEqual(summary.trackRecord, { windowHours: 48, byState: { thin: { n: 4, confirmedPct: 25, meanVol: 0.0123, meanChangePct: -1.5, pnlQuote: 0.4 } } });
+  assert.doesNotMatch(JSON.stringify(client.calls[0]), ADDRESS);
+  assert.match(client.calls[0].messages[0].content, /"trackRecord":\{"windowHours":48/);
+
+  await db.collection('learning_cycles').deleteMany({});
+  await insertCommand(db, { type: 'intel_run', body: {}, by: 'ab12cd34' });
+  a.clock.advance(5000);
+  await a.agent.tick();
+  await waitFor(async () => (await db.collection('intel').countDocuments()) > 1);
+  const second = (await db.collection('intel').findOne({ id: 2 })).input.summary;
+  assert.equal('trackRecord' in second, false, 'no learning cycle: the stage 1 input');
+  assert.equal(client.calls[1].messages[0].content.includes('trackRecord'), false);
+});
