@@ -218,6 +218,7 @@ Stage 1 trades by a fixed table: the same market gets the same response forever.
 - **The learner compares at the end of probation.** It rolls back when the previous version's shadow score beats the new version's score by more than `LEARN_ROLLBACK_MARGIN`. Otherwise probation passes and the previous version stays retired.
 - **An unjudged probation passes.** When no snapshot marked the window (they live 7 days), the learner passes the probation with the note `unjudged: no marks in the window`, which the `probation_passed` event carries.
 - **The operator can roll back at any time**, in any mode, to the previous version or to any version that was active before. It only returns to settings that were already approved.
+- **A rollback leaves no proposal standing.** Any version waiting as `proposed` is rejected with it (`superseded by rollback to <toId>`), and the agent refuses to shadow or activate a version measured against another version than the active one (`stale_parent`), whoever asks: it was never compared with what it would replace.
 - **Nothing ends a trial or probation by the agent's clock.** The learner checks every minute. With no learner running, a trial or probation simply continues, and only the agent's own loss-limit rollback applies.
 
 **A crash in the middle of a strategy command.** The agent saves what a strategy command will do (its plan) before it writes anything. If it is cut short, the next start finishes that saved plan as it was decided, even if the environment changed in between (`LEARN_AUTO_ALLOWED`, for instance).

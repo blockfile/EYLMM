@@ -968,7 +968,7 @@ The strategy the agent trades now, and what is being tried. A strategy is a set 
     - `proposed`: passed its trial, and waits for the operator;
     - `active`;
     - `retired`: replaced by a newer version;
-    - `rejected`: failed its trial, was rejected by the operator, or was in its trial when the active version was rolled back;
+    - `rejected`: failed its trial, was rejected by the operator, or was in its trial or proposed when the active version was rolled back;
     - `rolled_back`: it was active, and an earlier version replaced it.
   - `explanation`: Claude's plain-language reason, at most about 120 words. It is a fixed template listing the changes when Claude was not available, and `null` on the baseline.
   - `reason`: why a version was rejected or rolled back, `null` otherwise.
@@ -1915,6 +1915,7 @@ Body `{}`. It asks for a funding cycle on the next tick, if anything can be clai
 Body `{ "versionId": "v1.2" }`. It makes a `proposed` version the active one and starts its probation. The version it replaces keeps running on paper as a shadow for `LEARN_PROBATION_HOURS`, and the agent rolls back by itself if the daily-loss pause or the drawdown kill trips meanwhile. It answers `202` with a command (see above).
 - `400 bad_request` when `versionId` is not of the form `v1.<number>`, or the body has another field. `404 not_found` when there is no such version.
 - The agent rejects the command when the version is not `proposed` (its `result.code` is `"wrong_status"` in `GET /api/operator/commands`).
+- It also rejects it with `"stale_parent"` when the version was measured against another version than the active one (its `parentId` is not the active version): it was never compared with the version it would replace.
 - Approving never turns live trading on or off.
 
 ### `POST /api/operator/strategy/reject`
@@ -1926,6 +1927,7 @@ Body `{ "versionId": "v1.2", "reason": "…" }`. `reason` is 1 to 200 characters
 Body `{ "toId": "v1.1", "reason": "…" }`. Both fields are optional. It makes an earlier version active again: `toId` if given; otherwise, during a probation, the version it replaced; otherwise the version retired last.
 - The target must have been active before. The agent rejects the command otherwise (`never_active`), and when the target is already active (`already_active`).
 - The current version is marked `rolled_back`, with `reason`. Any probation ends, and so does a candidate's shadow trial: that candidate is rejected, because it was measured against the version rolled back.
+- Every `proposed` version is rejected too, with the reason `"superseded by rollback to <toId>"`: it was measured against a version that is no longer active, and approving it later would undo the rollback. The command's `result.versions` lists each change.
 - `404 not_found` when `toId` names no version.
 - It is allowed in every mode, because it only returns to settings that were active before.
 

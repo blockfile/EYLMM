@@ -255,10 +255,20 @@ function strategyPlan(st, writes, changes, learning) {
   };
 }
 
+// A version is measured against its parent (its replay baseline and its shadow trial's active row):
+// one whose parent is not the active version was never compared with it (final review item 1).
+// → a refusal, or null.
+function staleParent(v, st) {
+  if (v.parentId === st.activeId) return null;
+  return refuse('stale_parent', `${v._id} was measured against ${v.parentId || 'no version'}, but ${st.activeId} is active: it was never compared with the active version`);
+}
+
 // strategy_rollback (stage 2 spec 4.1, 4.3): to `toId`, else the probation's previous version, else
 // the version retired last. Only to a version that was active before and is not now: it returns to
 // settings already approved, so it is allowed in any mode. A probation ends; so does a candidate's
-// shadow trial, rejected, since it was measured against the version rolled back.
+// shadow trial, rejected, since it was measured against the version rolled back. Every proposed
+// version is rejected too (final review item 1): it was measured against a version that is no
+// longer active, and approving it later would silently undo the rollback.
 function planRollback(st, versions, body, by, at) {
   const lastRetired = [...versions.values()]
     .filter((x) => x.status === 'retired' && x._id !== st.activeId)
@@ -275,6 +285,8 @@ function planRollback(st, versions, body, by, at) {
   if (current) writes.push(move(current, 'rolled_back', at, reason ? { reason } : {}));
   const trial = !st.probation && st.shadowId ? versions.get(st.shadowId) : null;
   if (trial && trial.status === 'shadow') writes.push(move(trial, 'rejected', at, { reason: 'the active version was rolled back during its shadow trial' }));
+  const proposed = [...versions.values()].filter((x) => x.status === 'proposed').sort((a, b) => a.seq - b.seq);
+  for (const p of proposed) writes.push(move(p, 'rejected', at, { reason: `superseded by rollback to ${toId}` }));
   writes.push(move(target, 'active', at));
   return strategyPlan(st, writes, { activeId: toId, shadowId: null, shadowStartedAt: null, probation: null },
     { reason: 'rolled_back', versionId: toId, detail: { fromId: st.activeId, reason, by: actor(by) } });
@@ -301,6 +313,8 @@ function planStrategy(type, body, { by, state, config, nowMs, versions }) {
       if (st.shadowId) return refuse('trial_running', `the shadow trial of ${st.shadowId} is running: one trial at a time`);
       const proposed = [...versions.values()].find((x) => x.status === 'proposed');
       if (proposed) return refuse('proposal_waiting', `${proposed._id} is proposed and waits for the operator: no shadow trial until it is approved or rejected`);
+      const stale = staleParent(v, st);
+      if (stale) return stale;
       return strategyPlan(st, [move(v, 'shadow', at)], { shadowId: v._id, shadowStartedAt: at }, { reason: 'shadow_started', versionId: v._id });
     }
     case 'strategy_propose':
@@ -317,6 +331,9 @@ function planStrategy(type, body, { by, state, config, nowMs, versions }) {
       if (v.status !== 'proposed') return refuse('wrong_status', `${v._id} is ${v.status}: only a proposed version can be activated`);
       const active = versions.get(st.activeId);
       if (!active) return refuse('unknown_version', `the active version ${st.activeId} is not in strategies`);
+      // The operator's approval too: a version measured against another was never compared with this one.
+      const stale = staleParent(v, st);
+      if (stale) return stale;
       // Auto mode (spec 9): any activation but the operator's (the learner's) needs both keys, and
       // leaves a side switched back on to the operator.
       if (actor(by) !== 'operator') {

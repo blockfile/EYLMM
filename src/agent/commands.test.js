@@ -331,9 +331,9 @@ async function strategyWorld(env = {}) {
 }
 
 // A learned version as Task 2 stores one (spec 3.2), in the status given; edgeBps 60 unless `params`.
-async function putVersion(config, id, { status = 'candidate', params = null, activatedAt = null, retiredAt = null } = {}) {
+async function putVersion(config, id, { status = 'candidate', params = null, activatedAt = null, retiredAt = null, parentId = 'v1.0' } = {}) {
   await db.collection('strategies').insertOne({
-    _id: id, seq: Number(id.slice(3)) + 1, label: id, parentId: 'v1.0', source: 'learned',
+    _id: id, seq: Number(id.slice(3)) + 1, label: id, parentId, source: 'learned',
     params: params || withParam(baselineParams(config), 'edgeBps', 60), changes: [{ param: 'edgeBps', from: 50, to: 60 }], cycleId: 'c1',
     status, statusAt: new Date(NOW - HOUR), createdAt: new Date(NOW - 2 * HOUR), activatedAt, retiredAt,
     evidence: { replay: null, stress: null, own: null, shadow: null }, explanation: null, reason: null,
@@ -601,6 +601,51 @@ test('a rollback during a candidate\'s shadow trial ends the trial: the candidat
   ]);
   assert.deepEqual(await strategyNow(config), NO_STRATEGY);
   assert.match((await versionOf('v1.2')).reason, /rolled back during its shadow trial/);
+});
+
+// Final-review item 1 (the review's probe): v1.1 active, its child v1.2 proposed, the operator
+// rolls back to v1.0. Before the fix the learner's activation of v1.2 was then applied (edgeBps
+// 50 -> 78.125, past the 25 % a promotion may move it), undoing the rollback.
+test('a rollback rejects every proposed version as superseded, so the learner cannot activate one on top of it', async () => {
+  const config = await strategyWorld({ LEARN_AUTO_ALLOWED: 'true' });
+  const base = baselineParams(config);
+  const p11 = withParam(base, 'edgeBps', 62.5);
+  await retire('v1.0', NOW - DAY);
+  await putVersion(config, 'v1.1', { status: 'active', params: p11, activatedAt: new Date(NOW - DAY) });
+  await putVersion(config, 'v1.2', { status: 'proposed', params: withParam(p11, 'edgeBps', 78.125), parentId: 'v1.1' });
+  await setStrategy({ activeId: 'v1.1' });
+  await patchState(db, { 'switches.learning': true });
+  const [rb] = await run(config, ['strategy_rollback', { toId: 'v1.0' }]);
+  assert.equal(rb.status, 'applied');
+  assert.deepEqual(rb.result.versions, [
+    { id: 'v1.1', from: 'active', to: 'rolled_back' },
+    { id: 'v1.2', from: 'proposed', to: 'rejected' },
+    { id: 'v1.0', from: 'retired', to: 'active' },
+  ]);
+  const v12 = await versionOf('v1.2');
+  assert.deepEqual([v12.status, v12.reason, v12.statusAt], ['rejected', 'superseded by rollback to v1.0', new Date(NOW)]);
+
+  const [act] = await runAs('learner', config, ['strategy_activate', { versionId: 'v1.2' }]);
+  assert.deepEqual([act.status, act.result.code], ['rejected', 'wrong_status']);
+  assert.equal((await strategyNow(config)).activeId, 'v1.0', 'the rollback stands');
+  assert.equal((await versionOf('v1.0')).params.edgeBps, 50);
+});
+
+test('a version measured against another than the active one is refused stale_parent: the learner\'s and the operator\'s activation, and its shadow trial', async () => {
+  const config = await strategyWorld({ LEARN_AUTO_ALLOWED: 'true' });
+  await patchState(db, { 'switches.learning': true });
+  // v1.0 is active; v1.3 and v1.4 were made against v1.1 (rolled back since, say).
+  await putVersion(config, 'v1.3', { status: 'proposed', parentId: 'v1.1' });
+  await putVersion(config, 'v1.4', { parentId: 'v1.1' });
+  const [byLearner] = await runAs('learner', config, ['strategy_activate', { versionId: 'v1.3' }]);
+  const [byOperator] = await run(config, ['strategy_activate', { versionId: 'v1.3' }]);
+  await db.collection('strategies').updateOne({ _id: 'v1.3' }, { $set: { status: 'rejected' } }); // no proposal waiting
+  const [shadow] = await runAs('learner', config, ['strategy_shadow', { versionId: 'v1.4' }]);
+  assert.deepEqual(codes([byLearner, byOperator, shadow]), [['rejected', 'stale_parent'], ['rejected', 'stale_parent'], ['rejected', 'stale_parent']]);
+  assert.match(byOperator.result.message, /v1\.3 was measured against v1\.1, but v1\.0 is active/);
+  assert.deepEqual([await statusOf('v1.0'), await statusOf('v1.4')], ['active', 'candidate']);
+  assert.deepEqual(await strategyNow(config), NO_STRATEGY);
+  assert.deepEqual(await learningEvents(), []);
 });
 
 test('applyRollback: the agent\'s own rollback during probation, by the agent with its trigger, with no command', async () => {

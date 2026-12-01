@@ -404,3 +404,7 @@ Where the build differs from the sections above. The sections stay as designed; 
 - **`LEARN_RPC_PER_SEC` defaults to 2, not 5.** An `eth_getLogs` weighs 10 on Montra's RPC, the per-address allowance (6,000 a minute) is shared with the agent, and the first backfill is heavy. The README recommends a separate `READ_RPC_URL` for the learner. Sections 5.2 and 14 are changed to match.
 - **The learner's lease is renewed by a heartbeat** between steps, between replays and between chain reads (at most every 20 s), since the first collect can take hours.
 - **Shadow rows stay out of lists.** Decision and trade pages with no `mode` leave shadow rows out; `?mode=shadow` lists them.
+
+Final-review fixes (2026-12-02):
+
+- **A rollback leaves no proposal standing.** `strategy_rollback` also moves every `proposed` version to `rejected`, with the reason `superseded by rollback to <toId>`: each was measured against a version that is no longer active, and approving one later would silently undo the rollback (and could move a number twice the step bound away from the active version). The agent also refuses `strategy_shadow` and every `strategy_activate`, the operator's approval included, with `stale_parent` when the version's `parentId` is not the active version: it was never compared with what it would replace.
