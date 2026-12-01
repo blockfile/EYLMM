@@ -1,0 +1,59 @@
+'use strict';
+
+const STATE_ID = 'agent';
+const PAUSE_KEYS = ['operator', 'daily_loss', 'barred', 'claude'];
+
+function defaultState(config) {
+  return {
+    ingestCursor: null,
+    ref: null,
+    switches: { swaps: false, funding: false },
+    limits: { ...config.limits },
+    pauses: { operator: null, daily_loss: null, barred: null, claude: null },
+    kill: null,
+    lastIntelAt: null,
+    intelRequested: false,
+    fundingRequested: false,
+    lastFundingAt: null,
+    lastGasTopupAt: null,
+    lastTickAt: null,
+    lastGoodReadAt: null,
+    startedAt: null,
+  };
+}
+
+// The one state document ({ _id: 'agent', … }), created with defaults on the first call: limits
+// start as a copy of config.limits, both switches off. A stored document is returned as it is.
+async function getState(db, config) {
+  return db.collection('state').findOneAndUpdate(
+    { _id: STATE_ID },
+    { $setOnInsert: defaultState(config) },
+    { upsert: true, returnDocument: 'after' },
+  );
+}
+
+// `$set` of the patch; dotted paths ('pauses.operator', 'switches.swaps') are allowed.
+async function patchState(db, patch) {
+  const coll = db.collection('state');
+  if (!patch || Object.keys(patch).length === 0) return coll.findOne({ _id: STATE_ID });
+  const doc = await coll.findOneAndUpdate({ _id: STATE_ID }, { $set: patch }, { returnDocument: 'after' });
+  if (!doc) throw new Error('patchState: there is no state document yet; call getState first');
+  return doc;
+}
+
+// What stops trading now: kill first (it has no end), then every pause still in force.
+// A pause with until: null lasts until it is cleared; one whose until has passed is over.
+function activePauses(state, nowMs) {
+  const out = [];
+  if (state.kill) out.push({ by: 'kill', reason: state.kill.reason, until: null });
+  for (const by of PAUSE_KEYS) {
+    const p = state.pauses && state.pauses[by];
+    if (!p) continue;
+    const until = p.until ? new Date(p.until) : null;
+    if (until && until.getTime() <= nowMs) continue;
+    out.push({ by, reason: p.reason, until });
+  }
+  return out;
+}
+
+module.exports = { getState, patchState, activePauses, defaultState, PAUSE_KEYS, STATE_ID };
