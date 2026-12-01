@@ -162,7 +162,7 @@ Probation and rollback work the same in approval and auto mode.
 
 ### 5.1 Swap records keep liquidity and tick
 
-`decodeSwap` keeps the PoolManager `Swap` event's `liquidity` and `tick` with `sqrtPriceX96`. Stage 1 swap documents lack them; the replay treats such a swap as carrying the last known liquidity, and the learner backfills the missing values for the own token once (5.3).
+`decodeSwap` keeps the PoolManager `Swap` event's `liquidity`, `tick` and `fee` (as `lpFeePips`) with `sqrtPriceX96`. Stage 1 swap documents lack them; the replay treats such a swap as carrying the last known liquidity, and the learner backfills the missing values for the own token once (5.3).
 
 ### 5.2 Other tokens (the corpus)
 
@@ -220,7 +220,8 @@ The first 6 h before each segment are replayed as warm-up (the EMA, the metric w
   - our own simulated price impact over the last 60 min is carried into the next fills of the same side, decaying linearly to zero over `LEARN_IMPACT_DECAY_MIN` (10), so that repeated buys into a dip pay for each other.
 - **Model error.** For every own paper fill in the window, `impact.js` prices the same trade from the last swap at or before the fill's block (not the decision's, so the price moving during the paper latency is not counted as model error) and compares it with the fill's real quote. The cycle stores the median and the 90th percentile of the absolute error in bps. With at least 20 such fills and a median above `LEARN_MAX_MODEL_ERROR_BPS` (25), the cycle refuses to propose and says why.
 
-- **Known limits of the model.** It does not model a separate LP fee in the pool key, or Montra's floor on sells at the opening price. The model-error gate above is what catches a pool where either matters.
+- **The LP fee.** Past a pool's LP line (docs 223, 263-269, 1432), the pool also charges its LP fee on its own input, compounding with the hook's fee. Each swap record keeps the `Swap` event's `fee` as `lpFeePips` (docs 1150), the steps carry it, and `quoteOut` applies v4's `amountRemainingLessFee = floor(amount × (1e6 − lpFeePips) / 1e6)` to what the pool swaps. A row without `lpFeePips` (stage 1 rows not yet backfilled) takes the last known value, else 0.
+- **Known limit of the model.** It does not model Montra's floor on sells at the opening price. The model-error gate above is what catches a pool where it matters.
 
 ### 7.3 Running a version (`run.js`)
 
