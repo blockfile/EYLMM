@@ -199,3 +199,31 @@ test('no public response carries signed bytes, a key or a sends row', async () =
     assert.ok(!/"raw"\s*:/.test(r.text), `${p} has a raw field`);
   }
 });
+
+test('market history: a window that is an Object.prototype member is a 400, not a 500', async () => {
+  for (const w of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+    const r = await get(`/api/market/history?window=${w}`);
+    assert.equal(r.status, 400, w);
+    assert.equal(r.body.error.code, 'bad_request', w);
+  }
+});
+
+test('free-text errors lose URLs, long hex and addresses, and are capped, on decisions, funding and intel', async () => {
+  const nasty = `request failed url="https://rpc.example/v2/SECRETKEY" tx="0x02f8${'ab'.repeat(100)}" from ${STRANGER} ${'x'.repeat(400)}`;
+  await db.collection('decisions').updateOne({ id: seeded.wait.id }, { $set: { error: nasty, checks: [{ ok: false, code: 'balance', detail: nasty }] } });
+  await db.collection('funding').updateOne({ id: 1 }, { $set: { error: nasty } });
+  await db.collection('intel').updateMany({}, { $set: { error: nasty } });
+  for (const p of ['/api/decisions', '/api/funding', '/api/intel', '/api/intel/latest']) {
+    const r = await get(p);
+    assert.equal(r.status, 200, p);
+    assert.ok(!r.text.includes('SECRETKEY'), `${p} leaks a url`);
+    assert.ok(!r.text.includes('rpc.example'), `${p} leaks a host`);
+    assert.ok(!r.text.includes('02f8'), `${p} leaks signed bytes`);
+    assert.ok(!r.text.toLowerCase().includes(STRANGER.slice(2).toLowerCase()), `${p} leaks an address`);
+    assert.match(r.text, /\[url\]/, p);
+    assert.match(r.text, /\[hex\]/, p);
+  }
+  const d = (await get('/api/decisions')).body.items.find((x) => x.id === seeded.wait.id);
+  assert.ok(d.error.length <= 303);
+  assert.ok(d.checks[0].detail.length <= 303);
+});

@@ -7,6 +7,8 @@ const { decisionsPage } = require('../db/decisions');
 const { tradesPage } = require('../db/trades');
 const { getPortfolio, dailyPage } = require('../db/portfolio');
 const { fundingPage } = require('../db/funding');
+const { rateLimit } = require('./ratelimit');
+const { sseHandler } = require('./sse');
 const { modeOf } = require('../agent/commands');
 const {
   statusView, marketView, historyPoint, swapView, anomalyView, decisionView, tradeView, pnlView, dailyView, fundingView, limitsView, intelJson, ALIVE_MS,
@@ -68,56 +70,60 @@ async function historyPoints(db, { since, windowMs }) {
   return rows.slice(-MAX_POINTS);
 }
 
-function publicRouter({ db, config, now = Date.now }) {
+function publicRouter({ db, config, now = Date.now, log = null }) {
   const r = express.Router();
+  // The limiter is on each public route, not on the router: a path that falls through this router
+  // (an operator route, an unknown path) is never counted against the public quota.
+  const limited = rateLimit({ perMin: config.api.publicRatePerMin, now });
+  const get = (path, ...handlers) => r.get(path, limited, ...handlers);
   const context = async () => {
     const state = await readState(db);
     return { state, pool: state && state.info ? state.info.pool : null };
   };
   const currentMode = (state) => modeOf({ config, state: state || {}, tradingAddress: state && state.info ? state.info.tradingAddress : null });
 
-  r.get('/health', wrap(async (req, res) => {
+  get('/health', wrap(async (req, res) => {
     const state = await readState(db);
     const last = state && state.lastTickAt ? new Date(state.lastTickAt) : null;
     res.json({ ok: true, agentAlive: last ? now() - last.getTime() <= ALIVE_MS : false, lastTickAt: last ? last.toISOString() : null });
   }));
 
-  r.get('/status', wrap(async (req, res) => {
+  get('/status', wrap(async (req, res) => {
     const [state, snap] = await Promise.all([readState(db), latestSnapshot(db)]);
     res.json(statusView({ config, state, effectiveState: snap ? snap.effectiveState ?? null : null, nowMs: now() }));
   }));
 
-  r.get('/market', wrap(async (req, res) => {
+  get('/market', wrap(async (req, res) => {
     const snap = await latestSnapshot(db);
     if (!snap) throw new HttpError(503, 'no_data', 'the agent has not written a snapshot yet');
     const probe = snap.depth ? null : await db.collection('snapshots').findOne({ depth: { $ne: null } }, { sort: { at: -1 }, projection: { at: 1, depth: 1 } });
     res.json(marketView(snap, { depth: probe }));
   }));
 
-  r.get('/market/history', wrap(async (req, res) => {
+  get('/market/history', wrap(async (req, res) => {
     const window = req.query.window === undefined ? '1h' : String(req.query.window);
-    if (!HISTORY[window]) throw new HttpError(400, 'bad_request', 'window: 1h, 24h or 7d');
+    if (!Object.hasOwn(HISTORY, window)) throw new HttpError(400, 'bad_request', 'window: 1h, 24h or 7d');
     const to = now();
     const since = new Date(to - HISTORY[window]);
     const points = await historyPoints(db, { since, windowMs: HISTORY[window] });
     res.json({ window, from: since.toISOString(), to: new Date(to).toISOString(), points: points.map(historyPoint) });
   }));
 
-  r.get('/swaps', wrap(async (req, res) => {
+  get('/swaps', wrap(async (req, res) => {
     const { limit, before } = pageArgs(req.query, 'swap');
     const { pool } = await context();
     const rows = await swapsPage(db, { limit, before });
     res.json(page(rows.map((s) => swapView(s, pool)), limit, (s) => s.cursor));
   }));
 
-  r.get('/anomalies', wrap(async (req, res) => {
+  get('/anomalies', wrap(async (req, res) => {
     const { limit, before } = pageArgs(req.query, 'anomaly');
     const nowMs = now();
     const [live, rows] = await Promise.all([liveAnomalies(db, new Date(nowMs)), anomaliesPage(db, { limit, before })]);
     res.json({ live: live.map((a) => anomalyView(a, nowMs)), ...page(rows.map((a) => anomalyView(a, nowMs)), limit, (a) => a.id) });
   }));
 
-  r.get('/intel/latest', wrap(async (req, res) => {
+  get('/intel/latest', wrap(async (req, res) => {
     const [doc, snap] = await Promise.all([latestIntel(db), latestSnapshot(db)]);
     res.json({
       intel: doc ? intelJson(doc) : null,
@@ -125,13 +131,13 @@ function publicRouter({ db, config, now = Date.now }) {
     });
   }));
 
-  r.get('/intel', wrap(async (req, res) => {
+  get('/intel', wrap(async (req, res) => {
     const { limit, before } = pageArgs(req.query);
     const rows = await intelPage(db, { limit, before });
     res.json(page(rows.map(intelJson), limit, (d) => d.id));
   }));
 
-  r.get('/decisions', wrap(async (req, res) => {
+  get('/decisions', wrap(async (req, res) => {
     const { limit, before } = pageArgs(req.query);
     const mode = modeArg(req.query, null);
     const { pool } = await context();
@@ -139,7 +145,7 @@ function publicRouter({ db, config, now = Date.now }) {
     res.json(page(rows.map((d) => decisionView(d, pool)), limit, (d) => d.id));
   }));
 
-  r.get('/trades', wrap(async (req, res) => {
+  get('/trades', wrap(async (req, res) => {
     const { limit, before } = pageArgs(req.query);
     const { state, pool } = await context();
     const mode = modeArg(req.query, currentMode(state));
@@ -147,7 +153,7 @@ function publicRouter({ db, config, now = Date.now }) {
     res.json({ mode, ...page(rows.map((t) => tradeView(t, pool)), limit, (t) => t.id) });
   }));
 
-  r.get('/pnl', wrap(async (req, res) => {
+  get('/pnl', wrap(async (req, res) => {
     const { state, pool } = await context();
     const mode = modeArg(req.query, currentMode(state));
     const [p, snap] = await Promise.all([getPortfolio(db, mode), latestSnapshot(db)]);
@@ -155,7 +161,7 @@ function publicRouter({ db, config, now = Date.now }) {
     res.json(pnlView(p, { mode, pool, snapshot: snap }));
   }));
 
-  r.get('/pnl/daily', wrap(async (req, res) => {
+  get('/pnl/daily', wrap(async (req, res) => {
     const { limit, before } = pageArgs(req.query, 'day');
     const { state } = await context();
     const mode = modeArg(req.query, currentMode(state));
@@ -163,16 +169,18 @@ function publicRouter({ db, config, now = Date.now }) {
     res.json({ mode, ...page(rows.map(dailyView), limit, (d) => d.day) });
   }));
 
-  r.get('/funding', wrap(async (req, res) => {
+  get('/funding', wrap(async (req, res) => {
     const { limit, before } = pageArgs(req.query);
     const { pool } = await context();
     const rows = await fundingPage(db, { limit, before });
     res.json(page(rows.map((f) => fundingView(f, pool)), limit, (f) => f.id));
   }));
 
-  r.get('/limits', wrap(async (req, res) => {
+  get('/limits', wrap(async (req, res) => {
     res.json(limitsView({ config, state: await readState(db) }));
   }));
+
+  get('/stream', sseHandler({ db, config, now, log }));
 
   return r;
 }

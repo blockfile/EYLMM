@@ -107,3 +107,71 @@ test('a permanent gap is held for the timeout, then skipped', async () => {
   assert.deepEqual(named(frames).map((f) => f.id), [String(base + 1), String(base + 3)]);
   assert.ok(at3 >= GAP_MS - 20, `seq ${base + 3} came after ${at3} ms, before the ${GAP_MS} ms hold`);
 });
+
+// Fix round 1: timers, a poison event, a failing database read.
+function countingTimers() {
+  const t = { active: 0, setInterval: (...a) => { t.active += 1; return setInterval(...a); }, clearInterval: (h) => { t.active -= 1; clearInterval(h); } };
+  return t;
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('a client that leaves during set-up leaves no timer running; a normal one clears both on close', async () => {
+  const timers = countingTimers();
+  let release;
+  const slow = new Promise((r) => { release = r; });
+  const app = express();
+  app.get('/slow', sseHandler({ db, config, now: () => NOW, pollMs: 20, keepAliveMs: 50, timers, latest: () => slow }));
+  app.get('/ok', sseHandler({ db, config, now: () => NOW, pollMs: 20, keepAliveMs: 50, timers }));
+  const srv = await listen(app);
+  try {
+    const ac = new AbortController();
+    const pending = fetch(`${srv.base}/slow`, { signal: ac.signal }).catch(() => null);
+    await sleep(60);
+    ac.abort();
+    await pending;
+    await sleep(60);
+    release(0);
+    await sleep(120);
+    assert.equal(timers.active, 0, 'no interval started or left over after an abort during set-up');
+    await readSse(`${srv.base}/ok`, { until: (f, raw) => raw.length > 0 });
+    await sleep(100);
+    assert.equal(timers.active, 0, 'both intervals cleared when the stream closes');
+  } finally { await srv.close(); }
+});
+
+test('an event that cannot be rendered is skipped and logged; the next one is delivered', async () => {
+  const base = 3000;
+  const logged = [];
+  await db.collection('events').insertOne({ seq: base + 1, type: 'decision', data: { proposal: { action: 'buy', amountInRaw: 'not-a-number' } }, at: new Date() });
+  await rawEvent(base + 2);
+  const app = express();
+  app.get('/s', sseHandler({ db, config, now: () => NOW, pollMs: 20, keepAliveMs: 5000, gapMs: GAP_MS, log: { error: (m) => logged.push(m) } }));
+  const srv = await listen(app);
+  try {
+    const { frames } = await readSse(`${srv.base}/s`, { headers: { 'last-event-id': String(base) }, until: (f) => named(f).length >= 1 });
+    assert.deepEqual(named(frames).map((f) => f.id), [String(base + 2)]);
+    assert.equal(logged.length, 1);
+    assert.match(logged[0], /skipped event 3001 \(decision\)/);
+  } finally { await srv.close(); }
+});
+
+test('a failing database read retries without advancing the cursor, and is logged', async () => {
+  const base = 4000;
+  await rawEvent(base + 1);
+  let failing = true;
+  const flaky = { collection: (n) => (n === 'events' && failing ? { find: () => { throw new Error('connection reset'); } } : db.collection(n)) };
+  const logged = [];
+  const app = express();
+  app.get('/s', sseHandler({ db: flaky, config, now: () => NOW, pollMs: 20, keepAliveMs: 5000, log: { error: (m) => logged.push(m) } }));
+  const srv = await listen(app);
+  try {
+    const reading = readSse(`${srv.base}/s`, { headers: { 'last-event-id': String(base) }, until: (f) => named(f).length >= 1 });
+    await sleep(120);
+    failing = false;
+    const { frames, raw } = await reading;
+    assert.match(raw, /: events unavailable, retrying/);
+    assert.deepEqual(named(frames).map((f) => f.id), [String(base + 1)]);
+    assert.equal(logged.length, 1, 'logged once, rate-limited');
+    assert.match(logged[0], /connection reset/);
+  } finally { await srv.close(); }
+});

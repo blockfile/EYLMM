@@ -21,15 +21,32 @@ async function latestSeq(db) {
 // can be visible before N. The tailer therefore delivers only a gapless run: at a gap it holds the
 // cursor and waits up to gapMs, measured from when that gap was first seen, for the missing seq
 // to appear. After that the seq is taken as lost (an insert that never happened) and skipped.
-function sseHandler({ db, config, now = Date.now, pollMs = 1000, keepAliveMs = 15_000, gapMs = 5000, gapClock = Date.now }) {
+function sseHandler({
+  db, config, now = Date.now, pollMs = 1000, keepAliveMs = 15_000, gapMs = 5000, gapClock = Date.now,
+  log = null, latest = latestSeq, timers = { setInterval, clearInterval },
+}) {
   return async function stream(req, res, next) {
+    // Registered before any await, so a client that leaves during set-up leaves nothing running.
+    let closed = false;
+    let pollTimer = null;
+    let aliveTimer = null;
+    const stop = () => {
+      closed = true;
+      if (pollTimer) timers.clearInterval(pollTimer);
+      if (aliveTimer) timers.clearInterval(aliveTimer);
+      pollTimer = null;
+      aliveTimer = null;
+    };
+    res.on('close', stop);
+
     let last;
     try {
       last = parseSeq(req.get('last-event-id') ?? req.query.lastEventId);
-      if (last === null) last = await latestSeq(db);
+      if (last === null) last = await latest(db);
     } catch (err) {
       return next(err);
     }
+    if (closed || res.destroyed) { stop(); return undefined; }
     res.status(200).set({
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
@@ -39,9 +56,9 @@ function sseHandler({ db, config, now = Date.now, pollMs = 1000, keepAliveMs = 1
     res.flushHeaders();
     res.write('retry: 3000\n\n');
 
-    let closed = false;
     let busy = false;
     let gap = null; // { seq, since }: the missing seq the cursor is held at
+    let lastDbLog = 0;
     async function poll() {
       if (closed || busy) return;
       busy = true;
@@ -59,24 +76,29 @@ function sseHandler({ db, config, now = Date.now, pollMs = 1000, keepAliveMs = 1
               if (gapClock() - gap.since < gapMs) { held = true; break; }
             }
             gap = null;
-            res.write(frame(eventView(ev, { config, pool, nowMs: now() })));
+            let out = null;
+            try {
+              out = frame(eventView(ev, { config, pool, nowMs: now() }));
+            } catch (err) {
+              // A stored event that cannot be rendered is skipped, never allowed to stop the stream.
+              if (log) log.error(`sse: skipped event ${ev.seq} (${ev.type}): ${err && err.message}`);
+            }
+            if (out) res.write(out);
             last = ev.seq;
           }
           if (held || events.length < BATCH) break;
         }
-      } catch {
+      } catch (err) {
+        // The database read failed: the cursor has not moved, so the next poll retries.
+        const t = gapClock();
+        if (log && t - lastDbLog >= 10_000) { lastDbLog = t; log.error(`sse: reading events failed: ${err && err.message}`); }
         if (!closed) res.write(': events unavailable, retrying\n\n');
       } finally {
         busy = false;
       }
     }
-    const pollTimer = setInterval(poll, pollMs);
-    const aliveTimer = setInterval(() => { if (!closed) res.write(': keep-alive\n\n'); }, keepAliveMs);
-    res.on('close', () => {
-      closed = true;
-      clearInterval(pollTimer);
-      clearInterval(aliveTimer);
-    });
+    pollTimer = timers.setInterval(poll, pollMs);
+    aliveTimer = timers.setInterval(() => { if (!closed) res.write(': keep-alive\n\n'); }, keepAliveMs);
     poll();
     return undefined;
   };

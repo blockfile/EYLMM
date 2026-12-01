@@ -45,6 +45,29 @@ function scrub(v) {
   return v;
 }
 
+// Free text the agent stored from an exception (ethers messages embed request URLs, which may carry
+// an API key, and signed transaction bytes): URLs and long hex runs are replaced, addresses hashed,
+// the length capped. A tx hash (64 hex) is left alone.
+const URL_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'`<>]+/g;
+const LONG_HEX = /(?:0x)?[0-9a-fA-F]{65,}/g;
+const MAX_ERROR = 300;
+function safeError(v) {
+  if (typeof v !== 'string') return v ?? null;
+  const out = scrub(v.replace(URL_RE, '[url]').replace(LONG_HEX, '[hex]'));
+  return out.length > MAX_ERROR ? `${out.slice(0, MAX_ERROR)}...` : out;
+}
+// safeError on every string inside a value (a check's detail may be text or an object).
+function safeDeep(v) {
+  if (typeof v === 'string') return safeError(v);
+  if (Array.isArray(v)) return v.map(safeDeep);
+  if (v && typeof v === 'object') {
+    const out = {};
+    for (const [k, x] of Object.entries(v)) out[k] = safeDeep(x);
+    return out;
+  }
+  return v;
+}
+
 const dec = (pool, which) => (pool ? pool[which] : null);
 const inDecimals = (side, pool) => dec(pool, side === 'sell' ? 'tokenDecimals' : 'quoteDecimals');
 const outDecimals = (side, pool) => dec(pool, side === 'sell' ? 'quoteDecimals' : 'tokenDecimals');
@@ -186,11 +209,11 @@ function decisionView(d, pool) {
     mid: num(d.mid),
     ref: num(d.ref),
     outcome: d.outcome,
-    error: d.error ?? null,
+    error: safeError(d.error ?? null),
     tradeId: d.tradeId ?? null,
     effective: d.effective ? { state: d.effective.state, source: d.effective.source, reasons: d.effective.reasons || [] } : null,
     proposal: d.proposal ? proposalView(d.proposal, pool) : null,
-    checks: (d.checks || []).map((c) => ({ ok: Boolean(c.ok), code: c.code, detail: toJson(c.detail ?? null) })),
+    checks: (d.checks || []).map((c) => ({ ok: Boolean(c.ok), code: c.code, detail: safeDeep(toJson(c.detail ?? null)) })),
   };
 }
 
@@ -290,7 +313,7 @@ function fundingView(f, pool) {
     toOwner: human(f.toOwnerRaw, qd),
     toOwnerRaw: str(f.toOwnerRaw),
     steps: (f.steps || []).map((x) => ({ name: x.name, hash: x.hash ?? null, status: x.status })),
-    error: f.error ? scrub(f.error) : null,
+    error: safeError(f.error ?? null),
   };
 }
 
@@ -315,7 +338,8 @@ function limitsView({ config, state }) {
 
 // A stored intel document (or the already-public view the agent emits) as the public JSON: the
 // intelView fields only, so Claude's raw input and output never leave the server.
-const intelJson = (doc) => scrub(toJson(intelView(doc)));
+const publicIntel = (view) => ({ ...scrub(toJson(view)), error: safeError(view.error ?? null) });
+const intelJson = (doc) => publicIntel(intelView(doc));
 
 // One `events` row as the SSE frame's { id, type, data }. `data` is the same object the matching
 // REST route returns for one item; `status` adds the `command` or `reason` that caused it.
@@ -328,7 +352,7 @@ function eventView(ev, { config, pool, nowMs }) {
     case 'trade': data = tradeView(d, pool); break;
     case 'anomaly': data = anomalyView(d, nowMs); break;
     case 'funding': data = fundingView(d, pool); break;
-    case 'intel': data = scrub(toJson(d)); break; // the agent emits intelView(doc) already
+    case 'intel': data = publicIntel(d); break; // the agent emits intelView(doc) already
     case 'status':
       data = { ...statusView({ config, state: d.state, effectiveState: d.effectiveState ?? null, nowMs }), command: toJson(d.command ?? null), reason: d.reason ?? null };
       break;
@@ -338,6 +362,6 @@ function eventView(ev, { config, pool, nowMs }) {
 }
 
 module.exports = {
-  toJson, scrub, statusView, marketView, historyPoint, swapView, anomalyView, decisionView, tradeView, pnlView, dailyView,
+  toJson, scrub, safeError, statusView, marketView, historyPoint, swapView, anomalyView, decisionView, tradeView, pnlView, dailyView,
   fundingView, commandView, limitsView, eventView, intelJson, PAPER_BIAS, ALIVE_MS,
 };

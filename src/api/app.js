@@ -2,12 +2,12 @@
 const express = require('express');
 const cors = require('cors');
 const { publicRouter, HttpError } = require('./public');
-const { sseHandler } = require('./sse');
-const { rateLimit } = require('./ratelimit');
 
 // The API (spec 8): JSON only, CORS from CORS_ORIGINS, public routes rate-limited per IP, errors
 // as { error: { code, message } }. It holds no key and loads no sender. `log` is optional.
-function createApp({ db, config, now = Date.now, log = null }) {
+// `operator` is Task 16's router, mounted at /api/operator beside the public one and never rate-limited
+// by the public limiter (it has its own key check).
+function createApp({ db, config, now = Date.now, log = null, operator = null }) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 'loopback'); // behind a local nginx: req.ip is the client's
@@ -20,9 +20,8 @@ function createApp({ db, config, now = Date.now, log = null }) {
   }));
   app.use(express.json({ limit: '16kb' }));
 
-  const limiter = rateLimit({ perMin: config.api.publicRatePerMin, now });
-  app.get('/api/stream', limiter, sseHandler({ db, config, now }));
-  app.use('/api', limiter, publicRouter({ db, config, now }));
+  if (operator) app.use('/api/operator', operator);
+  app.use('/api', publicRouter({ db, config, now, log }));
 
   app.use((req, res) => res.status(404).json({ error: { code: 'not_found', message: `no route ${req.method} ${req.path}` } }));
   // A 500 says something went wrong, never what: no database or host names to a stranger.

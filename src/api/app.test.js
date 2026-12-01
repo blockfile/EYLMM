@@ -14,8 +14,8 @@ let db;
 test.before(async () => { mongo = await startMongo(); db = mongo.db; await db.dropDatabase(); await ensureIndexes(db); });
 test.after(async () => { await mongo.stop(); });
 
-async function withApp(env, fn, appDb = db) {
-  const server = await listen(createApp({ db: appDb, config: liveConfig(env) }));
+async function withApp(env, fn, appDb = db, extra = {}) {
+  const server = await listen(createApp({ db: appDb, config: liveConfig(env), ...extra }));
   try { return await fn(server.base); } finally { await server.close(); }
 }
 
@@ -55,6 +55,21 @@ test('public routes are rate-limited per address (PUBLIC_RATE_PER_MIN)', async (
     assert.equal(third.status, 429);
     assert.ok(Number(third.headers.get('retry-after')) > 0);
   });
+});
+
+test('the public limit counts public routes only: unknown /api paths and a mounted operator router do not use it up', async () => {
+  const express = require('express');
+  const operator = express.Router();
+  operator.post('/pause', (req, res) => res.json({ ok: true }));
+  await withApp({ PUBLIC_RATE_PER_MIN: '2' }, async (base) => {
+    for (let i = 0; i < 6; i += 1) assert.equal((await request(base, '/api/nope')).status, 404);
+    for (let i = 0; i < 6; i += 1) assert.equal((await request(base, '/api/operator/pause', { method: 'POST', body: {} })).status, 200);
+    assert.equal((await request(base, '/api/health')).status, 200);
+    assert.equal((await request(base, '/api/health')).status, 200);
+    assert.equal((await request(base, '/api/health')).status, 429);
+    assert.equal((await request(base, '/api/stream')).status, 429, 'the stream shares the public quota');
+    assert.equal((await request(base, '/api/operator/pause', { method: 'POST', body: {} })).status, 200, 'still not limited');
+  }, db, { operator });
 });
 
 test('GET /api/stream is an event stream', async () => {
