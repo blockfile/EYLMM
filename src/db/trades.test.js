@@ -1,0 +1,71 @@
+'use strict';
+const { test, before, after, beforeEach } = require('node:test');
+const assert = require('node:assert/strict');
+const { startMongo } = require('../../test/helpers/mongo');
+const { insertTrade, tradesPage, tradeStats } = require('./trades');
+
+let mongo;
+let db;
+before(async () => {
+  mongo = await startMongo();
+  db = mongo.db;
+});
+after(async () => { await mongo.stop(); });
+beforeEach(async () => { await db.collection('trades').deleteMany({}); });
+
+const E18 = 10n ** 18n;
+const NOW = 100000; // chain time of the latest read
+const q = (n) => (BigInt(n) * E18).toString();
+const trade = (o) => ({ mode: 'paper', decisionId: 1, side: 'buy', status: 'filled', blockNumber: 1, blockTime: NOW - 10, amountInRaw: q(1), amountOutRaw: '0', quoteRaw: q(1), tokenRaw: '0', price: 1, expectedOutRaw: '0', minOutRaw: '0', slippageBps: 0, impactBps: 0, feeRaw: '0', gasWei: '0', txHash: null, at: new Date(), ...o });
+const stats = () => tradeStats(db, { mode: 'paper', nowMs: NOW * 1000, blockTimeNow: NOW, quoteDecimals: 18 });
+
+test('insertTrade assigns ids; tradesPage is newest first, by mode, with before', async () => {
+  const a = await insertTrade(db, trade({ amountInRaw: 5n }));
+  const b = await insertTrade(db, trade({ mode: 'live' }));
+  const c = await insertTrade(db, trade({}));
+  assert.ok(a.id < b.id && b.id < c.id);
+  assert.equal((await db.collection('trades').findOne({ id: a.id })).amountInRaw, '5');
+  assert.deepEqual((await tradesPage(db, { mode: 'paper' })).map((t) => t.id), [c.id, a.id]);
+  assert.deepEqual((await tradesPage(db, { limit: 1, before: c.id })).map((t) => t.id), [b.id]);
+});
+
+test('tradeStats on the chain clock: windows, a pending buy landing now, reverts counted only as attempts', async () => {
+  await insertTrade(db, trade({ blockTime: NOW - 4000, quoteRaw: q(10), impactBps: 30 }));
+  await insertTrade(db, trade({ side: 'sell', blockTime: NOW - 1000, quoteRaw: q(4), impactBps: 20 }));
+  await insertTrade(db, trade({ status: 'reverted', blockTime: NOW - 500, quoteRaw: '0', amountInRaw: q(5), impactBps: 50 }));
+  await insertTrade(db, trade({ status: 'pending', blockTime: null, blockNumber: null, quoteRaw: '0', amountInRaw: q(2), impactBps: 10 }));
+  await insertTrade(db, trade({ blockTime: NOW - 90000, quoteRaw: q(100) }));
+  await insertTrade(db, trade({ mode: 'live', side: 'sell', blockTime: NOW - 10, quoteRaw: q(7) }));
+  const s = await stats();
+  assert.deepEqual(s, {
+    lastBuyAt: new Date(NOW * 1000),
+    lastSellAt: new Date((NOW - 1000) * 1000),
+    lastTradeAt: new Date(NOW * 1000),
+    tradesLastHour: 3,
+    ourImpact60mBps: 30,
+    ourVol60mQuote: 6,
+    netBuy24hQuote: 8,
+  });
+});
+
+test('without a pending trade, the last buy is the last filled buy and the last trade may be a revert', async () => {
+  await insertTrade(db, trade({ blockTime: NOW - 4000 }));
+  await insertTrade(db, trade({ status: 'reverted', blockTime: NOW - 500, quoteRaw: '0' }));
+  const s = await stats();
+  assert.deepEqual(s.lastBuyAt, new Date((NOW - 4000) * 1000));
+  assert.deepEqual(s.lastTradeAt, new Date((NOW - 500) * 1000));
+  assert.equal(s.lastSellAt, null);
+});
+
+test('a pending sell counts as a sell now but never lowers net buying', async () => {
+  await insertTrade(db, trade({ blockTime: NOW - 2000, quoteRaw: q(10) }));
+  await insertTrade(db, trade({ side: 'sell', status: 'pending', blockTime: null, quoteRaw: '0', amountInRaw: q(9000), expectedOutRaw: q(9) }));
+  const s = await stats();
+  assert.deepEqual(s.lastSellAt, new Date(NOW * 1000));
+  assert.equal(s.netBuy24hQuote, 10);
+  assert.equal(s.ourVol60mQuote, 19);
+});
+
+test('no trades yet gives nulls and zeros', async () => {
+  assert.deepEqual(await stats(), { lastBuyAt: null, lastSellAt: null, lastTradeAt: null, tradesLastHour: 0, ourImpact60mBps: 0, ourVol60mQuote: 0, netBuy24hQuote: 0 });
+});
