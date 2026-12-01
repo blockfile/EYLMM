@@ -1,0 +1,19 @@
+'use strict';
+
+// Spec 5.1 step 7. Claude's clamped suggest multiplies in after these.
+// thresholdMult null means n/a: the state never trades, so no threshold applies.
+const row = (thresholdMult, sizeMult, allowBuys, allowSells) => Object.freeze({ thresholdMult, sizeMult, allowBuys, allowSells });
+
+const STATE_TABLE = Object.freeze({
+  calm: row(1, 1, true, true),
+  trending_up: row(1.25, 0.75, true, true),
+  trending_down: row(1.5, 0.5, false, true),
+  thin: row(1.5, 0.5, true, true),
+  volatile: row(2, 0.5, true, true),
+  manipulated: row(null, 0, false, false),
+  unknown: row(null, 0, false, false),
+});
+
+const rowFor = (state) => (Object.prototype.hasOwnProperty.call(STATE_TABLE, state) ? STATE_TABLE[state] : STATE_TABLE.unknown);
+
+module.exports = { STATE_TABLE, rowFor };
