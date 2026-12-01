@@ -911,3 +911,16 @@ test('item 11: the MONTRA pairing (an ERC-20 quote that is currency1): pool read
   assert.equal(live.tokenRaw, t.tokenRaw);
   assert.equal(BigInt(live.quoteRaw), 1000n * E18 - amountIn);
 });
+
+test('item 5: stop() while start() waits for the lock: start() returns without taking it, and nothing runs', async () => {
+  let agent = null;
+  const a = await agentFor({ sleep: async (ms) => { a.clock.advance(ms); if (a.clock.now() - t0 >= 10_000) agent.stop(); } });
+  agent = a.agent;
+  const t0 = a.clock.now();
+  await acquireLock(db, 'crashed-agent', 60_000, { nowMs: t0 - 30_000 }); // 30 s of its lease left
+  await a.agent.start();
+  assert.equal((await db.collection('locks').findOne({ _id: 'agent' })).owner, 'crashed-agent', 'never taken');
+  assert.ok(!a.log.lines.some((l) => /^tick 1 /.test(l.message)), 'no tick');
+  assert.equal(a.world.rpc.calls.length, 0, 'no pool read, no recovery');
+  assert.ok(a.clock.now() - t0 < 30_000, 'it stopped waiting at once');
+});

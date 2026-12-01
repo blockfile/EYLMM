@@ -709,17 +709,22 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // The lock at start (final review item 5). After a hard crash the dead agent's lease is still
   // stored, and pm2 restarts at once: rather than exit (and use up pm2's restarts), wait for that
   // lease to end plus LOCK_GRACE_MS, looking again every LOCK_POLL_MS (a lock released meanwhile is
-  // taken at once). Gives up after two leases: an agent that keeps renewing is alive.
+  // taken at once). Gives up after two leases: an agent that keeps renewing is alive. → true once
+  // the lock is ours; false when stop() came while waiting (nothing else runs then).
   async function takeLock() {
     const giveUpAt = now() + 2 * LEASE_MS;
     let waitingFor = null;
     for (;;) {
+      if (stopping) {
+        if (waitingFor) log.info('stopped while waiting for the agent lock');
+        return false;
+      }
       const held = await db.collection('locks').findOne({ _id: LOCK_ID });
       const readyAt = held && held.expiresAt ? new Date(held.expiresAt).getTime() + LOCK_GRACE_MS : -Infinity;
       if (!held || held.owner === owner || now() >= readyAt) {
         if (await acquireLock(db, owner, LEASE_MS, { nowMs: now() })) {
           if (waitingFor) log.info(`took the agent lock after waiting for ${waitingFor}`);
-          return;
+          return true;
         }
       }
       const holder = held ? `${held.owner}, lease to ${held.expiresAt ? new Date(held.expiresAt).toISOString() : 'unknown'}` : 'unknown';
@@ -737,7 +742,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // another agent keeps the lock for two leases.
   async function start() {
     if (loop) return loop;
-    await takeLock();
+    if (!(await takeLock())) return undefined;
     try {
       await init();
       // Commands queued while the agent was down (a kill, a switch turned off) are in force before
