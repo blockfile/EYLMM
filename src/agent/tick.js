@@ -763,7 +763,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
 
   // Stage 2 spec 4.2: the shadow's decision on this tick's market read and effective state, on
   // paper. It gets the read RPC only, never a send context. A failure is logged and never stops the
-  // tick; a lost lock does. The state is read again: step 12 may have paused the agent.
+  // tick; a lost lock does. The state is read again: step 12 may have paused the agent. While a
+  // rollback is due it is paused as the agent is (final review item 2).
   async function shadowStep({ state, mode, nowMs, m }) {
     if (!strategyStateOf(state).shadowId) return null;
     await lockOrStop();
@@ -776,7 +777,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       if (!shadowStrategy) return null;
       return await runShadow({
         db, config, poolInfo, read: m.read, readAt: m.readAt, effective: m.effective, shadowStrategy, versionId: shadowId, startedAt: shadowStartedAt,
-        limits: current.limits, paused: activePauses(current, nowMs).length > 0 || m.effective.suggest.pause_minutes > 0,
+        limits: current.limits, paused: activePauses(current, nowMs).length > 0 || m.effective.suggest.pause_minutes > 0 || Boolean(rollbackDueOf(current)),
         seedCapitalQuote: mode === 'paper' ? m.val.capitalQuote : null, nowMs, now, readRpc, waitForBlock, from: tradingAddress,
       });
     } catch (err) {
@@ -873,8 +874,10 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // 12. Not while paused, killed, stopping or behind an unsettled send. Nor live on a tick whose
     // funding or top-up moved money: step 3's balances are stale, and the stored live row holds what
     // runFunding booked, which saving step 9's copy would undo. Step 9 already saved the portfolio.
+    // Nor while a rollback is due (final review item 2): the version it replaces breached a loss
+    // limit, and must not trade again (once its daily-loss pause ends, say) before it is rolled back.
     const paused = activePauses(state, nowMs).length > 0 || (m && m.effective.suggest.pause_minutes > 0);
-    const canTrade = m && !sendsBlocked && !settleFailed && !paused && !stopping && !(moved && mode === 'live') && (mode === 'paper' || ctxs.trading);
+    const canTrade = m && !sendsBlocked && !settleFailed && !paused && !rollbackDueOf(state) && !stopping && !(moved && mode === 'live') && (mode === 'paper' || ctxs.trading);
     if (canTrade) {
       const portfolio = await trade({ state, mode, nowMs, m, strategy });
       if (portfolio !== m.portfolio) await savePortfolio(db, mode, portfolio);

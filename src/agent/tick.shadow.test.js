@@ -404,6 +404,45 @@ test('probation: a rollback whose first attempt throws stays due and is applied 
   assert.deepEqual([pass.status, pass.result.code], ['rejected', 'no_probation']);
 });
 
+// Final-review item 2. A rollback that keeps failing stays due: meanwhile the version it would
+// replace never trades (not even once its daily-loss pause is over at 00:00 UTC), the shadow does
+// not decide, and a probation pass the learner queued cannot overtake it.
+test('probation: while a rollback is due and failing, nothing trades, the shadow does not decide and a probation pass is refused', async () => {
+  const a = await agentFor();
+  const v = await startProbation(a);
+  // What is left after midnight: the marker, and a daily-loss pause that has ended.
+  const at = new Date(a.clock.now() - 13 * HOUR_MS);
+  await patchState(db, {
+    'pauses.daily_loss': { reason: 'the daily loss limit was reached', at, until: new Date(a.clock.now() - 60_000) },
+    'strategy.rollbackDue': { reason: 'loss_limit: daily_loss on the paper row', at },
+  });
+  await insertCommand(db, { type: 'strategy_probation_pass', body: { versionId: v._id }, by: 'learner' });
+  // The rollback's state write (state.strategy back to v1.0) fails on every try.
+  const real = Collection.prototype.findOneAndUpdate;
+  Collection.prototype.findOneAndUpdate = function failing(filter, update, ...rest) {
+    const s = update && update.$set && update.$set.strategy;
+    if (this.collectionName === 'state' && s && s.activeId === 'v1.0') throw new Error('injected: the rollback\'s state write failed');
+    return real.call(this, filter, update, ...rest);
+  };
+  try {
+    await dipAndTick(a);
+  } finally {
+    Collection.prototype.findOneAndUpdate = real;
+  }
+  const state = await getState(db, a.config);
+  assert.deepEqual([strategyStateOf(state).activeId, rollbackDueOf(state).reason], [v._id, 'loss_limit: daily_loss on the paper row'], 'still due');
+  const pass = await db.collection('commands').findOne({ type: 'strategy_probation_pass' });
+  assert.deepEqual([pass.status, pass.result.code], ['rejected', 'rollback_due']);
+  assert.equal(await db.collection('trades').countDocuments(), 0, 'no paper trade in the dip, and no shadow trade');
+  assert.equal(await db.collection('decisions').countDocuments(), 0, 'no decision at all while it is due');
+
+  a.clock.advance(5000);
+  await a.agent.tick();
+  const after = await getState(db, a.config);
+  assert.deepEqual([strategyStateOf(after).activeId, rollbackDueOf(after)], ['v1.0', null]);
+  assert.equal((await getVersion(db, v._id)).status, 'rolled_back');
+});
+
 test('probation: a tick that fails after the loss limit tripped (its snapshot write) leaves the rollback due, and the next tick applies it', async () => {
   const a = await agentFor();
   const v = await startProbation(a);

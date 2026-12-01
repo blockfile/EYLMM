@@ -242,17 +242,58 @@ const timeOf = (d) => (d ? new Date(d).getTime() : 0);
 // same time); `extra` is what setVersionStatus sets with it (a `reason`).
 const move = (v, to, at, extra = {}) => ({ id: v._id, from: v.status, to, extra: { ...extra, at } });
 
+// The rollback a loss limit made due during probation (stage 2 spec 4.3, state.strategy.rollbackDue).
+const rollbackDueOf = (state) => (state && state.strategy && state.strategy.rollbackDue) || null;
+// While it is due, nothing may end the probation or replace the version but the rollback itself
+// (final review item 2): a pass would end the probation the rollback needs, an activation would
+// start another on top of the breaching version.
+const REFUSED_WHILE_DUE = ['strategy_probation_pass', 'strategy_activate'];
+const dueRefusal = (st, due) => refuse('rollback_due', `a rollback of ${st.activeId} is due (${due.reason}): the agent applies it first`);
+
 // A strategy command's plan: the state.strategy it leaves (written whole, so a stage 1 state
-// document gets one too; `changes` null leaves the state alone), each version's status change, the
-// command's result, and its `learning` event.
+// document gets one too; `changes` null leaves the state alone), the pointers it was planned from
+// (`from`, which a replay checks), each version's status change, the command's result, and its
+// `learning` event.
 function strategyPlan(st, writes, changes, learning) {
   const strategy = { ...st, ...(changes || {}) };
   return {
     patch: changes ? { strategy } : {},
+    from: st,
     writes,
     result: { versions: writes.map(({ id, from, to }) => ({ id, from, to })), strategy },
     learning: { versionId: null, cycleId: null, detail: null, ...learning },
   };
+}
+
+// state.strategy's pointers, comparable: the active version, the shadow and its start, probation.
+const pointersOf = (s) => JSON.stringify([s.activeId, s.shadowId || null, timeOf(s.shadowStartedAt), s.probation ? [s.probation.previousId, timeOf(s.probation.until)] : null]);
+
+// A plan saved before a crash is the command's decision, replayed as it was made even when the
+// environment changed since (Task 4). But only on the state.strategy it was planned from, or on the
+// one it leaves (its state write landed, its version writes did not). Any other state means another
+// write came first (the agent's own rollback, applied at start before the commands), and the plan
+// was decided on a state that is gone: it is refused, not written over it. A pass or an activation
+// is refused while a rollback is due, as when it is planned (final review item 2).
+// → the plan, or { reject }.
+function replayOf(cmd, plan, state) {
+  if (!STRATEGY_TYPES.includes(cmd.type) || !plan.from || !plan.result) return plan;
+  const st = strategyStateOf(state);
+  const now = pointersOf(st);
+  if (now === pointersOf(plan.result.strategy)) return plan;
+  if (now !== pointersOf(plan.from)) {
+    return refuse('stale_plan', `${cmd.type} was planned while ${plan.from.activeId} was active${plan.from.probation ? ' on probation' : ''}; state.strategy has changed since (${st.activeId} is active), so its saved plan is not written`);
+  }
+  const due = rollbackDueOf(state);
+  if (due && REFUSED_WHILE_DUE.includes(cmd.type)) return dueRefusal(st, due);
+  return plan;
+}
+
+// Every whole-object state.strategy write but a rollback's keeps the rollback that is due: the
+// rollback is the one write that clears it (final review item 2). → the plan to write.
+function keepRollbackDue(out, type, state) {
+  const due = rollbackDueOf(state);
+  if (!due || type === 'strategy_rollback' || !out.patch || !out.patch.strategy) return out;
+  return { ...out, patch: { ...out.patch, strategy: { ...out.patch.strategy, rollbackDue: due } } };
 }
 
 // A version is measured against its parent (its replay baseline and its shadow trial's active row):
@@ -296,11 +337,13 @@ function planRollback(st, versions, body, by, at) {
 // (strategyContext): a strategyPlan, or { reject }. Pure.
 function planStrategy(type, body, { by, state, config, nowMs, versions }) {
   const st = strategyStateOf(state);
+  const due = rollbackDueOf(state);
   const at = new Date(nowMs);
   if (type === 'strategy_rollback') return planRollback(st, versions, body, by, at);
   if (type === 'strategy_probation_pass') {
     if (!st.probation) return refuse('no_probation', 'no probation is running');
     if (st.activeId !== body.versionId) return refuse('not_on_probation', `${body.versionId} is not the version on probation (${st.activeId} is)`);
+    if (due) return dueRefusal(st, due);
     return strategyPlan(st, [], { shadowId: null, shadowStartedAt: null, probation: null },
       { reason: 'probation_passed', versionId: st.activeId, detail: { previousId: st.probation.previousId, ...(body.note ? { note: body.note } : {}) } });
   }
@@ -334,6 +377,7 @@ function planStrategy(type, body, { by, state, config, nowMs, versions }) {
       // The operator's approval too: a version measured against another was never compared with this one.
       const stale = staleParent(v, st);
       if (stale) return stale;
+      if (due) return dueRefusal(st, due);
       // Auto mode (spec 9): any activation but the operator's (the learner's) needs both keys, and
       // leaves a side switched back on to the operator.
       if (actor(by) !== 'operator') {
@@ -464,7 +508,8 @@ async function emitLearning(db, { reason, versionId = null, cycleId = null, deta
 // rejected. A strategy command writes the state and several versions with no transaction around
 // them, so its plan is saved on it first (setCommandPlan): one still pending with a plan was cut
 // short by a crash, and gets the same writes again instead of a new plan made from half-written
-// documents. A plan that cannot be saved means the command is no longer pending: nothing is written.
+// documents, unless state.strategy has moved on since (replayOf). A plan that cannot be saved
+// means the command is no longer pending: nothing is written.
 async function applyCommands({ db, config, nowMs }) {
   const done = [];
   const pending = await pendingCommands(db, { excludeTypes: LEARNER_TYPES });
@@ -473,7 +518,7 @@ async function applyCommands({ db, config, nowMs }) {
   for (const mode of ['paper', 'live']) if (await getPortfolio(db, mode)) portfolioModes.push(mode);
   for (const cmd of pending) {
     const state = await getState(db, config);
-    let out = cmd.plan;
+    let out = cmd.plan ? replayOf(cmd, cmd.plan, state) : null;
     if (!out) {
       const versions = STRATEGY_TYPES.includes(cmd.type) ? await strategyContext(db, cmd.body, state) : null;
       out = planCommand(cmd, { state, config, nowMs, portfolioModes, versions });
@@ -482,7 +527,7 @@ async function applyCommands({ db, config, nowMs }) {
     let status = 'rejected';
     let result = out.reject;
     if (!out.reject) {
-      await writePlan(db, out);
+      await writePlan(db, keepRollbackDue(out, cmd.type, state));
       status = 'applied';
       result = out.result;
     }

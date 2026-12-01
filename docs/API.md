@@ -992,7 +992,7 @@ The strategy the agent trades now, and what is being tried. A strategy is a set 
 - `probation`: set for the hours after an activation, and `null` otherwise.
   - The agent rolls back by itself when the daily-loss pause or the drawdown kill trips during it.
   - The learner rolls back at its end when the previous version did better by more than `LEARN_ROLLBACK_MARGIN`.
-- `rollbackDue`: set when a loss limit tripped during probation and the agent's own rollback has not been applied yet, for example `{"reason": "loss_limit: daily_loss on the paper row", "at": "2026-12-01T11:59:55.000Z"}`. The agent applies it on its next tick, and tries again on each later tick if that fails. `null` otherwise.
+- `rollbackDue`: set when a loss limit tripped during probation and the agent's own rollback has not been applied yet, for example `{"reason": "loss_limit: daily_loss on the paper row", "at": "2026-12-01T11:59:55.000Z"}`. The agent applies it on its next tick, and tries again on each later tick if that fails. Until then the agent does not trade, the shadow does not decide, and a probation pass or an approval is rejected (`"rollback_due"`). `null` otherwise.
 - `proposed`: a version that passed its trial and waits for the operator (`POST /api/operator/strategy/approve`), or `null`. In auto mode the learner activates it without waiting, unless it switches a side back on for a state.
 - `auto`: auto mode's two keys, as in `GET /api/status` → `switches.learning`.
   - A version is activated without the operator only when both are on (`live`).
@@ -1915,7 +1915,7 @@ Body `{}`. It asks for a funding cycle on the next tick, if anything can be clai
 Body `{ "versionId": "v1.2" }`. It makes a `proposed` version the active one and starts its probation. The version it replaces keeps running on paper as a shadow for `LEARN_PROBATION_HOURS`, and the agent rolls back by itself if the daily-loss pause or the drawdown kill trips meanwhile. It answers `202` with a command (see above).
 - `400 bad_request` when `versionId` is not of the form `v1.<number>`, or the body has another field. `404 not_found` when there is no such version.
 - The agent rejects the command when the version is not `proposed` (its `result.code` is `"wrong_status"` in `GET /api/operator/commands`).
-- It also rejects it with `"stale_parent"` when the version was measured against another version than the active one (its `parentId` is not the active version): it was never compared with the version it would replace.
+- It also rejects it with `"stale_parent"` when the version was measured against another version than the active one (its `parentId` is not the active version): it was never compared with the version it would replace. And with `"rollback_due"` while the agent's own rollback is due (`GET /api/strategy` → `rollbackDue`).
 - Approving never turns live trading on or off.
 
 ### `POST /api/operator/strategy/reject`

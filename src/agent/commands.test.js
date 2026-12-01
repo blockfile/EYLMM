@@ -361,8 +361,9 @@ async function onProbation(config) {
   await setStrategy({ activeId: 'v1.1', shadowId: 'v1.0', shadowStartedAt: new Date(NOW - HOUR), probation: { previousId: 'v1.0', until: new Date(NOW + 47 * HOUR) } });
 }
 
-// `db` as the agent sees it, except that every write to the collection `name` throws: the process dies there.
-function failingWrites(realDb, name) {
+// `db` as the agent sees it, except that every write to the collection `name` (each one `when`
+// picks, given the method and its arguments) throws: the process dies there.
+function failingWrites(realDb, name, when = () => true) {
   const WRITE = /^(insert|update|replace|delete|bulkWrite|findOneAnd)/;
   return new Proxy(realDb, {
     get(target, prop) {
@@ -377,7 +378,8 @@ function failingWrites(realDb, name) {
           get(c, p) {
             const v = Reflect.get(c, p);
             if (typeof v !== 'function') return v;
-            return WRITE.test(String(p)) ? () => Promise.reject(new Error('the process died here')) : v.bind(c);
+            if (!WRITE.test(String(p))) return v.bind(c);
+            return (...args) => (when(String(p), args) ? Promise.reject(new Error('the process died here')) : v.apply(c, args));
           },
         });
       };
@@ -646,6 +648,83 @@ test('a version measured against another than the active one is refused stale_pa
   assert.deepEqual([await statusOf('v1.0'), await statusOf('v1.4')], ['active', 'candidate']);
   assert.deepEqual(await strategyNow(config), NO_STRATEGY);
   assert.deepEqual(await learningEvents(), []);
+});
+
+// Final-review item 2: the agent's own rollback, made due by a loss limit during probation.
+const DUE = { reason: 'loss_limit: daily_loss on the paper row', at: new Date(NOW - 60_000) };
+const markDue = () => patchState(db, { 'strategy.rollbackDue': DUE });
+// A state patch (patchState), not getState's upsert of the defaults.
+const statePatch = (method, args) => !(args[1] && args[1].$setOnInsert);
+
+test('while the agent\'s rollback is due, a probation pass and an activation are refused rollback_due and the marker stays', async () => {
+  const config = await strategyWorld();
+  await onProbation(config);
+  await putVersion(config, 'v1.2', { status: 'proposed', parentId: 'v1.1' });
+  await markDue();
+  const before = await strategyNow(config);
+  const [pass] = await runAs('learner', config, ['strategy_probation_pass', { versionId: 'v1.1' }]);
+  const [approve] = await run(config, ['strategy_activate', { versionId: 'v1.2' }]);
+  assert.deepEqual(codes([pass, approve]), [['rejected', 'rollback_due'], ['rejected', 'rollback_due']]);
+  assert.match(pass.result.message, /loss_limit: daily_loss on the paper row/);
+  assert.deepEqual(await strategyNow(config), before, 'the probation, and the marker, as they were');
+  assert.deepEqual([await statusOf('v1.1'), await statusOf('v1.2')], ['active', 'proposed']);
+  assert.deepEqual(await learningEvents(), []);
+});
+
+test('every strategy write but a rollback keeps the due rollback\'s marker; a rollback clears it', async () => {
+  const config = await strategyWorld();
+  await onProbation(config);
+  // Contrived, to reach a whole-object write while the marker is set: a candidate in its trial.
+  await putVersion(config, 'v1.3', { status: 'shadow', parentId: 'v1.1' });
+  await patchState(db, { 'strategy.shadowId': 'v1.3' });
+  await markDue();
+  const [rejected] = await runAs('learner', config, ['strategy_reject', { versionId: 'v1.3', reason: 'the shadow lost to paper' }]);
+  assert.equal(rejected.status, 'applied');
+  const kept = await strategyNow(config);
+  assert.equal(kept.shadowId, null, 'its strategy write landed');
+  assert.deepEqual(kept.rollbackDue, DUE, 'and kept the marker');
+  const [rb] = await run(config, ['strategy_rollback', { toId: 'v1.0' }]);
+  assert.equal(rb.status, 'applied');
+  assert.deepEqual(await strategyNow(config), NO_STRATEGY, 'the rollback is the write that clears it');
+});
+
+test('a saved probation pass replayed after the agent\'s own rollback is refused (stale_plan), not written over it', async () => {
+  const config = await strategyWorld();
+  await onProbation(config);
+  const cmd = await insertCommand(db, { type: 'strategy_probation_pass', body: { versionId: 'v1.1' }, by: 'learner' });
+  // The plan is saved, then the process dies at its state write.
+  await assert.rejects(applyCommands({ db: failingWrites(db, 'state', statePatch), config, nowMs: NOW }), /the process died here/);
+  assert.ok((await pendingCommands(db))[0].plan);
+  // At the next start the due rollback is applied before the commands.
+  assert.equal((await applyRollback({ db, config, nowMs: NOW + 5000, reason: DUE.reason, by: 'agent' })).status, 'applied');
+  const [done] = await applyCommands({ db, config, nowMs: NOW + 5000 });
+  assert.deepEqual([done.id, done.status, done.result.code], [cmd.id, 'rejected', 'stale_plan']);
+  assert.deepEqual(await strategyNow(config), NO_STRATEGY, 'v1.0 stays active: the pass did not restore v1.1');
+  assert.deepEqual([await statusOf('v1.0'), await statusOf('v1.1')], ['active', 'rolled_back']);
+  assert.deepEqual((await learningEvents()).map((e) => e.reason), ['rolled_back']);
+});
+
+test('a saved probation pass replayed while a rollback is due is refused rollback_due; one whose state write landed is finished', async () => {
+  const config = await strategyWorld();
+  await onProbation(config);
+  await insertCommand(db, { type: 'strategy_probation_pass', body: { versionId: 'v1.1' }, by: 'learner' });
+  await assert.rejects(applyCommands({ db: failingWrites(db, 'state', statePatch), config, nowMs: NOW }), /the process died here/);
+  await markDue();
+  const [due] = await applyCommands({ db, config, nowMs: NOW + 5000 });
+  assert.deepEqual([due.status, due.result.code], ['rejected', 'rollback_due']);
+  assert.deepEqual((await strategyNow(config)).rollbackDue, DUE);
+  assert.ok((await strategyNow(config)).probation, 'the probation goes on until the rollback');
+
+  // Without a marker, a pass whose state write landed before the crash is finished as planned.
+  await patchState(db, { 'strategy.rollbackDue': null });
+  await insertCommand(db, { type: 'strategy_probation_pass', body: { versionId: 'v1.1' }, by: 'learner' });
+  // It dies once its state write has landed, as it finishes the command.
+  const finishing = (method) => method === 'findOneAndUpdate';
+  await assert.rejects(applyCommands({ db: failingWrites(db, 'commands', finishing), config, nowMs: NOW + 10_000 }), /the process died here/);
+  assert.equal((await strategyNow(config)).probation, null, 'its state write landed');
+  const [finished] = await applyCommands({ db, config, nowMs: NOW + 15_000 });
+  assert.equal(finished.status, 'applied');
+  assert.deepEqual((await learningEvents()).map((e) => [e.reason, e.versionId]), [['probation_passed', 'v1.1']]);
 });
 
 test('applyRollback: the agent\'s own rollback during probation, by the agent with its trigger, with no command', async () => {
