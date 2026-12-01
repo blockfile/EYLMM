@@ -71,7 +71,7 @@ function anti_snipe(ctx) {
   const p = ctx.poolRead || {};
   const buyFee = num(p.buyFee);
   const totalFee = num(p.totalFee);
-  const until = num(p.earlyBuyFeeUntil ?? 0);
+  const until = num(p.earlyBuyFeeUntil); // no default: a missing or null end time is unknown and blocks a buy
   const blockTime = num(p.blockTime);
   if (!finite(buyFee, totalFee, until, blockTime)) return fail(code, 'fee reading incomplete');
   if (buyFee > totalFee) return fail(code, `buy fee ${buyFee} pips > total ${totalFee}: anti-snipe window open`);

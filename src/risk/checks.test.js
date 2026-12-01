@@ -258,3 +258,10 @@ test('history counters: a blank, boolean or array value blocks; it is not zero',
   }
   ok(C.trades_per_hour(riskCtx({ tradesLastHour: '19' })), 'trades_per_hour');
 });
+
+// Fix round 2: a missing anti-snipe end time is unknown, not "window over"
+test('anti_snipe: a buy with earlyBuyFeeUntil undefined or null blocks; a sell with it undefined passes', () => {
+  blocked(C.anti_snipe(riskCtx({ poolRead: { earlyBuyFeeUntil: undefined } })), 'anti_snipe');
+  blocked(C.anti_snipe(riskCtx({ poolRead: { earlyBuyFeeUntil: null } })), 'anti_snipe');
+  ok(C.anti_snipe(riskCtx({ proposal: sell(), poolRead: { earlyBuyFeeUntil: undefined } })), 'anti_snipe');
+});
