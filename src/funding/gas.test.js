@@ -1,0 +1,88 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { MaxUint256, Wallet, ZeroAddress } = require('ethers');
+const { ERC20 } = require('../montra/abi');
+const { PERMIT2, UNIVERSAL_ROUTER } = require('../montra/universal');
+const { createSendContext } = require('../send/context');
+const { buildAllowlist, guardAllowlist } = require('../send/allowlist');
+const { createSendsRepo } = require('../db/sends');
+const { getState, patchState } = require('../db/state');
+const { topUpGas, gasRouteFor } = require('./gas');
+const { startMongo } = require('../../test/helpers/mongo');
+const { fakeClock } = require('../../test/helpers/clock');
+const { W, TRADING_KEY, liveWorld, liveConfig } = require('../../test/helpers/liveWorld');
+
+const trading = new Wallet(TRADING_KEY);
+const E18 = 10n ** 18n;
+let mongo;
+let db;
+test.before(async () => { mongo = await startMongo(); db = mongo.db; });
+test.beforeEach(async () => { await db.collection('state').deleteMany({}); });
+test.after(async () => { await mongo.stop(); });
+
+async function setup({ quote = 'erc20', env = {} } = {}) {
+  const clock = fakeClock(1_800_000_000_000);
+  const world = liveWorld({ now: clock.now, quote });
+  const config = liveConfig({ LIVE_SWAPS_ALLOWED: 'true', ...env });
+  const poolInfo = world.poolInfo();
+  const gasRoute = await gasRouteFor({ rpc: world.rpc, poolInfo, config });
+  const ctx = createSendContext({ config, wallet: trading, repo: createSendsRepo(db), dryRun: false, read: world.rpc, sendRpc: world.rpc, now: clock.now, sleep: clock.sleep });
+  ctx.sender = guardAllowlist(ctx.sender, buildAllowlist({ poolInfo, tradingAddress: trading.address, gasRoute }));
+  await getState(db, config);
+  return { clock, world, config, poolInfo, ctx, gasRoute };
+}
+
+test('gasRouteFor: none for a HYPE quote; GAS_ROUTE when set; else the quote\'s own Montra pool, then a plain pool to HYPE', async () => {
+  const native = liveWorld({ quote: 'native' });
+  assert.equal(await gasRouteFor({ rpc: native.rpc, poolInfo: native.poolInfo(), config: liveConfig() }), null);
+  const erc = liveWorld({ quote: 'erc20' });
+  const route = await gasRouteFor({ rpc: erc.rpc, poolInfo: erc.poolInfo(), config: liveConfig() });
+  assert.deepEqual(route, [
+    { intermediateCurrency: W.kntq, fee: 0x800000, tickSpacing: 200, hooks: W.hook, hookData: '0x' },
+    { intermediateCurrency: ZeroAddress, fee: 3000, tickSpacing: 60, hooks: ZeroAddress, hookData: '0x' },
+  ]);
+  const set = [{ intermediateCurrency: ZeroAddress, fee: 500, tickSpacing: 10, hooks: ZeroAddress }];
+  const configured = await gasRouteFor({ rpc: erc.rpc, poolInfo: erc.poolInfo(), config: liveConfig({ GAS_ROUTE: JSON.stringify(set) }) });
+  assert.equal(configured.length, 1);
+  assert.equal(configured[0].fee, 500);
+});
+
+test('topUpGas approves the quote to Permit2, Permit2 to the Universal Router, and swaps quote for GAS_TOPUP_HYPE', async () => {
+  const s = await setup();
+  s.world.setHype(trading.address, E18 / 100n); // 0.01 HYPE, under the 0.05 reserve
+  s.world.setBalance(W.quote, trading.address, 100n * E18);
+  const balances = { quoteRaw: 100n * E18, tokenRaw: 0n, hypeRaw: E18 / 100n };
+  const step = await topUpGas({ ctxTrading: s.ctx, poolInfo: s.poolInfo, config: s.config, db, balances });
+
+  const [erc20, permit2, execute] = s.world.sent.map((x) => x.tx);
+  const amountIn = (s.config.gas.topupHype * E18 * 102n) / ((E18 / 100n) * 100n); // the world's route pays 1/100
+  assert.deepEqual([...ERC20.decodeFunctionData('approve', erc20.data)], [W.permit2, amountIn]);
+  const pa = PERMIT2.decodeFunctionData('approve', permit2.data);
+  assert.deepEqual([pa[0], pa[1], pa[2]], [W.quote, W.universalRouter, amountIn]);
+  assert.equal(UNIVERSAL_ROUTER.decodeFunctionData('execute', execute.data)[0], '0x10');
+  assert.equal(step.amountInRaw, String(amountIn));
+  assert.equal(step.expectedOutRaw, String(amountIn / 100n));
+  assert.match(step.cycleId, /^gas:\d+$/);
+  assert.equal(s.world.balanceOf(ZeroAddress, trading.address), E18 / 100n + amountIn / 100n);
+  assert.ok((await getState(db, s.config)).lastGasTopupAt instanceof Date);
+});
+
+test('topUpGas runs at most once an hour, never for a HYPE quote, and not above the reserve', async () => {
+  const s = await setup({ env: { APPROVE_UNLIMITED: 'true' } });
+  s.world.setBalance(W.quote, trading.address, 100n * E18);
+  const low = { quoteRaw: 100n * E18, tokenRaw: 0n, hypeRaw: 0n };
+  assert.equal(await topUpGas({ ctxTrading: s.ctx, poolInfo: s.poolInfo, config: s.config, db, balances: { ...low, hypeRaw: s.config.gas.reserveHype } }), null);
+  assert.ok(await topUpGas({ ctxTrading: s.ctx, poolInfo: s.poolInfo, config: s.config, db, balances: low }));
+  assert.deepEqual([...ERC20.decodeFunctionData('approve', s.world.sent[0].tx.data)], [W.permit2, MaxUint256]);
+  s.clock.advance(30 * 60_000);
+  assert.equal(await topUpGas({ ctxTrading: s.ctx, poolInfo: s.poolInfo, config: s.config, db, balances: low }), null);
+  assert.equal(s.world.sent.length, 3);
+  s.clock.advance(31 * 60_000);
+  assert.ok(await topUpGas({ ctxTrading: s.ctx, poolInfo: s.poolInfo, config: s.config, db, balances: low }));
+  assert.equal(s.world.sent.length, 4, 'the approvals stand; only the swap is sent again');
+
+  const n = await setup({ quote: 'native' });
+  assert.equal(await topUpGas({ ctxTrading: n.ctx, poolInfo: n.poolInfo, config: n.config, db, balances: low }), null);
+  await patchState(db, { lastGasTopupAt: null });
+});

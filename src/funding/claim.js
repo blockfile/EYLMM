@@ -1,0 +1,208 @@
+'use strict';
+const { getAddress } = require('ethers');
+const { HOLDERS, HOOK, LENS, SPLITTER, TOKEN } = require('../montra/abi');
+const { callView } = require('../montra/call');
+const { buildHypeTransfer, buildTransfer } = require('../montra/trade');
+const { runStep, findLogs, LegError } = require('../send/steps');
+const { SendError } = require('../send/sender');
+const { readBalances, quoteExactInAt } = require('../market/pool');
+const { toNum, toRaw } = require('../market/price');
+const { getPortfolio, savePortfolio } = require('../db/portfolio');
+const { newPortfolio } = require('../exec/portfolio');
+const { emitEvent } = require('../db/events');
+const { insertFunding, updateFunding } = require('../db/funding');
+const { BarredError } = require('../exec/live');
+
+// Automatic funding (spec 6.2). Every send is a runStep on the ledger, cycle_id `funding:<id>`,
+// leg 'funding', step = the step's name. Amounts come from receipts, never balance changes.
+
+const LEG = 'funding';
+const keyOf = (fundingId, step) => ({ cycleId: `funding:${fundingId}`, leg: LEG, step });
+const same = (a, b) => Boolean(a && b) && getAddress(a) === getAddress(b);
+const isHoldersSlot = (address, poolInfo) => same(address, HOLDERS) || same(address, poolInfo.token);
+// A JS number of quote units as raw units, never in exponent notation.
+const rawOfNumber = (x, decimals) => toRaw(Math.max(0, x).toFixed(decimals), decimals);
+
+const RECIPIENT_RISK = 'FUNDING_MODE=recipient: the fee wallet key on this server can redirect the fee stream (updateRecipient) and lower and lock the fee. ELYMM never sends those calls (the send allowlist), but a stolen key is not bound by it. FUNDING_MODE=splitter removes this risk.';
+
+// Startup checks (spec 6.1). Throws when the agent must refuse to start; returns warnings to log and
+// the trading wallet's share of the splitter in basis points.
+async function checkFundingSetup({ rpc, poolInfo, config, tradingAddress, feeAddress }) {
+  const mode = config.funding.mode;
+  if (mode === 'off') return { warnings: [], tradingShareBps: null };
+  const [recipient] = await callView(rpc, { to: poolInfo.hook, iface: HOOK, fn: 'recipientOf', args: [poolInfo.poolId] });
+  if (mode === 'recipient') {
+    if (!feeAddress) throw new Error('FUNDING_MODE=recipient needs the fee wallet (FEE_KEYSTORE or FEE_PRIVATE_KEY)');
+    if (!same(recipient, feeAddress)) throw new Error(`FUNDING_MODE=recipient: the pool's fee recipient is ${recipient}, not the fee wallet ${feeAddress}`);
+    return { warnings: [RECIPIENT_RISK], tradingShareBps: 10000 };
+  }
+  const splitter = config.funding.splitter;
+  const [[recipients], [shares]] = await Promise.all([
+    callView(rpc, { to: splitter, iface: SPLITTER, fn: 'recipients' }),
+    callView(rpc, { to: splitter, iface: SPLITTER, fn: 'shares' }),
+  ]);
+  const i = [...recipients].findIndex((r) => same(r, tradingAddress));
+  if (i < 0) throw new Error(`FUNDING_MODE=splitter: the splitter ${splitter} does not list the trading wallet ${tradingAddress}`);
+  const warnings = same(recipient, splitter) ? [] : [`the pool's fee recipient is ${recipient}, not the splitter ${splitter}: distribute() pulls nothing until it is`];
+  return { warnings, tradingShareBps: Number(shares[i]) };
+}
+
+// Whether a funding cycle is due (spec 6.2): every FUNDING_EVERY_MIN, or at once on the operator's
+// request, when what would reach the trading wallet is non-zero and at least FUNDING_MIN_CLAIM.
+// `evaluated` is true when the chain was read: the tick then moves lastFundingAt.
+async function fundingDue({ rpc, poolInfo, config, tradingAddress, state, nowMs }) {
+  const last = state.lastFundingAt ? new Date(state.lastFundingAt).getTime() : null;
+  if (!state.fundingRequested && last !== null && nowMs - last < config.funding.everyMin * 60_000) {
+    return { due: false, evaluated: false, reason: 'not yet', expectedRaw: null };
+  }
+  const [claimable] = await callView(rpc, { to: poolInfo.addresses.lens, iface: LENS, fn: 'creatorClaimable', args: [poolInfo.hook, poolInfo.poolId] });
+  let expected = BigInt(claimable);
+  if (config.funding.mode === 'splitter') {
+    const splitter = config.funding.splitter;
+    const [[recipients], [shares], [owed]] = await Promise.all([
+      callView(rpc, { to: splitter, iface: SPLITTER, fn: 'recipients' }),
+      callView(rpc, { to: splitter, iface: SPLITTER, fn: 'shares' }),
+      callView(rpc, { to: splitter, iface: SPLITTER, fn: 'owed', args: [tradingAddress] }),
+    ]);
+    const i = [...recipients].findIndex((r) => same(r, tradingAddress));
+    expected = BigInt(owed) + (i < 0 ? 0n : (BigInt(claimable) * BigInt(shares[i])) / 10000n);
+  }
+  if (expected === 0n) return { due: false, evaluated: true, reason: 'nothing to claim', expectedRaw: 0n };
+  if (expected < toRaw(config.funding.minClaim, poolInfo.quoteDecimals)) {
+    return { due: false, evaluated: true, reason: `below FUNDING_MIN_CLAIM ${config.funding.minClaim}`, expectedRaw: expected };
+  }
+  return { due: true, evaluated: true, reason: state.fundingRequested ? 'operator' : 'schedule', expectedRaw: expected };
+}
+
+// The claimed amount, from the hook's own CreatorFeesClaimed(poolId, to, amount): quote the fee
+// wallet already held is never split.
+function claimedAmount(receipt, { hook, poolId, to }) {
+  const logs = findLogs(receipt, { address: hook, iface: HOOK, event: 'CreatorFeesClaimed' })
+    .filter((l) => String(l.args.poolId).toLowerCase() === String(poolId).toLowerCase() && same(l.args.to, to));
+  if (!logs.length) throw new LegError('the claim was mined but the hook emitted no CreatorFeesClaimed for this pool and wallet');
+  return logs.reduce((s, l) => s + BigInt(l.args.amount), 0n);
+}
+
+// What the splitter's Collected(recipient, to, amount) logs say we collected.
+function collectedAmount(receipt, { splitter, me }) {
+  return findLogs(receipt, { address: splitter, iface: SPLITTER, event: 'Collected' })
+    .filter((l) => same(l.args.recipient, me) && same(l.args.to, me))
+    .reduce((s, l) => s + BigInt(l.args.amount), 0n);
+}
+
+const payment = (poolInfo, to, amount) => (poolInfo.quoteIsNative
+  ? buildHypeTransfer({ to: getAddress(to), amount })
+  : buildTransfer({ token: poolInfo.quote, to: getAddress(to), amount }));
+
+// The trading wallet's capital in raw quote: its quote plus what its whole token balance would sell for.
+async function capitalRaw(ctx, poolInfo, address) {
+  const b = await readBalances(ctx.read, poolInfo, address);
+  const liquidation = b.tokenRaw > 0n ? await quoteExactInAt(ctx.read, poolInfo, { side: 'sell', amountInRaw: b.tokenRaw }) : 0n;
+  return b.quoteRaw + liquidation;
+}
+
+async function splitterCycle({ ctx, poolInfo, config, step, record }) {
+  const me = ctx.wallet.address;
+  const splitter = getAddress(config.funding.splitter);
+  const view = (fn, args = []) => callView(ctx.read, { to: splitter, iface: SPLITTER, fn, args });
+  const [claimable] = await callView(ctx.read, { to: poolInfo.addresses.lens, iface: LENS, fn: 'creatorClaimable', args: [poolInfo.hook, poolInfo.poolId] });
+  if (BigInt(claimable) > 0n) {
+    await step(ctx, 'distribute', 'trade', 400_000n, async () => ({ to: splitter, data: SPLITTER.encodeFunctionData('distribute'), value: 0n }));
+  }
+  // Exactly what is owed: the docs (1458) do not say collect(to, 0) means "all of it".
+  const [owed] = await view('owed', [me]);
+  const collect = await step(ctx, 'collect', 'trade', 300_000n, async () => (BigInt(owed) > 0n
+    ? { to: splitter, data: SPLITTER.encodeFunctionData('collect', [me, BigInt(owed)]), value: 0n }
+    : null));
+  const collected = collect && collect.receipt ? collectedAmount(collect.receipt, { splitter, me }) : 0n;
+  // Keep the holders' stream moving when they hold a slot (docs 1458, 1463).
+  const [recipients] = await view('recipients');
+  const slot = [...recipients].find((r) => isHoldersSlot(r, poolInfo));
+  if (slot && BigInt((await view('owed', [slot]))[0]) > 0n) {
+    await step(ctx, 'holders', 'trade', 400_000n, async () => ({ to: poolInfo.token, data: TOKEN.encodeFunctionData('distribute'), value: 0n }));
+  }
+  // Over AI_MAX_CAPITAL_QUOTE: the excess of what was just collected goes to OWNER_ADDRESS.
+  let toOwner = 0n;
+  if (collected > 0n) {
+    const excess = (await capitalRaw(ctx, poolInfo, me)) - rawOfNumber(config.funding.aiMaxCapitalQuote, poolInfo.quoteDecimals);
+    toOwner = excess > 0n ? (excess < collected ? excess : collected) : 0n;
+    if (toOwner > 0n && !config.ownerAddress) {
+      await record({ error: 'over AI_MAX_CAPITAL_QUOTE, but OWNER_ADDRESS is not set: the excess stays in the trading wallet' });
+      toOwner = 0n;
+    }
+  }
+  await record({ claimedRaw: String(collected), toTradingRaw: String(collected - toOwner), toOwnerRaw: String(toOwner) });
+  if (toOwner > 0n) await step(ctx, 'to-owner', 'transfer', 200_000n, async () => payment(poolInfo, config.ownerAddress, toOwner));
+  return { claimedRaw: collected, toTradingRaw: collected - toOwner, toOwnerRaw: toOwner };
+}
+
+async function recipientCycle({ ctxTrading, ctxFee, poolInfo, config, step, record }) {
+  const fee = ctxFee.wallet.address;
+  const trading = ctxTrading.wallet.address;
+  const claim = await step(ctxFee, 'claim', 'trade', 300_000n, async () => ({ to: poolInfo.hook, data: HOOK.encodeFunctionData('claim', [poolInfo.poolId, fee]), value: 0n }));
+  const claimed = claim && claim.receipt ? claimedAmount(claim.receipt, { hook: poolInfo.hook, poolId: poolInfo.poolId, to: fee }) : 0n;
+  if (claimed === 0n) return { claimedRaw: 0n, toTradingRaw: 0n, toOwnerRaw: 0n };
+  // FUNDING_AI_PCT to the trading wallet, never past AI_MAX_CAPITAL_QUOTE; the rest to OWNER_ADDRESS.
+  let toTrading = (claimed * BigInt(Math.round(config.funding.aiPct * 100))) / 10000n;
+  const room = rawOfNumber(config.funding.aiMaxCapitalQuote, poolInfo.quoteDecimals) - (await capitalRaw(ctxTrading, poolInfo, trading));
+  if (toTrading > room) toTrading = room > 0n ? room : 0n;
+  const toOwner = claimed - toTrading;
+  // The split is written before any transfer, so the record says what was meant even if one fails.
+  await record({ claimedRaw: String(claimed), toTradingRaw: String(toTrading), toOwnerRaw: String(toOwner) });
+  if (toTrading > 0n) await step(ctxFee, 'to-trading', 'transfer', 200_000n, async () => payment(poolInfo, trading, toTrading));
+  if (toOwner > 0n) await step(ctxFee, 'to-owner', 'transfer', 200_000n, async () => payment(poolInfo, config.ownerAddress, toOwner));
+  return { claimedRaw: claimed, toTradingRaw: toTrading, toOwnerRaw: toOwner };
+}
+
+// What reached the trading wallet is booked as fundingQuote in the live portfolio (spec 5.3).
+async function bookFunding(db, poolInfo, toTradingRaw, nowMs) {
+  const day = new Date(nowMs).toISOString().slice(0, 10);
+  const found = await getPortfolio(db, 'live');
+  const { _id, ...p } = found || newPortfolio({ startQuoteRaw: 0n, startTokenRaw: 0n, day });
+  await savePortfolio(db, 'live', { ...p, fundingQuote: (Number(p.fundingQuote) || 0) + toNum(toTradingRaw, poolInfo.quoteDecimals), updatedAt: new Date(nowMs) });
+}
+
+// One funding cycle, recorded in `funding` and emitted as a `funding` event. Returns the document:
+// status 'done', 'empty' (nothing came in), 'failed' (a refusal; nothing of that step went out), or
+// still 'running' with an error when a send may yet land (step 2 of a later tick settles it).
+// Throws BarredError on Montra's bar so the tick can pause.
+async function runFunding({ ctxTrading, ctxFee = null, db, poolInfo, config, fundingId }) {
+  const mode = config.funding.mode;
+  if (mode !== 'splitter' && mode !== 'recipient') throw new Error(`runFunding: FUNDING_MODE is "${mode}"`);
+  if (!ctxTrading || (mode === 'recipient' && !ctxFee)) throw new Error(`runFunding: ${mode} mode needs the ${mode === 'recipient' ? 'fee and trading' : 'trading'} wallet`);
+  for (const c of [ctxTrading, ctxFee]) if (c && c.dryRun) throw new Error('runFunding needs live send contexts; this one is a dry run');
+  const nowMs = ctxTrading.now();
+  let doc = await insertFunding(db, { id: fundingId, mode, at: new Date(nowMs) });
+  const steps = [];
+  const record = async (patch) => { doc = await updateFunding(db, fundingId, patch); };
+  const step = async (ctx, name, kind, cap, build) => {
+    const r = await runStep(ctx, { ...keyOf(fundingId, name), kind, cap, build });
+    if (r) {
+      steps.push({ name, hash: r.hash, status: 'mined' });
+      await record({ steps });
+    }
+    return r;
+  };
+  try {
+    const out = mode === 'splitter'
+      ? await splitterCycle({ ctx: ctxTrading, poolInfo, config, step, record })
+      : await recipientCycle({ ctxTrading, ctxFee, poolInfo, config, step, record });
+    if (out.toTradingRaw > 0n) await bookFunding(db, poolInfo, out.toTradingRaw, nowMs);
+    await record({
+      status: out.claimedRaw > 0n ? 'done' : 'empty',
+      claimedRaw: String(out.claimedRaw), toTradingRaw: String(out.toTradingRaw), toOwnerRaw: String(out.toOwnerRaw), steps,
+    });
+  } catch (err) {
+    const maybeSent = Boolean(err && err.maybeSent);
+    await record(maybeSent
+      ? { error: `${err.message} (a send may still land; it is settled on a later tick)`, steps }
+      : { status: 'failed', error: err.message, steps });
+    await emitEvent(db, 'funding', doc);
+    if (err instanceof SendError && err.code === 'barred') throw new BarredError(err.message);
+    return doc;
+  }
+  await emitEvent(db, 'funding', doc);
+  return doc;
+}
+
+module.exports = { runFunding, fundingDue, checkFundingSetup, claimedAmount, collectedAmount, RECIPIENT_RISK };
