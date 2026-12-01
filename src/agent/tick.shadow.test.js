@@ -2,11 +2,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { Wallet } = require('ethers');
+const { Collection } = require('mongodb');
 const { deferredAllowlist } = require('../send/allowlist');
 const { createSendContext } = require('../send/context');
 const { createSendsRepo } = require('../db/sends');
 const { acquireLock } = require('../db/lock');
 const { getState, patchState } = require('../db/state');
+const { insertCommand } = require('../db/commands');
 const { insertTrade } = require('../db/trades');
 const { decisionsPage } = require('../db/decisions');
 const { getPortfolio, savePortfolio } = require('../db/portfolio');
@@ -35,11 +37,26 @@ test.after(async () => { await mongo.stop(); });
 const fresh = async () => { await db.dropDatabase(); await ensureIndexes(db); };
 const failing = (d) => d.checks.filter((c) => !c.ok).map((c) => c.code);
 const reasons = async (type) => (await db.collection('events').find({ type }).toArray()).map((e) => e.data.reason);
+const rollbackDueOf = (state) => (state.strategy && state.strategy.rollbackDue) || null;
+
+// Fault injection in the driver: the next `method` call on collection `name` whose arguments pass
+// `when` throws, once. (The driver's findOne calls find, so `when` picks the query.) → restore().
+function failOnce(name, method, when = () => true) {
+  const real = Collection.prototype[method];
+  Collection.prototype[method] = function failing(...args) {
+    if (this.collectionName === name && when(...args)) {
+      Collection.prototype[method] = real;
+      throw new Error(`injected: ${name}.${method} failed`);
+    }
+    return real.apply(this, args);
+  };
+  return () => { Collection.prototype[method] = real; };
+}
 
 // One agent on the fake chain, as tick.test.js builds it: its trading context dry unless
 // LIVE_SWAPS_ALLOWED, guarded by the deferred allowlist init() sets, its sender wrapped in a spy
 // that keeps every send in `sends`. The agent lock is taken for the test's ticks.
-async function agentFor({ env = {}, switches = null } = {}) {
+async function agentFor({ env = {}, switches = null, sleep = null } = {}) {
   const clock = fakeClock(Date.parse('2026-12-01T12:00:00Z'));
   const world = liveWorld({ now: clock.now });
   const config = liveConfig(env);
@@ -53,7 +70,7 @@ async function agentFor({ env = {}, switches = null } = {}) {
   ctx.sender = { send: (x) => { sends.push(x); return inner.send(x); }, resend: (x) => inner.resend(x) };
   const agent = createAgent({
     config, db, readRpc: world.rpc, sendCtxs: { trading: ctx, fee: null }, wallets: { trading, fee: null },
-    now: clock.now, sleep: clock.sleep, log, owner: OWNER,
+    now: clock.now, sleep: sleep || clock.sleep, log, owner: OWNER,
   });
   await getState(db, config);
   if (switches) await patchState(db, { switches });
@@ -301,9 +318,13 @@ test('probation: a daily-loss pause this tick sets on the paper row rolls the ne
   assert.ok(state.pauses.daily_loss, 'the pause is set');
   const s = strategyStateOf(state);
   assert.deepEqual([s.activeId, s.shadowId, s.probation], ['v1.0', null, null]);
-  assert.equal((await getVersion(db, v._id)).status, 'rolled_back');
+  assert.equal(rollbackDueOf(state), null, 'the rollback took the marker with it');
+  const rolled = await getVersion(db, v._id);
+  assert.deepEqual([rolled.status, rolled.reason], ['rolled_back', 'loss_limit: daily_loss on the paper row'], 'the trigger, on the version');
   assert.equal((await getVersion(db, 'v1.0')).status, 'active');
   assert.deepEqual(await reasons('learning'), ['rolled_back']);
+  const learning = await db.collection('events').findOne({ type: 'learning' });
+  assert.deepEqual([learning.data.versionId, learning.data.detail.reason, learning.data.detail.by], ['v1.0', 'loss_limit: daily_loss on the paper row', 'agent'], 'and on the learning event');
   assert.ok(a.log.lines.some((l) => l.level === 'warn' && /daily_loss on the paper row .*rolled back to v1\.0/.test(l.message)));
   assert.equal(await getPortfolio(db, 'shadow'), null, 'the probation shadow never ran: the rollback came first');
 });
@@ -316,9 +337,10 @@ test('probation: a drawdown kill this tick sets on the live row rolls back too',
   await a.agent.tick();
   const state = await getState(db, a.config);
   assert.equal(state.kill.by, 'agent');
-  assert.deepEqual([strategyStateOf(state).activeId, strategyStateOf(state).probation], ['v1.0', null]);
-  assert.equal((await getVersion(db, v._id)).status, 'rolled_back');
+  assert.deepEqual([strategyStateOf(state).activeId, strategyStateOf(state).probation, rollbackDueOf(state)], ['v1.0', null, null]);
+  assert.deepEqual([(await getVersion(db, v._id)).status, (await getVersion(db, v._id)).reason], ['rolled_back', 'loss_limit: drawdown on the live row']);
   assert.deepEqual(await reasons('learning'), ['rolled_back']);
+  assert.equal((await db.collection('events').findOne({ type: 'learning' })).data.detail.reason, 'loss_limit: drawdown on the live row');
   assert.ok(a.log.lines.some((l) => /drawdown on the live row/.test(l.message)));
   assert.equal(a.sends.length, 0);
 });
@@ -332,6 +354,7 @@ test('no rollback without probation, nor for a loss-limit pause that was already
   let state = await getState(db, a.config);
   assert.ok(state.pauses.daily_loss);
   assert.deepEqual([strategyStateOf(state).activeId, strategyStateOf(state).shadowId], ['v1.0', v._id]);
+  assert.equal(rollbackDueOf(state), null, 'no probation: no rollback is due');
   assert.deepEqual(await reasons('learning'), []);
   assert.ok(await getPortfolio(db, 'shadow'), 'the shadow is seeded and valued');
   assert.equal(await db.collection('decisions').countDocuments({ mode: 'shadow' }), 0, 'but while the agent is paused it does not decide');
@@ -346,6 +369,104 @@ test('no rollback without probation, nor for a loss-limit pause that was already
   state = await getState(db, b.config);
   assert.equal(strategyStateOf(state).activeId, w._id);
   assert.ok(strategyStateOf(state).probation);
+  assert.equal(rollbackDueOf(state), null);
   assert.equal((await getVersion(db, w._id)).status, 'active');
   assert.deepEqual(await reasons('learning'), []);
+});
+
+test('probation: a rollback whose first attempt throws stays due and is applied on the next tick, before the commands queued meanwhile', async () => {
+  const a = await agentFor();
+  const v = await startProbation(a);
+  await seedPaper({ dayStartCapitalQuote: 1100, peakCapitalQuote: 1100 });
+  // applyRollback's read of the versions it needs (getVersions: _id $in).
+  const restore = failOnce('strategies', 'find', (filter) => Boolean(filter && filter._id && filter._id.$in));
+  try {
+    await a.agent.tick();
+  } finally {
+    restore();
+  }
+  let state = await getState(db, a.config);
+  assert.ok(state.pauses.daily_loss);
+  assert.equal(strategyStateOf(state).activeId, v._id, 'not rolled back yet');
+  assert.equal(rollbackDueOf(state).reason, 'loss_limit: daily_loss on the paper row', 'the marker was written with the pause, and kept');
+  assert.ok(a.log.lines.some((l) => l.level === 'error' && /rolling back to v1\.0 failed: injected/.test(l.message)));
+  assert.deepEqual(await reasons('learning'), []);
+
+  // Meanwhile the learner passes the probation: the due rollback comes first, so the pass is refused.
+  await insertCommand(db, { type: 'strategy_probation_pass', body: { versionId: v._id }, by: 'learner' });
+  a.clock.advance(5000);
+  await a.agent.tick();
+  state = await getState(db, a.config);
+  assert.deepEqual([strategyStateOf(state).activeId, strategyStateOf(state).probation, rollbackDueOf(state)], ['v1.0', null, null]);
+  assert.deepEqual([(await getVersion(db, v._id)).status, (await getVersion(db, 'v1.0')).status], ['rolled_back', 'active']);
+  assert.deepEqual(await reasons('learning'), ['rolled_back']);
+  const pass = await db.collection('commands').findOne({ type: 'strategy_probation_pass' });
+  assert.deepEqual([pass.status, pass.result.code], ['rejected', 'no_probation']);
+});
+
+test('probation: a tick that fails after the loss limit tripped (its snapshot write) leaves the rollback due, and the next tick applies it', async () => {
+  const a = await agentFor();
+  const v = await startProbation(a);
+  await seedPaper({ dayStartCapitalQuote: 1100, peakCapitalQuote: 1100 });
+  const restore = failOnce('snapshots', 'insertOne');
+  try {
+    await assert.rejects(a.agent.tick(), /injected: snapshots\.insertOne failed/);
+  } finally {
+    restore();
+  }
+  let state = await getState(db, a.config);
+  assert.ok(state.pauses.daily_loss);
+  assert.equal(strategyStateOf(state).activeId, v._id);
+  assert.equal(rollbackDueOf(state).reason, 'loss_limit: daily_loss on the paper row');
+
+  a.clock.advance(5000);
+  await a.agent.tick();
+  state = await getState(db, a.config);
+  assert.deepEqual([strategyStateOf(state).activeId, rollbackDueOf(state)], ['v1.0', null]);
+  assert.equal((await getVersion(db, v._id)).status, 'rolled_back');
+  assert.deepEqual(await reasons('learning'), ['rolled_back']);
+});
+
+test('probation: a refused rollback (the previous version is gone) clears the marker with one error log, and is not tried again', async () => {
+  const a = await agentFor();
+  const v = await startProbation(a);
+  await a.agent.tick(); // a quiet tick: v1.0 is read, as the shadow
+  await db.collection('strategies').deleteOne({ _id: 'v1.0' });
+  await db.collection('portfolio').updateOne({ _id: 'paper' }, { $set: { dayStartCapitalQuote: 1100 } });
+  a.clock.advance(5000);
+  await a.agent.tick();
+  let state = await getState(db, a.config);
+  assert.ok(state.pauses.daily_loss);
+  assert.equal(rollbackDueOf(state), null);
+  assert.deepEqual([strategyStateOf(state).activeId, (await getVersion(db, v._id)).status], [v._id, 'active']);
+  const refused = () => a.log.lines.filter((l) => l.level === 'error' && /rollback to v1\.0 was refused \(unknown_version\)/.test(l.message)).length;
+  assert.equal(refused(), 1);
+  assert.deepEqual(await reasons('learning'), []);
+
+  a.clock.advance(5000);
+  await a.agent.tick();
+  state = await getState(db, a.config);
+  assert.equal(rollbackDueOf(state), null);
+  assert.equal(refused(), 1, 'not tried again');
+});
+
+test('a rollback left due by a crash is applied when the agent starts, before the commands queued while it was down', async () => {
+  let agent = null;
+  const a = await agentFor({ sleep: async () => { agent.stop(); } }); // start() runs one tick
+  agent = a.agent;
+  const v = await startProbation(a);
+  // What a tick that died after writing the pause and its marker leaves behind.
+  const at = new Date(a.clock.now() - 60_000);
+  await patchState(db, {
+    'pauses.daily_loss': { reason: 'the daily loss limit was reached', at, until: new Date('2026-12-02T00:00:00Z') },
+    'strategy.rollbackDue': { reason: 'loss_limit: daily_loss on the paper row', at },
+  });
+  await insertCommand(db, { type: 'strategy_probation_pass', body: { versionId: v._id }, by: 'learner' });
+  await a.agent.start();
+  const state = await getState(db, a.config);
+  assert.deepEqual([strategyStateOf(state).activeId, strategyStateOf(state).probation, rollbackDueOf(state)], ['v1.0', null, null]);
+  assert.equal((await getVersion(db, v._id)).status, 'rolled_back');
+  assert.deepEqual(await reasons('learning'), ['rolled_back']);
+  const pass = await db.collection('commands').findOne({ type: 'strategy_probation_pass' });
+  assert.deepEqual([pass.status, pass.result.code], ['rejected', 'no_probation']);
 });

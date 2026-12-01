@@ -4,16 +4,14 @@ const { quoteExactInAt } = require('../market/pool');
 const { updateRef } = require('../engine/reference');
 const { decideSignal } = require('../engine/signal');
 const { buildProposal } = require('../engine/propose');
-const { runChecks } = require('../risk');
-const { CHECKS } = require('../risk/checks');
 const { newPortfolio, applyFill, valuation, rollDay, utcDay } = require('../exec/portfolio');
 const { paperFill } = require('../exec/paper');
 const { activePauses } = require('../db/state');
 const { getPortfolio, savePortfolio, upsertDaily } = require('../db/portfolio');
 const { insertDecision, updateDecision } = require('../db/decisions');
-const { insertTradeOnce, tradeStats } = require('../db/trades');
-const { poolVolumeSince } = require('../db/swaps');
+const { insertTradeOnce } = require('../db/trades');
 const { validateParams, strategyOf } = require('../strategy/params');
+const { REPEAT_MS, paperBalances, checkProposal, lossEffects, lossTrips, decisionSig } = require('./checkContext');
 
 // Stage 2 spec 4.2, the shadow trial: a second decision each tick with another version's
 // parameters, on the same market read and effective state as the active version, on paper only.
@@ -24,7 +22,6 @@ const { validateParams, strategyOf } = require('../strategy/params');
 // same way.
 
 const SHADOW = 'shadow';
-const REPEAT_MS = 5 * 60_000; // the tick's rule: the same wait or block is written again at most this often
 
 const strip = (doc) => {
   if (!doc) return doc;
@@ -99,34 +96,24 @@ function trialAfter(trial, { capitalQuote, tokenValueShare, targetTokenPct, nowM
   };
 }
 
-// The loss checks the tick runs on its rows every tick (lossLimits), here on the shadow's row.
-function lossEffects(row, { capitalQuote, limits, nowMs }) {
-  const ctx = { now: nowMs, capitalQuote, dayStartCapitalQuote: row.dayStartCapitalQuote ?? null, peakCapitalQuote: row.peakCapitalQuote, limits };
-  return [CHECKS.daily_loss(ctx), CHECKS.drawdown(ctx)].filter((r) => r.effect).map((r) => r.effect);
-}
-
-// What the shadow's loss checks trip, kept on its own row (never the agent's state): the daily
-// loss pauses it to 00:00 UTC, the drawdown kills it for the rest of the trial, and each new trip
-// is listed in trial.breaches (spec 8.4: a trial that breached a loss limit fails). → the row.
+// What the shadow's loss checks trip (lossTrips, the agent's rule), kept on its own row (never the
+// agent's state): the daily loss pauses it to 00:00 UTC, the drawdown kills it for the rest of the
+// trial, and each new trip is listed in trial.breaches (spec 8.4: a trial that breached a loss
+// limit fails). → the row.
 function keepEffects(row, effects, nowMs) {
   const at = new Date(nowMs);
   const breach = (r, code) => ({ ...r, trial: { ...r.trial, breaches: [...((r.trial && r.trial.breaches) || []), { code, at }] } });
+  const trips = lossTrips({ pause: row.pause, kill: row.kill }, effects, nowMs);
   let out = row;
-  for (const e of effects) {
-    if (e.pause === 'daily_loss') {
-      const holds = out.pause && out.pause.until && new Date(out.pause.until).getTime() >= new Date(e.until).getTime();
-      if (!holds) out = breach({ ...out, pause: { reason: 'the daily loss limit was reached', at, until: new Date(e.until) } }, 'daily_loss');
-    }
-    if (e.kill && !out.kill) out = breach({ ...out, kill: { reason: 'the drawdown limit was reached', at } }, 'drawdown');
-  }
+  if (trips.pause) out = breach({ ...out, pause: trips.pause }, 'daily_loss');
+  if (trips.kill) out = breach({ ...out, kill: trips.kill }, 'drawdown');
   return out;
 }
 
 // A wait, block or error is written when it differs from the trial's last one, or every
 // REPEAT_MS: the tick's rule, with the last one kept on the shadow's row. → { row, decision }.
 async function writeOnce(db, row, fields, nowMs) {
-  const failing = (fields.checks || []).filter((c) => !c.ok).map((c) => c.code).join(',');
-  const sig = `${fields.outcome}:${fields.proposal ? `${fields.proposal.action}:${fields.proposal.reason}` : ''}:${failing}:${fields.error || ''}`;
+  const sig = decisionSig(fields);
   const last = row.lastWritten;
   if (last && last.sig === sig && nowMs - last.atMs < REPEAT_MS) return { row, decision: null };
   const decision = strip(await insertDecision(db, { at: new Date(nowMs), tradeId: null, error: null, checks: [], ...fields }));
@@ -137,8 +124,7 @@ async function writeOnce(db, row, fields, nowMs) {
 // → { row, decision }.
 async function decide({ db, config, poolInfo, read, readAt, effective, strategy, versionId, limits, row, val, ref, nowMs, now, readRpc, waitForBlock, from }) {
   const base = { mode: SHADOW, versionId, blockNumber: read.blockNumber, mid: read.mid, ref: ref ? ref.value : null, effective };
-  const quoteRaw = BigInt(row.quoteRaw);
-  const balances = { quoteRaw, tokenRaw: BigInt(row.tokenRaw), hypeRaw: poolInfo.quoteIsNative ? quoteRaw : config.gas.reserveHype };
+  const balances = paperBalances(row, { poolInfo, config });
   let proposal;
   try {
     const signal = decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits, strategy });
@@ -148,17 +134,12 @@ async function decide({ db, config, poolInfo, read, readAt, effective, strategy,
   }
   if (proposal.action === 'wait') return writeOnce(db, row, { ...base, proposal, outcome: 'wait' }, nowMs);
 
-  // Every check (spec 4.2), on the shadow's own history (this version's shadow trades) and its own
-  // row, with the operator's limits, the pool's recorded volume and the shadow version's state
-  // table. What its loss checks trip is kept on its row.
-  const stats = await tradeStats(db, { mode: SHADOW, versionId, nowMs, blockTimeNow: read.blockTime, quoteDecimals: poolInfo.quoteDecimals });
-  const vol = await poolVolumeSince(db, read.blockTime - 3600);
-  const checks = runChecks({
-    now: now(), poolRead: read, snapshotAt: new Date(readAt), proposal, limits, state: shadowStateOf(row), effective,
-    lastBuyAt: stats.lastBuyAt, lastSellAt: stats.lastSellAt, lastTradeAt: stats.lastTradeAt, tradesLastHour: stats.tradesLastHour,
-    poolVol60mQuote: vol.poolVolQuote, ourVol60mQuote: stats.ourVol60mQuote, ourImpact60mBps: stats.ourImpact60mBps, netBuy24hQuote: stats.netBuy24hQuote,
-    capitalQuote: val.capitalQuote, peakCapitalQuote: row.peakCapitalQuote, dayStartCapitalQuote: row.dayStartCapitalQuote,
-    balances, gasReserveHype: config.gas.reserveHype, quoteIsNative: poolInfo.quoteIsNative, bandInRange: false, stateTable: strategy.table,
+  // Every check (spec 4.2), as the agent's step 12 runs them: on the shadow's own history (this
+  // version's shadow trades), its own row and pause, the operator's limits, the pool's recorded
+  // volume and the shadow version's state table. What its loss checks trip is kept on its row.
+  const checks = await checkProposal({
+    db, config, poolInfo, mode: SHADOW, versionId, read, readAt, nowMs, now, proposal, limits, state: shadowStateOf(row), effective,
+    capitalQuote: val.capitalQuote, portfolio: row, balances, stateTable: strategy.table,
   });
   const checked = keepEffects(row, checks.effects || [], nowMs);
   if (!checks.ok) return writeOnce(db, checked, { ...base, proposal, checks: checks.results, outcome: 'blocked' }, nowMs);
@@ -216,7 +197,7 @@ async function runShadow({
     ref,
     trial: trialAfter(row.trial, { capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, targetTokenPct: shadowStrategy.targetTokenPct, nowMs }),
   };
-  row = keepEffects(row, lossEffects(row, { capitalQuote: val.capitalQuote, limits, nowMs }), nowMs);
+  row = keepEffects(row, lossEffects({ capitalQuote: val.capitalQuote, portfolio: row, limits, nowMs }), nowMs);
 
   let decision = null;
   if (!paused && !activePauses(shadowStateOf(row), nowMs).length) {
