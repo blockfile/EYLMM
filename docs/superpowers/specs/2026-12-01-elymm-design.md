@@ -1,0 +1,499 @@
+# ELYMM: self-learning market-making agent for a Montra token
+
+**Date:** 2026-12-01
+**Status:** approved by the owner in conversation ("Paper + live switch", "Swaps + live bands", "backend only … the frontend will be created by other dev", "Public + operator", "entirely new project not moontra, i want it automatically", "okay go approach 1 … start building it")
+
+## Why
+
+The ELYMM concept PDF ("Self-Learning Market-Making Agent", v1.0) describes an agent that watches a token's market, reads it with an LLM, trades within hard risk limits and learns from its results. This repo builds that agent for **one token on Montra** (montramarkets.xyz, Elysium, chain 99901).
+
+Montra is not an order book. Each token trades in one Uniswap v4 pool, a swap fills in full or reverts, and nothing can be modified or cancelled once sent. So the agent trades in two ways:
+
+- **Swaps.** It buys dips and sells rises around a reference price.
+- **Range bands** (stage 3). These are resting liquidity positions.
+
+The research behind every Montra fact here is in `D:\projects\montra\research\` (`market-maker/`, `fee-claim/`), checked read-only on 2026-11-27. `docs NNNN` means line NNNN of `D:\projects\montra\docs\montra\llms-full.txt`.
+
+ELYMM is its own project. It shares no runtime with `moontra`. It copies moontra's tested Montra transport (`D:\projects\moontra\src\{rpc,montra,send}`), with those modules' tests, and adapts them.
+
+## Decisions
+
+| Question | Decision |
+| --- | --- |
+| First build | **Paper trading, with a live switch that is off by default.** |
+| Strategy | **Swaps through LaunchRouter** on the Montra RPC (stage 1), plus **Uniswap v4 range bands** posted through the HyperEVM inbox (stage 3). |
+| Frontend | **None.** Another developer builds it. ELYMM serves a JSON API, a live event stream (SSE) and `docs/API.md`. |
+| API access | **Public read endpoints, no key. Operator controls behind an API key.** |
+| Funding | **Automatic.** ELYMM claims the token's creator fees itself and funds its own trading wallet (section 6). |
+| Wallets | **One trading wallet.** Stage 3 adds one band wallet that only holds liquidity. Never several wallets trading the same token. |
+| Stack | Node.js ≥ 20, CommonJS, ethers 6, MongoDB, Express, `@anthropic-ai/sdk`, `node --test`. Same shape as moontra. |
+| Tokens per instance | One. Run a second instance for a second token. |
+
+## Build stages
+
+| Stage | Contents | Plan |
+| --- | --- | --- |
+| **1** | Market data, anomaly flags, Claude's market read, the swap engine, risk checks, paper fills, the live swap sender (off), automatic funding (off), the API, SSE and `docs/API.md` | `docs/superpowers/plans/2026-12-01-elymm-stage-1.md` |
+| **2** | Learning: replay recorded swaps, search engine settings against them, propose changes the operator approves | its own plan, later |
+| **3** | Range bands: band engine, paper bands, the inbox sender, the band wallet, a live band switch (off) | its own plan, later |
+
+Everything below is stage 1 unless it says otherwise. Stages 2 and 3 are described only as far as stage 1 must leave room for them.
+
+## 1. Processes
+
+| Process | Does | Holds keys | Reachable |
+| --- | --- | --- | --- |
+| `agent.js` (`npm run agent`) | The tick loop, Claude's reads, trading, funding, applying operator commands | **yes** | Nothing listens. It only talks to the RPCs, Anthropic and MongoDB. |
+| `server.js` (`npm start`) | The public and operator API and SSE | **no** | Behind nginx, for the frontend |
+
+- **The agent is the only writer** of market data, decisions, trades, sends and funding.
+- **The server writes only operator commands** (`commands`) and reads everything else.
+- **Commands are acted on by the agent.** Operator actions become a `commands` row. The agent applies it on its next tick and writes the result back to the row. The server never changes trading state itself.
+- **One agent per token.** A MongoDB lease lock (`locks` collection, renewed every tick, 60 s lease) keeps a second `agent.js` from running. moontra has the same pattern.
+
+## 2. Source layout
+
+```
+agent.js                  entry: config → db → lock → recover → loop
+server.js                 entry: config → db → express app
+src/config.js             env parsing, fail-closed; hard ceilings
+src/rpc/                  copied from moontra: client with read retries
+src/montra/               copied from moontra: abi, call, errors, registry, trade, universal (+ abis.json)
+src/send/                 copied from moontra: sender, scheduler, nonces, receipts, fees, dryrun; plus allowlist.js
+src/db/                   connect, indexes, repository functions per collection, lock
+src/market/               pool.js (resolve + reads), price.js, ingest.js (logs), metrics.js, anomalies.js, depth.js
+src/intel/                rules.js (rule classifier), schema.js, claude.js, budget.js, merge.js
+src/engine/               reference.js (EMA), signal.js (decide), sizing.js
+src/risk/                 checks.js (one function per check), index.js (runs all)
+src/exec/                 paper.js, live.js, portfolio.js (balances, cost basis, P&L)
+src/funding/              claim.js (recipient + splitter modes), gas.js (top-up)
+src/agent/                tick.js (one tick), commands.js, recover.js, events.js
+src/api/                  app.js, public.js, operator.js, sse.js, auth.js, ratelimit.js
+docs/API.md               the frontend developer's reference
+scripts/check.js          read-only smoke test against the real RPC
+test/helpers/             fake RPC, fake chain, fake Anthropic client, clock
+```
+
+Each file has one job and is tested on its own (`*.test.js` beside it).
+
+## 3. Market data (`src/market/`)
+
+**Resolving the pool.** On start, `LaunchLens.tokenView(TOKEN)` returns the pool key, hook, pool ID and quote currency. The registry (`0xF1E2FA75422F889e565F3142bdbf60B28dce2aa7`) supplies the contract addresses: lens, router, pool manager, quoter, universal router, permit2. Nothing else is hard-coded; moontra's `loadAddresses` does this.
+
+**Every tick** (`TICK_MS`, default 5000):
+
+1. **Latest block.** Its number and timestamp. The chain's clock is the only clock for deadlines and windows.
+2. **Pool reads, batched:**
+   - `LaunchLens.poolView(hook, poolId)` (docs 1509-1535). It gives `sqrtPriceX96`, `tick`, `activeLiquidity`, `totalFee`, `creatorFee`, `buyFee`, `buyEffectiveTotalFee` and `config.earlyBuyFeeUntil`.
+   - The trading wallet's quote and token balances, and its HYPE.
+   - In paper mode, the paper portfolio is used instead of the wallet.
+3. **Mid price.** Quote per token, from `sqrtPriceX96` and the currency order, decimals-adjusted. Pure function, tested both ways round.
+4. **Swap logs** from the last processed block to the latest:
+   - The PoolManager's `Swap` filtered by `poolId` (topic 1).
+   - The hook's `FeeAccrued` filtered by `poolId`, paired one-to-one with `Swap` (docs 1445).
+   - At most 10,000 blocks a query; a larger gap is split.
+   - Each swap is stored once (unique on `txHash + logIndex`) with:
+     - block, time, side (buy = quote in), quote and token amounts, price after;
+     - `fee` and `protocolPart` from `FeeAccrued`;
+     - the trader (the transaction's `from`, one `eth_getTransactionByHash` per new transaction, at most 50 per tick; the rest wait for the next tick);
+     - `ours: true` when the trader is our trading wallet.
+   - The cursor lives in `state.ingestCursor` and moves only after the swaps are written.
+5. **Depth, every `DEPTH_EVERY_TICKS` (default 6).**
+   - Ask the router (`quoteExactIn`, `eth_call`) what a buy and a sell would deliver, at probe sizes `P × [0.25, 1, 4]`. `P` is the current largest allowed trade: capital × `MAX_TRADE_PCT`/100, capped by `MAX_TRADE_QUOTE` when set. A sell probe's token amount is `P` converted at mid.
+   - Store each probe's **price impact**, the shortfall beyond the fee: `impact_bps = 1e4 × (1 − out / (in × p × (1 − totalFee/1e6)))`. Here `p` is mid in the trade's direction: tokens per quote for a buy, quote per token for a sell.
+   - These are reads only. The same impact formula is used for proposals (5.1) and the risk checks (5.2).
+
+**Metrics** (pure functions over stored swaps and snapshots), for 5 min, 15 min, 1 h and 24 h windows:
+
+- price change;
+- realised volatility: the standard deviation of 1-minute log returns;
+- trade count;
+- buy and sell volume and their imbalance;
+- unique traders, and the top trader's volume share;
+- our volume share;
+- depth from step 5.
+
+**Anomalies** (`anomalies` collection). Each has a type, severity (`info` | `warn` | `critical`), evidence and an expiry:
+
+| Type | Rule (defaults) |
+| --- | --- |
+| `round_trip` | The same trader buys and sells within 3 blocks or 60 s |
+| `sandwich` | Trader A buys, another trader swaps, A sells, all in one block |
+| `price_jump` | Mid moves ≥ 8% within 1 min |
+| `concentration` | One trader ≥ 50% of 1 h volume, with ≥ 5 trades in the hour |
+| `liquidity_change` | `activeLiquidity` changes ≥ 25% between two ticks while the pool's `tick` is unchanged |
+| `stale_data` | No successful pool read for 30 s |
+
+A snapshot of every tick goes to `snapshots`, with a TTL of 7 days. These snapshots, and the permanent `swaps`, are what stage 2 replays.
+
+## 4. Claude's market read (`src/intel/`)
+
+**When:**
+- every `INTEL_EVERY_MIN` (default 10);
+- on any new `warn` or `critical` anomaly, but no sooner than `INTEL_MIN_GAP_SEC` (default 120) after the last read;
+- on the operator's `POST /api/operator/intel/run`.
+
+**Input.** A compact JSON summary:
+- the metrics windows and the latest depth;
+- live anomalies;
+- the last 20 swaps;
+- our inventory and P&L;
+- the last 5 decisions;
+- the current engine settings and the operator's limits.
+
+It contains no keys and no addresses other than the pool's public ones. A trader appears as a short hash, never a full address.
+
+**Call.**
+- The official `@anthropic-ai/sdk`, model `INTEL_MODEL` (default `claude-opus-5-5`).
+- Adaptive thinking.
+- Structured output via `output_config.format` (JSON schema below). `tool_choice` is not used.
+- The system prompt is fixed and marked for prompt caching.
+- Timeout `INTEL_TIMEOUT_MS` (default 60000).
+- The plan's implementer takes exact SDK calls from the `claude-api` skill's TypeScript reference, not from memory.
+
+**Output schema:**
+
+```json
+{
+  "state": "calm | trending_up | trending_down | volatile | thin | manipulated | unknown",
+  "confidence": 0.0,
+  "reasons": ["short sentence", "..."],
+  "risk_flags": ["string", "..."],
+  "suggest": {
+    "threshold_mult": 1.0,
+    "size_mult": 1.0,
+    "allow_buys": true,
+    "allow_sells": true,
+    "pause_minutes": 0
+  }
+}
+```
+
+**Rules that keep Claude advisory:**
+
+1. **The rule classifier runs every tick** (`rules.js`), from the metrics and anomalies:
+   - a `critical` anomaly → `manipulated`;
+   - 15 min volatility ≥ `VOL_HIGH` → `volatile`;
+   - the 1× depth probe's impact (the worse of buy and sell) ≥ `THIN_IMPACT_BPS` → `thin`;
+   - 1 h change beyond ±`TREND_PCT` → `trending_*`;
+   - otherwise `calm`.
+2. **The effective state is the more careful of the two.** Order, most careful first: manipulated > unknown > volatile > thin > trending_* > calm.
+   - Claude's state is ignored when its confidence < `INTEL_MIN_CONFIDENCE` (default 0.5), or when the read is older than `2 × INTEL_EVERY_MIN`.
+3. **Claude's suggestions can only make the engine more careful:**
+   - `threshold_mult` is clamped to [1, 3];
+   - `size_mult` to [0, 1];
+   - `allow_*` can only switch a side off;
+   - `pause_minutes` to [0, 120].
+4. **Failures fall back to the rules alone,** and every read is still recorded. That covers an API error, a timeout, a schema-invalid reply, or a spent budget.
+5. **Daily budget.** Each call's cost is worked out from `usage` and the configured prices (`INTEL_PRICE_IN_PER_MTOK`, default 4; `INTEL_PRICE_OUT_PER_MTOK`, default 20; cache reads at 0.1× input). Once today's total (UTC) reaches `INTEL_DAILY_BUDGET_USD` (default 10), calls stop until midnight UTC. Check the configured prices against Anthropic's pricing page when deploying.
+
+Every read goes to `intel`:
+- the input summary;
+- the raw output;
+- the parsed result, or the error;
+- the effective state after merging;
+- tokens, cost and latency.
+
+The public API shows `state`, `confidence`, `reasons` and `risk_flags`.
+
+## 5. The swap engine and risk checks
+
+### 5.1 Decision (`src/engine/`)
+
+Once per tick, when not paused:
+
+1. **Reference price.** An EMA of mid with half-life `REF_HALFLIFE_MIN` (default 30), seeded from the first snapshot, persisted in `state`.
+2. **Deviation** `d = (mid − ref) / ref`.
+3. **Cost floor** `c = 2 × poolView.totalFee / 1e6`: a round trip's fee.
+4. **Threshold.** `t = (c + EDGE_BPS/1e4) × threshold_mult`. `EDGE_BPS` defaults to 50.
+5. **Inventory skew.** `s = tokenValueShare − TARGET_TOKEN_PCT/100`. `TARGET_TOKEN_PCT` defaults to 50; `tokenValueShare` is the token's liquidation value divided by total capital.
+   - Buy when `d < −t × (1 + max(0, s) × 2)`.
+   - Sell when `d > t × (1 + max(0, −s) × 2)`.
+   - Holding more than the target makes buying harder; holding less makes selling harder.
+6. **Size** in quote units: `capital × MAX_TRADE_PCT/100 × min(1, |d| / (2t)) × size_mult`.
+   - A sell's token amount is converted at mid.
+   - Sizes below `MIN_TRADE_QUOTE` become `wait`.
+7. **The effective state sets the multipliers:**
+
+   | State | threshold × | size × | Buys | Sells |
+   | --- | --- | --- | --- | --- |
+   | calm | 1 | 1 | yes | yes |
+   | trending_up | 1.25 | 0.75 | yes | yes |
+   | trending_down | 1.5 | 0.5 | **no** | yes |
+   | thin | 1.5 | 0.5 | yes | yes |
+   | volatile | 2 | 0.5 | yes | yes |
+   | manipulated, unknown | n/a | 0 | no | no |
+
+   Claude's `suggest` values multiply in after these, within their clamps.
+
+The result is a `proposal` with: side, amount in, expected out (from `quoteExactIn` at the latest block), price impact, d, t, state and reasons. It can also be `wait`, with its reason.
+
+### 5.2 Risk checks (`src/risk/`)
+
+Every proposal runs every check, and one failure blocks it. Each check returns `{ ok, code, detail }`, and all results are stored with the decision. Thresholds come from the operator's runtime limits (section 7), each capped by a hard ceiling from the environment.
+
+| Code | Blocks when (defaults) |
+| --- | --- |
+| `paused` | Operator pause, kill, auto-pause or a Claude `pause_minutes` is in force |
+| `stale_data` | Latest snapshot older than 30 s, or the quote's block is not the latest read |
+| `anti_snipe` | A buy while `poolView.buyFee > poolView.totalFee` (the pool's anti-snipe window) |
+| `opposite_side_gap` | The other side traded less than `OPPOSITE_SIDE_GAP_SEC` (600) ago |
+| `min_trade_gap` | Any trade less than `MIN_TRADE_GAP_SEC` (60) ago |
+| `trades_per_hour` | `MAX_TRADES_PER_HOUR` (20) reached |
+| `trade_size` | Amount > `MAX_TRADE_PCT` (5) % of capital, or > `MAX_TRADE_QUOTE` when set |
+| `price_impact` | Proposal's impact > `MAX_IMPACT_BPS` (100) |
+| `window_move` | Our own trades' summed price impact over 60 min plus this one > `MAX_WINDOW_MOVE_BPS` (300) |
+| `volume_share` | (our 60 min volume + this) / (pool 60 min volume + this) > `MAX_VOLUME_SHARE_PCT` (20) |
+| `net_buy` | Net quote spent on buys over 24 h (buys − sells), plus this buy, > `MAX_NET_BUY_PCT_24H` (20) % of capital |
+| `balance` | Not enough quote or token after keeping the gas reserve (`GAS_RESERVE_HYPE`, 0.05) |
+| `daily_loss` | Today's P&L ≤ −`MAX_DAILY_LOSS_PCT` (5) % of capital → also auto-pauses until 00:00 UTC |
+| `drawdown` | Capital ≤ peak × (1 − `MAX_DRAWDOWN_PCT`/100) (15) → also sets **kill**, cleared only by the operator |
+| `state` | Effective state is manipulated or unknown, or the side is switched off |
+| `band_in_range` | (Stage 3) one of our bands covers the current tick. Stage 1 always passes it and has a test that proves the hook point exists. |
+
+**Integrity rules,** from the PDF's section 8 and research 4 (`market-maker/README.md`). These are enforced by the checks above, not by policy:
+- never trade both sides within 10 min (`opposite_side_gap`);
+- one wallet only;
+- never buy inside an anti-snipe window;
+- cap our share of pool volume;
+- cap price moves per trade and per hour;
+- cap net buying;
+- never let the fee-recipient wallet trade (send allowlist, section 6.3).
+
+Each one has a test that tries to break it.
+
+### 5.3 Execution (`src/exec/`)
+
+**Paper** (default):
+- **Where the fill is priced.** Fill at the first block whose timestamp ≥ the decision block's time + `PAPER_LATENCY_SEC` (default 3). The tick waits for that block (`quoteExactIn` with `blockTag` = that block number).
+- **Reverts.** If that quote is below `minOut = expectedOut × (1 − SLIPPAGE_BPS/1e4)` (`SLIPPAGE_BPS`, default 50), the paper trade is recorded as reverted. It pays only the revert's gas: 60,000 gas at the block's base fee.
+- **Gas.** A filled paper trade pays the router's gas estimate for that swap at that block's base fee.
+- **Balances.** The paper portfolio (`portfolio` row `mode: "paper"`) starts from `PAPER_START_QUOTE` (required in paper mode) and `PAPER_START_TOKEN` (default 0).
+- **Known bias.** Paper fills don't move the real pool. The API says so (`paper_bias` in `/api/status`).
+
+**Live** (only when both switches in section 7 are on):
+- **Building the trade.** `LaunchRouter.swapExactIn` with `minOut` as above and `deadline = latestBlock.timestamp + DEADLINE_SEC` (default 60).
+- **Approvals.** For an ERC-20 quote or a sell, the token is approved to LaunchRouter once, for exactly what this trade needs or `APPROVE_UNLIMITED=true`.
+- **Sending.** Through moontra's `runStep` ledger and sender:
+  - `maxPriorityFeePerGas: 0`;
+  - the scheduler's Montra lanes (10 sends a minute, 4 in flight, approvals lane);
+  - the two-phase drop rule;
+  - `explainRefusal` for RPC refusal codes.
+- **The fill** is read from the receipt's `Swap` and `FeeAccrued` logs, never from balance changes.
+- **When the account is barred,** after 3 drops of its own doing (`-32010`-class refusal), live trading auto-pauses for 1 h and an event is emitted.
+- **Recovery comes first.** Before any new trade, unsettled sends are settled.
+
+**Portfolio and P&L** (`portfolio.js`, one row per mode). Everything is in the quote asset, the single P&L currency:
+- quote and token balances; average cost of the token held;
+- realised P&L (average-cost method); unrealised P&L at **liquidation value**: `quoteExactIn` of selling the whole token balance at the latest block, never at mid;
+- fees paid (`FeeAccrued.fee` on our trades); gas paid in HYPE, shown separately and also converted to quote at the HYPE/quote mid when the quote isn't HYPE;
+- **self-rebate:** our share of the creator part of the fees our own trades paid, booked apart and never counted as profit;
+- funding received;
+- peak capital, for the drawdown check.
+
+`pnl_daily` keeps one row per UTC day per mode.
+
+## 6. Wallets and automatic funding (`src/funding/`)
+
+### 6.1 Wallets
+
+| Wallet | Key in ELYMM | Does |
+| --- | --- | --- |
+| **Trading wallet** (`TRADING_KEY`) | yes | Swaps on the token's pool. It is the only wallet that trades. |
+| **Fee wallet** (`FEE_KEY`) | only in `recipient` mode | The pool's creator-fee recipient. It claims and forwards, and never trades. |
+| **Owner wallet** (`OWNER_ADDRESS`) | **no**, an address only | Receives the owner's share and anything over the trading wallet's cap |
+| **Band wallet** (stage 3) | yes | Only holds liquidity bands. Its own nonce path through the inbox. |
+
+**How keys load.** Keys are read from encrypted JSON keystores (`TRADING_KEYSTORE`, `FEE_KEYSTORE`) with `KEYSTORE_PASSPHRASE`, or from raw hex env vars when no keystore is set. In paper mode no key is needed and none is read. The server process never reads a key.
+
+**Startup refuses to run** when:
+- the fee wallet equals the trading wallet;
+- in `recipient` mode, `LaunchHook.recipientOf(poolId)` is not the fee wallet;
+- in `splitter` mode, the splitter's `recipients()` does not include the trading wallet.
+
+### 6.2 Funding modes (`FUNDING_MODE`)
+
+| Mode | How fees reach the trading wallet |
+| --- | --- |
+| `off` (default) | They don't. Funding is manual. |
+| `splitter` (recommended for a new launch) | The pool's fee recipient is a Montra FeeSplitter (docs 1456-1458) with fixed shares, one slot being the trading wallet. Each funding cycle the trading wallet calls `FeeSplitter.distribute()` (anyone may), then `collect(tradingWallet, 0)` for its owed share. Other slots (the owner, `HOLDERS`) are paid by the splitter, not by ELYMM. If `HOLDERS` is a slot, ELYMM also calls `token.distribute()` so holders' streams keep moving. A stolen trading key can take only the trading slot's future fees. |
+| `recipient` | The fee wallet is the pool's sole recipient. Each cycle: `LaunchHook.claim(poolId, feeWallet)`, then split the claimed amount (read from `CreatorFeesClaimed`, never a balance change): `FUNDING_AI_PCT` (default 100) to the trading wallet and the rest to `OWNER_ADDRESS`. The fee wallet's key on a server can redirect the stream (`updateRecipient`) and lower and lock the fee. The send allowlist forbids ELYMM from ever making those calls, but a stolen key is not bound by it. Startup logs this risk. |
+
+**The funding cycle:**
+- **When.** Every `FUNDING_EVERY_MIN` (default 60), when `LaunchLens.creatorClaimable` (or the splitter's `owed`) ≥ `FUNDING_MIN_CLAIM` (default 0, meaning any non-zero amount).
+- **The cap.** The trading wallet's capital may not exceed `AI_MAX_CAPITAL_QUOTE` (required when funding is on). Anything that would go over is sent to `OWNER_ADDRESS` instead: in recipient mode at the split, in splitter mode by a transfer after collecting.
+- **Ledger.** Each step is a `runStep` with its own ledger key (`funding:<cycleId>:<step>`), so a crash mid-cycle resumes instead of repeating.
+
+**Gas top-up** (`gas.js`):
+- **When the quote is HYPE,** fees are already gas. Nothing to do.
+- **Otherwise,** when the trading wallet's HYPE < `GAS_RESERVE_HYPE`, it swaps quote for `GAS_TOPUP_HYPE` (default 0.2) through the Universal Router route `GAS_ROUTE`. moontra's `universal.js` encodes this. For a MONTRA quote the default route is MONTRA → KNTQ → HYPE.
+- **Cap.** At most once per hour.
+
+### 6.3 Send allowlist (`src/send/allowlist.js`)
+
+Before anything is signed, the sender checks `(to, selector, wallet)` against a fixed allowlist built at startup from the registry and config. Anything else throws `NotAllowedError` and is never signed.
+
+| Wallet | Allowed |
+| --- | --- |
+| trading | LaunchRouter `swapExactIn`; quote/token `approve(LaunchRouter, …)`; Permit2 `approve` and Universal Router `execute` (gas route only); FeeSplitter `distribute`, `collect(tradingWallet, …)`; token `distribute()`; quote `transfer(OWNER_ADDRESS, …)` and native HYPE to `OWNER_ADDRESS` (over-cap return) |
+| fee | LaunchHook `claim(poolId, feeWallet)`; quote `transfer` to the trading wallet or `OWNER_ADDRESS`; native HYPE to the same two |
+
+No `updateRecipient`, fee lowering, `rotate`, or any other contract or call is ever on the list. The allowlist has its own tests, one per forbidden call.
+
+## 7. Modes, switches and limits
+
+**Two keys for every live action.** Each switch needs both:
+
+| Switch | Environment (deploy-time) | Runtime (operator API) | Both default |
+| --- | --- | --- | --- |
+| Live swaps | `LIVE_SWAPS_ALLOWED=true` | `POST /api/operator/live {"swaps": true}` | off |
+| Live funding | `LIVE_FUNDING_ALLOWED=true` | `POST /api/operator/live {"funding": true}` | off |
+
+- **The environment caps the runtime.** The API answers 409 `not_allowed_by_env` when the environment forbids a switch.
+- **Fail closed.** If either side is off, the action runs in paper, or not at all for funding.
+- **Keys are checked at startup.** When `LIVE_*_ALLOWED=true`, `agent.js` refuses to start without the matching key.
+- **The first live send** needs the owner's explicit go-ahead outside the software. The README says so, and nothing in this build turns live on by itself.
+
+**Runtime limits** (`limits` in the `state` document) start from the environment defaults in section 5.2:
+- the operator may change them with `PUT /api/operator/limits`;
+- each is bounded by a `HARD_*` ceiling from the environment (`HARD_MAX_TRADE_PCT`, `HARD_MAX_IMPACT_BPS`, `HARD_MAX_VOLUME_SHARE_PCT`, `HARD_MAX_NET_BUY_PCT_24H`, `HARD_MAX_DAILY_LOSS_PCT`, `HARD_MAX_DRAWDOWN_PCT`);
+- a value above its ceiling is rejected with 422, and the response names the ceiling;
+- `OPPOSITE_SIDE_GAP_SEC` may only be raised, never lowered below 600.
+
+**Pause and kill:**
+- **Pause** stops trading and funding until resumed.
+- **Kill** stops them, and only `POST /api/operator/resume {"confirm":"resume-after-kill"}` clears it. Kill is set automatically by the drawdown check.
+- **Shutdown.** On SIGINT/SIGTERM the agent finishes the current tick, stops before starting a send, releases its lock and exits.
+
+## 8. API (`server.js`, `src/api/`)
+
+**General:**
+- JSON only. Amounts are decimal strings in token units (`"12.5"`) plus `*_raw` integer strings.
+- Times are ISO 8601 UTC.
+- Pagination is `?limit=` (default 50, max 200) and `?before=<id>`.
+- CORS origins from `CORS_ORIGINS`.
+- Public routes are rate-limited per IP (`PUBLIC_RATE_PER_MIN`, default 120).
+- Errors: `{ "error": { "code": "...", "message": "..." } }`.
+
+**Public (no key):**
+
+| Route | Returns |
+| --- | --- |
+| `GET /api/health` | `{ ok, agentAlive, lastTickAt }` (alive = tick within 30 s) |
+| `GET /api/status` | mode (paper or live per switch), paused/killed and why, token, pool, quote symbol, trading wallet address, effective state, `paper_bias`, version |
+| `GET /api/market` | latest snapshot: mid, ref, d, fee, buy fee, anti-snipe window, depth, metrics windows |
+| `GET /api/market/history?window=1h\|24h\|7d` | downsampled snapshots (≤ 500 points) |
+| `GET /api/swaps` | the pool's swaps, paginated, ours flagged, traders as short hashes |
+| `GET /api/anomalies` | live and recent anomalies |
+| `GET /api/intel/latest` · `GET /api/intel` | Claude's reads: state, confidence, reasons, risk flags, effective state, model, at |
+| `GET /api/decisions` | each decision: proposal or wait, every risk check result, outcome |
+| `GET /api/trades?mode=paper\|live` | fills and reverts with tx hash (live), price, fee, gas, slippage against the decision |
+| `GET /api/pnl?mode=` · `GET /api/pnl/daily?mode=` | portfolio summary (section 5.3) and daily rows |
+| `GET /api/funding` | funding cycles and their steps |
+| `GET /api/limits` | the runtime limits and their ceilings: published so anyone can see how the agent is bounded |
+| `GET /api/stream` | SSE |
+
+**SSE events:**
+- Event types: `tick`, `decision`, `trade`, `intel`, `anomaly`, `funding`, `status`.
+- Each event's `data` is the same JSON object the matching REST route returns for one item.
+- The server tails the `events` collection by its increasing `seq`: a counter document, polled every 1 s. Events have a TTL of 1 day.
+- `Last-Event-ID` resumes from a `seq`. Keep-alive comment every 15 s.
+
+**Operator** (`x-api-key: <OPERATOR_API_KEY>`, timing-safe compare; missing or wrong → 401; unset in env → every operator route 503):
+
+| Route | Body | Effect |
+| --- | --- | --- |
+| `POST /api/operator/pause` | `{ "reason": "..." }` | pause |
+| `POST /api/operator/resume` | `{}` or `{ "confirm": "resume-after-kill" }` | resume |
+| `POST /api/operator/kill` | `{ "reason": "..." }` | kill |
+| `POST /api/operator/live` | `{ "swaps"?: bool, "funding"?: bool }` | runtime switches |
+| `PUT /api/operator/limits` | partial limits | validated against ceilings |
+| `POST /api/operator/intel/run` | `{}` | a Claude read on the next tick |
+| `POST /api/operator/funding/run` | `{}` | a funding cycle on the next tick |
+| `GET /api/operator/commands` | | command history: who (key fingerprint), what, when, result |
+
+**Replies and validation:**
+- Each POST/PUT answers `202 { "command": { "id", "status": "pending" } }`. The agent marks the command `applied` or `rejected` with a reason within one tick, and an SSE `status` event follows.
+- Validation that needs no agent state (ceilings, body shape, env switches) happens in the server and answers 4xx immediately.
+
+`docs/API.md` documents every route, request and response with real example JSON, the SSE event shapes, errors, auth and pagination. It is written for a frontend developer who will not read the code.
+
+## 9. Data (MongoDB)
+
+| Collection | Holds | Kept |
+| --- | --- | --- |
+| `state` | one doc: ingest cursor, EMA, switches, limits, pause/kill, last trade times | forever |
+| `commands` | operator commands and results | forever |
+| `snapshots` | one per tick | TTL 7 d |
+| `swaps` | the pool's swaps (unique `txHash+logIndex`) | forever |
+| `anomalies` | flags | forever |
+| `intel` | Claude reads | forever |
+| `decisions` | proposals or waits, checks, outcome | forever |
+| `trades` | paper and live fills | forever |
+| `sends` | the send ledger (moontra's shape) | forever |
+| `funding` | funding cycles and steps | forever |
+| `portfolio` · `pnl_daily` | per mode | forever |
+| `events` | SSE feed, `seq` | TTL 1 d |
+| `counters` · `locks` | sequences, the agent lease | n/a |
+
+Indexes are created at startup.
+
+## 10. Errors and recovery
+
+- **Reads.**
+  - moontra's RPC client retries rate limits with backoff, including Montra's per-item `-32005` busy reply.
+  - A tick whose reads fail writes no snapshot. Two in a row emit `stale_data`, and the risk check blocks trading until reads return.
+  - An optional `READ_RPC_URL` (for example a dedicated Elysium endpoint) takes the read load; sends always go to `MONTRA_RPC_URL`.
+- **Claude.** Section 4, rule 4.
+- **Sends.**
+  - A refusal before broadcast is recorded and blocks only that trade.
+  - A maybe-sent failure leaves the step unsettled. The next tick settles it before anything else, by receipt or the two-phase drop rule.
+  - The agent never builds a new trade while a send is unsettled.
+- **Crash or restart.** `recover.js` runs before the first tick:
+  - settle unsettled sends;
+  - finish or abandon unfinished funding cycles from the ledger;
+  - re-read balances;
+  - leave pause and kill as stored.
+- **Lock lost.** If the lease can't be renewed, the agent stops trading at once and exits non-zero. pm2 restarts it.
+- **Logs.** One line per tick at debug level; decisions, trades, refusals and errors at info and above. No key material is ever logged.
+
+## 11. Testing
+
+- **Framework.** `node --test` with `mongodb-memory-server`. Tests never touch a network. A fake RPC and a fake chain serve canned `eth_call`, `eth_getLogs`, blocks and receipts; a fake Anthropic client returns canned or failing replies.
+- **Unit tests:**
+  - the pure functions: price math, EMA, signal, sizing, metrics, anomaly rules, rules classifier, merge and clamp, budget, every risk check, paper fill pricing, P&L;
+  - the allowlist, one test per forbidden call.
+- **Integration tests:**
+  - a whole tick on the fake chain, from swaps to decision to paper fill;
+  - command handling;
+  - recovery with an unsettled send;
+  - the API routes with supertest-style requests against a real Express app on an in-memory DB;
+  - SSE resume by `Last-Event-ID`.
+- **Live-off tests:**
+  - with `LIVE_SWAPS_ALLOWED` unset, a decision never reaches the sender;
+  - `guardSends` refuses `eth_sendRawTransaction` in paper mode.
+- **`npm run check`** (manual, read-only, real RPC): resolves the token, reads the pool, quotes a buy and a sell, reads claimable. It never signs.
+
+## 12. Out of scope for stage 1
+
+- Learning (stage 2) and bands (stage 3).
+- A frontend.
+- USD figures.
+- More than one token per instance, or more than one trading wallet (never).
+- Any feature that disguises who is trading or splits activity across wallets.
+
+## 13. Config reference (environment)
+
+Required always: `MONGODB_URI`, `TOKEN`, `MONTRA_RPC_URL` (default `https://rpc.montramarkets.xyz`), `REGISTRY` (default `0xF1E2FA75422F889e565F3142bdbf60B28dce2aa7`), `ANTHROPIC_API_KEY` (if missing, intel runs rules only and says so in status).
+
+Paper: `PAPER_START_QUOTE` (required), `PAPER_START_TOKEN`, `PAPER_LATENCY_SEC`.
+
+Live: `LIVE_SWAPS_ALLOWED`, `LIVE_FUNDING_ALLOWED`, `TRADING_KEYSTORE` or `TRADING_PRIVATE_KEY`, `FEE_KEYSTORE` or `FEE_PRIVATE_KEY`, `KEYSTORE_PASSPHRASE`, `OWNER_ADDRESS`, `FUNDING_MODE`, `FUNDING_AI_PCT`, `FUNDING_EVERY_MIN`, `FUNDING_MIN_CLAIM`, `AI_MAX_CAPITAL_QUOTE`, `SPLITTER` (splitter mode), `GAS_RESERVE_HYPE`, `GAS_TOPUP_HYPE`, `GAS_ROUTE`, `APPROVE_UNLIMITED`.
+
+Engine and risk: every name in sections 5.1 and 5.2, with the defaults given there, plus `DEPTH_EVERY_TICKS` (6), `TICK_MS` (5000), `MIN_TRADE_QUOTE` (required, in quote units), `MAX_TRADE_QUOTE` (optional), `SLIPPAGE_BPS` (50), `DEADLINE_SEC` (60); `HARD_*` ceilings default to twice the default limit, except `HARD_MAX_DRAWDOWN_PCT` (25) and `HARD_MAX_DAILY_LOSS_PCT` (10).
+
+Intel: `INTEL_MODEL`, `INTEL_EVERY_MIN`, `INTEL_MIN_GAP_SEC`, `INTEL_MIN_CONFIDENCE`, `INTEL_TIMEOUT_MS`, `INTEL_DAILY_BUDGET_USD`, `INTEL_PRICE_IN_PER_MTOK`, `INTEL_PRICE_OUT_PER_MTOK`, `VOL_HIGH` (0.03 per 1-min return stdev over 15 min), `THIN_IMPACT_BPS` (100), `TREND_PCT` (10).
+
+API: `PORT` (3200), `CORS_ORIGINS`, `OPERATOR_API_KEY`, `PUBLIC_RATE_PER_MIN`.
+
+Every number is parsed strictly. A malformed value stops startup with the variable's name, as moontra's config does.
