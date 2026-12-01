@@ -6,7 +6,7 @@ const { loadConfig } = require('../config');
 const { baselineParams, withParam, rangesFor, validateParams } = require('./params');
 const {
   ensureBaseline, getVersion, getVersions, insertCandidate, setVersionStatus,
-  versionsPage, versionsWithStatus, strategyStateOf, BASELINE_ID, STATUSES,
+  versionsPage, versionsWithStatus, strategyStateOf, baselineRanges, BASELINE_ID, STATUSES,
 } = require('./versions');
 
 const config = loadConfig({ MONGODB_URI: 'mongodb://x', PAPER_START_QUOTE: '1000', MIN_TRADE_QUOTE: '5', TOKEN: '0x7a11000000000000000000000000000000007a11', EDGE_BPS: '60' });
@@ -241,4 +241,37 @@ test('ensureBaseline throws and inserts nothing when the baseline fails validati
   const bad = { ...config, engine: { ...config.engine, edgeBps: 'sixty' } };
   await assert.rejects(ensureBaseline(db, bad), /ensureBaseline: invalid baseline params: .*edgeBps/);
   assert.equal(await db.collection('strategies').countDocuments({}), 0);
+});
+
+// Ruling added during Task 3: v1.0 is seeded once and never rewritten, so the ranges are built
+// around the stored v1.0, whatever the environment says now.
+const withEnv = (env) => loadConfig({ MONGODB_URI: 'mongodb://x', PAPER_START_QUOTE: '1000', MIN_TRADE_QUOTE: '5', TOKEN: '0x7a11000000000000000000000000000000007a11', ...env });
+
+test('baselineRanges: around this environment\'s baseline before v1.0 exists, then around the stored v1.0', async () => {
+  const low = withEnv({ EDGE_BPS: '5' });
+  assert.deepEqual(await baselineRanges(db, low), rangesFor(low, baselineParams(low)), 'no v1.0 yet');
+  assert.deepEqual((await baselineRanges(db, low)).edgeBps, [5, 300]);
+  await ensureBaseline(db, config); // seeded at EDGE_BPS 60
+  assert.deepEqual(await baselineRanges(db, low), rangesFor(low, baselineParams(config)));
+  assert.deepEqual((await baselineRanges(db, low)).edgeBps, [10, 300], 'the environment\'s 5 no longer widens it');
+});
+
+test('baselineRanges: a v1.0 seeded outside the built-in range keeps that range widened under a later environment', async () => {
+  await ensureBaseline(db, withEnv({ EDGE_BPS: '5' }));
+  assert.deepEqual((await baselineRanges(db, config)).edgeBps, [5, 300]);
+  assert.equal(validateParams((await getVersion(db, 'v1.0')).params, await baselineRanges(db, config)).ok, true, 'v1.0 is valid as it stands');
+});
+
+test('insertCandidate validates against the stored v1.0\'s ranges, not the current environment\'s', async () => {
+  // v1.0 seeded at 5 bps, the environment now at 60: 7 bps is inside v1.0's widened range.
+  await ensureBaseline(db, withEnv({ EDGE_BPS: '5' }));
+  assert.equal((await candidate({ params: withParam(base(), 'edgeBps', 7) })).params.edgeBps, 7);
+  // v1.0 seeded at 60, the environment now at 5: 7 bps is under the 10 floor.
+  await db.collection('strategies').deleteMany({});
+  await db.collection('counters').deleteMany({ _id: 'strategy' });
+  await ensureBaseline(db, config);
+  await assert.rejects(
+    insertCandidate(db, { config: withEnv({ EDGE_BPS: '5' }), params: withParam(base(), 'edgeBps', 7), parentId: 'v1.0' }),
+    /insertCandidate: invalid params: edgeBps: 7 is outside 10 to 300/,
+  );
 });

@@ -40,8 +40,8 @@ const { insertDecision, updateDecision, decisionsPage } = require('../db/decisio
 const { getPortfolio, savePortfolio, upsertDaily } = require('../db/portfolio');
 const { applyCommands, modeOf, fundingLive, emitStatus, clampLimits } = require('./commands');
 const { recover } = require('./recover');
-const { PARAMS, baselineParams, rangesFor, getParam, validateParams, strategyOf } = require('../strategy/params');
-const { ensureBaseline, getVersion, strategyStateOf, BASELINE_ID } = require('../strategy/versions');
+const { PARAMS, baselineParams, getParam, validateParams, strategyOf } = require('../strategy/params');
+const { ensureBaseline, baselineRanges, getVersion, strategyStateOf, BASELINE_ID } = require('../strategy/versions');
 const { version: VERSION } = require('../../package.json');
 
 const LEASE_MS = 60_000; // spec 1: a 60 s lease, renewed every tick
@@ -77,15 +77,32 @@ const defaultOwner = () => `${os.hostname()}:${process.pid}:${crypto.randomBytes
 // The engine settings Claude is shown: config.engine with the active version's knobs in place of
 // the environment's (stage 2 spec 3.2). Same keys as stage 1, so the baseline's input is unchanged.
 const engineFor = (engine, view) => ({ ...engine, refHalflifeMin: view.refHalflifeMin, edgeBps: view.edgeBps, targetTokenPct: view.targetTokenPct });
-// Stage 2 spec 3.1: a stage 1 value outside its built-in range widens that range (rangesFor), so
-// the baseline stays valid. One warning per such number param, for init() to log once.
-const widenedRangeWarnings = (baseline) => PARAMS.filter((p) => p.kind === 'number').flatMap((p) => {
-  const v = getParam(baseline, p.name);
-  const [lo, hi] = p.range;
-  return Number.isFinite(v) && (v < lo || v > hi)
-    ? [`strategy baseline: ${p.name} ${v} is outside its built-in range ${lo} to ${hi}; the range is widened to include it`]
-    : [];
+// The stage 1 environment variables that seed v1.0's params (stage 2 spec 3.1).
+const STAGE1_ENV = Object.freeze({
+  edgeBps: 'EDGE_BPS', refHalflifeMin: 'REF_HALFLIFE_MIN', targetTokenPct: 'TARGET_TOKEN_PCT',
+  volHigh: 'VOL_HIGH', thinImpactBps: 'THIN_IMPACT_BPS', trendPct: 'TREND_PCT',
 });
+// Stage 2 spec 3.1, for init() to log once per start. v1.0 is seeded once from the environment and
+// never rewritten: a v1.0 value outside its built-in range widened that range (rangesFor), and a
+// stage 1 value changed since has no effect (v1.0's is in force). One warning each.
+function baselineWarnings(config, v1Params) {
+  const out = [];
+  for (const p of PARAMS) {
+    if (p.kind !== 'number') continue;
+    const v = getParam(v1Params, p.name);
+    const [lo, hi] = p.range;
+    if (Number.isFinite(v) && (v < lo || v > hi)) {
+      out.push(`strategy baseline v1.0: ${p.name} ${v} is outside its built-in range ${lo} to ${hi}; the range is widened to include it`);
+    }
+  }
+  const env = baselineParams(config);
+  for (const [name, envName] of Object.entries(STAGE1_ENV)) {
+    if (env[name] !== v1Params[name]) {
+      out.push(`${envName} is ${env[name]}, but the stored baseline v1.0 has ${name} ${v1Params[name]}: v1.0's value is in force (the environment seeds v1.0 once, at the first start)`);
+    }
+  }
+  return out;
+}
 
 // The agent (spec 1, 3-7, 10). tick() is one pass of "The tick" in the plan; start() takes the
 // lock, recovers, then ticks every TICK_MS until stop() or a lost lock. `owner` names this
@@ -112,11 +129,12 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   let loop = null;
   let wake = null;
   // The strategy (stage 2 spec 3.1, 3.2). Every stored version is validated against `ranges` when
-  // it is read. `running` is what the last tick ran ({ id, view }), `loaded` the last version that
-  // passed validation, `refusedId` the active id refused last (reported once, not every tick).
-  const baseline = baselineParams(config);
-  const ranges = rangesFor(config, baseline);
-  const baselineStrategy = Object.freeze({ id: BASELINE_ID, view: strategyOf(baseline) });
+  // it is read. init() sets `ranges` (baselineRanges: around the stored v1.0) and `baselineStrategy`
+  // (the stored v1.0, run until a version loads). `running` is what the last tick ran ({ id, view }),
+  // `loaded` the last version that passed validation, `refusedId` the active id refused last
+  // (reported once, not every tick).
+  let ranges = null;
+  let baselineStrategy = null;
   let loaded = null;
   let running = null;
   let refusedId = null;
@@ -168,15 +186,23 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // Stage 2 spec 3.1, 3.2: the baseline v1.0 exists from the first start, and a stage 1 state
     // document gains its strategy pointers (v1.0 active, no shadow, no probation). v1.0 must exist
     // before any candidate is inserted: one inserted without it would take seq 1, the label v1.0.
-    // ensureBaseline throws on an invalid baseline, which refuses the start.
-    await ensureBaseline(db, config);
+    // ensureBaseline throws on an invalid baseline, which refuses the start. v1.0 is seeded once and
+    // never rewritten, so every version is validated against ranges built around the stored v1.0
+    // (baselineRanges), and v1.0 is what runs until a version loads. A stored v1.0 that fails them
+    // leaves no good version to run: the start is refused.
+    const v1 = await ensureBaseline(db, config);
+    const v1Ranges = await baselineRanges(db, config);
+    const v1Check = validateParams(v1.params, v1Ranges);
+    if (!v1Check.ok) throw new Error(`the stored baseline v1.0 is invalid: ${v1Check.errors.join('; ')}; no good strategy version to run`);
     await patchState(db, { info: { version: VERSION, tradingAddress, pool: publicPool(info) }, ...(state.strategy ? {} : { strategy: strategyStateOf(state) }) });
     await clampStoredLimits(state);
     prevSnapshot = await latestSnapshot(db);
     points = await snapshotsSince(db, new Date(now() - DAY_MS), { projection: { _id: 0, at: 1, blockTime: 1, mid: 1 } });
     // Last, after everything that can fail (a failed init is retried, and must not wrap twice nor
     // warn twice).
-    for (const w of widenedRangeWarnings(baseline)) log.warn(w);
+    for (const w of baselineWarnings(config, v1.params)) log.warn(w);
+    ranges = v1Ranges;
+    baselineStrategy = Object.freeze({ id: BASELINE_ID, view: strategyOf(v1.params) });
     installAllowlist(allowlist);
     poolInfo = info;
   }

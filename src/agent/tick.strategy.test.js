@@ -288,17 +288,63 @@ test('Claude\'s input shows the active version\'s engine settings, not the envir
   assert.equal(engine.slippageBps, a.config.engine.slippageBps, 'the rest is config.engine as before');
 });
 
+// The start's warnings about the stored v1.0 (spec 3.1; ruling added during Task 3).
+const baselineWarnings = (a) => a.log.lines.filter((l) => l.level === 'warn' && /baseline v1\.0/.test(l.message)).map((l) => l.message);
+
 test('a stage 1 value outside its built-in range widens that range with one warning per start, and v1.0 runs as it stands', async () => {
   const a = await agentFor({ env: { EDGE_BPS: '5', TREND_PCT: '40' } });
   await lock(a);
   await a.agent.tick();
   a.clock.advance(5000);
   await a.agent.tick();
-  const widened = a.log.lines.filter((l) => l.level === 'warn' && /^strategy baseline: /.test(l.message)).map((l) => l.message);
-  assert.deepEqual(widened, [
-    'strategy baseline: edgeBps 5 is outside its built-in range 10 to 300; the range is widened to include it',
-    'strategy baseline: trendPct 40 is outside its built-in range 3 to 30; the range is widened to include it',
+  assert.deepEqual(baselineWarnings(a), [
+    'strategy baseline v1.0: edgeBps 5 is outside its built-in range 10 to 300; the range is widened to include it',
+    'strategy baseline v1.0: trendPct 40 is outside its built-in range 3 to 30; the range is widened to include it',
   ], 'once each over two ticks; the in-range params are not named');
   assert.deepEqual([(await getVersion(db, 'v1.0')).params.edgeBps, a.agent.strategyView().activeId], [5, 'v1.0']);
   assert.equal((await refusals()).length, 0);
+});
+
+test('a v1.0 seeded outside the built-in range stays valid under a later environment: its params run, nothing is refused', async () => {
+  const a = await agentFor(); // this start's environment: EDGE_BPS 50
+  await ensureBaseline(db, liveConfig({ EDGE_BPS: '5' })); // v1.0, as an earlier start at 5 bps seeded it
+  await dipAndTick(a);
+  await a.agent.tick();
+
+  assert.equal((await refusals()).length, 0);
+  assert.equal(refusedLogs(a).length, 0);
+  assert.equal(a.agent.strategyView().activeId, 'v1.0');
+  const decisions = await db.collection('decisions').find().sort({ id: 1 }).toArray();
+  assert.deepEqual(decisions.map((d) => [d.versionId, d.outcome]), [['v1.0', 'wait'], ['v1.0', 'paper_filled']]);
+  for (const d of decisions) assert.ok(Math.abs(d.proposal.t - 0.0045) < 1e-12, `t ${d.proposal.t}: the 0.4% fee floor plus v1.0's 5 bps, not the environment's 50`);
+  assert.deepEqual(baselineWarnings(a), [
+    'strategy baseline v1.0: edgeBps 5 is outside its built-in range 10 to 300; the range is widened to include it',
+    'EDGE_BPS is 50, but the stored baseline v1.0 has edgeBps 5: v1.0\'s value is in force (the environment seeds v1.0 once, at the first start)',
+  ]);
+});
+
+test('a stage 1 env value changed after v1.0 was seeded: v1.0\'s value stays in force, with one warning per changed value', async () => {
+  await ensureBaseline(db, liveConfig()); // the first start: EDGE_BPS 50, TREND_PCT 10
+  const a = await agentFor({ env: { EDGE_BPS: '80', TREND_PCT: '20' } });
+  await buyBlockWait(a);
+
+  const decisions = await db.collection('decisions').find().sort({ id: 1 }).toArray();
+  assert.deepEqual(decisions.map(decisionView), STAGE1_DECISIONS, 'stage 1\'s decisions at v1.0\'s 50 bps, not the environment\'s 80');
+  for (const d of decisions) assert.equal(d.versionId, 'v1.0', `decision #${d.id}`);
+  assert.deepEqual(baselineWarnings(a), [
+    'EDGE_BPS is 80, but the stored baseline v1.0 has edgeBps 50: v1.0\'s value is in force (the environment seeds v1.0 once, at the first start)',
+    'TREND_PCT is 20, but the stored baseline v1.0 has trendPct 10: v1.0\'s value is in force (the environment seeds v1.0 once, at the first start)',
+  ]);
+  assert.equal((await refusals()).length, 0);
+  assert.equal((await getVersion(db, 'v1.0')).params.edgeBps, 50, 'v1.0 is never rewritten');
+});
+
+test('a stored v1.0 that fails validation refuses the start: there is no good version to run', async () => {
+  const a = await agentFor();
+  await ensureBaseline(db, a.config);
+  await db.collection('strategies').updateOne({ _id: 'v1.0' }, { $set: { 'params.edgeBps': 'fifty' } });
+  await lock(a);
+  await assert.rejects(a.agent.tick(), /the stored baseline v1\.0 is invalid: edgeBps: must be a finite number/);
+  assert.equal(await db.collection('decisions').countDocuments(), 0);
+  assert.equal(await db.collection('snapshots').countDocuments(), 0);
 });

@@ -53,11 +53,19 @@ async function ensureBaseline(db, config) {
   return getVersion(db, BASELINE_ID);
 }
 
+// The ranges every version is validated against (spec 3.1): the environment's, built around the
+// stored v1.0's params. v1.0 is seeded once and never rewritten, so it stays valid as it stands
+// under any later environment. Before v1.0 exists, around this environment's baseline.
+async function baselineRanges(db, config) {
+  const v1 = await getVersion(db, BASELINE_ID);
+  return rangesFor(config, v1 ? v1.params : baselineParams(config));
+}
+
 // A cycle's winner, as a `candidate` with the next label. The params must pass validateParams
-// against the ranges the environment allows; nothing is written (and no number used) otherwise.
+// against baselineRanges; nothing is written (and no number used) otherwise.
 async function insertCandidate(db, { config, params, parentId, cycleId = null, changes = [], evidence = {}, explanation = null } = {}) {
   if (!config) throw new Error('insertCandidate: config is required');
-  const check = validateParams(params, rangesFor(config, baselineParams(config)));
+  const check = validateParams(params, await baselineRanges(db, config));
   if (!check.ok) throw new Error(`insertCandidate: invalid params: ${check.errors.join('; ')}`);
   const seq = await nextSeq(db, 'strategy');
   const label = `v1.${seq - 1}`;
@@ -123,6 +131,6 @@ function strategyStateOf(state) {
 }
 
 module.exports = {
-  ensureBaseline, getVersion, getVersions, insertCandidate, setVersionStatus,
+  ensureBaseline, baselineRanges, getVersion, getVersions, insertCandidate, setVersionStatus,
   versionsPage, versionsWithStatus, strategyStateOf, BASELINE_ID, STATUSES,
 };
