@@ -229,10 +229,12 @@ async function resolvePendingTrades({ ctx, db, poolInfo, onError = null }) {
         continue;
       }
       if (fields.blockTime) fields.at = atOf(fields, null);
-      // Only from pending: a trade another pass already finished is never booked again.
-      const r = await col.updateOne({ id: t.id, status: 'pending' }, { $set: fields });
+      // Only from pending: a trade another pass already finished is never booked again. A trade
+      // that was stuck and settles after all is no longer stuck (its attempts stay as history).
+      const r = await col.updateOne({ id: t.id, status: 'pending' }, { $set: fields, $unset: { stuck: '', error: '' } });
       if (r.matchedCount !== 1) continue;
-      const trade = { ...t, ...fields };
+      const { stuck: _stuck, error: _error, ...rest } = t;
+      const trade = { ...rest, ...fields };
       done.push({ trade, outcome: fields.status === 'filled' ? 'live_filled' : 'live_reverted', note });
     } catch (err) {
       const message = (err && err.message) || String(err);

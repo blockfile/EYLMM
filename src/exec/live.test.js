@@ -268,6 +268,14 @@ test('item 3: a pending trade whose fill cannot be read stays pending, counted, 
     assert.match(a.error, /could not be read after 10 attempts/);
     assert.deepEqual(heard.filter((h) => h.stuck).map((h) => h.attempts), [STUCK_AFTER], 'stuck is reported once');
     assert.equal(heard[heard.length - 1].trade.stuck, true);
+    // Once it can be settled after all (here: its row turns out dropped), it is no longer stuck.
+    await ctx.repo.recordSend({ ...swapKey(bad), status: 'dropped', hash: r.hash, nonce: 0, dryRun: false, from: trading.address });
+    const [settled] = await resolvePendingTrades({ ctx, db, poolInfo, onError });
+    assert.equal(settled.trade.id, 9010);
+    assert.equal(settled.trade.stuck, undefined);
+    assert.equal(settled.trade.error, undefined);
+    a = await db.collection('trades').findOne({ id: 9010 });
+    assert.deepEqual([a.status, a.stuck, a.error, a.resolveAttempts], ['reverted', undefined, undefined, STUCK_AFTER + 1]);
   } finally {
     await db.collection('trades').deleteMany({ id: { $in: [9010, 9011] } });
   }
