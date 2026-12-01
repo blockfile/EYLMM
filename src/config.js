@@ -198,7 +198,7 @@ function learnConfig(r, env) {
     corpusMinSwapsDay: r.num('LEARN_CORPUS_MIN_SWAPS_DAY', 50, INT(1)),
     corpusRefreshDays: r.num('LEARN_CORPUS_REFRESH_DAYS', 7, INT(1)),
     corpusTokens,
-    rpcPerSec: r.num('LEARN_RPC_PER_SEC', 5, INT(1)),
+    rpcPerSec: r.num('LEARN_RPC_PER_SEC', 2, INT(1)),
     model: r.str('LEARN_MODEL', 'claude-opus-5-5'),
     timeoutMs: r.num('LEARN_TIMEOUT_MS', 120_000, INT(1000)),
     dailyBudgetUsd: r.num('LEARN_DAILY_BUDGET_USD', 5, { min: 0 }),

@@ -133,9 +133,9 @@ New command types, queued by the operator (through the server) or by the learner
 | `strategy_shadow` `{ versionId }` | learner | Starts the shadow trial of a `candidate`: `status: "shadow"`, `state.strategy.shadowId`, a fresh shadow paper portfolio. Refused while a shadow trial or probation is running, or a version is `proposed`. |
 | `strategy_propose` `{ versionId }` | learner | Marks a version that passed its shadow trial `proposed`, and emits `learning` (`reason: "proposed"`). |
 | `strategy_activate` `{ versionId }` | operator (approve), learner (auto mode only) | Makes a `proposed` version active and starts probation (4.3). The learner's command is refused unless both auto keys are on (section 9) and the change switches no side back on. |
-| `strategy_reject` `{ versionId, reason }` | operator | `proposed` → `rejected`. |
-| `strategy_probation_pass` `{ versionId }` | learner | Ends a probation that the comparison passed (4.3): the shadow stops, the previous version stays `retired`, and `learning` (`reason: "probation_passed"`) follows. |
-| `strategy_rollback` `{ toId? }` | operator; agent itself (4.3); learner (4.3) | Activates `toId`, or the version active before the current one, ending any probation. Allowed in any mode, because it only returns to settings that were already active. |
+| `strategy_reject` `{ versionId, reason }` | operator; learner (a failed shadow trial, 8.4) | `proposed` or `shadow` → `rejected`; a version in its trial also clears `shadowId`. |
+| `strategy_probation_pass` `{ versionId, note? }` | learner | Ends a probation that the comparison passed (4.3): the shadow stops, the previous version stays `retired`, and `learning` (`reason: "probation_passed"`, `detail: { previousId, note? }`) follows. `note` says how it was judged, e.g. `unjudged: no marks in the window` when no snapshot marked the probation's hours. |
+| `strategy_rollback` `{ toId?, reason? }` | operator; agent itself (4.3); learner (4.3) | Activates `toId`, or the version active before the current one, ending any probation. Allowed in any mode, because it only returns to settings that were already active. |
 
 Every one is recorded in `commands` with its result, and a `learning` SSE event follows.
 
@@ -169,7 +169,7 @@ Probation and rollback work the same in approval and auto mode.
 - **Discovery.** `TokenLaunched` logs from the Montra factory (docs 1885), read from the factory's deployment block, give each token's `token`, `poolId`, `quote` and `quoteIsCurrency0`. Decimals and symbols come from the same reads as `resolvePool`.
 - **Choice.** Every `LEARN_CORPUS_REFRESH_DAYS` (7) the learner picks up to `LEARN_CORPUS_SIZE` (8) tokens, other than the own token, with at least `LEARN_CORPUS_MIN_SWAPS_DAY` (50) swaps a day on average over the last `LEARN_WINDOW_DAYS` (30), counted from the `Swap` logs themselves. Tokens with the own token's quote are taken first, then by swap count. `LEARN_CORPUS_TOKENS` (a comma list of addresses) replaces the choice entirely.
 - **Backfill.** For each chosen token, the pool's `Swap` and `FeeAccrued` logs over the window, with traders, through stage 1's `ingestSwaps` and its pairing, into `corpus_swaps` (keyed by `poolId`, unique `txHash + logIndex`). A per-token cursor in `corpus_tokens` makes each later cycle read only new blocks.
-- **The RPC's limits** (docs 2191-2192): a query names the PoolManager and the indexed pool id, so up to 100,000 blocks a query; at most 5 `eth_getLogs` in a batch. The learner's client has its own rate, `LEARN_RPC_PER_SEC` (5), well under the agent's, and treats Montra's busy reply as stage 1's client does.
+- **The RPC's limits** (docs 2191-2192): a query names the PoolManager and the indexed pool id, so up to 100,000 blocks a query; at most 5 `eth_getLogs` in a batch. The learner's client has its own rate, `LEARN_RPC_PER_SEC` (2), well under the agent's, and treats Montra's busy reply as stage 1's client does.
 - **Pruning.** Corpus swaps older than the window plus 7 days are deleted at each cycle. A token dropped from the corpus keeps its rows until they age out.
 
 ### 5.3 The own token
@@ -377,7 +377,7 @@ Everything runs on stage 1's fakes (fake chain, in-memory MongoDB, fake Anthropi
 
 ## 14. Config reference (environment)
 
-`LEARN_EVERY_HOURS` (24), `LEARN_WINDOW_DAYS` (30), `LEARN_STEP_SEC` (15), `LEARN_REPLAY_CAPITAL_QUOTE` (paper start), `LEARN_SEARCH_SIZE` (24), `LEARN_MAX_STEP_PCT` (25), `LEARN_MIN_GAIN` (0.10), `LEARN_MIN_WIN_PCT` (55), `LEARN_STRESS_TOLERANCE` (0.25), `LEARN_SHADOW_TOLERANCE` (0.25), `LEARN_ROLLBACK_MARGIN` (0.25), `LEARN_DD_WEIGHT` (1.0), `LEARN_INV_WEIGHT` (0.02), `LEARN_IMPACT_DECAY_MIN` (10), `LEARN_MAX_MODEL_ERROR_BPS` (25), `LEARN_SHADOW_HOURS` (24), `LEARN_PROBATION_HOURS` (48), `LEARN_OWN_WEIGHT` (3), `LEARN_OWN_MIN_DAYS` (7), `LEARN_CORPUS_SIZE` (8), `LEARN_CORPUS_MIN_SWAPS_DAY` (50), `LEARN_CORPUS_REFRESH_DAYS` (7), `LEARN_CORPUS_TOKENS` (blank), `LEARN_RPC_PER_SEC` (5), `LEARN_MODEL` (`claude-opus-5-5`), `LEARN_TIMEOUT_MS` (120000), `LEARN_DAILY_BUDGET_USD` (5), `LEARN_NOTEBOOK_CYCLES` (10), `LEARN_AUTO_ALLOWED` (false), `LEARN_RANGE_<PARAM>` (blank: the built-in range).
+`LEARN_EVERY_HOURS` (24), `LEARN_WINDOW_DAYS` (30), `LEARN_STEP_SEC` (15), `LEARN_REPLAY_CAPITAL_QUOTE` (paper start), `LEARN_SEARCH_SIZE` (24), `LEARN_MAX_STEP_PCT` (25), `LEARN_MIN_GAIN` (0.10), `LEARN_MIN_WIN_PCT` (55), `LEARN_STRESS_TOLERANCE` (0.25), `LEARN_SHADOW_TOLERANCE` (0.25), `LEARN_ROLLBACK_MARGIN` (0.25), `LEARN_DD_WEIGHT` (1.0), `LEARN_INV_WEIGHT` (0.02), `LEARN_IMPACT_DECAY_MIN` (10), `LEARN_MAX_MODEL_ERROR_BPS` (25), `LEARN_SHADOW_HOURS` (24), `LEARN_PROBATION_HOURS` (48), `LEARN_OWN_WEIGHT` (3), `LEARN_OWN_MIN_DAYS` (7), `LEARN_CORPUS_SIZE` (8), `LEARN_CORPUS_MIN_SWAPS_DAY` (50), `LEARN_CORPUS_REFRESH_DAYS` (7), `LEARN_CORPUS_TOKENS` (blank), `LEARN_RPC_PER_SEC` (2), `LEARN_MODEL` (`claude-opus-5-5`), `LEARN_TIMEOUT_MS` (120000), `LEARN_DAILY_BUDGET_USD` (5), `LEARN_NOTEBOOK_CYCLES` (10), `LEARN_AUTO_ALLOWED` (false), `LEARN_RANGE_<PARAM>` (blank: the built-in range).
 
 Every one is parsed strictly by `src/config.js`, listed in `.env.example`, and documented in the README.
 
@@ -388,3 +388,19 @@ Every one is parsed strictly by `src/config.js`, listed in `.env.example`, and d
 - Trading any token but the own one. The corpus is read, never traded.
 - Machine-learned models beyond the parameter search (the PDF's "supervised models … reinforcement learning in simulation"): the parameter set is small enough to search directly, and a model would need far more history than a launch has.
 - The frontend's other gaps (`D:\projects\professionalsht-1`): a market cap and holder count, a USD price, a swap SSE event, and CORS `exposedHeaders` for `retry-after`. They are separate work; the frontend-sync reports list them.
+
+## 16. Build notes (2026-12-01)
+
+Where the build differs from the sections above. The sections stay as designed; these notes say what shipped.
+
+- **Commands carry `by`, not `source`.** The learner's commands are recorded with `by: "learner"`, as stage 1's operator commands carry `by`. Section 1 says `source`.
+- **`strategy_reject` also rejects a version in its shadow trial.** Section 4.1 listed it as `proposed` → `rejected`, queued by the operator. The learner queues it too, when a shadow trial fails (section 8.4), so the agent accepts a `shadow` version as well and clears `shadowId`.
+- **`strategy_rollback` takes an optional `reason`** besides `toId`, which the probation rollbacks record (`loss_limit` for the agent's own). The learner always sends `toId`, so its rollback cannot land on top of the agent's own and roll back twice.
+- **`strategy_probation_pass` takes an optional `note`,** and `probation_passed`'s detail is `{ previousId, note? }`. A probation no snapshot marked (they live 7 days) is passed as unjudged, with the note `unjudged: no marks in the window`; a shadow trial no snapshot marked is rejected instead.
+- **The agent's automatic rollback is persisted until applied.** A loss-limit trip during probation sets `state.strategy.rollbackDue` (`{ reason, at }`); the agent applies it on its next pass and clears it, so a crash in between loses nothing. While it is due, the learner queues no probation command.
+- **The stored v1.0 is the baseline for every range.** It is seeded once from the stage 1 environment (section 3.1), and the validation ranges, the learner's search and its clamping are built around the stored v1.0, not the current environment. On start the agent warns for each stage 1 value that differs from the stored v1.0 and says v1.0's value is in force.
+- **A strategy command's plan is saved before it is applied.** A command interrupted by a crash is finished from its saved plan as decided, even if the environment changed in between.
+- **A failed cycle is retried after one hour,** not after `LEARN_EVERY_HOURS`. Each retry is a new cycle, so Claude's research call can repeat up to 24 times a day, bounded by `LEARN_DAILY_BUDGET_USD`.
+- **`LEARN_RPC_PER_SEC` defaults to 2, not 5.** An `eth_getLogs` weighs 10 on Montra's RPC, the per-address allowance (6,000 a minute) is shared with the agent, and the first backfill is heavy. The README recommends a separate `READ_RPC_URL` for the learner. Sections 5.2 and 14 are changed to match.
+- **The learner's lease is renewed by a heartbeat** between steps, between replays and between chain reads (at most every 20 s), since the first collect can take hours.
+- **Shadow rows stay out of lists.** Decision and trade pages with no `mode` leave shadow rows out; `?mode=shadow` lists them.

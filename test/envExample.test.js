@@ -4,9 +4,13 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { loadConfig } = require('../src/config');
+const { PARAMS } = require('../src/strategy/params');
 
 const root = path.join(__dirname, '..');
 const lines = fs.readFileSync(path.join(root, '.env.example'), 'utf8').split(/\r?\n/).filter((l) => l && !l.startsWith('#'));
+const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
+const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+const mentioned = (text, name) => new RegExp(`\\b${name}\\b`).test(text);
 const example = Object.fromEntries(lines.map((l) => { const i = l.indexOf('='); return [l.slice(0, i), l.slice(i + 1)]; }));
 
 test('.env.example lists every variable the config, the entries and the check read', () => {
@@ -31,4 +35,49 @@ test('the LEARN_RANGE_ example in .env.example, when switched on, is a valid nar
   const [name, value] = m[1].split('=');
   const c = loadConfig({ ...example, TOKEN: '0x7e57000000000000000000000000000000007e57', PAPER_START_QUOTE: '1000', MIN_TRADE_QUOTE: '1', [name]: value });
   assert.deepEqual([...c.learn.ranges.edgeBps], value.split(',').map(Number));
+});
+
+const LEARN_NAMES = [
+  'LEARN_EVERY_HOURS', 'LEARN_WINDOW_DAYS', 'LEARN_STEP_SEC', 'LEARN_REPLAY_CAPITAL_QUOTE', 'LEARN_SEARCH_SIZE',
+  'LEARN_MAX_STEP_PCT', 'LEARN_MIN_GAIN', 'LEARN_MIN_WIN_PCT', 'LEARN_STRESS_TOLERANCE', 'LEARN_SHADOW_TOLERANCE',
+  'LEARN_ROLLBACK_MARGIN', 'LEARN_DD_WEIGHT', 'LEARN_INV_WEIGHT', 'LEARN_IMPACT_DECAY_MIN', 'LEARN_MAX_MODEL_ERROR_BPS',
+  'LEARN_SHADOW_HOURS', 'LEARN_PROBATION_HOURS', 'LEARN_OWN_WEIGHT', 'LEARN_OWN_MIN_DAYS', 'LEARN_CORPUS_SIZE',
+  'LEARN_CORPUS_MIN_SWAPS_DAY', 'LEARN_CORPUS_REFRESH_DAYS', 'LEARN_CORPUS_TOKENS', 'LEARN_RPC_PER_SEC', 'LEARN_MODEL',
+  'LEARN_TIMEOUT_MS', 'LEARN_DAILY_BUDGET_USD', 'LEARN_NOTEBOOK_CYCLES', 'LEARN_AUTO_ALLOWED',
+];
+
+test('every LEARN_* setting config.js reads is listed in .env.example and in the README', () => {
+  const config = fs.readFileSync(path.join(root, 'src/config.js'), 'utf8');
+  const found = new Set(config.match(/\bLEARN_[A-Z0-9_]*[A-Z0-9]\b/g) ?? []);
+  for (const name of LEARN_NAMES) assert.ok(found.has(name), `${name} is not read by src/config.js`);
+  for (const name of found) {
+    assert.ok(Object.hasOwn(example, name), `${name} is missing from .env.example`);
+    assert.ok(mentioned(readme, name), `${name} is missing from the README`);
+  }
+});
+
+test('every numeric strategy parameter has a blank LEARN_RANGE_ line in .env.example and a row in the README', () => {
+  const numeric = PARAMS.filter((p) => p.kind === 'number');
+  assert.equal(numeric.length, 16, 'the scan found the number parameters');
+  const known = new Set();
+  for (const p of numeric) {
+    const name = `LEARN_RANGE_${p.envKey}`;
+    known.add(name);
+    assert.ok(Object.hasOwn(example, name), `${name} is missing from .env.example`);
+    assert.equal(example[name], '', `${name} must be blank in .env.example (blank means the built-in range)`);
+    assert.ok(mentioned(readme, name), `${name} is missing from the README`);
+  }
+  for (const name of Object.keys(example)) {
+    if (name.startsWith('LEARN_RANGE_')) assert.ok(known.has(name), `${name} in .env.example matches no parameter`);
+  }
+});
+
+test('the README says how to run the learner and names the learning routes', () => {
+  assert.equal(pkg.scripts.learner, 'node learner.js');
+  assert.match(readme, /npm run learner/);
+  for (const route of [
+    '/api/strategy', '/api/strategy/versions', '/api/learning', '/api/learning/latest', '/api/performance',
+    '/api/intel/track-record', '/api/operator/strategy/approve', '/api/operator/strategy/reject',
+    '/api/operator/strategy/rollback', '/api/operator/learning/run',
+  ]) assert.ok(readme.includes(route), `${route} is missing from the README`);
 });

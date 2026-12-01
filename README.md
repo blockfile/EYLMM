@@ -2,27 +2,29 @@
 
 ELYMM is a market-making agent for one token on [Montra](https://montramarkets.xyz), which runs on Elysium (chain 99901).
 
-It does five things:
+It does six things:
 - watches the token's pool;
 - reads the market with fixed rules and with Claude;
 - buys dips and sells rises around a reference price, within hard risk limits;
 - can fund itself from the token's creator fees;
+- learns from its own results, offline, and proposes changes to its strategy for the operator to approve;
 - serves a JSON API and a live event stream for a frontend built elsewhere.
 
 **It trades on paper by default.** Live swaps and live funding each sit behind two switches, one in the environment and one at runtime. Both must be on, and both start off.
 
-This is stage 1 of the design in `docs/superpowers/specs/2026-12-01-elymm-design.md`. Learning (stage 2) and range bands (stage 3) come later.
+This is stages 1 and 2 of the design in `docs/superpowers/specs/2026-12-01-elymm-design.md` (the trading agent) and `docs/superpowers/specs/2026-12-01-elymm-stage-2-learning-design.md` (learning). Range bands (stage 3) come later.
 
 ## How it works
 
-There are two processes, sharing one MongoDB.
+There are three processes, sharing one MongoDB.
 
 | Process | Command | Does | Holds keys |
 | --- | --- | --- | --- |
 | `agent.js` | `npm run agent` | The 5-second tick: read the pool, ingest swaps, compute metrics and anomaly flags, classify the market, decide, check the risk limits, fill on paper or live. It also funds itself and applies operator commands. | yes |
 | `server.js` | `npm start` | The public and operator API, and the SSE stream (`docs/API.md`) | no |
+| `learner.js` | `npm run learner` | The learning cycle: collect history, measure results, search, ask Claude, replay, gate, propose. Optional. | no |
 
-Three rules hold throughout:
+Four rules hold throughout:
 - **Claude is advisory.** The rules classify the market on every tick. Claude's read can only make the agent more careful, and any failure falls back to the rules.
 - **Risk checks are code.** Every proposed trade runs all 16 checks, and any one can block it. The checks cover:
   - never trading both sides within 10 minutes;
@@ -33,6 +35,7 @@ Three rules hold throughout:
   - `updateRecipient`, `lowerTotalFee`, `lockFee` or `rotate`;
   - a transfer to anyone but the trading wallet or `OWNER_ADDRESS`;
   - any swap by the fee wallet.
+- **Learning proposes; people and the replay decide.** The learner has no keys and never writes the agent's `state`. It can change only the strategy's own numbers and the per-state table, never a risk limit, and never turns live trading on. See [Learning](#learning).
 
 ## Setup
 
@@ -43,9 +46,9 @@ npm install
 cp .env.example .env
 ```
 
-**One `.env` for both processes.** `agent.js` and `server.js` each read `.env` from the directory they start in, so run both from the repository root with the same file. The server checks operator commands against the same ceilings and switches the agent applies them with; two different files would make them disagree.
+**One `.env` for all three processes.** `agent.js`, `server.js` and `learner.js` each read `.env` from the directory they start in, so run them from the repository root with the same file. The server checks operator commands against the same ceilings and switches the agent applies them with, and the learner reads the same strategy ranges; different files would make them disagree.
 
-**One `MONGODB_DB` per token.** A database belongs to the token it was first started with. The agent refuses to start when `TOKEN` is not the token its database was used for. To run a second token, give it its own `MONGODB_DB`, and its own agent and server.
+**One `MONGODB_DB` per token.** A database belongs to the token it was first started with. The agent refuses to start when `TOKEN` is not the token its database was used for. To run a second token, give it its own `MONGODB_DB`, and its own agent, server and learner.
 
 Fill in `.env`. These four are required:
 
@@ -56,7 +59,7 @@ Fill in `.env`. These four are required:
 | `PAPER_START_QUOTE` | The paper portfolio's starting balance, in quote units |
 | `MIN_TRADE_QUOTE` | The smallest trade, in quote units |
 
-`.env.example` lists every other variable with its default and a note. The ones that bound what the agent may spend:
+`.env.example` lists every other variable with its default and a note. The learning settings are in [Learning](#learning). The ones that bound what the agent may spend:
 
 | Variable | What | Default |
 | --- | --- | --- |
@@ -78,18 +81,20 @@ The tests never touch the chain, Anthropic or a real database. On its first run,
 ## Running
 
 ```bash
-npm run agent   # the agent (one per token; a MongoDB lease stops a second one)
-npm start       # the API on PORT (default 3200), behind nginx
+npm run agent    # the agent (one per token; a MongoDB lease stops a second one)
+npm start        # the API on PORT (default 3200), behind nginx
+npm run learner  # the learner (optional; one per token, also held by a lease)
 ```
 
-Under pm2, run each as its own app.
+Under pm2, run each as its own app (three: the agent, the server and the learner).
 - **Give the agent a long `kill_timeout`** (for example 200000). On SIGINT or SIGTERM it finishes its tick, which may be waiting for a live receipt, then releases its lock.
 - **A non-zero exit is meant to restart it.** The agent exits non-zero if it loses its lock, and pm2 restarts it.
 - **After a hard crash it waits for its old lease.** The crashed agent's 60-second lease is still stored when pm2 restarts it. On start the agent waits until that lease has been over for 5 seconds, looking again every 5 seconds, then takes the lock. If another agent keeps renewing the lock for two leases (about 120 seconds), it gives up and exits non-zero.
 - **Space out pm2's restarts** so that a refused start (a bad setting, a second agent) does not use up its restarts in seconds. Set `restart_delay` (for example 10000 ms), or `exp_backoff_restart_delay` (for example 1000 ms, which doubles on each failed restart up to 15 s).
 - **Recovery runs first.** On start, it settles any send left unsettled before it does anything else.
+- **The learner needs the same care.** Give it a `kill_timeout` of at least 300000: on SIGINT or SIGTERM it finishes the step it is on (a replay step can take minutes), then releases its lock. Set `restart_delay` (for example 10000 ms) too. It holds a 60-second lease like the agent, so a restart straight after a crash waits for the old lease. A non-zero exit means it lost the lease or could not start; pm2 restarts it. A cycle it was in the middle of resumes at its first unfinished step.
 
-Without `ANTHROPIC_API_KEY`, the agent reads the market by rules alone and says so in `GET /api/status`.
+Without `ANTHROPIC_API_KEY`, the agent reads the market by rules alone and says so in `GET /api/status`. The learner then searches by numbers alone and explains a winner from a fixed template.
 
 Without `OPERATOR_API_KEY`, the operator routes answer 503. When it is set, it must be at least 24 characters, or both processes refuse to start (the error names the variable, never the key).
 
@@ -156,10 +161,128 @@ All of this is in `docs/API.md`:
 - **The fee recipient never trades.** With live swaps allowed, the agent refuses to start while the pool's fee recipient (`LaunchHook.recipientOf`) is the trading wallet. It reads the recipient again at least every 10 minutes, and kills itself if it becomes the trading wallet.
 - **A stuck live trade.** A live trade whose fill still cannot be read after 10 tries is marked `stuck` (`GET /api/trades` shows `stuck` and `error`), and a `status` event says so (`reason` `trade_stuck`). It stays pending, so trading stays blocked until it settles. Look up its `txHash`.
 
+## Learning
+
+Stage 1 trades by a fixed table: the same market gets the same response forever. Stage 2 lets the agent learn from how that response has worked out, within fences that keep it safe. **The learner is optional.** Without it the agent runs its active strategy version, which is `v1.0` until one is promoted, exactly as it did before.
+
+**The learner never sends and never writes the agent's state.** It holds no keys and builds no wallet. Its RPC client cannot send. It writes only its own collections (versions, cycles, the corpus) and asks the agent for every other change through commands, which the agent applies.
+
+**v1.0 is seeded once.** On its first start the agent stores `v1.0` from your stage 1 settings (`EDGE_BPS`, `REF_HALFLIFE_MIN`, `TARGET_TOKEN_PCT`, `VOL_HIGH`, `THIN_IMPACT_BPS`, `TREND_PCT` and the stage 1 state table). After that the stored `v1.0` is the baseline, and changing those variables is warned about at start, not applied. To change the baseline, learn a new version or approve one. The ranges below are built around the stored `v1.0`, not the current environment.
+
+**What learning may change.** A strategy version holds only these, each inside a built-in range:
+- the strategy: `edgeBps`, `refHalflifeMin`, `targetTokenPct`, `sizeScale` (which can only shrink a trade);
+- the classifier's three thresholds: `volHigh`, `thinImpactBps`, `trendPct`;
+- the per-state rows for `calm`, `trending_up`, `trending_down`, `thin` and `volatile`: threshold multiplier, size multiplier, and whether buys and sells are allowed.
+
+**What learning may never change.**
+- The operator's risk limits, the `HARD_*` ceilings and the 16 risk checks (the integrity rules).
+- The send allowlist, and anything about keys or wallets.
+- `calm`'s threshold multiplier (always 1), and the `manipulated` and `unknown` rows, which never trade.
+- **Live trading.** There is one active version, used by paper and live alike, but learning never turns live trading on, and activating a version never turns a live switch on.
+
+**A cycle.** Every `LEARN_EVERY_HOURS` (24), or when the operator asks, the learner runs these steps, each saved as it finishes. A crash resumes at the first unfinished step, and an unfinished cycle older than a full interval is abandoned.
+
+| Step | What |
+| --- | --- |
+| `collect` | Reads new swaps for the corpus and fills any gap in the own token's history |
+| `measure` | Markouts at 1, 5 and 30 minutes, execution cost, adverse selection and P&L by state, for paper and live; and how Claude's earlier market reads turned out |
+| `search` | `LEARN_SEARCH_SIZE` numeric candidates around the active version, each moving 1 to 3 numbers by at most `LEARN_MAX_STEP_PCT`; the best 3 on training days go on |
+| `research` | Claude reads the measurements and its own notebook, diagnoses, and proposes up to 3 candidates; its numbers are clamped to the ranges and the step bound |
+| `validate` | Every candidate and the active version are replayed on days held back for validation, and under three stress scenarios (thin liquidity, a sell-off, abnormal activity) |
+| `explain` | Claude writes a plain-language explanation of the winner, at most 120 words |
+| `shadow` | The winner is saved as a candidate and a shadow trial is queued |
+
+**The replay is the judge, and Claude only researches.** The replay runs the production decision code over markets rebuilt from recorded swaps. A candidate wins only when it beats the active version by `LEARN_MIN_GAIN` on validation days, on at least `LEARN_MIN_WIN_PCT` percent of them, holds up in each stress scenario, and (once the own token has `LEARN_OWN_MIN_DAYS` days) beats it on the own token alone. With at least 20 own paper fills, a median error above `LEARN_MAX_MODEL_ERROR_BPS` between the replay's price and the real fill stops the cycle from proposing. If Claude fails (no key, timeout, bad output, the daily budget `LEARN_DAILY_BUDGET_USD` spent), the cycle goes on without it.
+
+**A failed cycle is tried again after 1 hour,** not a whole interval later (an RPC outage, say). Each new attempt is a new cycle, so it can repeat the Claude research call: up to 24 times a day, and never past `LEARN_DAILY_BUDGET_USD`. Set that budget to 0 to turn Claude off.
+
+**The corpus and its RPC load.** The replay learns from other Montra tokens as well as from this one. Up to `LEARN_CORPUS_SIZE` (8) tokens with at least `LEARN_CORPUS_MIN_SWAPS_DAY` swaps a day over the window are chosen, tokens paired with the own token's quote first, and chosen again every `LEARN_CORPUS_REFRESH_DAYS` days. `LEARN_CORPUS_TOKENS` replaces the choice with your own list. The corpus is read, never traded.
+- **The first cycle is the heavy one.** It reads the whole window (`LEARN_WINDOW_DAYS`, 30) of logs for each corpus token, plus the own token's history back to its launch. Later cycles read only new blocks. Corpus swaps are kept for the window plus 7 days in MongoDB.
+- **An `eth_getLogs` weighs 10 on Montra's RPC.** The allowance is 6,000 a minute per address (`docs/montra/llms-full.txt`, Limits), counted by weight and **shared with the agent** when both use the same address. So the learner is paced low: `LEARN_RPC_PER_SEC` is 2 by default (at most 120 requests a minute, 1,200 weight if every one is a log query). It splits log ranges to stay under Montra's limits.
+- **Use a separate `READ_RPC_URL` for the learner when you can,** so that the first backfill cannot eat the agent's reads. `READ_RPC_URL` defaults to `MONTRA_RPC_URL`.
+
+**Shadow, proposal, approval.** A winner is saved as a candidate, then trades on paper beside the active version for `LEARN_SHADOW_HOURS` (24), with every risk check running on its own history. It never sends and never touches the paper or live rows. After the 24 hours the learner scores it against the row the active version traded (live when the agent traded live in those hours, else paper):
+- **Passes the trial** (its score is at least the active row's less `LEARN_SHADOW_TOLERANCE`, with no loss limit breached; a trial where neither side traded passes on the replay evidence alone, and says so): it becomes `proposed`.
+- **Fails:** it is `rejected`, with the reason.
+- **One at a time.** While a version is in a shadow trial, proposed or on probation, a later winner is recorded but not trialled.
+
+| Mode | What happens to a proposal |
+| --- | --- |
+| **Approval** (default) | Nothing, until the operator approves it. It waits as long as it takes. |
+| **Auto** | The learner activates it at once. Both keys must be on. |
+
+**Auto mode needs two keys, as live trading does.** `LEARN_AUTO_ALLOWED=true` in the environment (default `false`) and the runtime switch `POST /api/operator/live {"learning": true}`. The API refuses the runtime switch when the environment forbids it (`409 not_allowed_by_env`). **Auto mode never switches a side back on by itself:** a version that turns `allowBuys` or `allowSells` from false to true for a state stays `proposed` for the operator. Each promotion moves any number by at most `LEARN_MAX_STEP_PCT`.
+
+**Probation and rollback.** When a version is activated, the version it replaced runs as the shadow for `LEARN_PROBATION_HOURS` (48), in approval and auto mode alike.
+- **The agent rolls back by itself** when the daily-loss pause or the drawdown kill trips during probation. It records the due rollback in its state, so a crash before it is applied does not lose it, and goes back to the previous version, marking the new one `rolled_back`.
+- **The learner compares at the end of probation.** It rolls back when the previous version's shadow score beats the new version's score by more than `LEARN_ROLLBACK_MARGIN`. Otherwise probation passes and the previous version stays retired.
+- **An unjudged probation passes.** When no snapshot marked the window (they live 7 days), the learner passes the probation with the note `unjudged: no marks in the window`, which the `probation_passed` event carries.
+- **The operator can roll back at any time**, in any mode, to the previous version or to any version that was active before. It only returns to settings that were already approved.
+- **Nothing ends a trial or probation by the agent's clock.** The learner checks every minute. With no learner running, a trial or probation simply continues, and only the agent's own loss-limit rollback applies.
+
+**A crash in the middle of a strategy command.** The agent saves what a strategy command will do (its plan) before it writes anything. If it is cut short, the next start finishes that saved plan as it was decided, even if the environment changed in between (`LEARN_AUTO_ALLOWED`, for instance).
+
+**The operator calls.** All need `x-api-key` (`OPERATOR_API_KEY`), and each answers `202` with the queued command. The agent applies it within a tick.
+
+| Call | Body | Does |
+| --- | --- | --- |
+| `POST /api/operator/strategy/approve` | `{"versionId": "v1.3"}` | Activates a `proposed` version and starts probation |
+| `POST /api/operator/strategy/reject` | `{"versionId": "v1.3", "reason": "..."}` | Rejects a `proposed` version, or one in its shadow trial |
+| `POST /api/operator/strategy/rollback` | `{"toId": "v1.2", "reason": "..."}` (both optional) | Returns to `toId`, or the previous version |
+| `POST /api/operator/learning/run` | `{}` | Starts a cycle on the learner's next check (within a minute); stays pending while no learner runs |
+| `POST /api/operator/live` | `{"learning": true}` | The runtime half of auto mode |
+
+To read it, with no key: `GET /api/strategy` (the active version, the shadow, probation, and the two auto keys), `GET /api/strategy/versions`, `GET /api/learning` and `/api/learning/latest` (each cycle's steps, candidates, scores and outcome), `GET /api/performance?mode=paper|live|shadow`, `GET /api/intel/track-record`, and the `learning` event on `GET /api/stream`. All are in `docs/API.md`.
+
+**Settings.** `.env.example` lists each with its default. The values are checked at start, and a bad one stops the process with its name.
+
+| Variable | What | Default |
+| --- | --- | --- |
+| `LEARN_EVERY_HOURS`, `LEARN_WINDOW_DAYS` | How often a cycle starts, and how many days of history it reads | 24, 30 |
+| `LEARN_STEP_SEC`, `LEARN_REPLAY_CAPITAL_QUOTE` | The replay's step in seconds; the starting quote of each replayed day | 15, `PAPER_START_QUOTE` |
+| `LEARN_DD_WEIGHT`, `LEARN_INV_WEIGHT` | The score: return %, less this much per % of drawdown and per % of inventory off its target | 1.0, 0.02 |
+| `LEARN_SEARCH_SIZE`, `LEARN_MAX_STEP_PCT` | Numeric candidates per cycle; the most any number may move, as a share of its value | 24, 25 |
+| `LEARN_MIN_GAIN`, `LEARN_MIN_WIN_PCT`, `LEARN_STRESS_TOLERANCE` | The pass rule: score gain, share of days won, and the score a stress scenario may lose | 0.10, 55, 0.25 |
+| `LEARN_IMPACT_DECAY_MIN`, `LEARN_MAX_MODEL_ERROR_BPS` | How fast the replay's own price impact fades; the pricing error that stops a proposal | 10, 25 |
+| `LEARN_SHADOW_HOURS`, `LEARN_SHADOW_TOLERANCE` | The shadow trial's length and the score it may trail by | 24, 0.25 |
+| `LEARN_PROBATION_HOURS`, `LEARN_ROLLBACK_MARGIN` | Probation's length; the score the previous version must lead by to roll back | 48, 0.25 |
+| `LEARN_OWN_WEIGHT`, `LEARN_OWN_MIN_DAYS` | How much more an own-token day counts; the days needed before the own token must pass alone | 3, 7 |
+| `LEARN_CORPUS_SIZE`, `LEARN_CORPUS_MIN_SWAPS_DAY`, `LEARN_CORPUS_REFRESH_DAYS`, `LEARN_CORPUS_TOKENS` | The corpus: how many tokens, how active, how often chosen again, or your own list | 8, 50, 7, blank |
+| `LEARN_RPC_PER_SEC` | The learner's read rate (see the RPC load above) | 2 |
+| `LEARN_MODEL`, `LEARN_TIMEOUT_MS`, `LEARN_DAILY_BUDGET_USD`, `LEARN_NOTEBOOK_CYCLES` | Claude as researcher: model, call timeout, its own daily budget, and how many past cycles it sees | `claude-opus-5-5`, 120000, 5, 10 |
+| `LEARN_AUTO_ALLOWED` | Auto mode, environment key | false |
+
+**Narrowing a range.** The environment may only narrow a parameter's built-in range, with `LEARN_RANGE_<NAME>=min,max`, inside it. A range outside it, or for a true/false parameter, stops the start. A baseline value outside its range widens the range to include it. A stored version is checked against these ranges when it is read, and the agent refuses one that fails and stays on the version it has.
+
+| Parameter | Built-in range | Variable |
+| --- | --- | --- |
+| `edgeBps` | 10 to 300 | `LEARN_RANGE_EDGE_BPS` |
+| `refHalflifeMin` | 5 to 240 | `LEARN_RANGE_REF_HALFLIFE_MIN` |
+| `targetTokenPct` | 20 to 80 | `LEARN_RANGE_TARGET_TOKEN_PCT` |
+| `sizeScale` | 0.1 to 1 | `LEARN_RANGE_SIZE_SCALE` |
+| `volHigh` | 0.01 to 0.1 | `LEARN_RANGE_VOL_HIGH` |
+| `thinImpactBps` | 30 to 300 | `LEARN_RANGE_THIN_IMPACT_BPS` |
+| `trendPct` | 3 to 30 | `LEARN_RANGE_TREND_PCT` |
+| `states.trending_up.thresholdMult` | 1 to 4 | `LEARN_RANGE_STATES_TRENDING_UP_THRESHOLD_MULT` |
+| `states.trending_down.thresholdMult` | 1 to 4 | `LEARN_RANGE_STATES_TRENDING_DOWN_THRESHOLD_MULT` |
+| `states.thin.thresholdMult` | 1 to 4 | `LEARN_RANGE_STATES_THIN_THRESHOLD_MULT` |
+| `states.volatile.thresholdMult` | 1 to 4 | `LEARN_RANGE_STATES_VOLATILE_THRESHOLD_MULT` |
+| `states.calm.sizeMult` | 0 to 1 | `LEARN_RANGE_STATES_CALM_SIZE_MULT` |
+| `states.trending_up.sizeMult` | 0 to 1 | `LEARN_RANGE_STATES_TRENDING_UP_SIZE_MULT` |
+| `states.trending_down.sizeMult` | 0 to 1 | `LEARN_RANGE_STATES_TRENDING_DOWN_SIZE_MULT` |
+| `states.thin.sizeMult` | 0 to 1 | `LEARN_RANGE_STATES_THIN_SIZE_MULT` |
+| `states.volatile.sizeMult` | 0 to 1 | `LEARN_RANGE_STATES_VOLATILE_SIZE_MULT` |
+
+> **Turning on auto mode needs the owner's go-ahead, like the first live send.** Before you set `LEARN_AUTO_ALLOWED=true`:
+> - run in approval mode for several cycles;
+> - read `GET /api/learning` and the versions it proposed, and check that each held up in its shadow trial;
+> - confirm with the owner.
+
 ## Layout
 
 ```
-agent.js, server.js        the two processes
+agent.js, server.js        the agent and the API
+learner.js                 the third process: the learning cycle loop (no keys)
 src/config.js              environment → config, fail-closed
 src/rpc, src/montra        Montra RPC client and contracts (from moontra)
 src/send                   sender, scheduler, ledger steps, dry-run guard, send allowlist
@@ -168,8 +291,10 @@ src/intel                  rules classifier, Claude's read, merge, budget
 src/engine, src/risk       reference price, signal, proposal; the risk checks
 src/exec                   paper fills, live swaps, portfolio and P&L
 src/funding                creator-fee funding and the gas top-up
-src/agent                  the tick, operator commands, recovery
-src/api                    Express app (createApp mounts the operator router through its `operator` option), public and operator routes, SSE
+src/agent                  the tick, operator commands, recovery, the shadow trial
+src/strategy               strategy parameters and ranges, and the versions
+src/learn                  the learner: corpus, measuring, replay, search, Claude's research, the cycle
+src/api                    Express app (createApp mounts the operator router through its `operator` option), public, learning and operator routes, SSE
 scripts/check.js           read-only smoke test (npm run check)
 docs/API.md                the frontend developer's reference
 ```

@@ -221,7 +221,7 @@ const LEARN_DEFAULTS = {
   ddWeight: 1, invWeight: 0.02, impactDecayMin: 10, maxModelErrorBps: 25,
   shadowHours: 24, probationHours: 48, ownWeight: 3, ownMinDays: 7,
   corpusSize: 8, corpusMinSwapsDay: 50, corpusRefreshDays: 7, corpusTokens: [],
-  rpcPerSec: 5, model: 'claude-opus-5-5', timeoutMs: 120000, dailyBudgetUsd: 5, notebookCycles: 10,
+  rpcPerSec: 2, model: 'claude-opus-5-5', timeoutMs: 120000, dailyBudgetUsd: 5, notebookCycles: 10,
   autoAllowed: false, ranges: {},
 };
 
@@ -242,7 +242,7 @@ test('learn: each LEARN_ name sets its leaf', () => {
     LEARN_DD_WEIGHT: '2', LEARN_INV_WEIGHT: '0', LEARN_IMPACT_DECAY_MIN: '20', LEARN_MAX_MODEL_ERROR_BPS: '40',
     LEARN_SHADOW_HOURS: '6', LEARN_PROBATION_HOURS: '72', LEARN_OWN_WEIGHT: '5', LEARN_OWN_MIN_DAYS: '3',
     LEARN_CORPUS_SIZE: '4', LEARN_CORPUS_MIN_SWAPS_DAY: '10', LEARN_CORPUS_REFRESH_DAYS: '2', LEARN_CORPUS_TOKENS: ` ${t1}, ${t2} `,
-    LEARN_RPC_PER_SEC: '2', LEARN_MODEL: 'claude-test', LEARN_TIMEOUT_MS: '30000', LEARN_DAILY_BUDGET_USD: '0',
+    LEARN_RPC_PER_SEC: '3', LEARN_MODEL: 'claude-test', LEARN_TIMEOUT_MS: '30000', LEARN_DAILY_BUDGET_USD: '0',
     LEARN_NOTEBOOK_CYCLES: '3', LEARN_AUTO_ALLOWED: 'yes',
   });
   assert.deepEqual(c.learn, {
@@ -252,7 +252,7 @@ test('learn: each LEARN_ name sets its leaf', () => {
     ddWeight: 2, invWeight: 0, impactDecayMin: 20, maxModelErrorBps: 40,
     shadowHours: 6, probationHours: 72, ownWeight: 5, ownMinDays: 3,
     corpusSize: 4, corpusMinSwapsDay: 10, corpusRefreshDays: 2, corpusTokens: [t1, t2],
-    rpcPerSec: 2, model: 'claude-test', timeoutMs: 30000, dailyBudgetUsd: 0, notebookCycles: 3,
+    rpcPerSec: 3, model: 'claude-test', timeoutMs: 30000, dailyBudgetUsd: 0, notebookCycles: 3,
     autoAllowed: true, ranges: {},
   });
 });
