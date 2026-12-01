@@ -505,11 +505,11 @@ test('a confirmed resume after a drawdown kill re-baselines the peak: the next t
   assert.equal(row.id, cmd.id);
   assert.deepEqual(row.result, {
     cleared: ['kill'], rebaseline: ['drawdown'],
-    rebaselined: { drawdown: { field: 'peakCapitalQuote', from: 1250, to: 1000, at } },
+    rebaselined: { paper: { drawdown: { field: 'peakCapitalQuote', from: 1250, to: 1000, at } } },
   });
   const status = (await db.collection('events').find({ type: 'status' }).toArray()).filter((e) => e.data.reason === 'rebaseline');
   assert.equal(status.length, 1);
-  assert.deepEqual(status[0].data.command.result.rebaselined.drawdown.to, 1000);
+  assert.deepEqual(status[0].data.command.result.rebaselined.paper.drawdown.to, 1000);
 
   a.clock.advance(5000);
   a.world.setMid(0.000985);
@@ -537,23 +537,34 @@ test('each confirmed resume allows a further MAX_DRAWDOWN_PCT loss from the capi
   assert.equal((await getPortfolio(db, 'paper')).peakCapitalQuote, 840);
 });
 
-test('a resume after a daily-loss pause re-baselines the day start: the next ticks do not pause again', async () => {
+test('a resume after a daily-loss pause still in force clears it and re-baselines the day start: no new pause, and the agent trades', async () => {
   const a = await agentFor();
   await lock(a);
   await seedPaper({ dayStartCapitalQuote: 1100, peakCapitalQuote: 1100 });
   await a.agent.tick();
   assert.ok((await getState(db, a.config)).pauses.daily_loss);
   const cmd = await insertCommand(db, { type: 'resume', body: {}, by: 'ab12cd34' });
-  const at = new Date(a.clock.now() + 5000);
-  for (let i = 0; i < 2; i += 1) {
-    a.clock.advance(5000);
-    await a.agent.tick();
-    assert.equal((await getState(db, a.config)).pauses.daily_loss, null);
-  }
+  a.clock.advance(5000);
+  a.world.externalSwap({ trader: traderA, side: 'buy', quote: 150 });
+  a.world.externalSwap({ trader: traderB, side: 'sell', quote: 150 });
+  const at = new Date(a.clock.now());
+  await a.agent.tick();
+  assert.equal((await getState(db, a.config)).pauses.daily_loss, null);
   assert.equal((await getPortfolio(db, 'paper')).dayStartCapitalQuote, 1000);
   const [row] = await listCommands(db, { limit: 1 });
   assert.equal(row.id, cmd.id);
-  assert.deepEqual(row.result.rebaselined, { daily: { field: 'dayStartCapitalQuote', from: 1100, to: 1000, at } });
+  assert.deepEqual(row.result, {
+    cleared: ['daily_loss'], rebaseline: ['daily'],
+    rebaselined: { paper: { daily: { field: 'dayStartCapitalQuote', from: 1100, to: 1000, at } } },
+  });
+
+  a.clock.advance(5000);
+  a.world.setMid(0.000985);
+  await a.agent.tick();
+  const t = await db.collection('trades').findOne();
+  assert.deepEqual([t.mode, t.side, t.status], ['paper', 'buy', 'filled']);
+  assert.equal((await db.collection('decisions').findOne({ id: t.decisionId })).outcome, 'paper_filled');
+  assert.equal((await getState(db, a.config)).pauses.daily_loss, null, 'and no new pause after it');
 });
 
 test('a live buy pending across ticks, with its tokens already in the wallet, books avgCost once', async () => {
@@ -643,4 +654,63 @@ test('Montra\'s bar on a live swap pauses the agent for an hour and emits a stat
   assert.deepEqual((await db.collection('events').find({ type: 'status' }).toArray()).map((e) => e.data.reason), ['barred']);
   assert.equal((await db.collection('decisions').findOne({ outcome: { $ne: 'wait' } })).outcome, 'error');
   assert.equal(await db.collection('trades').countDocuments(), 0);
+});
+
+test('a live row killed by its drawdown is re-baselined at its own next valuation, so it does not kill again when swaps return', async () => {
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true' }, switches: { swaps: true, funding: false } });
+  a.world.setHype(trading.address, 1000n * E18);
+  await savePortfolio(db, 'live', { ...newPortfolio({ startQuoteRaw: 1000n * E18, day: '2026-12-01' }), dayStartCapitalQuote: 1000, peakCapitalQuote: 1250 });
+  await lock(a);
+  await a.agent.tick(); // live: 20% under the peak
+  assert.equal((await getState(db, a.config)).kill.by, 'agent');
+
+  // Swaps off, then a confirmed resume: the paper tick that follows has no live valuation.
+  await insertCommand(db, { type: 'live', body: { swaps: false }, by: 'ab12cd34' });
+  const cmd = await insertCommand(db, { type: 'resume', body: { confirm: 'resume-after-kill' }, by: 'ab12cd34' });
+  a.clock.advance(5000);
+  await a.agent.tick();
+  let state = await getState(db, a.config);
+  assert.equal(state.kill, null);
+  assert.deepEqual(state.rebaseline.drawdown.modes, ['live'], 'kept for the live row until it is valued');
+  assert.equal((await getPortfolio(db, 'live')).peakCapitalQuote, 1250);
+
+  // Swaps back on: the live row is re-baselined before its loss limits run.
+  await insertCommand(db, { type: 'live', body: { swaps: true }, by: 'ab12cd34' });
+  a.clock.advance(5000);
+  const at = new Date(a.clock.now());
+  await a.agent.tick();
+  state = await getState(db, a.config);
+  assert.equal(state.kill, null, 'not killed again');
+  assert.equal(state.rebaseline.drawdown, null);
+  assert.equal((await getPortfolio(db, 'live')).peakCapitalQuote, 1000);
+  const [row] = (await listCommands(db, { limit: 10 })).filter((c) => c.id === cmd.id);
+  assert.deepEqual(row.result.rebaselined, { live: { drawdown: { field: 'peakCapitalQuote', from: 1250, to: 1000, at } } });
+  const status = (await db.collection('events').find({ type: 'status' }).toArray()).filter((e) => e.data.reason === 'rebaseline');
+  assert.equal(status.length, 1);
+  assert.equal(status[0].data.command.result.rebaselined.live.drawdown.to, 1000);
+});
+
+test('start() applies commands queued while the agent was down before recovery: a queued kill means nothing is re-sent', async () => {
+  const a = await startOnce({ env: { LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner }, switches: { swaps: true, funding: false } });
+  a.world.setHype(trading.address, 1000n * E18);
+  await unbroadcast('trade:9');
+  await insertCommand(db, { type: 'kill', body: { reason: 'stop everything' }, by: 'ab12cd34' });
+  await a.agent.start();
+  assert.equal((await getState(db, a.config)).kill.reason, 'stop everything');
+  assert.equal((await listCommands(db, { limit: 1 }))[0].status, 'applied');
+  assert.equal(a.resends.length, 0);
+  assert.equal(a.world.attempts.length, 0);
+  assert.equal((await swapRow('trade:9')).status, 'sent');
+});
+
+test('start() applies a queued swaps-off before recovery: nothing is re-sent', async () => {
+  const a = await startOnce({ env: { LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner }, switches: { swaps: true, funding: false } });
+  a.world.setHype(trading.address, 1000n * E18);
+  await unbroadcast('trade:10');
+  await insertCommand(db, { type: 'live', body: { swaps: false }, by: 'ab12cd34' });
+  await a.agent.start();
+  assert.equal((await getState(db, a.config)).switches.swaps, false);
+  assert.equal(a.resends.length, 0);
+  assert.equal(a.world.attempts.length, 0);
+  assert.equal((await swapRow('trade:10')).status, 'sent');
 });

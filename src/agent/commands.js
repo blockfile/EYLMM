@@ -3,6 +3,7 @@ const { pendingCommands, finishCommand } = require('../db/commands');
 const { getState, patchState } = require('../db/state');
 const { emitEvent } = require('../db/events');
 const { latestSnapshot } = require('../db/market');
+const { getPortfolio } = require('../db/portfolio');
 
 // Operator commands (spec 7, 8). The server validates what needs no agent state (body shape,
 // ceilings, env switches) with validateCommand and inserts a `commands` row; the agent applies
@@ -123,8 +124,12 @@ function validateCommand(type, body, config) {
   }
 }
 
+// A pause in force: set, and with no end or an end still ahead (the rule activePauses uses).
+const inForce = (p, nowMs) => Boolean(p) && (!p.until || new Date(p.until).getTime() > nowMs);
+
 // What one command does to the state: { patch, result } or { reject: { code, message } }.
-function planCommand(cmd, { state, config, nowMs }) {
+// `portfolioModes` lists the portfolio rows there are ('paper', 'live'): a resume re-baselines those.
+function planCommand(cmd, { state, config, nowMs, portfolioModes = [] }) {
   const v = validateCommand(cmd.type, cmd.body, config);
   if (!v.ok) return { reject: { code: v.code, message: v.message } };
   const at = new Date(nowMs);
@@ -137,22 +142,29 @@ function planCommand(cmd, { state, config, nowMs }) {
       if (state.kill && v.body.confirm !== CONFIRM_KILL) {
         return { reject: { code: 'killed', message: `killed (${state.kill.reason}): resume with {"confirm":"${CONFIRM_KILL}"} to clear it` } };
       }
-      const cleared = ['operator', 'daily_loss', 'barred'].filter((k) => state.pauses && state.pauses[k]);
+      // Only a pause still in force counts as cleared. One whose time is up is nulled silently: it
+      // is never listed, and never asks for a re-baseline.
+      const pauses = state.pauses || {};
+      const cleared = ['operator', 'daily_loss', 'barred'].filter((k) => inForce(pauses[k], nowMs));
       const patch = { 'pauses.operator': null, 'pauses.daily_loss': null, 'pauses.barred': null };
-      // A cleared loss limit would trip again at once on the same numbers. So the next valuation
-      // re-baselines it to the capital then: the day start for a daily-loss pause, the peak for a
-      // kill (the agent's kill is the drawdown's). Each confirmed resume therefore allows a further
-      // MAX_DRAWDOWN_PCT, and the tick records the old and new values on this command.
+      // A cleared loss limit would trip again at once on the same numbers. So each portfolio row
+      // there is gets re-baselined at its own next valuation, to its capital then: the day start for
+      // a daily-loss pause, the peak for a kill (the agent's kill is the drawdown's). Each confirmed
+      // resume therefore allows a further MAX_DRAWDOWN_PCT, and the tick records the old and new
+      // values on this command. A row made later is seeded at its first valuation anyway.
       const rebaseline = [];
-      if (state.pauses && state.pauses.daily_loss) {
+      const flag = { commandId: cmd.id, at, modes: [...portfolioModes] };
+      if (portfolioModes.length && cleared.includes('daily_loss')) {
         rebaseline.push('daily');
-        patch['rebaseline.daily'] = { commandId: cmd.id, at };
+        patch['rebaseline.daily'] = flag;
       }
       if (state.kill) {
         patch.kill = null;
         cleared.push('kill');
-        rebaseline.push('drawdown');
-        patch['rebaseline.drawdown'] = { commandId: cmd.id, at };
+        if (portfolioModes.length) {
+          rebaseline.push('drawdown');
+          patch['rebaseline.drawdown'] = flag;
+        }
       }
       return { patch, result: rebaseline.length ? { cleared, rebaseline } : { cleared } };
     }
@@ -189,9 +201,13 @@ async function emitStatus(db, config, { command = null, reason = null } = {}) {
 // Applies every pending command, oldest first, and finishes each applied or rejected.
 async function applyCommands({ db, config, nowMs }) {
   const done = [];
-  for (const cmd of await pendingCommands(db)) {
+  const pending = await pendingCommands(db);
+  if (!pending.length) return done;
+  const portfolioModes = [];
+  for (const mode of ['paper', 'live']) if (await getPortfolio(db, mode)) portfolioModes.push(mode);
+  for (const cmd of pending) {
     const state = await getState(db, config);
-    const out = planCommand(cmd, { state, config, nowMs });
+    const out = planCommand(cmd, { state, config, nowMs, portfolioModes });
     let status = 'rejected';
     let result = out.reject;
     if (!out.reject) {

@@ -4,12 +4,16 @@ const assert = require('node:assert/strict');
 const { applyCommands, validateCommand, limitBounds, modeOf, fundingLive } = require('./commands');
 const { insertCommand, listCommands } = require('../db/commands');
 const { getState, patchState } = require('../db/state');
+const { savePortfolio } = require('../db/portfolio');
+const { newPortfolio } = require('../exec/portfolio');
 const { eventsAfter } = require('../db/events');
 const { ensureIndexes } = require('../db/index');
 const { startMongo } = require('../../test/helpers/mongo');
 const { liveConfig } = require('../../test/helpers/liveWorld');
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
+const DAY = 86_400_000;
+const seedRow = (mode) => savePortfolio(db, mode, newPortfolio({ startQuoteRaw: 0n, day: '2026-12-01' }));
 let mongo;
 let db;
 test.before(async () => { mongo = await startMongo(); db = mongo.db; });
@@ -123,11 +127,14 @@ test('kill holds until resume confirms it: a plain resume is rejected and change
   assert.equal(plain.result.code, 'killed');
   assert.match(plain.result.message, /resume-after-kill/);
   assert.ok((await getState(db, config)).kill);
+  await seedRow('paper');
+  await seedRow('live');
   const [confirmed] = await run(config, ['resume', { confirm: 'resume-after-kill' }]);
   assert.equal(confirmed.status, 'applied');
   // Clearing a kill re-baselines the drawdown peak at the next valuation, so it does not come straight back.
   assert.deepEqual(confirmed.result, { cleared: ['kill'], rebaseline: ['drawdown'] });
-  assert.deepEqual((await getState(db, config)).rebaseline, { drawdown: { commandId: confirmed.id, at: new Date(NOW) } });
+  // Each portfolio row there is, at its own next valuation.
+  assert.deepEqual((await getState(db, config)).rebaseline, { drawdown: { commandId: confirmed.id, at: new Date(NOW), modes: ['paper', 'live'] } });
   assert.equal((await getState(db, config)).kill, null);
 });
 
@@ -176,11 +183,36 @@ test('intel_run and funding_run set their request flags; funding_run needs the r
 test('a resume that clears the daily-loss pause asks for the day start to be re-baselined; one that clears neither asks nothing', async () => {
   const config = liveConfig();
   await getState(db, config);
+  await seedRow('paper');
   await patchState(db, { 'pauses.daily_loss': { reason: 'the daily loss limit was reached', at: new Date(NOW), until: new Date(NOW + 3600_000) } });
   const [r] = await run(config, ['resume', {}]);
   assert.deepEqual(r.result, { cleared: ['daily_loss'], rebaseline: ['daily'] });
-  assert.deepEqual((await getState(db, config)).rebaseline, { daily: { commandId: r.id, at: new Date(NOW) } });
+  assert.deepEqual((await getState(db, config)).rebaseline, { daily: { commandId: r.id, at: new Date(NOW), modes: ['paper'] } });
   const [plain] = await run(config, ['pause', { reason: 'x' }], ['resume', {}]).then((x) => x.slice(1));
   assert.deepEqual(plain.result, { cleared: ['operator'] });
-  assert.deepEqual((await getState(db, config)).rebaseline, { daily: { commandId: r.id, at: new Date(NOW) } }, 'unchanged');
+  assert.deepEqual((await getState(db, config)).rebaseline, { daily: { commandId: r.id, at: new Date(NOW), modes: ['paper'] } }, 'unchanged');
+});
+
+test('a resume counts only pauses still in force: one whose time is up is nulled silently, never listed as cleared, never re-baselined', async () => {
+  const config = liveConfig();
+  await getState(db, config);
+  await seedRow('paper');
+  await patchState(db, {
+    'pauses.daily_loss': { reason: 'the daily loss limit was reached', at: new Date(NOW - 2 * DAY), until: new Date(NOW - DAY) },
+    'pauses.barred': { reason: 'barred', at: new Date(NOW - 2 * 3600_000), until: new Date(NOW - 3600_000) },
+    'pauses.operator': { reason: 'maintenance', at: new Date(NOW - DAY), until: null },
+  });
+  const [r] = await run(config, ['resume', {}]);
+  assert.deepEqual(r.result, { cleared: ['operator'] });
+  const state = await getState(db, config);
+  assert.equal(state.rebaseline, undefined, 'no day-start re-baseline days after the loss');
+  assert.deepEqual([state.pauses.daily_loss, state.pauses.barred, state.pauses.operator], [null, null, null]);
+});
+
+test('with no portfolio row yet there is nothing to re-baseline: the first valuation seeds the day start and the peak', async () => {
+  const config = liveConfig();
+  await run(config, ['kill', { reason: 'x' }]);
+  const [r] = await run(config, ['resume', { confirm: 'resume-after-kill' }]);
+  assert.deepEqual(r.result, { cleared: ['kill'] });
+  assert.equal((await getState(db, config)).rebaseline, undefined);
 });

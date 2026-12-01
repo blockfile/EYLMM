@@ -167,14 +167,16 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     await applyEffects(effects, nowMs);
   }
 
-  // A resume that cleared a kill or the daily-loss pause asked for a re-baseline (commands.js):
-  // at this valuation, after rollDay and before the loss limits, the peak (drawdown) and/or the day
-  // start (daily) become the capital now, so the limit does not trip again on the same numbers.
-  // The current mode's row only. The old and new values go on the command's result and out in a
-  // `status` event. → the portfolio, re-baselined.
-  async function rebaseline({ state, portfolio, val, nowMs }) {
+  // A resume that cleared a kill or the daily-loss pause asked for a re-baseline of each portfolio
+  // row there was (commands.js: `modes`). Each row is re-baselined at its own next valuation, here,
+  // after rollDay and before the loss limits: its peak (drawdown) and/or day start (daily) become
+  // its capital now, so the limit does not trip again on the same numbers. A mode not valued now
+  // keeps its place in the flag until it is; the flag clears once every row is done. Each change
+  // goes on the command's result under `rebaselined.<mode>` and out in a `status` event.
+  // → the portfolio, re-baselined.
+  async function rebaseline({ state, mode, portfolio, val, nowMs }) {
     const asked = state.rebaseline || {};
-    const kinds = ['drawdown', 'daily'].filter((k) => asked[k]);
+    const kinds = ['drawdown', 'daily'].filter((k) => asked[k] && Array.isArray(asked[k].modes) && asked[k].modes.includes(mode));
     if (!kinds.length || !Number.isFinite(val.capitalQuote)) return portfolio;
     const at = new Date(nowMs);
     const out = { ...portfolio };
@@ -184,15 +186,16 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       const field = k === 'drawdown' ? 'peakCapitalQuote' : 'dayStartCapitalQuote';
       const change = { field, from: portfolio[field], to: val.capitalQuote, at };
       out[field] = val.capitalQuote;
-      patch[`rebaseline.${k}`] = null;
+      const rest = asked[k].modes.filter((x) => x !== mode);
+      patch[`rebaseline.${k}`] = rest.length ? { ...asked[k], modes: rest } : null;
       const id = asked[k].commandId;
       byCommand.set(id, { ...(byCommand.get(id) || {}), [k]: change });
-      log.info(`re-baselined ${field} from ${change.from} to ${change.to} after resume #${id}`);
+      log.info(`re-baselined the ${mode} ${field} from ${change.from} to ${change.to} after resume #${id}`);
     }
     await patchState(db, patch);
-    for (const [id, rebaselined] of byCommand) {
-      const cmd = await noteCommand(db, id, { rebaselined });
-      const command = cmd ? { id: cmd.id, type: cmd.type, status: cmd.status, result: cmd.result } : { id, rebaselined };
+    for (const [id, changes] of byCommand) {
+      const cmd = await noteCommand(db, id, { [`rebaselined.${mode}`]: changes });
+      const command = cmd ? { id: cmd.id, type: cmd.type, status: cmd.status, result: cmd.result } : { id, rebaselined: { [mode]: changes } };
       await emitStatus(db, config, { command, reason: 'rebaseline' });
     }
     return out;
@@ -394,7 +397,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     const rolled = rollDay(portfolio, { day: utcDay(nowMs), capitalQuote: val.capitalQuote });
     portfolio = rolled.portfolio;
     if (rolled.closedDay) await upsertDaily(db, mode, rolled.closedDay);
-    portfolio = await rebaseline({ state, portfolio, val, nowMs });
+    portfolio = await rebaseline({ state, mode, portfolio, val, nowMs });
     // While a live trade is pending, the wallet already shows what its fill will book when it
     // settles: the stored row keeps its own balances, and only rollDay's fields (and a re-baseline)
     // are saved, so the fill is counted once. This is also the row step 12 books onto.
@@ -606,7 +609,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     if (!(await acquireLock(db, owner, LEASE_MS, { nowMs: now() }))) throw new Error('another ELYMM agent holds the lock; stop it first');
     try {
       await init();
-      // The same rule as step 2, from the state as stored: re-send only under a switch fully on.
+      // Commands queued while the agent was down (a kill, a switch turned off) are in force before
+      // anything is settled. Then the same rule as step 2: re-send only under a switch fully on.
+      await applyCommands({ db, config, nowMs: now() });
       await recover({ db, ctxs, log, mayResend: mayResendFor(await getState(db, config)) });
       await patchState(db, { startedAt: new Date(now()) });
       await emitStatus(db, config, { reason: 'started' });
