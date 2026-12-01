@@ -1,0 +1,257 @@
+'use strict';
+const { isAddress, parseUnits, ZeroAddress } = require('ethers');
+
+// loadConfig(env) is a pure function of the env object it is given: it never reads process.env
+// (the entry files pass process.env after dotenv). Fail-closed: a value that is set but cannot be
+// read throws `<ENV_NAME>: <why>`; blank means the default.
+
+const DEFAULT_RPC = 'https://rpc.montramarkets.xyz';
+const DEFAULT_REGISTRY = '0xf1e2fa75422f889e565f3142bdbf60b28dce2aa7';
+const FUNDING_MODES = ['off', 'splitter', 'recipient'];
+const TRUE = ['1', 'true', 'yes', 'on'];
+const FALSE = ['0', 'false', 'no', 'off'];
+const NUMBER = /^-?\d+(\.\d+)?$/;
+const DECIMAL = /^\d+(\.\d+)?$/;
+const HEX = /^0x([0-9a-fA-F]{2})*$/;
+
+const PCT = { gt: 0, max: 100 };
+const BPS = { gt: 0, max: 10_000 };
+const INT = (min, max = Infinity) => ({ int: true, min, max });
+
+// Each runtime limit, its env name, and (when it has one) its HARD_ ceiling.
+const LIMIT_ENV = {
+  maxTradePct: 'MAX_TRADE_PCT', maxTradeQuote: 'MAX_TRADE_QUOTE', maxImpactBps: 'MAX_IMPACT_BPS',
+  maxWindowMoveBps: 'MAX_WINDOW_MOVE_BPS', maxVolumeSharePct: 'MAX_VOLUME_SHARE_PCT', maxNetBuyPct24h: 'MAX_NET_BUY_PCT_24H',
+  oppositeSideGapSec: 'OPPOSITE_SIDE_GAP_SEC', minTradeGapSec: 'MIN_TRADE_GAP_SEC', maxTradesPerHour: 'MAX_TRADES_PER_HOUR',
+  maxDailyLossPct: 'MAX_DAILY_LOSS_PCT', maxDrawdownPct: 'MAX_DRAWDOWN_PCT',
+};
+
+class ConfigError extends Error {
+  constructor(name, why) { super(`${name}: ${why}`); this.name = 'ConfigError'; this.envName = name; }
+}
+const fail = (name, why) => { throw new ConfigError(name, why); };
+const blank = (v) => v === undefined || v === null || String(v).trim() === '';
+
+function rangeWhy({ min = -Infinity, max = Infinity, gt }) {
+  if (gt !== undefined) return max === Infinity ? `must be above ${gt}` : `must be above ${gt} and at most ${max}`;
+  if (max === Infinity) return `must be at least ${min}`;
+  if (min === -Infinity) return `must be at most ${max}`;
+  return `must be between ${min} and ${max}`;
+}
+
+function reader(env) {
+  const raw = (name) => (blank(env[name]) ? null : String(env[name]).trim());
+  const r = {
+    str: (name, d = null) => raw(name) ?? d,
+    required(name) {
+      const v = raw(name);
+      if (v === null) fail(name, 'required');
+      return v;
+    },
+    num(name, d, range = {}) {
+      const v = raw(name);
+      if (v === null) return d;
+      if (!NUMBER.test(v)) fail(name, `not a number: "${v}"`);
+      const n = Number(v);
+      if (range.int && !Number.isInteger(n)) fail(name, `must be a whole number, got ${v}`);
+      const { min = -Infinity, max = Infinity, gt } = range;
+      if (n < min || n > max || (gt !== undefined && !(n > gt))) fail(name, `${rangeWhy(range)}, got ${v}`);
+      return n;
+    },
+    bool(name, d) {
+      const v = raw(name);
+      if (v === null) return d;
+      const s = v.toLowerCase();
+      if (TRUE.includes(s)) return true;
+      if (FALSE.includes(s)) return false;
+      return fail(name, `must be true or false, got "${v}"`);
+    },
+    address(name, d = null) {
+      const v = raw(name) ?? d;
+      if (v === null) return null;
+      if (!isAddress(v)) fail(name, `not an address: "${v}"`);
+      if (v.toLowerCase() === ZeroAddress) fail(name, 'must not be the zero address');
+      return v.toLowerCase();
+    },
+    // A quote- or token-unit amount kept as its decimal string (it is turned into raw units later).
+    decimal(name, d) {
+      const v = d === undefined ? r.required(name) : raw(name) ?? d;
+      if (!DECIMAL.test(v)) fail(name, `not a decimal amount: "${v}"`);
+      return v;
+    },
+    // Decimal HYPE → wei.
+    wei(name, d) {
+      const v = r.decimal(name, d);
+      try { return parseUnits(v, 18); } catch { return fail(name, `more than 18 decimals: "${v}"`); }
+    },
+    url(name, d) {
+      const v = raw(name) ?? d;
+      if (!/^https?:\/\/[^\s/]+/i.test(v)) fail(name, `not an http(s) URL: "${v}"`);
+      return v.replace(/\/+$/, '');
+    },
+    oneOf(name, d, options) {
+      const v = (raw(name) ?? d).toLowerCase();
+      if (!options.includes(v)) fail(name, `must be one of ${options.join(' | ')}, got "${env[name]}"`);
+      return v;
+    },
+    list: (name) => (raw(name) ?? '').split(',').map((s) => s.trim()).filter(Boolean),
+  };
+  return r;
+}
+
+// GAS_ROUTE: a JSON array of Universal Router path keys, the `path` that src/montra/universal.js
+// encodes: [{ "intermediateCurrency": "0x…", "fee": 8388608, "tickSpacing": 200, "hooks": "0x…" }, …].
+// Blank means null: the funding task derives the default route.
+function gasRoute(env) {
+  if (blank(env.GAS_ROUTE)) return null;
+  let hops;
+  try { hops = JSON.parse(String(env.GAS_ROUTE)); } catch { return fail('GAS_ROUTE', 'not valid JSON'); }
+  if (!Array.isArray(hops) || hops.length === 0) fail('GAS_ROUTE', 'must be a non-empty JSON array of hops');
+  return hops.map((h, i) => {
+    const at = `hop ${i}`;
+    if (!h || typeof h !== 'object') fail('GAS_ROUTE', `${at} is not an object`);
+    for (const k of ['intermediateCurrency', 'hooks']) {
+      if (typeof h[k] !== 'string' || !isAddress(h[k])) fail('GAS_ROUTE', `${at}.${k} is not an address`);
+    }
+    if (!Number.isInteger(h.fee) || h.fee < 0 || h.fee > 0xffffff) fail('GAS_ROUTE', `${at}.fee must be a uint24`);
+    if (!Number.isInteger(h.tickSpacing) || h.tickSpacing < 1 || h.tickSpacing > 32767) fail('GAS_ROUTE', `${at}.tickSpacing must be 1..32767`);
+    const hookData = h.hookData === undefined ? '0x' : h.hookData;
+    if (typeof hookData !== 'string' || !HEX.test(hookData)) fail('GAS_ROUTE', `${at}.hookData must be 0x-hex`);
+    return { intermediateCurrency: h.intermediateCurrency.toLowerCase(), fee: h.fee, tickSpacing: h.tickSpacing, hooks: h.hooks.toLowerCase(), hookData };
+  });
+}
+
+function deepFreeze(o) {
+  for (const v of Object.values(o)) if (v && typeof v === 'object' && !Object.isFrozen(v)) deepFreeze(v);
+  return Object.freeze(o);
+}
+
+function loadConfig(env = {}) {
+  const r = reader(env);
+
+  const mongoUri = r.required('MONGODB_URI');
+  const token = r.address('TOKEN');
+  if (token === null) fail('TOKEN', 'required');
+  const paper = {
+    startQuote: r.decimal('PAPER_START_QUOTE'),
+    startToken: r.decimal('PAPER_START_TOKEN', '0'),
+    latencySec: r.num('PAPER_LATENCY_SEC', 3, { min: 0 }),
+  };
+  const minTradeQuote = r.decimal('MIN_TRADE_QUOTE');
+  if (!(Number(minTradeQuote) > 0)) fail('MIN_TRADE_QUOTE', `must be above 0, got ${minTradeQuote}`);
+
+  const montraRpcUrl = r.url('MONTRA_RPC_URL', DEFAULT_RPC);
+  const ownerAddress = r.address('OWNER_ADDRESS');
+  const live = { swapsAllowed: r.bool('LIVE_SWAPS_ALLOWED', false), fundingAllowed: r.bool('LIVE_FUNDING_ALLOWED', false) };
+
+  const funding = {
+    mode: r.oneOf('FUNDING_MODE', 'off', FUNDING_MODES),
+    aiPct: r.num('FUNDING_AI_PCT', 100, { min: 0, max: 100 }),
+    everyMin: r.num('FUNDING_EVERY_MIN', 60, { gt: 0 }),
+    minClaim: r.decimal('FUNDING_MIN_CLAIM', '0'),
+    aiMaxCapitalQuote: r.num('AI_MAX_CAPITAL_QUOTE', null, { gt: 0 }),
+    splitter: r.address('SPLITTER'),
+  };
+  if (funding.mode === 'splitter' && !funding.splitter) fail('SPLITTER', 'required when FUNDING_MODE=splitter');
+  if (funding.mode !== 'off' && live.fundingAllowed) {
+    if (funding.aiMaxCapitalQuote === null) fail('AI_MAX_CAPITAL_QUOTE', 'required when LIVE_FUNDING_ALLOWED=true and FUNDING_MODE is not off');
+    if (!ownerAddress && (funding.aiPct < 100 || funding.mode === 'recipient')) {
+      fail('OWNER_ADDRESS', 'required when LIVE_FUNDING_ALLOWED=true and FUNDING_AI_PCT < 100 or FUNDING_MODE=recipient');
+    }
+  }
+
+  const limits = {
+    maxTradePct: r.num('MAX_TRADE_PCT', 5, PCT),
+    maxTradeQuote: r.num('MAX_TRADE_QUOTE', null, { gt: 0 }),
+    maxImpactBps: r.num('MAX_IMPACT_BPS', 100, BPS),
+    maxWindowMoveBps: r.num('MAX_WINDOW_MOVE_BPS', 300, BPS),
+    maxVolumeSharePct: r.num('MAX_VOLUME_SHARE_PCT', 20, PCT),
+    maxNetBuyPct24h: r.num('MAX_NET_BUY_PCT_24H', 20, PCT),
+    oppositeSideGapSec: r.num('OPPOSITE_SIDE_GAP_SEC', 600, INT(600)),
+    minTradeGapSec: r.num('MIN_TRADE_GAP_SEC', 60, INT(0)),
+    maxTradesPerHour: r.num('MAX_TRADES_PER_HOUR', 20, INT(1)),
+    maxDailyLossPct: r.num('MAX_DAILY_LOSS_PCT', 5, PCT),
+    maxDrawdownPct: r.num('MAX_DRAWDOWN_PCT', 15, PCT),
+  };
+  const ceilings = {
+    maxTradePct: r.num('HARD_MAX_TRADE_PCT', 10, PCT),
+    maxImpactBps: r.num('HARD_MAX_IMPACT_BPS', 200, BPS),
+    maxVolumeSharePct: r.num('HARD_MAX_VOLUME_SHARE_PCT', 40, PCT),
+    maxNetBuyPct24h: r.num('HARD_MAX_NET_BUY_PCT_24H', 40, PCT),
+    maxDailyLossPct: r.num('HARD_MAX_DAILY_LOSS_PCT', 10, PCT),
+    maxDrawdownPct: r.num('HARD_MAX_DRAWDOWN_PCT', 25, PCT),
+  };
+  for (const [k, ceiling] of Object.entries(ceilings)) {
+    if (limits[k] > ceiling) fail(LIMIT_ENV[k], `${limits[k]} is above its ceiling HARD_${LIMIT_ENV[k]}=${ceiling}`);
+  }
+
+  const keys = Object.freeze({
+    tradingKeystore: r.str('TRADING_KEYSTORE'),
+    tradingPrivateKey: r.str('TRADING_PRIVATE_KEY'),
+    feeKeystore: r.str('FEE_KEYSTORE'),
+    feePrivateKey: r.str('FEE_PRIVATE_KEY'),
+    // Not trimmed: a passphrase may end in a space.
+    keystorePassphrase: blank(env.KEYSTORE_PASSPHRASE) ? null : String(env.KEYSTORE_PASSPHRASE),
+  });
+
+  const config = {
+    mongoUri,
+    mongoDb: r.str('MONGODB_DB', 'elymm'),
+    token,
+    montraRpcUrl,
+    readRpcUrl: r.url('READ_RPC_URL', montraRpcUrl),
+    registry: r.address('REGISTRY', DEFAULT_REGISTRY),
+    chainId: 99901,
+    anthropicApiKey: r.str('ANTHROPIC_API_KEY'),
+    tickMs: r.num('TICK_MS', 5000, INT(1000)),
+    depthEveryTicks: r.num('DEPTH_EVERY_TICKS', 6, INT(1)),
+    paper,
+    live,
+    ownerAddress,
+    funding,
+    gas: { reserveHype: r.wei('GAS_RESERVE_HYPE', '0.05'), topupHype: r.wei('GAS_TOPUP_HYPE', '0.2'), route: gasRoute(env) },
+    approveUnlimited: r.bool('APPROVE_UNLIMITED', false),
+    engine: {
+      refHalflifeMin: r.num('REF_HALFLIFE_MIN', 30, { gt: 0 }),
+      edgeBps: r.num('EDGE_BPS', 50, { min: 0, max: 10_000 }),
+      targetTokenPct: r.num('TARGET_TOKEN_PCT', 50, { min: 0, max: 100 }),
+      minTradeQuote,
+      slippageBps: r.num('SLIPPAGE_BPS', 50, INT(0, 9_999)),
+      deadlineSec: r.num('DEADLINE_SEC', 60, INT(1)),
+    },
+    limits,
+    ceilings,
+    intel: {
+      model: r.str('INTEL_MODEL', 'claude-opus-5-5'),
+      everyMin: r.num('INTEL_EVERY_MIN', 10, { gt: 0 }),
+      minGapSec: r.num('INTEL_MIN_GAP_SEC', 120, { min: 0 }),
+      minConfidence: r.num('INTEL_MIN_CONFIDENCE', 0.5, { min: 0, max: 1 }),
+      timeoutMs: r.num('INTEL_TIMEOUT_MS', 60_000, INT(1000)),
+      dailyBudgetUsd: r.num('INTEL_DAILY_BUDGET_USD', 10, { min: 0 }),
+      priceInPerMtok: r.num('INTEL_PRICE_IN_PER_MTOK', 4, { min: 0 }),
+      priceOutPerMtok: r.num('INTEL_PRICE_OUT_PER_MTOK', 20, { min: 0 }),
+      volHigh: r.num('VOL_HIGH', 0.03, { gt: 0 }),
+      thinImpactBps: r.num('THIN_IMPACT_BPS', 100, { gt: 0 }),
+      trendPct: r.num('TREND_PCT', 10, { gt: 0 }),
+    },
+    api: {
+      port: r.num('PORT', 3200, INT(1, 65_535)),
+      corsOrigins: r.list('CORS_ORIGINS'),
+      operatorApiKey: r.str('OPERATOR_API_KEY'),
+      publicRatePerMin: r.num('PUBLIC_RATE_PER_MIN', 120, INT(1)),
+    },
+    send: {
+      perMin: r.num('SEND_PER_MIN', 9, INT(1)),
+      gapMs: r.num('SEND_GAP_MS', 6500, INT(0)),
+      approvalsPerMin: r.num('APPROVALS_PER_MIN', 4, INT(1)),
+      transfersPerMin: r.num('TRANSFERS_PER_MIN', 9, INT(1)),
+      receiptPollMs: r.num('RECEIPT_POLL_MS', 750, INT(1)),
+      receiptTimeoutMs: r.num('RECEIPT_TIMEOUT_MS', 180_000, INT(1000)),
+    },
+  };
+  // Keys never show in JSON.stringify, Object.keys or a spread of the config.
+  Object.defineProperty(config, 'keys', { value: keys, enumerable: false });
+  return deepFreeze(config);
+}
+
+module.exports = { loadConfig, ConfigError, LIMIT_ENV, DEFAULT_RPC, DEFAULT_REGISTRY };

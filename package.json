@@ -1,0 +1,28 @@
+{
+  "name": "elymm",
+  "version": "0.1.0",
+  "private": true,
+  "description": "ELYMM: a market-making agent for one Montra token on Elysium. Paper by default; live swaps and funding sit behind two-key switches.",
+  "type": "commonjs",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "agent": "node agent.js",
+    "test": "node --test \"src/**/*.test.js\" \"test/**/*.test.js\" \"scripts/**/*.test.js\"",
+    "check": "node scripts/check.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.15.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "ethers": "^6.17.0",
+    "express": "^4.21.2",
+    "mongodb": "^6.21.0"
+  },
+  "devDependencies": {
+    "mongodb-memory-server": "^10.4.3"
+  }
+}
