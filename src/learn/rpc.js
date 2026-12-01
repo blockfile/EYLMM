@@ -1,0 +1,121 @@
+'use strict';
+const { toQuantity } = require('ethers');
+const { createRpc } = require('../rpc/client');
+const { guardSends } = require('../send/dryrun');
+
+// The learner's chain access (spec 1, 5.2): a read-only, paced client, and the log reads its
+// history collection is built from. Montra's read limits (docs 2190-2192): a log query spans at
+// most 10,000 blocks, or 100,000 when it names a contract and an indexed topic, and answers at
+// most 10,000 logs. An answer over that cap is refused ("query returned more than 10000 results:
+// ask for a smaller range", as measured on Montra's RPC).
+const MAX_BLOCKS = 10_000;
+const MAX_BLOCKS_INDEXED = 100_000;
+const LOG_CAP = 10_000;
+const TOO_MANY_LOGS = /more than [\d,]+ results|ask for a smaller range|too many results|response size exceeded/i;
+
+const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Spaces the client's POSTs so that at most `perSec` JSON-RPC calls start a second: a batch of n
+// calls holds n slots. It sits under createRpc, so createRpc's retries are paced too.
+function pacedFetch(fetchImpl, { perSec, now, sleep }) {
+  const slotMs = 1000 / perSec;
+  let freeAt = -Infinity;
+  return async function paced(url, init) {
+    const body = JSON.parse(init.body);
+    const calls = Array.isArray(body) ? Math.max(1, body.length) : 1;
+    const t = now();
+    const startAt = Math.max(t, freeAt);
+    freeAt = startAt + calls * slotMs;
+    if (startAt > t) await sleep(startAt - t);
+    return fetchImpl(url, init);
+  };
+}
+
+// The learner's client (spec 1): READ_RPC_URL, paced at LEARN_RPC_PER_SEC calls a second, and
+// unable to send twice over: createRpc with allowSend: false, wrapped by guardSends in dry run as
+// scripts/check.js is. Montra's busy and rate-limit replies are retried by createRpc, reads only,
+// exactly as for the agent.
+function createLearnerRpc(config, { fetchImpl = globalThis.fetch, now = Date.now, sleep = realSleep } = {}) {
+  const perSec = config.learn.rpcPerSec;
+  if (!(perSec > 0)) throw new Error(`createLearnerRpc: config.learn.rpcPerSec must be above 0, got ${perSec}`);
+  const rpc = createRpc({ url: config.readRpcUrl, fetchImpl: pacedFetch(fetchImpl, { perSec, now, sleep }), sleep, allowSend: false });
+  return guardSends(rpc, { dryRun: true });
+}
+
+// The same client, counting the calls made through it (`count`; a batch of n counts n): the
+// learner's collect steps stop at a call budget and carry on next cycle.
+function countCalls(rpc) {
+  const counted = {
+    url: rpc.url,
+    count: 0,
+    call(method, params) {
+      counted.count += 1;
+      return rpc.call(method, params);
+    },
+    batch(requests) {
+      counted.count += requests.length;
+      return rpc.batch(requests);
+    },
+  };
+  return counted;
+}
+
+// One filter's logs over [fromBlock, toBlock], one query at a time, in ranges of at most maxBlocks
+// blocks: oldest first, or newest first with `descending`. A query refused for holding too many
+// logs, or answered with logCap logs (perhaps cut short), is split in two and asked again; a single
+// block refused that way is an error. Removed (reorged) logs are dropped. After each range,
+// `onRange(logs, { from, to })` runs in reading order and may return true to stop. At most
+// maxQueries queries are made. Returns { queries, complete }: complete is false when it stopped
+// early (onRange or maxQueries) with blocks left unread.
+async function scanLogs(rpc, { address, topics, fromBlock, toBlock, maxBlocks, descending = false, maxQueries = Infinity, logCap = LOG_CAP, onRange }) {
+  let edge = descending ? toBlock : fromBlock; // where the next fresh range starts
+  const split = []; // halves of a refused range; the next to read is last
+  const next = () => {
+    if (split.length) return split.pop();
+    if (descending ? edge < fromBlock : edge > toBlock) return null;
+    const r = descending ? { from: Math.max(fromBlock, edge - maxBlocks + 1), to: edge } : { from: edge, to: Math.min(toBlock, edge + maxBlocks - 1) };
+    edge = descending ? r.from - 1 : r.to + 1;
+    return r;
+  };
+  let queries = 0;
+  for (let r = next(); r; r = next()) {
+    if (queries >= maxQueries) return { queries, complete: false };
+    queries += 1;
+    let logs = null;
+    try {
+      logs = (await rpc.call('eth_getLogs', [{ address, topics, fromBlock: toQuantity(r.from), toBlock: toQuantity(r.to) }])) || [];
+    } catch (err) {
+      if (!TOO_MANY_LOGS.test(String(err && err.message))) throw err;
+      if (r.from === r.to) throw new Error(`eth_getLogs: block ${r.from} alone holds more logs than the node answers (${err.message})`);
+    }
+    if (logs === null || (logs.length >= logCap && r.from < r.to)) {
+      const mid = Math.floor((r.from + r.to) / 2);
+      const lower = { from: r.from, to: mid };
+      const upper = { from: mid + 1, to: r.to };
+      if (descending) split.push(lower, upper); else split.push(upper, lower);
+      continue;
+    }
+    if (onRange && (await onRange(logs.filter((l) => !l.removed), r)) === true) return { queries, complete: false };
+  }
+  return { queries, complete: true };
+}
+
+// The first block in [0, toBlock] whose time is at or after tSec (unix seconds), or toBlock + 1
+// when none is: a binary search over block headers, about log2(toBlock) + 1 reads.
+async function blockAtTime(rpc, tSec, toBlock) {
+  const timeOf = async (n) => {
+    const block = await rpc.call('eth_getBlockByNumber', [toQuantity(n), false]);
+    if (!block) throw new Error(`blockAtTime: the node has no block ${n}`);
+    return Number(BigInt(block.timestamp));
+  };
+  if ((await timeOf(toBlock)) < tSec) return toBlock + 1;
+  let lo = 0;
+  let hi = toBlock; // the time of hi is at or after tSec
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if ((await timeOf(mid)) >= tSec) hi = mid; else lo = mid + 1;
+  }
+  return lo;
+}
+
+module.exports = { createLearnerRpc, countCalls, scanLogs, blockAtTime, MAX_BLOCKS, MAX_BLOCKS_INDEXED, LOG_CAP };

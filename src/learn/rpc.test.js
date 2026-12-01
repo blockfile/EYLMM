@@ -1,0 +1,131 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { toQuantity } = require('ethers');
+const { createLearnerRpc, countCalls, scanLogs, blockAtTime } = require('./rpc');
+const { RpcError, SEND_METHODS } = require('../rpc/client');
+const { DryRunError } = require('../send/dryrun');
+const { testConfig } = require('../../test/helpers/montra');
+const { fakeFetch } = require('../../test/helpers/fakeFetch');
+const { fakeClock } = require('../../test/helpers/clock');
+const { fakeRpc } = require('../../test/helpers/fakeRpc');
+const { launchWorld, timeOf } = require('../../test/helpers/launches');
+
+const base = testConfig();
+const cfg = (learn = {}) => ({ ...base, learn: { ...base.learn, ...learn } });
+
+// A JSON-RPC answer to whatever was posted: `result` for each call.
+function answer(init, result = '0x1') {
+  const body = JSON.parse(init.body);
+  return { json: Array.isArray(body) ? body.map((b) => ({ jsonrpc: '2.0', id: b.id, result })) : { jsonrpc: '2.0', id: body.id, result } };
+}
+const methodsSeen = (f) => f.seen.flatMap((s) => [].concat(JSON.parse(s.init.body))).map((b) => b.method);
+
+test('the learner\'s client refuses every send and sign method, alone or in a batch, before the network', async () => {
+  const f = fakeFetch([(url, init) => answer(init)]);
+  const rpc = createLearnerRpc(cfg(), { fetchImpl: f });
+  for (const m of SEND_METHODS) await assert.rejects(rpc.call(m, ['0x00']), (e) => e instanceof DryRunError && e.method === m);
+  assert.equal(f.seen.length, 0);
+  const out = await rpc.batch([{ method: 'eth_sendRawTransaction', params: ['0x00'] }, { method: 'eth_chainId', params: [] }]);
+  assert.ok(out[0].error instanceof DryRunError);
+  assert.equal(out[1].result, '0x1');
+  assert.deepEqual(methodsSeen(f), ['eth_chainId'], 'only the read reached the network');
+});
+
+test('it reads READ_RPC_URL at LEARN_RPC_PER_SEC calls a second, a batch holding a slot per call', async () => {
+  const clock = fakeClock(0);
+  const at = [];
+  const f = fakeFetch([(url, init) => { at.push(clock.now()); return answer(init); }]);
+  const config = cfg({ rpcPerSec: 5 });
+  const rpc = createLearnerRpc(config, { fetchImpl: f, now: clock.now, sleep: clock.sleep });
+  await rpc.call('eth_blockNumber');
+  await rpc.call('eth_blockNumber');
+  await rpc.batch([1, 2, 3, 4].map(() => ({ method: 'eth_chainId', params: [] })));
+  await rpc.call('eth_blockNumber');
+  assert.deepEqual(at, [0, 200, 400, 1200]);
+  assert.ok(f.seen.every((s) => s.url === config.readRpcUrl));
+});
+
+test('Montra\'s busy reply is retried as stage 1\'s client retries it', async () => {
+  const clock = fakeClock(0);
+  const at = [];
+  const f = fakeFetch([(url, init) => {
+    at.push(clock.now());
+    if (at.length === 1) return { json: { jsonrpc: '2.0', id: JSON.parse(init.body).id, error: { code: -32005, message: 'this RPC is busy; try again in a second' } } };
+    return answer(init, '0xabc');
+  }]);
+  const rpc = createLearnerRpc(cfg(), { fetchImpl: f, now: clock.now, sleep: clock.sleep });
+  assert.equal(await rpc.call('eth_blockNumber'), '0xabc');
+  assert.deepEqual(at, [0, 1000], 'one retry, a second later');
+});
+
+test('countCalls counts each call, and each call of a batch', async () => {
+  const counted = countCalls(fakeRpc({ eth_chainId: () => '0x1' }));
+  await counted.call('eth_chainId');
+  await counted.batch([{ method: 'eth_chainId' }, { method: 'eth_chainId' }, { method: 'eth_chainId' }]);
+  assert.equal(counted.count, 4);
+});
+
+// A node with one log at each block listed, refusing (or, with `cut`, silently cutting) an answer
+// of more than `cap` logs.
+function logsNode(blocks, { cap = Infinity, cut = false } = {}) {
+  return fakeRpc({
+    eth_getLogs: ([f]) => {
+      const found = blocks.filter((b) => b >= Number(BigInt(f.fromBlock)) && b <= Number(BigInt(f.toBlock)))
+        .map((b, i) => ({ blockNumber: toQuantity(b), logIndex: toQuantity(i), removed: false }));
+      if (found.length <= cap) return found;
+      if (cut) return found.slice(0, cap);
+      throw new RpcError({ code: -32602, message: `query returned more than ${cap} results: ask for a smaller range` });
+    },
+  });
+}
+const blocksOf = (logs) => logs.map((l) => Number(BigInt(l.blockNumber)));
+
+test('scanLogs reads in order and splits a range the node refuses for too many logs', async () => {
+  const rpc = logsNode([5, 6, 7, 30, 31], { cap: 2 });
+  const ranges = [];
+  const seen = [];
+  const out = await scanLogs(rpc, { address: '0x01', topics: ['0x02'], fromBlock: 0, toBlock: 39, maxBlocks: 20, onRange: (logs, r) => { ranges.push([r.from, r.to]); seen.push(...blocksOf(logs)); } });
+  assert.equal(out.complete, true);
+  assert.deepEqual(seen, [5, 6, 7, 30, 31]);
+  assert.equal(ranges[0][0], 0);
+  assert.equal(ranges[ranges.length - 1][1], 39);
+  ranges.slice(1).forEach((r, i) => assert.equal(r[0], ranges[i][1] + 1, 'contiguous, oldest first'));
+  assert.ok(ranges.every(([a, b]) => b - a < 20));
+  assert.ok(ranges.length > 2, 'the first 20 blocks were split');
+});
+
+test('an answer of logCap logs is split too, as a node may have cut it short', async () => {
+  const rpc = logsNode([5, 6, 7, 30, 31], { cap: 2, cut: true });
+  const seen = [];
+  await scanLogs(rpc, { address: '0x01', topics: ['0x02'], fromBlock: 0, toBlock: 39, maxBlocks: 20, logCap: 2, onRange: (logs) => { seen.push(...blocksOf(logs)); } });
+  assert.deepEqual(seen, [5, 6, 7, 30, 31]);
+});
+
+test('scanLogs reads newest first on request, stops when onRange says so, and stops at maxQueries', async () => {
+  const rpc = logsNode([5, 35]);
+  const ranges = [];
+  const newest = await scanLogs(rpc, { address: '0x01', topics: ['0x02'], fromBlock: 0, toBlock: 39, maxBlocks: 10, descending: true, onRange: (logs, r) => { ranges.push([r.from, r.to]); return logs.length > 0; } });
+  assert.deepEqual(newest, { queries: 1, complete: false });
+  assert.deepEqual(ranges, [[30, 39]]);
+  ranges.length = 0;
+  const capped = await scanLogs(rpc, { address: '0x01', topics: ['0x02'], fromBlock: 0, toBlock: 39, maxBlocks: 10, maxQueries: 2, onRange: (logs, r) => { ranges.push([r.from, r.to]); } });
+  assert.deepEqual(capped, { queries: 2, complete: false });
+  assert.deepEqual(ranges, [[0, 9], [10, 19]]);
+});
+
+test('a single block over the log cap is an error, and so is any other refusal', async () => {
+  await assert.rejects(scanLogs(logsNode([5, 5, 5], { cap: 2 }), { fromBlock: 0, toBlock: 9, maxBlocks: 10 }), /block 5 alone/);
+  const broken = fakeRpc({ eth_getLogs: () => { throw new RpcError({ code: -32000, message: 'header not found' }); } });
+  await assert.rejects(scanLogs(broken, { fromBlock: 0, toBlock: 9, maxBlocks: 10 }), /header not found/);
+});
+
+test('blockAtTime finds the first block at or after a time by binary search', async () => {
+  const w = launchWorld({ latest: 1_000 });
+  assert.equal(await blockAtTime(w.rpc, timeOf(250), 1_000), 250);
+  assert.equal(await blockAtTime(w.rpc, timeOf(0) - 500, 1_000), 0);
+  assert.equal(await blockAtTime(w.rpc, timeOf(1_001), 1_000), 1_001, 'after the last block: none');
+  w.rpc.calls.length = 0;
+  await blockAtTime(w.rpc, timeOf(777), 1_000);
+  assert.ok(w.rpc.calls.length <= 12, `${w.rpc.calls.length} reads`);
+});

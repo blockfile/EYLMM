@@ -45,6 +45,13 @@ async function ensureIndexes(db) {
     c('events').createIndex({ at: 1 }, { expireAfterSeconds: DAY_SEC }),
     c('strategies').createIndex({ seq: -1 }, { unique: true }),
     c('strategies').createIndex({ status: 1 }), // versionsWithStatus
+    // The corpus (spec 12): the unique key of a corpus swap (also insertSwaps' upsert filter, which
+    // adds a row's poolId), the replay's reads by pool and time, a log looked up by its transaction
+    // and index, and pruneCorpus ({ blockTime }).
+    c('corpus_swaps').createIndex({ poolId: 1, txHash: 1, logIndex: 1 }, { unique: true }),
+    c('corpus_swaps').createIndex({ poolId: 1, blockTime: 1 }),
+    c('corpus_swaps').createIndex({ txHash: 1, logIndex: 1 }),
+    c('corpus_swaps').createIndex({ blockTime: 1 }),
   ]);
 }
 
