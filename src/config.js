@@ -1,5 +1,6 @@
 'use strict';
 const { isAddress, parseUnits, ZeroAddress } = require('ethers');
+const { PARAMS } = require('./strategy/params');
 
 // loadConfig(env) is a pure function of the env object it is given: it never reads process.env
 // (the entry files pass process.env after dotenv). Fail-closed: a value that is set but cannot be
@@ -137,6 +138,76 @@ function gasRoute(env) {
   });
 }
 
+// LEARN_RANGE_<KEY>=min,max narrows a number param's built-in range (<KEY> is the param's envKey in
+// PARAMS). It may only narrow: a range that reaches outside the built-in one throws. A key that is no
+// param, a boolean param, and a value that is not "min,max" throw too. Blank means not set.
+function learnRanges(env) {
+  const ranges = {};
+  for (const name of Object.keys(env).filter((k) => k.startsWith('LEARN_RANGE_')).sort()) {
+    if (blank(env[name])) continue;
+    const p = PARAMS.find((x) => `LEARN_RANGE_${x.envKey}` === name);
+    if (!p) fail(name, 'unknown parameter (the name is LEARN_RANGE_ plus the parameter in upper snake case, e.g. LEARN_RANGE_EDGE_BPS)');
+    if (p.kind !== 'number') fail(name, 'a boolean parameter has no range');
+    const raw = String(env[name]).trim();
+    const parts = raw.split(',').map((s) => s.trim());
+    if (parts.length !== 2 || !parts.every((s) => NUMBER.test(s))) fail(name, `must be "min,max", got "${raw}"`);
+    const [min, max] = parts.map(Number);
+    if (min > max) fail(name, `min must not exceed max, got "${raw}"`);
+    const [lo, hi] = p.range;
+    if (min < lo || max > hi) fail(name, `${raw} is not inside the built-in range ${lo},${hi}`);
+    ranges[p.name] = [min, max];
+  }
+  return ranges;
+}
+
+// Stage 2 (learning). Counts and hours are positive whole numbers; weights, tolerances and the budget
+// are numbers of at least 0.
+function learnConfig(r, env) {
+  const replay = r.str('LEARN_REPLAY_CAPITAL_QUOTE');
+  if (replay !== null) {
+    r.decimal('LEARN_REPLAY_CAPITAL_QUOTE');
+    if (!(Number(replay) > 0)) fail('LEARN_REPLAY_CAPITAL_QUOTE', `must be above 0, got ${replay}`);
+  }
+  const corpusTokens = [];
+  for (const t of r.list('LEARN_CORPUS_TOKENS')) {
+    if (!isAddress(t)) fail('LEARN_CORPUS_TOKENS', `not an address: "${t}"`);
+    if (t.toLowerCase() === ZeroAddress) fail('LEARN_CORPUS_TOKENS', 'must not be the zero address');
+    if (!corpusTokens.includes(t.toLowerCase())) corpusTokens.push(t.toLowerCase());
+  }
+  return {
+    everyHours: r.num('LEARN_EVERY_HOURS', 24, INT(1)),
+    windowDays: r.num('LEARN_WINDOW_DAYS', 30, INT(1)),
+    stepSec: r.num('LEARN_STEP_SEC', 15, INT(1)),
+    replayCapitalQuote: replay,
+    searchSize: r.num('LEARN_SEARCH_SIZE', 24, INT(1)),
+    maxStepPct: r.num('LEARN_MAX_STEP_PCT', 25, PCT),
+    minGain: r.num('LEARN_MIN_GAIN', 0.1, { min: 0 }),
+    minWinPct: r.num('LEARN_MIN_WIN_PCT', 55, { min: 0, max: 100 }),
+    stressTolerance: r.num('LEARN_STRESS_TOLERANCE', 0.25, { min: 0 }),
+    shadowTolerance: r.num('LEARN_SHADOW_TOLERANCE', 0.25, { min: 0 }),
+    rollbackMargin: r.num('LEARN_ROLLBACK_MARGIN', 0.25, { min: 0 }),
+    ddWeight: r.num('LEARN_DD_WEIGHT', 1, { min: 0 }),
+    invWeight: r.num('LEARN_INV_WEIGHT', 0.02, { min: 0 }),
+    impactDecayMin: r.num('LEARN_IMPACT_DECAY_MIN', 10, INT(1)),
+    maxModelErrorBps: r.num('LEARN_MAX_MODEL_ERROR_BPS', 25, { min: 0 }),
+    shadowHours: r.num('LEARN_SHADOW_HOURS', 24, INT(1)),
+    probationHours: r.num('LEARN_PROBATION_HOURS', 48, INT(1)),
+    ownWeight: r.num('LEARN_OWN_WEIGHT', 3, { min: 0 }),
+    ownMinDays: r.num('LEARN_OWN_MIN_DAYS', 7, INT(1)),
+    corpusSize: r.num('LEARN_CORPUS_SIZE', 8, INT(1)),
+    corpusMinSwapsDay: r.num('LEARN_CORPUS_MIN_SWAPS_DAY', 50, INT(1)),
+    corpusRefreshDays: r.num('LEARN_CORPUS_REFRESH_DAYS', 7, INT(1)),
+    corpusTokens,
+    rpcPerSec: r.num('LEARN_RPC_PER_SEC', 5, INT(1)),
+    model: r.str('LEARN_MODEL', 'claude-opus-5-5'),
+    timeoutMs: r.num('LEARN_TIMEOUT_MS', 120_000, INT(1000)),
+    dailyBudgetUsd: r.num('LEARN_DAILY_BUDGET_USD', 5, { min: 0 }),
+    notebookCycles: r.num('LEARN_NOTEBOOK_CYCLES', 10, INT(1)),
+    autoAllowed: r.bool('LEARN_AUTO_ALLOWED', false),
+    ranges: learnRanges(env),
+  };
+}
+
 function deepFreeze(o) {
   for (const v of Object.values(o)) if (v && typeof v === 'object' && !Object.isFrozen(v)) deepFreeze(v);
   return Object.freeze(o);
@@ -257,6 +328,7 @@ function loadConfig(env = {}) {
       thinImpactBps: r.num('THIN_IMPACT_BPS', 100, { gt: 0 }),
       trendPct: r.num('TREND_PCT', 10, { gt: 0 }),
     },
+    learn: learnConfig(r, env),
     api: {
       port: r.num('PORT', 3200, INT(1, 65_535)),
       corsOrigins: r.list('CORS_ORIGINS'),

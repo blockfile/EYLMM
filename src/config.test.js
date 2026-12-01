@@ -213,3 +213,121 @@ test('loadConfig reads only the env it is given, never process.env', () => {
     if (saved === undefined) delete process.env.MONGODB_URI; else process.env.MONGODB_URI = saved;
   }
 });
+
+const LEARN_DEFAULTS = {
+  everyHours: 24, windowDays: 30, stepSec: 15, replayCapitalQuote: null,
+  searchSize: 24, maxStepPct: 25, minGain: 0.1, minWinPct: 55,
+  stressTolerance: 0.25, shadowTolerance: 0.25, rollbackMargin: 0.25,
+  ddWeight: 1, invWeight: 0.02, impactDecayMin: 10, maxModelErrorBps: 25,
+  shadowHours: 24, probationHours: 48, ownWeight: 3, ownMinDays: 7,
+  corpusSize: 8, corpusMinSwapsDay: 50, corpusRefreshDays: 7, corpusTokens: [],
+  rpcPerSec: 5, model: 'claude-opus-5-5', timeoutMs: 120000, dailyBudgetUsd: 5, notebookCycles: 10,
+  autoAllowed: false, ranges: {},
+};
+
+test('learn: the minimal env gives every default, and the learner config is frozen', () => {
+  const c = load();
+  assert.deepEqual(c.learn, LEARN_DEFAULTS);
+  assert.ok(Object.isFrozen(c.learn) && Object.isFrozen(c.learn.corpusTokens) && Object.isFrozen(c.learn.ranges));
+  assert.deepEqual(load({ LEARN_EVERY_HOURS: '  ', LEARN_MODEL: '', LEARN_CORPUS_TOKENS: ' ', LEARN_REPLAY_CAPITAL_QUOTE: '' }).learn, LEARN_DEFAULTS, 'blank means the default');
+});
+
+test('learn: each LEARN_ name sets its leaf', () => {
+  const t1 = '0x00000000000000000000000000000000000000c1';
+  const t2 = '0x00000000000000000000000000000000000000C2'.toLowerCase();
+  const c = load({
+    LEARN_EVERY_HOURS: '12', LEARN_WINDOW_DAYS: '14', LEARN_STEP_SEC: '30', LEARN_REPLAY_CAPITAL_QUOTE: '2500.5',
+    LEARN_SEARCH_SIZE: '40', LEARN_MAX_STEP_PCT: '10', LEARN_MIN_GAIN: '0.2', LEARN_MIN_WIN_PCT: '60',
+    LEARN_STRESS_TOLERANCE: '0.5', LEARN_SHADOW_TOLERANCE: '0.3', LEARN_ROLLBACK_MARGIN: '0.4',
+    LEARN_DD_WEIGHT: '2', LEARN_INV_WEIGHT: '0', LEARN_IMPACT_DECAY_MIN: '20', LEARN_MAX_MODEL_ERROR_BPS: '40',
+    LEARN_SHADOW_HOURS: '6', LEARN_PROBATION_HOURS: '72', LEARN_OWN_WEIGHT: '5', LEARN_OWN_MIN_DAYS: '3',
+    LEARN_CORPUS_SIZE: '4', LEARN_CORPUS_MIN_SWAPS_DAY: '10', LEARN_CORPUS_REFRESH_DAYS: '2', LEARN_CORPUS_TOKENS: ` ${t1}, ${t2} `,
+    LEARN_RPC_PER_SEC: '2', LEARN_MODEL: 'claude-test', LEARN_TIMEOUT_MS: '30000', LEARN_DAILY_BUDGET_USD: '0',
+    LEARN_NOTEBOOK_CYCLES: '3', LEARN_AUTO_ALLOWED: 'yes',
+  });
+  assert.deepEqual(c.learn, {
+    everyHours: 12, windowDays: 14, stepSec: 30, replayCapitalQuote: '2500.5',
+    searchSize: 40, maxStepPct: 10, minGain: 0.2, minWinPct: 60,
+    stressTolerance: 0.5, shadowTolerance: 0.3, rollbackMargin: 0.4,
+    ddWeight: 2, invWeight: 0, impactDecayMin: 20, maxModelErrorBps: 40,
+    shadowHours: 6, probationHours: 72, ownWeight: 5, ownMinDays: 3,
+    corpusSize: 4, corpusMinSwapsDay: 10, corpusRefreshDays: 2, corpusTokens: [t1, t2],
+    rpcPerSec: 2, model: 'claude-test', timeoutMs: 30000, dailyBudgetUsd: 0, notebookCycles: 3,
+    autoAllowed: true, ranges: {},
+  });
+});
+
+test('learn: a malformed LEARN_ value throws `<NAME>: <why>`', () => {
+  const cases = [
+    ['LEARN_EVERY_HOURS', '0', 'must be at least 1, got 0'],
+    ['LEARN_EVERY_HOURS', '1.5', 'must be a whole number, got 1.5'],
+    ['LEARN_EVERY_HOURS', 'daily', 'not a number: "daily"'],
+    ['LEARN_WINDOW_DAYS', '-3', 'must be at least 1, got -3'],
+    ['LEARN_STEP_SEC', '0', 'must be at least 1, got 0'],
+    ['LEARN_SEARCH_SIZE', '2.5', 'must be a whole number, got 2.5'],
+    ['LEARN_SHADOW_HOURS', '0', 'must be at least 1, got 0'],
+    ['LEARN_PROBATION_HOURS', '0', 'must be at least 1, got 0'],
+    ['LEARN_OWN_MIN_DAYS', '0', 'must be at least 1, got 0'],
+    ['LEARN_CORPUS_SIZE', '0', 'must be at least 1, got 0'],
+    ['LEARN_CORPUS_MIN_SWAPS_DAY', '0', 'must be at least 1, got 0'],
+    ['LEARN_CORPUS_REFRESH_DAYS', '0', 'must be at least 1, got 0'],
+    ['LEARN_RPC_PER_SEC', '0', 'must be at least 1, got 0'],
+    ['LEARN_NOTEBOOK_CYCLES', '0', 'must be at least 1, got 0'],
+    ['LEARN_IMPACT_DECAY_MIN', '0', 'must be at least 1, got 0'],
+    ['LEARN_TIMEOUT_MS', '500', 'must be at least 1000, got 500'],
+    ['LEARN_MAX_STEP_PCT', '0', 'must be above 0 and at most 100, got 0'],
+    ['LEARN_MAX_STEP_PCT', '150', 'must be above 0 and at most 100, got 150'],
+    ['LEARN_MIN_WIN_PCT', '101', 'must be between 0 and 100, got 101'],
+    ['LEARN_MIN_WIN_PCT', '-1', 'must be between 0 and 100, got -1'],
+    ['LEARN_MIN_GAIN', '-0.5', 'must be at least 0, got -0.5'],
+    ['LEARN_STRESS_TOLERANCE', '-1', 'must be at least 0, got -1'],
+    ['LEARN_SHADOW_TOLERANCE', '-1', 'must be at least 0, got -1'],
+    ['LEARN_ROLLBACK_MARGIN', '-1', 'must be at least 0, got -1'],
+    ['LEARN_DD_WEIGHT', '-1', 'must be at least 0, got -1'],
+    ['LEARN_INV_WEIGHT', 'x', 'not a number: "x"'],
+    ['LEARN_OWN_WEIGHT', '-2', 'must be at least 0, got -2'],
+    ['LEARN_MAX_MODEL_ERROR_BPS', '-5', 'must be at least 0, got -5'],
+    ['LEARN_DAILY_BUDGET_USD', '-1', 'must be at least 0, got -1'],
+    ['LEARN_AUTO_ALLOWED', 'maybe', 'must be true or false, got "maybe"'],
+    ['LEARN_REPLAY_CAPITAL_QUOTE', 'lots', 'not a decimal amount: "lots"'],
+    ['LEARN_REPLAY_CAPITAL_QUOTE', '0', 'must be above 0, got 0'],
+    ['LEARN_CORPUS_TOKENS', 'nope', 'not an address: "nope"'],
+    ['LEARN_CORPUS_TOKENS', `${SPLITTER},0x123`, 'not an address: "0x123"'],
+    ['LEARN_CORPUS_TOKENS', '0x0000000000000000000000000000000000000000', 'must not be the zero address'],
+  ];
+  for (const [name, value, why] of cases) {
+    assert.throws(() => load({ [name]: value }), (e) => e.name === 'ConfigError' && e.message === `${name}: ${why}`, `${name}=${value}`);
+  }
+});
+
+test('learn: LEARN_CORPUS_TOKENS is lowercased, trimmed and deduplicated', () => {
+  const a = '0x00000000000000000000000000000000000000AA'.toLowerCase();
+  const b = '0x00000000000000000000000000000000000000bb';
+  assert.deepEqual(load({ LEARN_CORPUS_TOKENS: `${a},${b},${a}` }).learn.corpusTokens, [a, b]);
+});
+
+test('learn: LEARN_RANGE_<PARAM> narrows a built-in range, by the param\'s upper-snake env key', () => {
+  const c = load({ LEARN_RANGE_EDGE_BPS: '20,100', LEARN_RANGE_STATES_TRENDING_UP_THRESHOLD_MULT: ' 1 , 3 ', LEARN_RANGE_SIZE_SCALE: '0.5,1', LEARN_RANGE_STATES_THIN_SIZE_MULT: '' });
+  assert.deepEqual(c.learn.ranges, { edgeBps: [20, 100], 'states.trending_up.thresholdMult': [1, 3], sizeScale: [0.5, 1] });
+  assert.equal(Object.hasOwn(c.learn.ranges, 'states.thin.sizeMult'), false, 'blank is not set');
+  assert.deepEqual(load({ LEARN_RANGE_EDGE_BPS: '10,300' }).learn.ranges, { edgeBps: [10, 300] }, 'the built-in range itself is allowed');
+  assert.deepEqual(load({ LEARN_RANGE_EDGE_BPS: '50,50' }).learn.ranges, { edgeBps: [50, 50] }, 'min may equal max (pins the param)');
+});
+
+test('learn: a LEARN_RANGE_* that is unknown, boolean, malformed or outside the built-in range throws', () => {
+  const bad = (name, value, why) => assert.throws(() => load({ [name]: value }), (e) => e.name === 'ConfigError' && e.message === `${name}: ${why}`, `${name}=${value}`);
+  const unknown = 'unknown parameter (the name is LEARN_RANGE_ plus the parameter in upper snake case, e.g. LEARN_RANGE_EDGE_BPS)';
+  bad('LEARN_RANGE_NOPE', '1,2', unknown);
+  bad('LEARN_RANGE_EDGEBPS', '20,100', unknown);
+  bad('LEARN_RANGE_STATES_CALM_THRESHOLD_MULT', '1,2', unknown); // calm.thresholdMult is fixed, not a param
+  bad('LEARN_RANGE_STATES_MANIPULATED_SIZE_MULT', '0,1', unknown);
+  bad('LEARN_RANGE_STATES_THIN_ALLOW_BUYS', '0,1', 'a boolean parameter has no range');
+  bad('LEARN_RANGE_EDGE_BPS', '20', 'must be "min,max", got "20"');
+  bad('LEARN_RANGE_EDGE_BPS', '20,50,100', 'must be "min,max", got "20,50,100"');
+  bad('LEARN_RANGE_EDGE_BPS', 'a,b', 'must be "min,max", got "a,b"');
+  bad('LEARN_RANGE_EDGE_BPS', '100,20', 'min must not exceed max, got "100,20"');
+  bad('LEARN_RANGE_EDGE_BPS', '5,100', '5,100 is not inside the built-in range 10,300');
+  bad('LEARN_RANGE_EDGE_BPS', '20,400', '20,400 is not inside the built-in range 10,300');
+  bad('LEARN_RANGE_STATES_VOLATILE_THRESHOLD_MULT', '0.5,3', '0.5,3 is not inside the built-in range 1,4');
+  bad('LEARN_RANGE_SIZE_SCALE', '0,1', '0,1 is not inside the built-in range 0.1,1');
+});

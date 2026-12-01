@@ -23,3 +23,12 @@ test('.env.example, with its blanks filled, is a valid configuration that matche
   assert.deepEqual(JSON.parse(JSON.stringify(fromExample, (k, v) => (typeof v === 'bigint' ? v.toString() : v))),
     JSON.parse(JSON.stringify(fromDefaults, (k, v) => (typeof v === 'bigint' ? v.toString() : v))));
 });
+
+test('the LEARN_RANGE_ example in .env.example, when switched on, is a valid narrowed range', () => {
+  const text = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
+  const m = text.match(/^# (LEARN_RANGE_EDGE_BPS=\d+,\d+)\r?$/m);
+  assert.ok(m, 'the commented LEARN_RANGE_EDGE_BPS example is there');
+  const [name, value] = m[1].split('=');
+  const c = loadConfig({ ...example, TOKEN: '0x7e57000000000000000000000000000000007e57', PAPER_START_QUOTE: '1000', MIN_TRADE_QUOTE: '1', [name]: value });
+  assert.deepEqual([...c.learn.ranges.edgeBps], value.split(',').map(Number));
+});
