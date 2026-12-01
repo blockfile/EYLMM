@@ -11,7 +11,7 @@ const { rateLimit } = require('./ratelimit');
 const { sseHandler } = require('./sse');
 const { modeOf } = require('../agent/commands');
 const {
-  statusView, marketView, historyPoint, swapView, anomalyView, decisionView, tradeView, pnlView, dailyView, fundingView, limitsView, intelJson, ALIVE_MS,
+  statusView, marketView, historyPoint, swapView, anomalyView, decisionView, tradeView, pnlView, dailyView, fundingView, limitsView, intelJson, reasonsView, ALIVE_MS,
 } = require('./serialize');
 
 // The public read routes (spec 8). The server only reads here; `state` is read directly, never
@@ -135,7 +135,7 @@ function publicRouter({ db, config, now = Date.now, log = null }) {
     const [doc, snap] = await Promise.all([latestIntel(db), latestSnapshot(db)]);
     res.json({
       intel: doc ? intelJson(doc) : null,
-      effective: snap ? { state: snap.effectiveState ?? null, source: snap.effective ? snap.effective.source : null, reasons: snap.effective ? snap.effective.reasons : [], at: snap.at.toISOString() } : null,
+      effective: snap ? { state: snap.effectiveState ?? null, source: snap.effective ? snap.effective.source : null, reasons: snap.effective ? reasonsView(snap.effective.reasons) : [], at: snap.at.toISOString() } : null,
     });
   }));
 

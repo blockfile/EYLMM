@@ -368,9 +368,11 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // Steps 3-10. Returns null when the read failed (no snapshot this tick).
   async function market({ state, mode, nowMs }) {
     let read;
+    let readAt; // when the pool read succeeded (now()): what stale_data measures at check time
     let balances;
     try {
       read = await readPool(readRpc, poolInfo, {});
+      readAt = now();
       balances = await balancesFor(mode, read);
     } catch (err) {
       log.warn(`pool read failed: ${err.message}`);
@@ -502,8 +504,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     prevSnapshot = snapshot;
     points = points.filter((p) => p.blockTime >= nowSec - 86400);
     points.push({ at: snapshot.at, blockTime: snapshot.blockTime, mid: snapshot.mid });
-    await patchState(db, { ref, ingestCursor: cursor, lastGoodReadAt: new Date(nowMs) });
-    return { read, balances, portfolio, val, effective, ref, snapshot };
+    await patchState(db, { ref, ingestCursor: cursor, lastGoodReadAt: new Date(readAt) });
+    return { read, readAt, balances, portfolio, val, effective, ref, snapshot };
   }
 
   // Step 11: funding when due, and the gas top-up when live. Pause and kill stop both, and so does
@@ -568,7 +570,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     const stats = await tradeStats(db, { mode, nowMs, blockTimeNow: read.blockTime, quoteDecimals: poolInfo.quoteDecimals });
     const vol = await poolVolumeSince(db, read.blockTime - 3600);
     const checks = runChecks({
-      now: nowMs, poolRead: read, snapshotAt: m.snapshot.at, proposal, limits: state.limits, state, effective,
+      // stale_data (spec 3: no good read for 30 s) measures from the successful pool read to now(),
+      // read here at check time: a tick whose later steps were slow is caught (final review item 14).
+      now: now(), poolRead: read, snapshotAt: new Date(m.readAt), proposal, limits: state.limits, state, effective,
       lastBuyAt: stats.lastBuyAt, lastSellAt: stats.lastSellAt, lastTradeAt: stats.lastTradeAt, tradesLastHour: stats.tradesLastHour,
       poolVol60mQuote: vol.poolVolQuote, ourVol60mQuote: stats.ourVol60mQuote, ourImpact60mBps: stats.ourImpact60mBps, netBuy24hQuote: stats.netBuy24hQuote,
       capitalQuote: val.capitalQuote, peakCapitalQuote: portfolio.peakCapitalQuote, dayStartCapitalQuote: portfolio.dayStartCapitalQuote,

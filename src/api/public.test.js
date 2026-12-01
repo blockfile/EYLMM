@@ -246,3 +246,23 @@ test('free-text errors lose URLs, long hex and addresses, and are capped, on dec
   assert.ok(d.error.length <= 303);
   assert.ok(d.checks[0].detail.length <= 303);
 });
+
+test('item 13: Claude\'s reasons are scrubbed on /api/market, /api/decisions and /api/intel/latest', async () => {
+  const reasons = [`a wallet ${STRANGER} is cycling`, 'details at https://leak.example/k/SECRET'];
+  const snap = await db.collection('snapshots').find().sort({ at: -1 }).limit(1).next();
+  const decision = await db.collection('decisions').findOne({});
+  await db.collection('snapshots').updateOne({ _id: snap._id }, { $set: { 'effective.reasons': reasons } });
+  await db.collection('decisions').updateOne({ _id: decision._id }, { $set: { 'effective.reasons': reasons } });
+  try {
+    for (const p of ['/api/market', '/api/decisions', '/api/intel/latest']) {
+      const r = await get(p);
+      assert.equal(r.status, 200, p);
+      assert.ok(!r.text.toLowerCase().includes(STRANGER.slice(2).toLowerCase()), `${p} leaks an address`);
+      assert.ok(!r.text.includes('SECRET') && !r.text.includes('leak.example'), `${p} leaks a url`);
+      assert.ok(r.text.includes(shortHash(STRANGER)), `${p} shows the short hash`);
+    }
+  } finally {
+    await db.collection('snapshots').updateOne({ _id: snap._id }, { $set: { effective: snap.effective } });
+    await db.collection('decisions').updateOne({ _id: decision._id }, { $set: { effective: decision.effective } });
+  }
+});

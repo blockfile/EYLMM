@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { ObjectId } = require('mongodb');
-const { toJson, scrub, statusView, marketView, tradeView, anomalyView, eventView, limitsView } = require('./serialize');
+const { toJson, scrub, statusView, marketView, decisionView, tradeView, anomalyView, eventView, limitsView, intelJson } = require('./serialize');
 const { shortHash } = require('../market/price');
 const { liveConfig } = require('../../test/helpers/liveWorld');
 const { POOL, snapshot, NOW } = require('../../test/helpers/apiSeed');
@@ -44,6 +44,20 @@ test('marketView flags the anti-snipe window; tradeView reads a sell\'s amounts 
   const pool = { ...POOL, quoteDecimals: 6 };
   const t = tradeView({ id: 1, mode: 'paper', side: 'sell', status: 'filled', amountInRaw: '2000000000000000000', amountOutRaw: '1500000', quoteRaw: '1500000', tokenRaw: '2000000000000000000', feeRaw: '3000', gasWei: '0', at: new Date(NOW) }, pool);
   assert.deepEqual([t.amountIn, t.amountOut, t.quote, t.fee], ['2.0', '1.5', '1.5', '0.003']);
+});
+
+test('item 13: Claude\'s reasons are scrubbed in marketView and decisionView: addresses hashed, URLs and long hex replaced, length capped', () => {
+  const reasons = [`whale ${ADDR} keeps buying`, 'see https://evil.example/x?k=1', `0x${'ab'.repeat(40)}`, 'y'.repeat(400)];
+  const want = [`whale ${shortHash(ADDR)} keeps buying`, 'see [url]', '[hex]', `${'y'.repeat(300)}...`];
+  const m = marketView({ ...snapshot(0), effective: { source: 'claude', reasons, suggest: {}, intelId: 1 } });
+  assert.deepEqual(m.state.reasons, want);
+  const d = decisionView({ id: 1, at: new Date(NOW), mode: 'paper', outcome: 'wait', effective: { state: 'calm', source: 'claude', reasons }, checks: [] }, POOL);
+  assert.deepEqual(d.effective.reasons, want);
+  assert.deepEqual(marketView({ ...snapshot(0), effective: { source: 'rules', reasons: 'not a list' } }).state.reasons, []);
+  // The read itself, as /api/intel and the intel event show it.
+  const i = intelJson({ id: 1, at: new Date(NOW), model: 'm', trigger: 'schedule', parsed: { state: 'calm', confidence: 0.9, reasons, risk_flags: ['see https://x.example/k'], suggest: null } });
+  assert.deepEqual(i.reasons, want);
+  assert.deepEqual(i.risk_flags, ['see [url]']);
 });
 
 test('tradeView shows a stuck pending trade and its error, scrubbed; a normal trade is not stuck', () => {

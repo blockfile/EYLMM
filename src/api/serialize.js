@@ -68,6 +68,10 @@ function safeDeep(v) {
   return v;
 }
 
+// The effective state's reasons: Claude's free text (public, attacker-influenced market data goes
+// into it), so each goes through safeError like any stored error. Anything but a list is [].
+const reasonsView = (r) => (Array.isArray(r) ? safeDeep(toJson(r)) : []);
+
 const dec = (pool, which) => (pool ? pool[which] : null);
 const inDecimals = (side, pool) => dec(pool, side === 'sell' ? 'tokenDecimals' : 'quoteDecimals');
 const outDecimals = (side, pool) => dec(pool, side === 'sell' ? 'quoteDecimals' : 'tokenDecimals');
@@ -133,7 +137,7 @@ function marketView(s, { depth = null } = {}) {
       rules: s.rulesState ?? null,
       effective: s.effectiveState ?? null,
       source: s.effective ? s.effective.source : null,
-      reasons: s.effective ? s.effective.reasons : [],
+      reasons: s.effective ? reasonsView(s.effective.reasons) : [],
     },
     valuation: s.valuation ? {
       mode: s.valuation.mode, capitalQuote: num(s.valuation.capitalQuote), tokenValueShare: num(s.valuation.tokenValueShare), unrealizedQuote: num(s.valuation.unrealizedQuote),
@@ -211,7 +215,7 @@ function decisionView(d, pool) {
     outcome: d.outcome,
     error: safeError(d.error ?? null),
     tradeId: d.tradeId ?? null,
-    effective: d.effective ? { state: d.effective.state, source: d.effective.source, reasons: d.effective.reasons || [] } : null,
+    effective: d.effective ? { state: d.effective.state, source: d.effective.source, reasons: reasonsView(d.effective.reasons) } : null,
     proposal: d.proposal ? proposalView(d.proposal, pool) : null,
     checks: (d.checks || []).map((c) => ({ ok: Boolean(c.ok), code: c.code, detail: safeDeep(toJson(c.detail ?? null)) })),
   };
@@ -345,7 +349,9 @@ function limitsView({ config, state }) {
 
 // A stored intel document (or the already-public view the agent emits) as the public JSON: the
 // intelView fields only, so Claude's raw input and output never leave the server.
-const publicIntel = (view) => ({ ...scrub(toJson(view)), error: safeError(view.error ?? null) });
+const publicIntel = (view) => ({
+  ...scrub(toJson(view)), reasons: reasonsView(view.reasons), risk_flags: reasonsView(view.risk_flags), error: safeError(view.error ?? null),
+});
 const intelJson = (doc) => publicIntel(intelView(doc));
 
 // One `events` row as the SSE frame's { id, type, data }. `data` is the same object the matching
@@ -369,6 +375,6 @@ function eventView(ev, { config, pool, nowMs }) {
 }
 
 module.exports = {
-  toJson, scrub, safeError, statusView, marketView, historyPoint, swapView, anomalyView, decisionView, tradeView, pnlView, dailyView,
+  toJson, scrub, safeError, reasonsView, statusView, marketView, historyPoint, swapView, anomalyView, decisionView, tradeView, pnlView, dailyView,
   fundingView, commandView, limitsView, eventView, intelJson, PAPER_BIAS, ALIVE_MS,
 };

@@ -837,3 +837,20 @@ test('item 8: a TOKEN other than the one this database was used for refuses to s
   await a.agent.start();
   assert.ok(a.log.lines.some((l) => /^tick 1 /.test(l.message)));
 });
+
+test('item 14: stale_data is measured at check time against the time of the successful pool read', async () => {
+  let slow = false;
+  let clock = null;
+  // On the dip tick, the swap ingest after the pool read takes 31 s.
+  const a = await agentFor({ readRpc: (rpc) => overlayRpc(rpc, { eth_getLogs: async (p, next) => { if (slow) { slow = false; clock.advance(31_000); } return next(); } }) });
+  clock = a.clock;
+  await dipAndTick(a);
+  slow = true;
+  await a.agent.tick();
+  const d = await db.collection('decisions').findOne({ outcome: { $ne: 'wait' } });
+  assert.equal(d.outcome, 'blocked');
+  const stale = d.checks.find((c) => c.code === 'stale_data');
+  assert.equal(stale.ok, false);
+  assert.match(stale.detail, /31 s old/);
+  assert.equal(await db.collection('trades').countDocuments(), 0);
+});
