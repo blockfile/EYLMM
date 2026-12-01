@@ -185,6 +185,21 @@ test('auto mode queues a proposed version\'s activation only with both keys on a
   assert.equal(await db.collection('commands').countDocuments(), 0);
 });
 
+// Final-review item 6. The agent refuses (invalid_params, stale_parent) a version it would not run
+// or never compared with the active one; the learner must not queue it either, or it would queue it
+// again every minute, once each refusal is finished.
+test('auto mode never queues an activation the agent would refuse: params outside its ranges, or a stale parent', async () => {
+  const auto = { LEARN_AUTO_ALLOWED: 'true' };
+  await versions(testConfig(auto));
+  await setVersionStatus(db, 'v1.1', 'proposed');
+  await patchState(db, { 'switches.learning': true });
+  const narrowed = testConfig({ ...auto, LEARN_RANGE_EDGE_BPS: '10,55' }); // v1.1's edgeBps 60 is out
+  assert.deepEqual(await checkTrials({ db, config: narrowed, nowMs: T0 }), [], 'outside the ranges');
+  await db.collection('strategies').updateOne({ _id: 'v1.1' }, { $set: { parentId: 'v1.9' } });
+  assert.deepEqual(await checkTrials({ db, config: testConfig(auto), nowMs: T0 }), [], 'measured against another version');
+  assert.equal(await db.collection('commands').countDocuments(), 0);
+});
+
 // v1.1 active since T0 on probation until T0 + 48 h, with v1.0 (retired) as the shadow. The paper
 // row (v1.1) and the shadow row (v1.0) each made the buy given ([quote in, tokens out]) half an
 // hour in, or none.

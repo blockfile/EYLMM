@@ -650,6 +650,34 @@ test('a version measured against another than the active one is refused stale_pa
   assert.deepEqual(await learningEvents(), []);
 });
 
+// Final-review item 6: the agent refuses at plan time a version it would refuse to run (its
+// loadStrategy and loadShadow validate against the ranges built around the stored v1.0).
+test('a version that fails the agent\'s ranges is refused invalid_params: its shadow trial, its approval, and a rollback to it', async () => {
+  const config = await strategyWorld({ LEARN_RANGE_EDGE_BPS: '10,55' }); // edgeBps 60 is out
+  await putVersion(config, 'v1.1');
+  const [shadow] = await runAs('learner', config, ['strategy_shadow', { versionId: 'v1.1' }]);
+  await db.collection('strategies').updateOne({ _id: 'v1.1' }, { $set: { status: 'rejected' } });
+  await putVersion(config, 'v1.2', { status: 'proposed' });
+  const [approve] = await run(config, ['strategy_activate', { versionId: 'v1.2' }]);
+  await db.collection('strategies').updateOne({ _id: 'v1.2' }, { $set: { status: 'rejected' } });
+  await putVersion(config, 'v1.3', { status: 'retired', activatedAt: new Date(NOW - DAY), retiredAt: new Date(NOW - HOUR) });
+  const [rollback] = await run(config, ['strategy_rollback', { toId: 'v1.3' }]);
+  assert.deepEqual(codes([shadow, approve, rollback]), [['rejected', 'invalid_params'], ['rejected', 'invalid_params'], ['rejected', 'invalid_params']]);
+  assert.match(approve.result.message, /v1\.2 fails the agent's ranges: .*edgeBps/);
+  assert.deepEqual(await strategyNow(config), NO_STRATEGY);
+  assert.equal(await statusOf('v1.0'), 'active');
+  assert.deepEqual(await learningEvents(), []);
+});
+
+test('plan-time validation uses the agent\'s ranges, built around the stored v1.0, not the current environment\'s', async () => {
+  // v1.0 was seeded with EDGE_BPS 400 (its range widens to 400); the environment now says 50.
+  await ensureBaseline(db, liveConfig({ EDGE_BPS: '400' }));
+  const config = await strategyWorld();
+  await putVersion(config, 'v1.1', { params: withParam(baselineParams(config), 'edgeBps', 350) });
+  const [shadow] = await runAs('learner', config, ['strategy_shadow', { versionId: 'v1.1' }]);
+  assert.equal(shadow.status, 'applied', 'valid around the stored v1.0, as loadShadow reads it');
+});
+
 // Final-review item 2: the agent's own rollback, made due by a loss limit during probation.
 const DUE = { reason: 'loss_limit: daily_loss on the paper row', at: new Date(NOW - 60_000) };
 const markDue = () => patchState(db, { 'strategy.rollbackDue': DUE });

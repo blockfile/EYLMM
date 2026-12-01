@@ -56,9 +56,22 @@ async function ensureBaseline(db, config) {
 // The ranges every version is validated against (spec 3.1): the environment's, built around the
 // stored v1.0's params. v1.0 is seeded once and never rewritten, so it stays valid as it stands
 // under any later environment. Before v1.0 exists, around this environment's baseline.
+// rangesAround is the pure part, given the stored v1.0 (or null).
+const rangesAround = (config, v1) => rangesFor(config, v1 ? v1.params : baselineParams(config));
 async function baselineRanges(db, config) {
-  const v1 = await getVersion(db, BASELINE_ID);
-  return rangesFor(config, v1 ? v1.params : baselineParams(config));
+  return rangesAround(config, await getVersion(db, BASELINE_ID));
+}
+
+// A stored version checked as the agent checks one when it reads it (spec 3.1, 10): validateParams
+// against `ranges`, a malformed document (one that makes it throw, or has no params) failing too.
+// → { ok, errors }.
+function checkVersionParams(version, ranges) {
+  if (!version || !version.params || typeof version.params !== 'object') return { ok: false, errors: ['no such version, or it has no params'] };
+  try {
+    return validateParams(version.params, ranges);
+  } catch (err) {
+    return { ok: false, errors: [`validation failed: ${err.message}`] };
+  }
 }
 
 // A cycle's winner, as a `candidate` with the next label. The params must pass validateParams
@@ -132,6 +145,6 @@ function strategyStateOf(state) {
 }
 
 module.exports = {
-  ensureBaseline, baselineRanges, getVersion, getVersions, insertCandidate, setVersionStatus,
+  ensureBaseline, baselineRanges, rangesAround, checkVersionParams, getVersion, getVersions, insertCandidate, setVersionStatus,
   versionsPage, versionsWithStatus, strategyStateOf, BASELINE_ID, STATUSES,
 };

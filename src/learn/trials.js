@@ -12,7 +12,7 @@ const { getPortfolio } = require('../db/portfolio');
 const { utcDay } = require('../exec/portfolio');
 const { toNum } = require('../market/price');
 const { switchesSideOn } = require('../strategy/params');
-const { getVersion, versionsWithStatus, strategyStateOf } = require('../strategy/versions');
+const { getVersion, versionsWithStatus, strategyStateOf, baselineRanges, checkVersionParams } = require('../strategy/versions');
 const { scoreOf } = require('./replay/run');
 const { stateForLearner, noteVersionEvidence, trialFills, midPoints, lossLimitBlocked, liveInWindow } = require('../db/learning');
 
@@ -194,12 +194,17 @@ async function checkTrials({ db, config, nowMs }) {
   }
 
   // 2. Auto mode (spec 9): with both keys on, a proposed version is activated at once, unless it
-  // switches a side back on for a state, which is always the operator's call.
+  // switches a side back on for a state, which is always the operator's call. Nor one the agent
+  // would refuse (final review item 6): measured against another version than the active one
+  // (stale_parent), or outside the agent's ranges (invalid_params). Its refusal would end the
+  // command, and every later check would queue it again; it waits for the operator instead.
   if (L.autoAllowed && state.switches && state.switches.learning === true) {
     const active = await getVersion(db, s.activeId);
+    const ranges = await baselineRanges(db, config);
     for (const v of await versionsWithStatus(db, ['proposed'])) {
       if (!active || isQueued(['strategy_activate'], v._id)) continue;
       if (switchesSideOn(active.params, v.params)) continue;
+      if (v.parentId !== s.activeId || !checkVersionParams(v, ranges).ok) continue;
       await queue('strategy_activate', { versionId: v._id });
     }
   }

@@ -4,7 +4,7 @@ const { getState, patchState } = require('../db/state');
 const { emitEvent } = require('../db/events');
 const { latestSnapshot } = require('../db/market');
 const { getPortfolio } = require('../db/portfolio');
-const { getVersions, versionsWithStatus, setVersionStatus, strategyStateOf } = require('../strategy/versions');
+const { getVersions, versionsWithStatus, setVersionStatus, strategyStateOf, rangesAround, checkVersionParams, BASELINE_ID } = require('../strategy/versions');
 const { switchesSideOn } = require('../strategy/params');
 
 // Operator commands (spec 7, 8). The server validates what needs no agent state (body shape,
@@ -304,13 +304,22 @@ function staleParent(v, st) {
   return refuse('stale_parent', `${v._id} was measured against ${v.parentId || 'no version'}, but ${st.activeId} is active: it was never compared with the active version`);
 }
 
+// A version the agent would refuse to run is refused before it is shadowed, activated or rolled
+// back to (final review item 6): loadStrategy and loadShadow validate it against the ranges built
+// around the stored v1.0 (baselineRanges; `versions` has v1.0, strategyContext reads it), and
+// would leave the state naming a version that never runs. → a refusal, or null.
+function invalidParams(v, ranges) {
+  const check = checkVersionParams(v, ranges);
+  return check.ok ? null : refuse('invalid_params', `${v._id} fails the agent's ranges: ${check.errors.join('; ')}`);
+}
+
 // strategy_rollback (stage 2 spec 4.1, 4.3): to `toId`, else the probation's previous version, else
 // the version retired last. Only to a version that was active before and is not now: it returns to
 // settings already approved, so it is allowed in any mode. A probation ends; so does a candidate's
 // shadow trial, rejected, since it was measured against the version rolled back. Every proposed
 // version is rejected too (final review item 1): it was measured against a version that is no
 // longer active, and approving it later would silently undo the rollback.
-function planRollback(st, versions, body, by, at) {
+function planRollback(st, versions, body, by, at, ranges) {
   const lastRetired = [...versions.values()]
     .filter((x) => x.status === 'retired' && x._id !== st.activeId)
     .sort((a, b) => timeOf(b.retiredAt) - timeOf(a.retiredAt) || b.seq - a.seq)[0];
@@ -320,6 +329,8 @@ function planRollback(st, versions, body, by, at) {
   if (!target) return refuse('unknown_version', `there is no version ${toId}`);
   if (toId === st.activeId) return refuse('already_active', `${toId} is the active version`);
   if (!target.activatedAt) return refuse('never_active', `${toId} was never active: a rollback only returns to settings that were active before`);
+  const invalid = invalidParams(target, ranges);
+  if (invalid) return invalid;
   const reason = body.reason || null;
   const writes = [];
   const current = versions.get(st.activeId);
@@ -339,7 +350,8 @@ function planStrategy(type, body, { by, state, config, nowMs, versions }) {
   const st = strategyStateOf(state);
   const due = rollbackDueOf(state);
   const at = new Date(nowMs);
-  if (type === 'strategy_rollback') return planRollback(st, versions, body, by, at);
+  const ranges = rangesAround(config, versions.get(BASELINE_ID));
+  if (type === 'strategy_rollback') return planRollback(st, versions, body, by, at, ranges);
   if (type === 'strategy_probation_pass') {
     if (!st.probation) return refuse('no_probation', 'no probation is running');
     if (st.activeId !== body.versionId) return refuse('not_on_probation', `${body.versionId} is not the version on probation (${st.activeId} is)`);
@@ -358,6 +370,8 @@ function planStrategy(type, body, { by, state, config, nowMs, versions }) {
       if (proposed) return refuse('proposal_waiting', `${proposed._id} is proposed and waits for the operator: no shadow trial until it is approved or rejected`);
       const stale = staleParent(v, st);
       if (stale) return stale;
+      const invalid = invalidParams(v, ranges);
+      if (invalid) return invalid;
       return strategyPlan(st, [move(v, 'shadow', at)], { shadowId: v._id, shadowStartedAt: at }, { reason: 'shadow_started', versionId: v._id });
     }
     case 'strategy_propose':
@@ -378,6 +392,8 @@ function planStrategy(type, body, { by, state, config, nowMs, versions }) {
       const stale = staleParent(v, st);
       if (stale) return stale;
       if (due) return dueRefusal(st, due);
+      const invalid = invalidParams(v, ranges);
+      if (invalid) return invalid;
       // Auto mode (spec 9): any activation but the operator's (the learner's) needs both keys, and
       // leaves a side switched back on to the operator.
       if (actor(by) !== 'operator') {
@@ -473,11 +489,12 @@ function planCommand(cmd, { state, config, nowMs, portfolioModes = [], versions 
 }
 
 // The versions a strategy command may need: those it names, the active one, the shadow, the
-// probation's previous one, and every proposed and retired version. → Map<id, version>.
+// probation's previous one, v1.0 (the ranges are built around it), and every proposed and retired
+// version. → Map<id, version>.
 async function strategyContext(db, body, state) {
   const st = strategyStateOf(state);
   const b = body && typeof body === 'object' ? body : {};
-  const ids = [b.versionId, b.toId, st.activeId, st.shadowId, st.probation && st.probation.previousId].filter((x) => typeof x === 'string');
+  const ids = [b.versionId, b.toId, st.activeId, st.shadowId, st.probation && st.probation.previousId, BASELINE_ID].filter((x) => typeof x === 'string');
   const [versions, waiting] = await Promise.all([getVersions(db, [...new Set(ids)]), versionsWithStatus(db, ['proposed', 'retired'])]);
   for (const x of waiting) if (!versions.has(x._id)) versions.set(x._id, x);
   return versions;

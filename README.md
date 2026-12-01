@@ -255,7 +255,7 @@ To read it, with no key: `GET /api/strategy` (the active version, the shadow, pr
 | `LEARN_MODEL`, `LEARN_TIMEOUT_MS`, `LEARN_DAILY_BUDGET_USD`, `LEARN_NOTEBOOK_CYCLES` | Claude as researcher: model, call timeout, its own daily budget, and how many past cycles it sees | `claude-opus-5-5`, 120000, 5, 10 |
 | `LEARN_AUTO_ALLOWED` | Auto mode, environment key | false |
 
-**Narrowing a range.** The environment may only narrow a parameter's built-in range, with `LEARN_RANGE_<NAME>=min,max`, inside it. A range outside it, or for a true/false parameter, stops the start. A baseline value outside its range widens the range to include it. A stored version is checked against these ranges when it is read, and the agent refuses one that fails and stays on the version it has.
+**Narrowing a range.** The environment may only narrow a parameter's built-in range, with `LEARN_RANGE_<NAME>=min,max`, inside it. A range outside it, or for a true/false parameter, stops the start. A baseline value outside its range widens the range to include it. A stored version is checked against these ranges when it is read, and the agent refuses one that fails and stays on the version it has. A command to shadow, activate or roll back to such a version is refused at once (`invalid_params`), and auto mode never queues its activation.
 
 | Parameter | Built-in range | Variable |
 | --- | --- | --- |
