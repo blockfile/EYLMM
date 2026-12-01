@@ -2,11 +2,12 @@
 
 ELYMM is a market-making agent for one token on Montra (Elysium, chain 99901). This API is how a frontend shows what it does. You can read everything without a key. A few operator controls need one.
 
-The API never trades and never signs anything. Two processes share one MongoDB:
+The API never trades and never signs anything. Three processes share one MongoDB:
 - `agent.js` trades and writes the data;
-- `server.js` serves this API.
+- `server.js` serves this API;
+- `learner.js` measures results, tries changes to the strategy on recorded markets and proposes a better version. It holds no key and never sends. This API shows what it does (`/api/strategy`, `/api/learning`, `/api/performance`) and takes the operator's decision on a proposal.
 
-An operator command is stored, and the agent applies it on its next tick, about 5 seconds later.
+An operator command is stored, and the agent applies it on its next tick, about 5 seconds later. A request for a learning cycle is the learner's: it starts within about a minute.
 
 - **Base URL.** Wherever `server.js` runs (default port `3200`), usually behind nginx. Every path below starts with `/api`.
 - **Format.** JSON in and out (`content-type: application/json`), UTF-8.
@@ -37,6 +38,7 @@ The quote asset is named by `quoteSymbol`; it is `HYPE` when the pool trades aga
 **Paper and live.** The agent trades on paper unless two switches are both on: one in its deployment environment and one at runtime. A paper fill is priced on the real pool but never sent.
 - `GET /api/status` → `mode` says which mode is active now.
 - Trades, P&L and daily rows are kept per mode: pass `?mode=paper` or `?mode=live`.
+- A shadow trial (see [`GET /api/strategy`](#get-apistrategy)) trades on paper beside them, with its own rows: pass `?mode=shadow`. A decision or trade list without `mode` leaves the shadow's rows out.
 - Paper fills do not move the real pool, so paper results leave out our own price impact. `paper_bias` in the status says so.
 
 **Free text is cleaned.** The error and detail fields hold text that came from an exception, and the market state's reasons hold Claude's free text, so the API cleans it before it leaves: `decision.error`, a check's `detail`, `funding.error`, `intel.error`, `trade.error`, an operator command's `body` and `result`, and every `reasons` list (the market's and a decision's `effective.reasons`, and an intel read's `reasons` and `risk_flags`). In those fields:
@@ -46,6 +48,8 @@ The quote asset is named by `quoteSymbol`; it is `HYPE` when the pool trades aga
 - the text is cut at 300 characters, with `...` added.
 
 A transaction hash (64 hex characters) is left as it is.
+
+The learning routes clean their text the same way: a version's `explanation`, `reason` and `evidence`; a due rollback's `reason`; a cycle's `outcome`, `explanation`, `measurement`, `research` and each step's `result` and `error`; a candidate's `changes`, `dropped`, `hypothesis`, `expected` and `reasons`; and a `learning` event's `detail`. Claude's own prose (an `explanation`, `research.diagnosis`, `research.hypotheses`, `research.note`, and a candidate's `hypothesis` and `expected`) is cut at 1000 characters instead of 300, since an explanation may run to 120 words.
 
 **Nullable fields.** A field that is not known yet is `null`, never missing.
 
@@ -64,7 +68,7 @@ Some errors add fields. `above_ceiling` adds `limit` and `ceiling`, and `below_f
 | 400 | `bad_request` | A query parameter or body is malformed, `window` is not one of its listed values, a `before` cursor is not in the exact form this route gives, or a limit name is unknown. `message` says which. |
 | 400 | `bad_json` | The body is not valid JSON. |
 | 401 | `unauthorized` | An operator route with a missing or wrong `x-api-key`. |
-| 404 | `not_found` | No such route. |
+| 404 | `not_found` | No such route, or no such strategy version (`GET /api/strategy/versions/:id`, or an operator strategy route naming a version that does not exist). |
 | 409 | `not_allowed_by_env` | An operator command the deployment forbids, such as live swaps when `LIVE_SWAPS_ALLOWED` is not true. |
 | 413 | `too_large` | A body over 16 kB. |
 | 422 | `above_ceiling` | A limit above its hard ceiling (`PUT /api/operator/limits`). |
@@ -72,7 +76,7 @@ Some errors add fields. `above_ceiling` adds `limit` and `ceiling`, and `below_f
 | 429 | `rate_limited` | Too many public requests from one address in a minute. Wait for the `retry-after` header (seconds). |
 | 429 | `too_many_streams` | `GET /api/stream` only: this address already has `SSE_MAX_PER_IP` streams open (default 5), or the server has `SSE_MAX_STREAMS` (default 200). Close a stream, or wait for the `retry-after` header (seconds). |
 | 500 | `internal` | Something went wrong on the server. The message never says what. |
-| 503 | `no_data` | Nothing to show yet, for example before the agent's first tick. |
+| 503 | `no_data` | Nothing to show yet, for example before the agent's first tick, or `GET /api/strategy` before the agent has started with strategy versions. |
 | 503 | `operator_disabled` | Operator routes are off: the server has no `OPERATOR_API_KEY`. |
 
 ## Pagination
@@ -90,6 +94,7 @@ The cursor depends on the route:
 | Route | Cursor (`before`, `next`) |
 | --- | --- |
 | `/api/swaps` | `"<blockNumber>:<logIndex>"`, two whole numbers joined by a colon: the swap's `cursor` field |
+| `/api/strategy/versions`, `/api/learning` | the item's `seq`, a whole number |
 | `/api/anomalies` | the anomaly's `id`, exactly 24 hex characters |
 | `/api/intel`, `/api/decisions`, `/api/trades`, `/api/funding`, `/api/operator/commands` | the item's `id`, a whole number |
 | `/api/pnl/daily` | the row's `day`, a real date `"YYYY-MM-DD"` |
@@ -127,8 +132,10 @@ What the agent is doing and why.
   "mode": "paper",
   "switches": {
     "swaps": {"env": false, "runtime": false, "live": false},
-    "funding": {"env": false, "runtime": false, "live": false, "mode": "off"}
+    "funding": {"env": false, "runtime": false, "live": false, "mode": "off"},
+    "learning": {"env": false, "runtime": false, "live": false}
   },
+  "strategy": {"active": "v1.2", "shadow": "v1.1", "probation": {"previousId": "v1.1", "until": "2026-12-03T06:00:00.000Z"}},
   "paused": false,
   "pauses": [],
   "killed": false,
@@ -162,6 +169,8 @@ What the agent is doing and why.
 - `switches.funding`: the same three fields for automatic funding, plus `mode`, which is `"off"`, `"splitter"` or `"recipient"`.
   - `env` is true only when the deployment allows live funding **and** sets a funding mode: it is `false` whenever `mode` is `"off"`, even with `LIVE_FUNDING_ALLOWED=true`.
   - `live` also needs a trading key.
+- `switches.learning`: auto mode's two keys. `env` is whether the deployment allows it (`LEARN_AUTO_ALLOWED`), `runtime` is the operator's switch, `live` is both. It only decides whether a proposed strategy version may be activated without the operator; it never turns live trading on and never changes `mode`.
+- `strategy`: the labels of the active version, of the version running as a shadow (`null` when none), and the probation (`previousId`, `until`; `null` when none). See [`GET /api/strategy`](#get-apistrategy).
 - `paused` and `pauses`: what stops trading now. `by` is one of:
   - `"operator"`, until it is resumed;
   - `"daily_loss"`, until 00:00 UTC;
@@ -493,7 +502,7 @@ Every read, newest first, paged by `id`. Each item has the shape of `intel` abov
 
 ### `GET /api/decisions?mode=&limit=&before=`
 
-What the agent decided, newest first, paged by `id`. `mode` (`paper` or `live`) is optional and filters by mode.
+What the agent decided, newest first, paged by `id`. `mode` (`paper`, `live` or `shadow`) is optional and filters by mode. Without it, the paper and live decisions are listed and the shadow trial's are left out.
 
 ```json
 {
@@ -502,6 +511,7 @@ What the agent decided, newest first, paged by `id`. `mode` (`paper` or `live`) 
       "id": 2,
       "at": "2026-12-01T11:59:55.000Z",
       "mode": "paper",
+      "versionId": "v1.1",
       "blockNumber": 11599997,
       "mid": 0.000985,
       "ref": 0.0009999,
@@ -550,6 +560,7 @@ What the agent decided, newest first, paged by `id`. `mode` (`paper` or `live`) 
       "id": 1,
       "at": "2026-12-01T11:59:35.000Z",
       "mode": "paper",
+      "versionId": "v1.1",
       "blockNumber": 11599975,
       "mid": 0.001,
       "ref": 0.001,
@@ -588,6 +599,7 @@ What the agent decided, newest first, paged by `id`. `mode` (`paper` or `live`) 
   - `"paper_filled"`, `"paper_reverted"`;
   - `"live_filled"`, `"live_reverted"`;
   - `"live_pending"`: sent, with the result not seen yet; it becomes filled or reverted on a later tick;
+  - `"shadow_filled"`, `"shadow_reverted"`: the shadow trial's paper fills (`mode` `"shadow"` only);
   - `"error"`: see `error`.
 - `proposal`:
   - `action` is `"buy"`, `"sell"` or `"wait"`;
@@ -598,12 +610,13 @@ What the agent decided, newest first, paged by `id`. `mode` (`paper` or `live`) 
   - `reason`: for a buy or a sell, a sentence such as `"d -1.49% beyond t 0.90%, skew -0.50"`. For a wait, one of `inside_band`, `no_price`, `no_capital`, `buys_off`, `sells_off`, `below_min_trade`, `no_tokens`, `state_manipulated` or `state_unknown`.
 - `checks`: every risk check, in order, with `ok` and a `detail`. See [Risk checks](#risk-checks).
 - `tradeId`: the trade this decision made, if any.
+- `versionId`: the strategy version that made the decision (for a shadow decision, the version on trial). `null` on a decision from before versions existed.
 
 A wait or a block that repeats unchanged is written again at most every 5 minutes.
 
 ### `GET /api/trades?mode=&limit=&before=`
 
-Fills and reverts, newest first, paged by `id`. `mode` defaults to the current mode, and the answer says which mode it is.
+Fills and reverts, newest first, paged by `id`. `mode` (`paper`, `live` or `shadow`) defaults to the current mode, and the answer says which mode it is.
 
 ```json
 {
@@ -613,6 +626,7 @@ Fills and reverts, newest first, paged by `id`. `mode` defaults to the current m
       "id": 1,
       "mode": "paper",
       "decisionId": 2,
+      "versionId": "v1.1",
       "side": "buy",
       "status": "filled",
       "at": "2026-12-01T11:59:58.000Z",
@@ -634,6 +648,8 @@ Fills and reverts, newest first, paged by `id`. `mode` defaults to the current m
       "minOutRaw": "41726742889132066825129",
       "slippageBps": 0,
       "impactBps": 0.41,
+      "markouts": {"m1": 1.2, "m5": -0.4, "m30": 2.5},
+      "costBps": 3.1,
       "fee": "0.082777777777777777",
       "feeRaw": "82777777777777777",
       "gasWei": "30000000000000",
@@ -654,6 +670,9 @@ Fills and reverts, newest first, paged by `id`. `mode` defaults to the current m
 - `fee`: Montra's fee, in the quote.
 - `gasWei` and `gasHype`: the gas paid. A paper trade books what the same swap would cost.
 - `txHash`: the Elysium transaction of a live trade. It is `null` on paper.
+- `versionId`: the strategy version that made the decision. `null` on a trade from before versions existed.
+- `markouts`: how the pool's price moved after the fill, in bps, positive when good for us: `m1`, `m5` and `m30` are 1, 5 and 30 minutes later. The learner writes them in its next cycle (every `LEARN_EVERY_HOURS`, default 24) once all three are due; `null` until then.
+- `costBps`: what the fill cost against the pool's mid at the decision, in bps, fee and impact included (negative when it did better than the mid). Written by the learner's next cycle; `null` until then, and when it cannot be measured.
 
 ### `GET /api/pnl?mode=`
 
@@ -835,6 +854,561 @@ The runtime risk limits and how far an operator may move each one. They are publ
 | `maxDailyLossPct` | today's loss reaches this % of capital. It also pauses trading until 00:00 UTC. |
 | `maxDrawdownPct` | capital falls this % below its peak. It also sets the kill. |
 
+### `GET /api/strategy`
+
+The strategy the agent trades now, and what is being tried. A strategy is a set of parameters, and each set the learner writes is a numbered version. The learner proposes new versions; the operator approves them (or, in auto mode, the learner activates them).
+
+```json
+{
+  "baseline": "v1.0",
+  "active": {
+    "id": "v1.2",
+    "label": "v1.2",
+    "seq": 3,
+    "parentId": "v1.1",
+    "source": "learned",
+    "status": "active",
+    "statusAt": "2026-12-01T06:00:00.000Z",
+    "createdAt": "2026-11-29T15:35:00.000Z",
+    "activatedAt": "2026-12-01T06:00:00.000Z",
+    "retiredAt": null,
+    "cycleId": "c4",
+    "params": {
+      "edgeBps": 80,
+      "refHalflifeMin": 30,
+      "targetTokenPct": 50,
+      "sizeScale": 1,
+      "volHigh": 0.03,
+      "thinImpactBps": 100,
+      "trendPct": 10,
+      "states": {
+        "calm": {"thresholdMult": 1, "sizeMult": 1, "allowBuys": true, "allowSells": true},
+        "trending_up": {"thresholdMult": 1.25, "sizeMult": 0.75, "allowBuys": true, "allowSells": true},
+        "trending_down": {"thresholdMult": 1.5, "sizeMult": 0.5, "allowBuys": false, "allowSells": true},
+        "thin": {"thresholdMult": 1.5, "sizeMult": 0.5, "allowBuys": false, "allowSells": true},
+        "volatile": {"thresholdMult": 2, "sizeMult": 0.3, "allowBuys": true, "allowSells": true}
+      }
+    },
+    "changes": [
+      {"param": "states.volatile.sizeMult", "from": 0.5, "to": 0.3},
+      {"param": "states.thin.allowBuys", "from": true, "to": false}
+    ],
+    "explanation": "Smaller trades in volatile markets, and no buys in thin ones: fills there lost money within five minutes.",
+    "reason": null,
+    "evidence": {
+      "replay": {
+        "training": {"n": 120, "score": 0.42, "breached": 0},
+        "validation": {
+          "n": 30, "score": 0.35, "breached": 0, "winPct": 62,
+          "segments": [
+            {"id": "0x6f1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091:2026-11-20", "poolId": "0x6f1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091", "weight": 3, "score": 0.4, "breached": false}
+          ]
+        },
+        "baseline": {
+          "n": 30, "score": 0.12, "breached": 0,
+          "segments": [
+            {"id": "0x6f1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091:2026-11-20", "poolId": "0x6f1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091", "weight": 3, "score": 0.1, "breached": false}
+          ]
+        },
+        "ownGateOpen": false
+      },
+      "stress": {
+        "candidate": {"thin": {"n": 30, "score": 0.21, "breached": 0}, "selloff": {"n": 30, "score": 0.14, "breached": 0}, "abnormal": {"n": 30, "score": 0.19, "breached": 0}},
+        "baseline": {"thin": {"n": 30, "score": 0.05, "breached": 0}, "selloff": {"n": 30, "score": 0.02, "breached": 0}, "abnormal": {"n": 30, "score": 0.04, "breached": 0}}
+      },
+      "own": null,
+      "shadow": {
+        "mode": "paper",
+        "from": "2026-11-29T15:36:00.000Z",
+        "to": "2026-11-30T15:36:00.000Z",
+        "points": 17280,
+        "shadow": {"returnPct": 0.4, "maxDrawdownPct": 0.8, "inventoryDevPct": 3.1, "breached": false, "score": 0.9, "fills": 14},
+        "main": {"returnPct": 0.3, "maxDrawdownPct": 0.9, "inventoryDevPct": 2.2, "breached": false, "score": 0.8, "fills": 12},
+        "agentTrial": {"returnPct": 0.41, "maxDrawdownPct": 0.8, "inventoryDevPct": 3.1, "breaches": []},
+        "noTrades": false,
+        "pass": true
+      }
+    }
+  },
+  "shadow": {
+    "kind": "probation",
+    "version": {
+      "id": "v1.1",
+      "label": "v1.1",
+      "status": "retired",
+      "statusAt": "2026-12-01T06:00:00.000Z",
+      "changes": [{"param": "edgeBps", "from": 50, "to": 80}],
+      "explanation": "The edge was too tight: fills right after a buy lost money."
+    },
+    "startedAt": "2026-12-01T06:00:00.000Z",
+    "endsAt": "2026-12-03T06:00:00.000Z",
+    "hoursLeft": 42
+  },
+  "probation": {"previousId": "v1.1", "until": "2026-12-03T06:00:00.000Z", "hoursLeft": 42},
+  "rollbackDue": null,
+  "proposed": null,
+  "auto": {"env": false, "runtime": false, "live": false}
+}
+```
+
+- `baseline`: the label of the first version, `v1.0`. The agent builds it from the deployment's settings the first time it starts with versions, and never changes it.
+- `active`: the version in force, for paper and live alike.
+  - `params`: the full parameter set.
+    - `edgeBps`: the base threshold, in bps, that the price's gap from the reference must pass before the agent trades.
+    - `refHalflifeMin`: the reference price's half-life.
+    - `targetTokenPct`: the token's share of capital the agent steers toward.
+    - `sizeScale`: multiplies every trade's size. It can only shrink a trade: the `maxTradePct` limit still caps it.
+    - `volHigh`, `thinImpactBps`, `trendPct`: the rules' thresholds for the `volatile`, `thin` and trending states.
+    - `states`: for each tradable state, a threshold multiplier, a size multiplier, and whether it may buy or sell. `calm.thresholdMult` is always 1. `manipulated` and `unknown` never trade and are not parameters.
+  - `changes`: what differs from the parent version (`parentId`), as `{ param, from, to }`, with dotted names such as `states.thin.allowBuys`. `[]` on the baseline.
+  - `status` is one of:
+    - `candidate`: a cycle's winner, waiting for its shadow trial;
+    - `shadow`: in its shadow trial;
+    - `proposed`: passed its trial, and waits for the operator;
+    - `active`;
+    - `retired`: replaced by a newer version;
+    - `rejected`: failed its trial, was rejected by the operator, or was in its trial when the active version was rolled back;
+    - `rolled_back`: it was active, and an earlier version replaced it.
+  - `explanation`: Claude's plain-language reason, at most about 120 words. It is a fixed template listing the changes when Claude was not available, and `null` on the baseline.
+  - `reason`: why a version was rejected or rolled back, `null` otherwise.
+  - `evidence`: what the learner measured. Its fields vary, and any can be `null` (all are on the baseline). The scores are in percent of capital over one recorded day: return, less the worst drawdown, less a small penalty for straying from `targetTokenPct`.
+    - `replay`: the version's mean scores on recorded markets.
+      - `training` covers the days it was searched on. `validation` covers held-out days: `winPct` is the share of those days on which it beat the version it was measured against. `baseline` is that version, on the same days.
+      - Each has `n` days and `breached`, the number of days on which the drawdown limit would have killed it.
+      - `segments` lists each day's score. It appears only here and in [`GET /api/strategy/versions/:id`](#get-apistrategyversionsid); a list of versions leaves it out.
+      - `ownGateOpen`: whether this token had enough recorded days (`LEARN_OWN_MIN_DAYS`) for its own days to be a test of their own.
+    - `stress`: the same scores under three stress scenarios: `thin` (half the liquidity), `selloff` (a 30% drop) and `abnormal` (wash trading and sandwiches). They are given for this version (`candidate`) and for the one it was measured against (`baseline`).
+    - `own`: the score on this token's own days, when there were enough.
+    - `shadow`: the shadow trial. It compares the shadow's paper portfolio with the agent's row (`main`, traded in `mode`) over the trial's hours.
+      - Each side has `returnPct`, `maxDrawdownPct`, `inventoryDevPct`, `score`, `fills`, and whether it `breached` a loss limit.
+      - `points` is how many snapshot marks valued them, and `agentTrial` is the agent's own running measure of the shadow.
+      - `pass` says how it ended, with a `reason` when it failed, or a `note` (for example, a trial with no trades on either side passes on the replay evidence alone).
+    - `probation`: set once a probation is judged, in the same shape. Here `shadow` is the previous version and `main` this one. When no snapshot marked its hours, it passes with `unjudged: true` and a `note`.
+- `shadow`: the version running beside the active one, on paper with its own portfolio, or `null`.
+  - `kind` is `"trial"` or `"probation"`. A `"trial"` is a candidate being tested for `LEARN_SHADOW_HOURS`. A `"probation"` is the version that was just replaced, kept running for `LEARN_PROBATION_HOURS` after an activation.
+  - `version` is `null` if that version's document is missing.
+  - `endsAt` and `hoursLeft` say when the trial or probation is due to be judged. The learner judges it on its next check after that. Without a running learner, a trial or probation simply continues.
+- `probation`: set for the hours after an activation, and `null` otherwise.
+  - The agent rolls back by itself when the daily-loss pause or the drawdown kill trips during it.
+  - The learner rolls back at its end when the previous version did better by more than `LEARN_ROLLBACK_MARGIN`.
+- `rollbackDue`: set when a loss limit tripped during probation and the agent's own rollback has not been applied yet, for example `{"reason": "loss_limit: daily_loss on the paper row", "at": "2026-12-01T11:59:55.000Z"}`. The agent applies it on its next tick, and tries again on each later tick if that fails. `null` otherwise.
+- `proposed`: a version that passed its trial and waits for the operator (`POST /api/operator/strategy/approve`), or `null`. In auto mode the learner activates it without waiting, unless it switches a side back on for a state.
+- `auto`: auto mode's two keys, as in `GET /api/status` → `switches.learning`.
+  - A version is activated without the operator only when both are on (`live`).
+  - Even then, a version that switches buying or selling back on for a state waits for the operator.
+  - A version never turns live trading on.
+
+Answers `503 no_data` until the agent has started once with versions.
+
+### `GET /api/strategy/versions?limit=&before=`
+
+Every version, newest first, paged by `seq`. Each item is a version as in `active` above, except that `evidence` leaves out the per-day `segments` lists.
+
+```json
+{
+  "items": [
+    {
+      "id": "v1.3",
+      "label": "v1.3",
+      "seq": 4,
+      "parentId": "v1.2",
+      "source": "learned",
+      "status": "rejected",
+      "statusAt": "2026-12-04T09:01:00.000Z",
+      "createdAt": "2026-12-03T08:35:00.000Z",
+      "activatedAt": null,
+      "retiredAt": null,
+      "cycleId": "c9",
+      "params": {
+        "edgeBps": 80,
+        "refHalflifeMin": 20,
+        "targetTokenPct": 50,
+        "sizeScale": 1,
+        "volHigh": 0.03,
+        "thinImpactBps": 100,
+        "trendPct": 10,
+        "states": {
+          "calm": {"thresholdMult": 1, "sizeMult": 1, "allowBuys": true, "allowSells": true},
+          "trending_up": {"thresholdMult": 1.25, "sizeMult": 0.75, "allowBuys": true, "allowSells": true},
+          "trending_down": {"thresholdMult": 1.5, "sizeMult": 0.5, "allowBuys": false, "allowSells": true},
+          "thin": {"thresholdMult": 1.5, "sizeMult": 0.5, "allowBuys": false, "allowSells": true},
+          "volatile": {"thresholdMult": 2, "sizeMult": 0.3, "allowBuys": true, "allowSells": true}
+        }
+      },
+      "changes": [{"param": "refHalflifeMin", "from": 30, "to": 20}],
+      "explanation": "A shorter half-life lets the reference price follow the market sooner, so fewer trades lean against a move.",
+      "reason": "shadow scored -0.62 against paper 0.80 (tolerance 0.25)",
+      "evidence": {
+        "replay": {
+          "training": {"n": 120, "score": 0.31, "breached": 0},
+          "validation": {"n": 30, "score": 0.24, "breached": 0, "winPct": 57},
+          "baseline": {"n": 30, "score": 0.12, "breached": 0},
+          "ownGateOpen": false
+        },
+        "stress": {
+          "candidate": {"thin": {"n": 30, "score": 0.1, "breached": 0}, "selloff": {"n": 30, "score": 0.03, "breached": 0}, "abnormal": {"n": 30, "score": 0.05, "breached": 0}},
+          "baseline": {"thin": {"n": 30, "score": 0.05, "breached": 0}, "selloff": {"n": 30, "score": 0.02, "breached": 0}, "abnormal": {"n": 30, "score": 0.04, "breached": 0}}
+        },
+        "own": null,
+        "shadow": {
+          "mode": "paper",
+          "from": "2026-12-03T09:00:00.000Z",
+          "to": "2026-12-04T09:00:00.000Z",
+          "points": 17280,
+          "shadow": {"returnPct": -0.4, "maxDrawdownPct": 0.2, "inventoryDevPct": 1.1, "breached": false, "score": -0.62, "fills": 9},
+          "main": {"returnPct": 1.7, "maxDrawdownPct": 0.86, "inventoryDevPct": 2, "breached": false, "score": 0.8, "fills": 11},
+          "agentTrial": {"returnPct": -0.38, "maxDrawdownPct": 0.2, "inventoryDevPct": 1.1, "breaches": []},
+          "noTrades": false,
+          "pass": false,
+          "reason": "shadow scored -0.62 against paper 0.80 (tolerance 0.25)"
+        }
+      }
+    }
+  ],
+  "next": 4
+}
+```
+
+- **Labels.** `v1.0` is the baseline. Each version the learner writes takes the next number, so a rejected candidate leaves a gap among the versions that were active. A rollback activates an existing version again and creates nothing.
+- `reason` says why a version was rejected or rolled back (`null` otherwise). It is cleaned like any stored text.
+
+### `GET /api/strategy/versions/:id`
+
+One version, as an item above, with its whole `evidence`, per-day `segments` included. It answers `404 not_found` when there is no such version, or when `:id` is not of the form `v1.<number>`.
+
+```json
+{
+  "id": "v1.1",
+  "label": "v1.1",
+  "seq": 2,
+  "parentId": "v1.0",
+  "source": "learned",
+  "status": "retired",
+  "statusAt": "2026-12-01T06:00:00.000Z",
+  "createdAt": "2026-11-26T12:35:00.000Z",
+  "activatedAt": "2026-11-27T14:00:00.000Z",
+  "retiredAt": "2026-12-01T06:00:00.000Z",
+  "cycleId": "c2",
+  "params": {
+    "edgeBps": 80,
+    "refHalflifeMin": 30,
+    "targetTokenPct": 50,
+    "sizeScale": 1,
+    "volHigh": 0.03,
+    "thinImpactBps": 100,
+    "trendPct": 10,
+    "states": {
+      "calm": {"thresholdMult": 1, "sizeMult": 1, "allowBuys": true, "allowSells": true},
+      "trending_up": {"thresholdMult": 1.25, "sizeMult": 0.75, "allowBuys": true, "allowSells": true},
+      "trending_down": {"thresholdMult": 1.5, "sizeMult": 0.5, "allowBuys": false, "allowSells": true},
+      "thin": {"thresholdMult": 1.5, "sizeMult": 0.5, "allowBuys": true, "allowSells": true},
+      "volatile": {"thresholdMult": 2, "sizeMult": 0.5, "allowBuys": true, "allowSells": true}
+    }
+  },
+  "changes": [{"param": "edgeBps", "from": 50, "to": 80}],
+  "explanation": "The edge was too tight: fills right after a buy lost money. A wider edge waits for a bigger gap.",
+  "reason": null,
+  "evidence": {
+    "replay": {
+      "training": {"n": 120, "score": 0.42, "breached": 0},
+      "validation": {
+        "n": 30, "score": 0.35, "breached": 0, "winPct": 62,
+        "segments": [
+          {"id": "0x6f1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091:2026-11-20", "poolId": "0x6f1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091", "weight": 3, "score": 0.4, "breached": false}
+        ]
+      },
+      "baseline": {
+        "n": 30, "score": 0.12, "breached": 0,
+        "segments": [
+          {"id": "0x6f1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091:2026-11-20", "poolId": "0x6f1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091", "weight": 3, "score": 0.1, "breached": false}
+        ]
+      },
+      "ownGateOpen": false
+    },
+    "stress": {
+      "candidate": {"thin": {"n": 30, "score": 0.21, "breached": 0}, "selloff": {"n": 30, "score": 0.14, "breached": 0}, "abnormal": {"n": 30, "score": 0.19, "breached": 0}},
+      "baseline": {"thin": {"n": 30, "score": 0.05, "breached": 0}, "selloff": {"n": 30, "score": 0.02, "breached": 0}, "abnormal": {"n": 30, "score": 0.04, "breached": 0}}
+    },
+    "own": null,
+    "shadow": {
+      "mode": "paper",
+      "from": "2026-11-26T12:36:00.000Z",
+      "to": "2026-11-27T12:36:00.000Z",
+      "points": 17280,
+      "shadow": {"returnPct": 0.4, "maxDrawdownPct": 0.8, "inventoryDevPct": 3.1, "breached": false, "score": 0.9, "fills": 14},
+      "main": {"returnPct": 0.3, "maxDrawdownPct": 0.9, "inventoryDevPct": 2.2, "breached": false, "score": 0.8, "fills": 12},
+      "agentTrial": {"returnPct": 0.41, "maxDrawdownPct": 0.8, "inventoryDevPct": 3.1, "breaches": []},
+      "noTrades": false,
+      "pass": true
+    },
+    "probation": {
+      "mode": "paper",
+      "from": "2026-11-27T14:00:00.000Z",
+      "to": "2026-11-29T14:00:00.000Z",
+      "points": 34560,
+      "shadow": {"returnPct": 0.2, "maxDrawdownPct": 0.7, "inventoryDevPct": 2.9, "breached": false, "score": 0.44, "fills": 21},
+      "main": {"returnPct": 0.6, "maxDrawdownPct": 0.5, "inventoryDevPct": 3, "breached": false, "score": 0.98, "fills": 19},
+      "agentTrial": {"returnPct": 0.2, "maxDrawdownPct": 0.7, "inventoryDevPct": 2.9, "breaches": []},
+      "noTrades": false,
+      "pass": true
+    }
+  }
+}
+```
+
+### `GET /api/learning?limit=&before=`
+
+The learner's cycles, newest first, paged by `seq`. A cycle collects history, measures the agent's results, searches for changes, asks Claude, replays every candidate on recorded markets (with stress scenarios), and starts a shadow trial for the winner.
+
+```json
+{
+  "items": [
+    {
+      "id": "c2",
+      "seq": 2,
+      "trigger": "operator",
+      "status": "finished",
+      "startedAt": "2026-11-26T12:00:00.000Z",
+      "finishedAt": "2026-11-26T12:35:00.000Z",
+      "baselineId": "v1.0",
+      "outcome": "shadow_queued",
+      "steps": {
+        "collect": {
+          "status": "done",
+          "at": "2026-11-26T12:09:00.000Z",
+          "result": {
+            "toBlock": 11168720, "nowSec": 1795694400, "fromSec": 1793102400, "antiSnipeUntilSec": 1793001200,
+            "antiSnipe": {"0x6f1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091": 1793001200},
+            "launches": {"added": 3, "cursor": 11168720}, "corpus": 8, "corpusTokens": 8, "corpusSwaps": 120000, "corpusGaps": [],
+            "ownSwaps": 40, "ownFilled": 40, "pruned": 0, "gaps": []
+          },
+          "error": null
+        },
+        "measure": {"status": "done", "at": "2026-11-26T12:10:00.000Z", "result": {"fills": {"paper": 14, "live": 0, "shadow": 0}}, "error": null},
+        "search": {
+          "status": "done",
+          "at": "2026-11-26T12:24:00.000Z",
+          "result": {
+            "segments": {"tokens": 8, "own": 2, "training": 120, "validation": 30, "skipped": [], "dropped": []},
+            "baseline": {"n": 120, "score": 0.12, "breached": 0},
+            "top": ["s7", "s3", "s12"]
+          },
+          "error": null
+        },
+        "research": {"status": "done", "at": "2026-11-26T12:25:00.000Z", "result": {"candidates": 1, "dropped": 1}, "error": null},
+        "validate": {
+          "status": "done",
+          "at": "2026-11-26T12:33:00.000Z",
+          "result": {
+            "evaluated": 4, "ownGateOpen": false, "modelErrorRefused": false, "winner": "s7",
+            "baseline": {"validation": {"n": 30, "score": 0.12, "breached": 0}, "stress": {"thin": {"n": 30, "score": 0.05, "breached": 0}, "selloff": {"n": 30, "score": 0.02, "breached": 0}, "abnormal": {"n": 30, "score": 0.04, "breached": 0}}, "own": null}
+          },
+          "error": null
+        },
+        "explain": {"status": "done", "at": "2026-11-26T12:34:00.000Z", "result": {"source": "claude"}, "error": null},
+        "shadow": {"status": "done", "at": "2026-11-26T12:35:00.000Z", "result": {"versionId": "v1.1", "commandId": 7, "queued": true}, "error": null}
+      },
+      "measurement": {
+        "paper": {
+          "fills": 14,
+          "markouts": {"m1": 1.2, "m5": 0.4, "m30": -0.3},
+          "adverse": {"share": 0.43, "meanM5": 0.4, "byState": {"calm": {"n": 9, "share": 0.4, "meanM5": 0.5}}},
+          "costBps": 4.1,
+          "pnlByState": {"calm": {"buy": {"n": 8, "volumeQuote": 331.1, "edgeQuote": -0.14, "m30Quote": -0.02}}},
+          "outcomes": {"paper_filled": 14, "wait": 4210, "blocked": 36},
+          "blockedBy": {"price_impact": 20, "min_trade_gap": 16}
+        },
+        "live": {"fills": 0, "markouts": {"m1": null, "m5": null, "m30": null}, "adverse": {"share": null, "meanM5": null, "byState": {}}, "costBps": null, "pnlByState": {}, "outcomes": {}, "blockedBy": {}},
+        "shadow": {"fills": 0, "markouts": {"m1": null, "m5": null, "m30": null}, "adverse": {"share": null, "meanM5": null, "byState": {}}, "costBps": null, "pnlByState": {}, "outcomes": {}, "blockedBy": {}}
+      },
+      "trackRecord": {
+        "byState": {"calm": {"n": 31, "confirmedPct": 80.6, "meanVol": 0.0041, "meanChangePct": -0.12, "pnlQuote": 0.31}},
+        "from": "2026-11-19T12:00:00.000Z",
+        "to": "2026-11-26T12:00:00.000Z"
+      },
+      "modelError": {"n": 20, "medianBps": 3.1, "p90Bps": 9.8, "refused": false},
+      "candidates": [
+        {
+          "id": "s7",
+          "source": "search",
+          "changes": [{"param": "edgeBps", "from": 50, "to": 62.5}],
+          "dropped": [],
+          "hypothesis": null,
+          "expected": null,
+          "training": {"n": 120, "score": 0.42, "breached": 0},
+          "validation": {"n": 30, "score": 0.35, "breached": 0, "winPct": 62},
+          "stress": {"thin": {"n": 30, "score": 0.21, "breached": 0}, "selloff": {"n": 30, "score": 0.14, "breached": 0}, "abnormal": {"n": 30, "score": 0.19, "breached": 0}},
+          "own": null,
+          "pass": true,
+          "reasons": []
+        },
+        {
+          "id": "claude-1",
+          "source": "claude",
+          "changes": [{"param": "states.thin.allowBuys", "from": true, "to": false}],
+          "dropped": [{"param": "edgeBps", "value": 900, "reason": "duplicate_param"}],
+          "hypothesis": "Buys in thin books lose to adverse flow.",
+          "expected": "a lower cost",
+          "training": {"n": 120, "score": 0.3, "breached": 0},
+          "validation": {"n": 30, "score": 0.2, "breached": 0, "winPct": 40},
+          "stress": {"thin": {"n": 30, "score": -0.3, "breached": 0}, "selloff": {"n": 30, "score": 0.14, "breached": 0}, "abnormal": {"n": 30, "score": 0.19, "breached": 0}},
+          "own": null,
+          "pass": false,
+          "reasons": ["min_gain", "win_share", "stress_thin_score"]
+        }
+      ],
+      "research": {
+        "diagnosis": ["Fills right after a buy lose within five minutes: the 5-minute markout is negative on 43% of fills.", "The calm state made 0.31 over 31 reads."],
+        "hypotheses": [
+          {
+            "id": "claude-1",
+            "hypothesis": "Buys in thin books lose to adverse flow.",
+            "expected": "a lower cost",
+            "applied": [{"param": "states.thin.allowBuys", "from": true, "to": false}],
+            "dropped": [{"param": "edgeBps", "value": 900, "reason": "duplicate_param"}]
+          }
+        ],
+        "note": "Watch the thin state next time.",
+        "error": null,
+        "costUsd": 0.21
+      },
+      "winner": {"versionId": "v1.1", "candidateId": "s7"},
+      "explanation": "The edge was too tight. A wider one waits for a bigger gap.",
+      "costUsd": 0.21
+    }
+  ],
+  "next": 2
+}
+```
+
+- `status`: `"running"`, `"finished"`, `"failed"` or `"abandoned"`. A learner that stops mid-cycle resumes it at its first unfinished step, unless the cycle is older than `LEARN_EVERY_HOURS`; then it is abandoned and a new one starts.
+- `trigger`: `"schedule"`, or `"operator"` ([`POST /api/operator/learning/run`](#post-apioperatorlearningrun)).
+- `baselineId`: the version the cycle measured candidates against (the one active when it started).
+- `outcome` is one of:
+  - `"shadow_queued"`: the winner was written as a version and its shadow trial asked for;
+  - `"winner_pending"`: there was a winner, but another version was in its trial, proposed or on probation, so it was only recorded;
+  - `"no_winner"`;
+  - `"model_error"`: the replay's price model was too far from the agent's own paper fills, so nothing was proposed;
+  - `"failed"`;
+  - `"abandoned"`.
+
+  It is `null` while the cycle runs.
+- `steps`: one entry per step, in order, or `null` for a step not reached yet. Each has a `status` (`"done"`, `"failed"` or `"skipped"`), the step's `result` and its `error`.
+  - `research` and `explain` degrade instead of failing the cycle: without the research the numeric candidates go on alone, and without the explanation a fixed template lists the changes.
+  - `collect.result.gaps` lists what could not be read this time; the cycle goes on with what is stored.
+  - The validate step's per-day scores are not served here; the winner's version has its own (see `evidence`).
+- `measurement`: the agent's own results for `paper`, `live` and `shadow`, as [`GET /api/performance`](#get-apiperformancemode) shows them, over the cycle's window.
+- `trackRecord`: how Claude's earlier market reads turned out, per state, over `from` to `to` (see [`GET /api/intel/track-record`](#get-apiinteltrack-record)).
+- `modelError`: how far the replay's price model was from the agent's own paper fills: the median and 90th-percentile gap in bps over `n` fills. `refused` is true when the median was over `LEARN_MAX_MODEL_ERROR_BPS` with at least 20 fills.
+- `candidates`: every candidate tried.
+  - `source` is `"search"` (the numeric search) or `"claude"` (Claude's proposals; `hypothesis` and `expected` are Claude's words, `null` for the search's).
+  - `changes`: the parameters it moves, as `{ param, from, to }`. A change Claude asked for beyond the step limit or the range carries `clamped: true` and `clampedFrom`.
+  - `dropped`: changes Claude asked for that were refused, each with its reason.
+  - `training`, `validation` and `stress` are mean replay scores as in a version's `evidence` (`null` when not reached), and `own` is the score on this token's own days.
+  - `pass` is `null` while undecided. `reasons` lists the rules a candidate failed: `training_rank` (not in the search's best 3), `min_gain`, `win_share`, `stress_<kind>_score`, `stress_<kind>_breaches`, `own_token`, `model_error`, `no_validation` or `no_validation_segments`.
+- `research`: Claude's diagnosis sentences, its proposals as made (`applied` are the changes that survived the clamp), a `note` it left for the next cycle, an `error` when the call failed, and its cost. `null` when there was no call.
+- `winner`: the candidate that won and the version it became (`versionId` is `null` when it was only recorded), or `null`.
+- `explanation`: Claude's text for the winner, or the template.
+- `costUsd`: what the cycle's Claude calls cost.
+- Claude's text and the error texts are cleaned like any stored text (see Conventions). Claude's `explanation`, `hypothesis`, `expected` and `research` text keep up to 1000 characters.
+
+### `GET /api/learning/latest`
+
+The latest finished cycle, and the cycle running now.
+
+```json
+{
+  "cycle": {
+    "id": "c2",
+    "seq": 2,
+    "trigger": "operator",
+    "status": "finished",
+    "startedAt": "2026-11-26T12:00:00.000Z",
+    "finishedAt": "2026-11-26T12:35:00.000Z",
+    "baselineId": "v1.0",
+    "outcome": "shadow_queued",
+    "steps": {
+      "collect": {"status": "done", "at": "2026-11-26T12:09:00.000Z", "result": {"corpusTokens": 8, "corpusSwaps": 120000, "gaps": []}, "error": null},
+      "measure": {"status": "done", "at": "2026-11-26T12:10:00.000Z", "result": {"fills": {"paper": 14, "live": 0, "shadow": 0}}, "error": null},
+      "search": {"status": "done", "at": "2026-11-26T12:24:00.000Z", "result": {"top": ["s7", "s3", "s12"]}, "error": null},
+      "research": {"status": "done", "at": "2026-11-26T12:25:00.000Z", "result": {"candidates": 1, "dropped": 1}, "error": null},
+      "validate": {"status": "done", "at": "2026-11-26T12:33:00.000Z", "result": {"evaluated": 4, "winner": "s7"}, "error": null},
+      "explain": {"status": "done", "at": "2026-11-26T12:34:00.000Z", "result": {"source": "claude"}, "error": null},
+      "shadow": {"status": "done", "at": "2026-11-26T12:35:00.000Z", "result": {"versionId": "v1.1", "commandId": 7, "queued": true}, "error": null}
+    },
+    "measurement": {"paper": {"fills": 14, "costBps": 4.1}, "live": {"fills": 0, "costBps": null}, "shadow": {"fills": 0, "costBps": null}},
+    "trackRecord": {"byState": {"calm": {"n": 31, "confirmedPct": 80.6, "meanVol": 0.0041, "meanChangePct": -0.12, "pnlQuote": 0.31}}, "from": "2026-11-19T12:00:00.000Z", "to": "2026-11-26T12:00:00.000Z"},
+    "modelError": {"n": 20, "medianBps": 3.1, "p90Bps": 9.8, "refused": false},
+    "candidates": [],
+    "research": {"diagnosis": ["Fills right after a buy lose within five minutes."], "hypotheses": [], "note": null, "error": null, "costUsd": 0.21},
+    "winner": {"versionId": "v1.1", "candidateId": "s7"},
+    "explanation": "The edge was too tight. A wider one waits for a bigger gap.",
+    "costUsd": 0.21
+  },
+  "running": null
+}
+```
+
+- `cycle` and `running` are cycles as in the list above. `running` is `null` when no cycle is running, and before the first cycle both are `null`. A failed or abandoned cycle is not `cycle`: see the list.
+- The example shortens the step results and the measurement, and omits the candidates; a real answer has them in full.
+
+### `GET /api/performance?mode=`
+
+How the agent's own fills and decisions did over the last `LEARN_WINDOW_DAYS` days (`windowDays`). `mode` is `paper`, `live` or `shadow`, and defaults to the current mode. With nothing measured it answers `0` fills and `null` means, never a 503.
+
+```json
+{
+  "mode": "paper",
+  "windowDays": 30,
+  "from": "2026-11-01T12:00:00.000Z",
+  "to": "2026-12-01T12:00:00.000Z",
+  "fills": 14,
+  "markouts": {"m1": 1.2, "m5": 0.4, "m30": -0.3},
+  "adverse": {"share": 0.43, "meanM5": 0.4, "byState": {"calm": {"n": 9, "share": 0.4, "meanM5": 0.5}}},
+  "costBps": 4.1,
+  "pnlByState": {
+    "calm": {
+      "buy": {"n": 8, "volumeQuote": 331.1, "edgeQuote": -0.14, "m30Quote": -0.02},
+      "sell": {"n": 6, "volumeQuote": 240.2, "edgeQuote": -0.09, "m30Quote": 0.05}
+    }
+  },
+  "outcomes": {"paper_filled": 14, "wait": 4210, "blocked": 36},
+  "blockedBy": {"price_impact": 20, "min_trade_gap": 16}
+}
+```
+
+- `fills`: filled trades in the window (by their `blockTime`).
+- `markouts`: the mean move of the pool's price 1, 5 and 30 minutes after a fill, in bps, positive when good for us. Only fills whose markouts the learner has written count (see `GET /api/trades` → `markouts`).
+- `adverse`: the share of those fills whose 5-minute markout is negative (0 to 1), and the mean 5-minute markout, overall and per market state.
+- `costBps`: the mean execution cost against the decision's mid, fee and impact included.
+- `pnlByState`: per market state of the decision, and per side, the fills (`n`), their volume in the quote asset, the edge they captured against the mid (`edgeQuote`, the negative of their cost, in quote), and the value of their 30-minute markouts (`m30Quote`, in quote). Realized P&L per fill is not stored, so these two stand for it.
+- `outcomes`: decisions in the window by outcome. `blockedBy`: blocked decisions by the check that stopped them (see [Risk checks](#risk-checks)).
+- `shadow` covers every shadow trial in the window: each trial's decisions and trades carry its `versionId` (`GET /api/trades?mode=shadow`).
+- Paper results leave out our own price impact on later trades (see `paper_bias` in `GET /api/status`).
+
+### `GET /api/intel/track-record`
+
+How Claude's market reads turned out, per state, as the latest finished learning cycle measured them. This is the same table Claude is shown, to calibrate its confidence.
+
+```json
+{
+  "cycleId": "c2",
+  "at": "2026-11-26T12:35:00.000Z",
+  "from": "2026-11-19T12:00:00.000Z",
+  "to": "2026-11-26T12:00:00.000Z",
+  "byState": {
+    "calm": {"n": 31, "confirmedPct": 80.6, "meanVol": 0.0041, "meanChangePct": -0.12, "pnlQuote": 0.31},
+    "volatile": {"n": 4, "confirmedPct": 50, "meanVol": 0.021, "meanChangePct": -1.4, "pnlQuote": -0.05}
+  }
+}
+```
+
+- `at` is when that cycle finished; `from` and `to` are the window it measured (at most 7 days).
+- For each state Claude stated, `n` is the number of reads. `confirmedPct` is the share of those confirmed: the rules reached Claude's state, or a more careful one, on at least a third of the next 30 minutes' ticks.
+- `meanVol` and `meanChangePct` are the mean 15-minute volatility and 1-hour price change, 30 minutes after a read.
+- `pnlQuote` is the realized P&L of the paper and live sells made while that state was in force.
+- Before the first cycle, `cycleId`, `at`, `from` and `to` are `null`, and `byState` is `{}`.
+
 ---
 
 ## Live updates: `GET /api/stream`
@@ -867,6 +1441,7 @@ const es = new EventSource('https://elymm.example/api/stream');
 es.addEventListener('tick', (e) => showMarket(JSON.parse(e.data)));
 es.addEventListener('trade', (e) => addTrade(JSON.parse(e.data)));
 es.addEventListener('status', (e) => showStatus(JSON.parse(e.data)));
+es.addEventListener('learning', () => reloadStrategy()); // then GET /api/strategy
 ```
 
 | `event` | When | `data` is |
@@ -878,6 +1453,7 @@ es.addEventListener('status', (e) => showStatus(JSON.parse(e.data)));
 | `intel` | every Claude read, including failed ones | one `GET /api/intel` item |
 | `funding` | a funding cycle ends, fails, is left waiting on a send, or is abandoned | one `GET /api/funding` item |
 | `status` | at agent start, on each operator command, when the agent pauses, kills or is barred by itself, when a resume re-baselines a limit, when the stored limits are re-clamped at start, and when a pending live trade becomes stuck | a `GET /api/status` object plus `command` and `reason` |
+| `learning` | a learning cycle finishes, a shadow trial starts, a version is proposed, activated, rejected or rolled back, or a probation passes | `{ reason, versionId, cycleId, detail }` (below) |
 
 In a `tick` event, `depth` is that tick's probe, or `null` on a tick that did not probe. `GET /api/market` always shows the latest probe.
 
@@ -893,6 +1469,17 @@ In a `status` event:
   - `"recipient_is_trading"`: the pool's fee recipient became the trading wallet, and the agent killed itself;
   - `"trade_stuck"`: a pending live trade's fill could not be read after 10 tries (the matching `trade` event has `stuck: true`).
 
+In a `learning` event, `reason` is one of:
+- `"cycle_finished"`: a cycle ended. `cycleId` names it and `detail` is its `outcome`, a string such as `"no_winner"`; `versionId` is the version it wrote, when it wrote one;
+- `"shadow_started"`: a candidate began its shadow trial (`versionId`);
+- `"proposed"`: a version passed its trial and waits for approval (`versionId`);
+- `"activated"`: a version became active and its probation began (`versionId`; `detail` is `{ previousId, probationUntil, by }`);
+- `"rejected"`: a version was rejected (`versionId`; `detail` is `{ reason }`);
+- `"rolled_back"`: an earlier version is active again (`versionId` is the one now active; `detail` is `{ fromId, reason, by }`). The agent's own rollback has a `reason` that names the trip, such as `"loss_limit: daily_loss on the paper row"`;
+- `"probation_passed"`: a probation ended without a rollback (`versionId`; `detail` is `{ previousId }`, plus a `note` such as `"unjudged: no marks in the window"` when there was nothing to judge it on).
+
+`by` says who acted: `"operator"`, `"learner"`, `"agent"` (its own rollback) or `"unknown"`; never a key's fingerprint. `versionId`, `cycleId` and `detail` are `null` when they do not apply. Re-read `GET /api/strategy` when one arrives.
+
 Examples of `data`, one per type:
 
 `status`
@@ -903,8 +1490,10 @@ Examples of `data`, one per type:
   "mode": "paper",
   "switches": {
     "swaps": {"env": false, "runtime": false, "live": false},
-    "funding": {"env": false, "runtime": false, "live": false, "mode": "off"}
+    "funding": {"env": false, "runtime": false, "live": false, "mode": "off"},
+    "learning": {"env": false, "runtime": false, "live": false}
   },
+  "strategy": {"active": "v1.2", "shadow": null, "probation": null},
   "paused": true,
   "pauses": [{"by": "operator", "reason": "maintenance", "until": null}],
   "killed": false,
@@ -1013,6 +1602,7 @@ Examples of `data`, one per type:
   "id": 2,
   "at": "2026-12-01T11:59:55.000Z",
   "mode": "paper",
+  "versionId": "v1.1",
   "blockNumber": 11599997,
   "mid": 0.000985,
   "ref": 0.0009999,
@@ -1066,6 +1656,7 @@ Examples of `data`, one per type:
   "id": 1,
   "mode": "paper",
   "decisionId": 2,
+  "versionId": "v1.1",
   "side": "buy",
   "status": "filled",
   "at": "2026-12-01T11:59:58.000Z",
@@ -1087,6 +1678,8 @@ Examples of `data`, one per type:
   "minOutRaw": "41726742889132066825129",
   "slippageBps": 0,
   "impactBps": 0.41,
+  "markouts": {"m1": 1.2, "m5": -0.4, "m30": 2.5},
+  "costBps": 3.1,
   "fee": "0.082777777777777777",
   "feeRaw": "82777777777777777",
   "gasWei": "30000000000000",
@@ -1173,6 +1766,12 @@ Examples of `data`, one per type:
 }
 ```
 
+`learning`
+
+```json
+{"reason": "activated", "versionId": "v1.2", "cycleId": null, "detail": {"previousId": "v1.1", "probationUntil": "2026-12-03T06:00:00.000Z", "by": "operator"}}
+```
+
 ---
 
 ## Operator routes
@@ -1190,7 +1789,7 @@ These routes need `x-api-key: <OPERATOR_API_KEY>`.
    {"command": {"id": 1, "status": "pending"}}
    ```
 
-3. On its next tick (about 5 s), the agent applies the command or rejects it. Then it sends a `status` event on the stream whose `command` names it.
+3. On its next tick (about 5 s), the agent applies the command or rejects it. Then it sends a `status` event on the stream whose `command` names it. A strategy command also sends a `learning` event. `POST /api/operator/learning/run` is the exception: the learner takes it, not the agent.
 4. `GET /api/operator/commands` shows the result too.
 
 The agent can still reject a command the server accepted. For example, it rejects a `resume` without the confirm while the agent is killed.
@@ -1256,7 +1855,7 @@ Body `{ "reason": "…" }`. It stops trading and funding until a `resume` with t
 
 ### `POST /api/operator/live`
 
-Body `{ "swaps": true|false, "funding": true|false }`. At least one field is needed. These are the runtime halves of the live switches.
+Body `{ "swaps": true|false, "funding": true|false, "learning": true|false }`. At least one field is needed. These are the runtime halves of the live switches; `learning` is the runtime key of auto mode (see [`GET /api/strategy`](#get-apistrategy) → `auto`).
 
 Turning one on answers `409 not_allowed_by_env` when the deployment forbids it:
 
@@ -1267,6 +1866,8 @@ Turning one on answers `409 not_allowed_by_env` when the deployment forbids it:
 ```
 
 Turning off is always allowed. Live trading also needs a trading key, so `GET /api/status` → `mode` is the final word.
+
+`learning: true` answers `409 not_allowed_by_env` unless the deployment sets `LEARN_AUTO_ALLOWED=true`. Turning it on only lets the learner activate a proposed version without you; it does not turn live trading on.
 
 ### `PUT /api/operator/limits`
 
@@ -1308,12 +1909,36 @@ Body `{}`. It asks for a funding cycle on the next tick, if anything can be clai
 - It answers `409` when the deployment does not allow live funding.
 - The agent rejects it while the runtime funding switch is off.
 
+### `POST /api/operator/strategy/approve`
+
+Body `{ "versionId": "v1.2" }`. It makes a `proposed` version the active one and starts its probation. The version it replaces keeps running on paper as a shadow for `LEARN_PROBATION_HOURS`, and the agent rolls back by itself if the daily-loss pause or the drawdown kill trips meanwhile. It answers `202` with a command (see above).
+- `400 bad_request` when `versionId` is not of the form `v1.<number>`, or the body has another field. `404 not_found` when there is no such version.
+- The agent rejects the command when the version is not `proposed` (its `result.code` is `"wrong_status"` in `GET /api/operator/commands`).
+- Approving never turns live trading on or off.
+
+### `POST /api/operator/strategy/reject`
+
+Body `{ "versionId": "v1.2", "reason": "…" }`. `reason` is 1 to 200 characters. It rejects a `proposed` version, or one in its shadow trial (which ends the trial). The answers are the same as for approve.
+
+### `POST /api/operator/strategy/rollback`
+
+Body `{ "toId": "v1.1", "reason": "…" }`. Both fields are optional. It makes an earlier version active again: `toId` if given; otherwise, during a probation, the version it replaced; otherwise the version retired last.
+- The target must have been active before. The agent rejects the command otherwise (`never_active`), and when the target is already active (`already_active`).
+- The current version is marked `rolled_back`, with `reason`. Any probation ends, and so does a candidate's shadow trial: that candidate is rejected, because it was measured against the version rolled back.
+- `404 not_found` when `toId` names no version.
+- It is allowed in every mode, because it only returns to settings that were active before.
+
+### `POST /api/operator/learning/run`
+
+Body `{}`. It asks the learner for a cycle. The learner checks every minute and starts it then, or once a cycle it is already running ends. It then marks the command `applied`, with the new cycle's id in `result.cycleId`. Without a running learner the command stays `pending`: the agent never applies it. It answers `202` with a command like the others.
+
 ### `GET /api/operator/commands?limit=&before=`
 
 The command history, newest first, paged by `id`:
 - `status` is `"pending"`, `"applied"` or `"rejected"`;
 - `result` is what the agent did, or why it rejected the command (`{ code, message }`);
 - `appliedAt` is when.
+- The history also has the learner's own commands, with `by` `"learner"`: `strategy_shadow` (start a trial), `strategy_propose`, `strategy_reject` (a failed trial), `strategy_activate` (auto mode only), `strategy_probation_pass` and `strategy_rollback` (the end of a probation).
 
 ```json
 {
