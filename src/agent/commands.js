@@ -1,0 +1,199 @@
+'use strict';
+const { pendingCommands, finishCommand } = require('../db/commands');
+const { getState, patchState } = require('../db/state');
+const { emitEvent } = require('../db/events');
+const { latestSnapshot } = require('../db/market');
+
+// Operator commands (spec 7, 8). The server validates what needs no agent state (body shape,
+// ceilings, env switches) with validateCommand and inserts a `commands` row; the agent applies
+// each pending row on its next tick with applyCommands, which validates again (the env may have
+// changed since) and adds the checks that need state.
+
+const CONFIRM_KILL = 'resume-after-kill';
+const REASON_MAX = 200;
+const GAPS = ['oppositeSideGapSec', 'minTradeGapSec'];
+const WHOLE = ['oppositeSideGapSec', 'minTradeGapSec', 'maxTradesPerHour'];
+const envName = (key) => key.replace(/([a-z])([A-Z0-9])/g, '$1_$2').toUpperCase(); // maxNetBuyPct24h → MAX_NET_BUY_PCT_24H
+
+// `mode` is 'live' only when both halves of the swaps switch are on and there is a trading key.
+function modeOf({ config, state, tradingAddress }) {
+  return config.live.swapsAllowed && Boolean(state.switches && state.switches.swaps) && Boolean(tradingAddress) ? 'live' : 'paper';
+}
+
+// Funding runs only when both halves of its switch are on and a funding mode is set.
+function fundingLive({ config, state }) {
+  return config.live.fundingAllowed && Boolean(state.switches && state.switches.funding) && config.funding.mode !== 'off';
+}
+
+// For each runtime limit: which way is more careful, and how far the operator may go the other way.
+// Lower is more careful for every limit but the two gaps. The bound is the HARD_ ceiling when the
+// environment has one, else the environment's own value (spec 7). A gap's bound is a floor: its
+// env value, and never under 600 s for oppositeSideGapSec.
+function limitBounds(config) {
+  const out = {};
+  for (const key of Object.keys(config.limits)) {
+    if (GAPS.includes(key)) {
+      out[key] = { moreCareful: 'higher', floor: Math.max(config.limits[key], key === 'oppositeSideGapSec' ? 600 : 0), env: envName(key), whole: true };
+    } else if (Object.hasOwn(config.ceilings, key)) {
+      out[key] = { moreCareful: 'lower', ceiling: config.ceilings[key], env: `HARD_${envName(key)}`, whole: false };
+    } else {
+      out[key] = { moreCareful: 'lower', ceiling: config.limits[key], env: envName(key), whole: WHOLE.includes(key), nullable: key === 'maxTradeQuote' };
+    }
+  }
+  return out;
+}
+
+const bad = (message) => ({ ok: false, status: 400, code: 'bad_request', message });
+const notAllowed = (message) => ({ ok: false, status: 409, code: 'not_allowed_by_env', message });
+const onlyKeys = (body, keys) => Object.keys(body).find((k) => !keys.includes(k));
+
+function validateLimits(body, config) {
+  const bounds = limitBounds(config);
+  const keys = Object.keys(body);
+  if (!keys.length) return bad('send at least one limit');
+  const out = {};
+  for (const k of keys) {
+    const b = bounds[k];
+    if (!b) return bad(`unknown limit "${k}"`);
+    const v = body[k];
+    if (v === null) {
+      if (!b.nullable) return bad(`${k}: a number is required`);
+      if (b.ceiling !== null) return { ok: false, status: 422, code: 'above_ceiling', message: `${k}: no cap is less careful than its ceiling ${b.ceiling} (${b.env})`, limit: k, ceiling: b.ceiling };
+      out[k] = null;
+      continue;
+    }
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) return bad(`${k}: a number, 0 or more, is required`);
+    if (b.whole && !Number.isInteger(v)) return bad(`${k}: a whole number is required`);
+    if (b.moreCareful === 'lower' && b.ceiling !== null && v > b.ceiling) {
+      return { ok: false, status: 422, code: 'above_ceiling', message: `${k} ${v} is above its ceiling ${b.ceiling} (${b.env})`, limit: k, ceiling: b.ceiling };
+    }
+    if (b.moreCareful === 'higher' && v < b.floor) {
+      return { ok: false, status: 422, code: 'below_floor', message: `${k} ${v} is below its floor ${b.floor} (${b.env})`, limit: k, floor: b.floor };
+    }
+    out[k] = v;
+  }
+  return { ok: true, body: out };
+}
+
+// Stateless validation, shared by the server (which answers 4xx at once) and the agent.
+// → { ok: true, body } with the normalised body, or { ok: false, status, code, message, ...extra }.
+function validateCommand(type, body, config) {
+  const b = body === undefined || body === null ? {} : body;
+  if (typeof b !== 'object' || Array.isArray(b)) return bad('the body must be a JSON object');
+  const fundingAllowed = config.live.fundingAllowed && config.funding.mode !== 'off';
+  switch (type) {
+    case 'pause':
+    case 'kill': {
+      const extra = onlyKeys(b, ['reason']);
+      if (extra) return bad(`unknown field "${extra}"`);
+      if (typeof b.reason !== 'string' || !b.reason.trim()) return bad('reason: a non-empty string is required');
+      if (b.reason.length > REASON_MAX) return bad(`reason: at most ${REASON_MAX} characters`);
+      return { ok: true, body: { reason: b.reason.trim() } };
+    }
+    case 'resume': {
+      const extra = onlyKeys(b, ['confirm']);
+      if (extra) return bad(`unknown field "${extra}"`);
+      if (b.confirm !== undefined && b.confirm !== CONFIRM_KILL) return bad(`confirm: the only value is "${CONFIRM_KILL}"`);
+      return { ok: true, body: b.confirm ? { confirm: CONFIRM_KILL } : {} };
+    }
+    case 'live': {
+      const extra = onlyKeys(b, ['swaps', 'funding']);
+      if (extra) return bad(`unknown field "${extra}"`);
+      const picked = {};
+      for (const k of ['swaps', 'funding']) {
+        if (b[k] === undefined) continue;
+        if (typeof b[k] !== 'boolean') return bad(`${k}: true or false`);
+        picked[k] = b[k];
+      }
+      if (!Object.keys(picked).length) return bad('send "swaps" and/or "funding"');
+      if (picked.swaps === true && !config.live.swapsAllowed) return notAllowed('LIVE_SWAPS_ALLOWED is not true on this deployment');
+      if (picked.funding === true && !fundingAllowed) return notAllowed('live funding needs LIVE_FUNDING_ALLOWED=true and a FUNDING_MODE other than off');
+      return { ok: true, body: picked };
+    }
+    case 'limits':
+      return validateLimits(b, config);
+    case 'intel_run':
+      if (!config.anthropicApiKey) return notAllowed('there is no ANTHROPIC_API_KEY: the agent reads the market by rules only');
+      return { ok: true, body: {} };
+    case 'funding_run':
+      if (!fundingAllowed) return notAllowed('funding needs LIVE_FUNDING_ALLOWED=true and a FUNDING_MODE other than off');
+      return { ok: true, body: {} };
+    default:
+      return bad(`unknown command "${type}"`);
+  }
+}
+
+// What one command does to the state: { patch, result } or { reject: { code, message } }.
+function planCommand(cmd, { state, config, nowMs }) {
+  const v = validateCommand(cmd.type, cmd.body, config);
+  if (!v.ok) return { reject: { code: v.code, message: v.message } };
+  const at = new Date(nowMs);
+  switch (cmd.type) {
+    case 'pause':
+      return { patch: { 'pauses.operator': { reason: v.body.reason, at, until: null } }, result: { paused: true } };
+    case 'kill':
+      return { patch: { kill: { reason: v.body.reason, at, by: cmd.by || 'operator' } }, result: { killed: true } };
+    case 'resume': {
+      if (state.kill && v.body.confirm !== CONFIRM_KILL) {
+        return { reject: { code: 'killed', message: `killed (${state.kill.reason}): resume with {"confirm":"${CONFIRM_KILL}"} to clear it` } };
+      }
+      const cleared = ['operator', 'daily_loss', 'barred'].filter((k) => state.pauses && state.pauses[k]);
+      const patch = { 'pauses.operator': null, 'pauses.daily_loss': null, 'pauses.barred': null };
+      if (state.kill) {
+        patch.kill = null;
+        cleared.push('kill');
+      }
+      return { patch, result: { cleared } };
+    }
+    case 'live': {
+      const patch = {};
+      for (const [k, x] of Object.entries(v.body)) patch[`switches.${k}`] = x;
+      return { patch, result: { switches: { ...state.switches, ...v.body } } };
+    }
+    case 'limits': {
+      const patch = {};
+      for (const [k, x] of Object.entries(v.body)) patch[`limits.${k}`] = x;
+      return { patch, result: { limits: { ...state.limits, ...v.body } } };
+    }
+    case 'intel_run':
+      return { patch: { intelRequested: true }, result: { requested: true } };
+    case 'funding_run':
+      if (!state.switches || !state.switches.funding) {
+        return { reject: { code: 'funding_off', message: 'the runtime funding switch is off: POST /api/operator/live {"funding": true} first' } };
+      }
+      return { patch: { fundingRequested: true }, result: { requested: true } };
+    default:
+      return { reject: { code: 'bad_request', message: `unknown command "${cmd.type}"` } };
+  }
+}
+
+// A `status` event: the state as stored, the latest effective state, and what changed it.
+// Task 15 renders it as GET /api/status plus `command` and `reason`.
+async function emitStatus(db, config, { command = null, reason = null } = {}) {
+  const { _id, ...state } = await getState(db, config);
+  const snap = await latestSnapshot(db);
+  return emitEvent(db, 'status', { state, effectiveState: snap ? snap.effectiveState ?? null : null, command, reason });
+}
+
+// Applies every pending command, oldest first, and finishes each applied or rejected.
+async function applyCommands({ db, config, nowMs }) {
+  const done = [];
+  for (const cmd of await pendingCommands(db)) {
+    const state = await getState(db, config);
+    const out = planCommand(cmd, { state, config, nowMs });
+    let status = 'rejected';
+    let result = out.reject;
+    if (!out.reject) {
+      await patchState(db, out.patch);
+      status = 'applied';
+      result = out.result;
+    }
+    if (!(await finishCommand(db, cmd.id, { status, result }))) continue;
+    const command = { id: cmd.id, type: cmd.type, status, result };
+    await emitStatus(db, config, { command });
+    done.push(command);
+  }
+  return done;
+}
+
+module.exports = { applyCommands, validateCommand, planCommand, limitBounds, modeOf, fundingLive, emitStatus, CONFIRM_KILL };

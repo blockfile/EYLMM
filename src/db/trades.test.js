@@ -2,7 +2,7 @@
 const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { startMongo } = require('../../test/helpers/mongo');
-const { insertTrade, tradesPage, tradeStats } = require('./trades');
+const { insertTrade, insertTradeOnce, tradesPage, tradeStats } = require('./trades');
 
 let mongo;
 let db;
@@ -68,4 +68,19 @@ test('a pending sell counts as a sell now but never lowers net buying', async ()
 
 test('no trades yet gives nulls and zeros', async () => {
   assert.deepEqual(await stats(), { lastBuyAt: null, lastSellAt: null, lastTradeAt: null, tradesLastHour: 0, ourImpact60mBps: 0, ourVol60mQuote: 0, netBuy24hQuote: 0 });
+});
+
+test('insertTradeOnce keeps one trade per decision: a pending one is completed, a settled one is left as it is', async () => {
+  const first = await insertTradeOnce(db, trade({ mode: 'live', decisionId: 7, status: 'pending', quoteRaw: null, txHash: '0xab' }));
+  assert.equal(first.changed, true);
+  const done = await insertTradeOnce(db, trade({ mode: 'live', decisionId: 7, status: 'filled', txHash: '0xab' }));
+  assert.deepEqual([done.changed, done.trade.id, done.trade.status], [true, first.trade.id, 'filled']);
+  // liveSwap answers a mined swap again with the same fill: nothing is added, nothing is booked twice.
+  const again = await insertTradeOnce(db, trade({ mode: 'live', decisionId: 7, status: 'pending', txHash: '0xab' }));
+  assert.deepEqual([again.changed, again.trade.id, again.trade.status], [false, first.trade.id, 'filled']);
+  assert.equal(await db.collection('trades').countDocuments({ decisionId: 7 }), 1);
+  // Without a decision there is nothing to match: each call inserts.
+  await insertTradeOnce(db, trade({ decisionId: null }));
+  await insertTradeOnce(db, trade({ decisionId: null }));
+  assert.equal(await db.collection('trades').countDocuments({ decisionId: null }), 2);
 });

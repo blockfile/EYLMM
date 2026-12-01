@@ -1,0 +1,559 @@
+'use strict';
+const os = require('os');
+const crypto = require('crypto');
+const { latestBlock } = require('../montra/call');
+const { SendError } = require('../send/sender');
+const { buildAllowlist, guardAllowlist } = require('../send/allowlist');
+const { resolvePool, readPool, readBalances, quoteExactInAt } = require('../market/pool');
+const { probeDepth } = require('../market/depth');
+const { ingestSwaps } = require('../market/ingest');
+const { computeMetrics } = require('../market/metrics');
+const { detectAnomalies } = require('../market/anomalies');
+const { toNum, toRaw } = require('../market/price');
+const { classifyByRules } = require('../intel/rules');
+const { mergeStates } = require('../intel/merge');
+const { createIntel } = require('../intel/claude');
+const { buildSummary } = require('../intel/summary');
+const { updateRef } = require('../engine/reference');
+const { decideSignal } = require('../engine/signal');
+const { buildProposal } = require('../engine/propose');
+const { runChecks } = require('../risk');
+const { CHECKS } = require('../risk/checks');
+const { newPortfolio, applyFill, valuation, rollDay, utcDay } = require('../exec/portfolio');
+const { paperFill } = require('../exec/paper');
+const { liveSwap, resolvePendingTrades, BarredError } = require('../exec/live');
+const { runFunding, fundingDue, checkFundingSetup } = require('../funding/claim');
+const { topUpGas, gasRouteFor } = require('../funding/gas');
+const { nextSeq } = require('../db/counters');
+const { acquireLock, renewLock, releaseLock } = require('../db/lock');
+const { getState, patchState, activePauses } = require('../db/state');
+const { emitEvent } = require('../db/events');
+const { insertSnapshot, latestSnapshot, snapshotsSince, insertAnomalies, liveAnomalies } = require('../db/market');
+const { swapsSince, poolVolumeSince } = require('../db/swaps');
+const { latestIntel } = require('../db/intel');
+const { runningFunding } = require('../db/funding');
+const { insertTradeOnce, tradeStats } = require('../db/trades');
+const { insertDecision, updateDecision, decisionsPage } = require('../db/decisions');
+const { getPortfolio, savePortfolio, upsertDaily } = require('../db/portfolio');
+const { applyCommands, modeOf, fundingLive, emitStatus } = require('./commands');
+const { recover } = require('./recover');
+const { version: VERSION } = require('../../package.json');
+
+const LEASE_MS = 60_000; // spec 1: a 60 s lease, renewed every tick
+const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
+const REPEAT_MS = 5 * 60_000; // the same wait or block is written again at most this often
+const BLOCK_POLL_MS = 500;
+const BLOCK_WAIT_MS = 60_000;
+const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+class LockLostError extends Error {
+  constructor(owner) {
+    super(`the agent lock is no longer held by ${owner}: stopping`);
+    this.name = 'LockLostError';
+  }
+}
+
+const strip = (doc) => {
+  if (!doc) return doc;
+  const { _id, ...rest } = doc;
+  return rest;
+};
+const isBarred = (err) => err instanceof BarredError || (err instanceof SendError && err.code === 'barred');
+const publicPool = (p) => ({
+  token: p.token, poolId: p.poolId, hook: p.hook, quote: p.quote, quoteIsNative: p.quoteIsNative, quoteIsCurrency0: p.quoteIsCurrency0,
+  quoteSymbol: p.quoteSymbol, tokenSymbol: p.tokenSymbol, quoteDecimals: p.quoteDecimals, tokenDecimals: p.tokenDecimals,
+});
+const defaultOwner = () => `${os.hostname()}:${process.pid}:${crypto.randomBytes(4).toString('hex')}`;
+
+// The agent (spec 1, 3-7, 10). tick() is one pass of "The tick" in the plan; start() takes the
+// lock, recovers, then ticks every TICK_MS until stop() or a lost lock. `owner` names this
+// process in the lock; tests pass their own.
+function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthropicClient = null, now = Date.now, sleep = defaultSleep, log, owner = defaultOwner() }) {
+  const ctxs = { trading: sendCtxs.trading || null, fee: sendCtxs.fee || null };
+  const tradingAddress = wallets.trading ? wallets.trading.address : null;
+  const feeAddress = wallets.fee ? wallets.fee.address : null;
+  const intel = createIntel({ client: anthropicClient, db, config, now, log });
+  let poolInfo = null;
+  let ticks = 0;
+  let depth = null; // the latest depth probe
+  let points = []; // { at, blockTime, mid } of the last 24 h, for computeMetrics
+  let prevSnapshot = null;
+  let lastCapital = null;
+  let rebateShare = 0; // our share of the creator part of the fees our own trades pay
+  let lastWritten = { sig: null, at: 0 };
+  let stopping = false;
+  let lockLost = false;
+  let loop = null;
+  let wake = null;
+
+  // Once, before the first tick (and retried by the next tick if it failed): the pool, the startup
+  // checks of spec 6.1, the send allowlist on both senders, and what the server may show.
+  async function init() {
+    if (poolInfo) return;
+    const info = await resolvePool(readRpc, { registry: config.registry, token: config.token });
+    // Spec 6.1's startup checks: with live funding allowed, a bad setup refuses to start. They also
+    // give the self-rebate share: FUNDING_AI_PCT in recipient mode, our splitter slot in splitter
+    // mode, none with funding off or a setup that does not check out.
+    if (config.funding.mode !== 'off') {
+      try {
+        const setup = await checkFundingSetup({ rpc: readRpc, poolInfo: info, config, tradingAddress, feeAddress });
+        for (const w of setup.warnings) log.warn(w);
+        rebateShare = config.funding.mode === 'recipient' ? config.funding.aiPct / 100 : setup.tradingShareBps / 10000;
+      } catch (err) {
+        if (config.live.fundingAllowed) throw err;
+        log.warn(`funding setup: ${err.message}; no self-rebate is booked`);
+      }
+    }
+    const gasRoute = tradingAddress ? await gasRouteFor({ rpc: readRpc, poolInfo: info, config }) : null;
+    const allowlist = buildAllowlist({
+      poolInfo: info, tradingAddress, feeAddress, ownerAddress: config.ownerAddress,
+      splitter: config.funding.mode === 'splitter' ? config.funding.splitter : null, gasRoute,
+    });
+    for (const c of [ctxs.trading, ctxs.fee]) if (c) c.sender = guardAllowlist(c.sender, allowlist);
+    await getState(db, config);
+    await patchState(db, { info: { version: VERSION, tradingAddress, pool: publicPool(info) } });
+    prevSnapshot = await latestSnapshot(db);
+    points = await snapshotsSince(db, new Date(now() - DAY_MS), { projection: { _id: 0, at: 1, blockTime: 1, mid: 1 } });
+    poolInfo = info;
+  }
+
+  // The first block at or after `minTime` (chain seconds), for paperFill.
+  async function waitForBlock(minTime) {
+    const until = now() + BLOCK_WAIT_MS;
+    for (;;) {
+      const b = await latestBlock(readRpc);
+      if (b.timestamp >= minTime) return b;
+      if (now() >= until) throw new Error(`no block at or after ${minTime} within ${BLOCK_WAIT_MS / 1000} s`);
+      await sleep(BLOCK_POLL_MS);
+    }
+  }
+
+  async function setBarred(err, nowMs) {
+    await patchState(db, { 'pauses.barred': { reason: `Montra barred the account: ${err.message}`, at: new Date(nowMs), until: new Date(nowMs + HOUR_MS) } });
+    await emitStatus(db, config, { reason: 'barred' });
+    log.warn(`barred by Montra for an hour: ${err.message}`);
+  }
+
+  // The risk checks' effects (spec 5.2): { pause: 'daily_loss', until } pauses until 00:00 UTC,
+  // { kill: true } kills. Each is written once: a pause already in force to that time, or a kill
+  // already stored, is left as it is.
+  async function applyEffects(effects, nowMs) {
+    if (!effects.length) return;
+    const s = await getState(db, config);
+    const patch = {};
+    for (const e of effects) {
+      if (e.pause === 'daily_loss') {
+        const cur = s.pauses && s.pauses.daily_loss;
+        const holds = cur && cur.until && new Date(cur.until).getTime() >= new Date(e.until).getTime();
+        if (!holds) patch['pauses.daily_loss'] = { reason: 'the daily loss limit was reached', at: new Date(nowMs), until: new Date(e.until) };
+      }
+      if (e.kill && !s.kill) patch.kill = { reason: 'the drawdown limit was reached', at: new Date(nowMs), by: 'agent' };
+    }
+    if (!Object.keys(patch).length) return;
+    await patchState(db, patch);
+    await emitStatus(db, config, { reason: 'risk' });
+    log.warn(Object.values(patch).map((p) => p.reason).join('; '));
+  }
+
+  // The loss limits on every tick that has a valuation, whatever the engine proposes, so a loss
+  // that builds while it waits still pauses or kills (and so stops funding too). The checks are
+  // the same functions runChecks runs on a proposal.
+  async function lossLimits({ state, portfolio, val, nowMs }) {
+    const ctx = { now: nowMs, capitalQuote: val.capitalQuote, dayStartCapitalQuote: portfolio.dayStartCapitalQuote ?? null, peakCapitalQuote: portfolio.peakCapitalQuote, limits: state.limits };
+    const effects = [CHECKS.daily_loss(ctx), CHECKS.drawdown(ctx)].filter((r) => r.effect).map((r) => r.effect);
+    await applyEffects(effects, nowMs);
+  }
+
+  async function lockOrStop() {
+    if (await renewLock(db, owner, LEASE_MS, { nowMs: now() })) return;
+    lockLost = true;
+    stopping = true;
+    throw new LockLostError(owner);
+  }
+
+  async function recordAnomalies(found) {
+    const inserted = await insertAnomalies(db, found);
+    for (const a of inserted) await emitEvent(db, 'anomaly', a);
+    return inserted;
+  }
+
+  // Paper: the paper portfolio stands in for the wallet; paper trades spend no HYPE (Task 10).
+  async function balancesFor(mode, read) {
+    if (mode === 'live') return readBalances(readRpc, poolInfo, tradingAddress, { blockTag: read.blockNumber });
+    let p = await getPortfolio(db, 'paper');
+    if (!p) {
+      p = newPortfolio({
+        startQuoteRaw: toRaw(config.paper.startQuote, poolInfo.quoteDecimals), startTokenRaw: toRaw(config.paper.startToken, poolInfo.tokenDecimals),
+        day: utcDay(now()), avgCost: read.mid,
+      });
+      await savePortfolio(db, 'paper', p);
+    }
+    const quoteRaw = BigInt(p.quoteRaw);
+    return { quoteRaw, tokenRaw: BigInt(p.tokenRaw), hypeRaw: poolInfo.quoteIsNative ? quoteRaw : config.gas.reserveHype };
+  }
+
+  // Live: the wallet is the truth for balances; the stored row keeps cost basis and P&L.
+  async function portfolioFor(mode, balances, nowMs) {
+    const found = strip(await getPortfolio(db, mode));
+    if (mode === 'paper') return found;
+    const p = found || newPortfolio({ startQuoteRaw: balances.quoteRaw, startTokenRaw: balances.tokenRaw, day: utcDay(nowMs) });
+    return { ...p, quoteRaw: String(balances.quoteRaw), tokenRaw: String(balances.tokenRaw) };
+  }
+
+  // A live fill, booked: the fill itself, then our share of its creator fee as self-rebate (spec
+  // 5.3), apart from P&L. Paper fills pay no real fee to the pool and book none.
+  function bookLive(p, fill) {
+    const out = applyFill(p, fill, { poolInfo });
+    if (fill.status !== 'filled' || !fill.creatorPartRaw || !(rebateShare > 0)) return out;
+    return { ...out, selfRebateQuote: (Number(out.selfRebateQuote) || 0) + toNum(fill.creatorPartRaw, poolInfo.quoteDecimals) * rebateShare };
+  }
+
+  // Step 2's second half: live trades whose swap has settled are booked, each once: resolvePendingTrades
+  // returns a trade only on its move from pending, and nothing else books it. Without a stored live
+  // row yet, one is started here; step 9 then sets its balances from the wallet.
+  async function finishPendingTrades() {
+    const done = await resolvePendingTrades({ ctx: ctxs.trading, db, poolInfo });
+    if (!done.length) return;
+    let p = strip(await getPortfolio(db, 'live')) || newPortfolio({ startQuoteRaw: 0n, day: utcDay(now()) });
+    for (const { trade, outcome, note } of done) {
+      const decision = await updateDecision(db, trade.decisionId, { outcome, error: note });
+      p = bookLive(p, trade);
+      if (decision) await emitEvent(db, 'decision', strip(decision));
+      await emitEvent(db, 'trade', strip(trade));
+    }
+    await savePortfolio(db, 'live', p);
+  }
+
+  // A wait, block or error is written when it differs from the last one, or every REPEAT_MS.
+  async function writeDecision(fields, nowMs) {
+    const failing = (fields.checks || []).filter((c) => !c.ok).map((c) => c.code).join(',');
+    const sig = `${fields.outcome}:${fields.proposal ? `${fields.proposal.action}:${fields.proposal.reason}` : ''}:${failing}:${fields.error || ''}`;
+    if (sig === lastWritten.sig && nowMs - lastWritten.at < REPEAT_MS) return null;
+    lastWritten = { sig, at: nowMs };
+    const saved = strip(await insertDecision(db, { at: new Date(nowMs), tradeId: null, error: null, checks: [], ...fields }));
+    await emitEvent(db, 'decision', saved);
+    return saved;
+  }
+
+  // Steps 3-10. Returns null when the read failed (no snapshot this tick).
+  async function market({ state, mode, nowMs }) {
+    let read;
+    let balances;
+    try {
+      read = await readPool(readRpc, poolInfo, {});
+      balances = await balancesFor(mode, read);
+    } catch (err) {
+      log.warn(`pool read failed: ${err.message}`);
+      await recordAnomalies(detectAnomalies({ newSwaps: [], recentSwaps: [], prevSnapshot: null, snapshot: null, lastGoodReadAt: state.lastGoodReadAt, nowMs }));
+      return null;
+    }
+
+    // 4. The pool's swaps since the cursor. A first start begins at the current block. The cursor
+    // stored is only ever the one ingestSwaps returns.
+    let newSwaps = [];
+    let cursor = state.ingestCursor;
+    const fromBlock = cursor === null || cursor === undefined ? read.blockNumber : cursor + 1;
+    if (fromBlock <= read.blockNumber) {
+      try {
+        const ing = await ingestSwaps({ rpc: readRpc, db, poolInfo, ourAddress: tradingAddress, fromBlock, toBlock: read.blockNumber });
+        newSwaps = ing.swaps;
+        cursor = ing.cursor;
+        // Short of fromBlock: block fromBlock has swaps whose trader the node did not return.
+        if (ing.cursor < fromBlock) log.warn(`swap ingest: the cursor is stuck at block ${ing.cursor}: block ${fromBlock} has swaps whose trader could not be looked up`);
+      } catch (err) {
+        log.warn(`swap ingest failed: ${err.message}`);
+      }
+    }
+
+    // 5. Depth every DEPTH_EVERY_TICKS, probed at the largest trade the limits allow.
+    let probed = null;
+    if ((ticks - 1) % config.depthEveryTicks === 0) {
+      const capital = lastCapital ?? Number(config.paper.startQuote);
+      let probeQuote = (capital * state.limits.maxTradePct) / 100;
+      if (state.limits.maxTradeQuote !== null && state.limits.maxTradeQuote !== undefined) probeQuote = Math.min(probeQuote, state.limits.maxTradeQuote);
+      if (probeQuote > 0) {
+        try {
+          probed = await probeDepth(readRpc, poolInfo, { probeQuote, mid: read.mid, totalFee: read.totalFee, blockTag: read.blockNumber });
+          depth = probed;
+        } catch (err) {
+          log.warn(`depth probe failed: ${err.message}`);
+        }
+      }
+    }
+
+    // 6. Metrics and anomalies.
+    const nowSec = read.blockTime;
+    const swaps = await swapsSince(db, nowSec - 86400);
+    const current = { at: new Date(nowMs), blockNumber: read.blockNumber, blockTime: read.blockTime, mid: read.mid, tick: read.tick, activeLiquidity: String(read.activeLiquidity) };
+    const metrics = computeMetrics({ swaps, snapshots: [...points, current], nowSec, ourAddress: tradingAddress });
+    const inserted = await recordAnomalies(detectAnomalies({
+      newSwaps, recentSwaps: swaps.filter((s) => s.blockTime >= nowSec - 3600), prevSnapshot, snapshot: current, lastGoodReadAt: state.lastGoodReadAt, nowMs,
+    }));
+
+    // 7. The reference price.
+    const ref = updateRef(state.ref, read.mid, read.blockTime, config.engine.refHalflifeMin);
+
+    // 8. The rules' state, Claude's read (never awaited: at most one in flight), the merge.
+    const anomalies = await liveAnomalies(db, new Date(nowMs));
+    const rules = classifyByRules({ metrics, anomalies, depth, intelConfig: config.intel });
+    if (intel.enabled && !intel.inFlight()) {
+      const trigger = state.intelRequested ? 'operator' : inserted.some((a) => a.severity !== 'info') ? 'anomaly' : 'schedule';
+      // Claude sees buildSummary's output only: traders as short hashes, no full address. None of
+      // metrics, limits, engine or portfolioView is keyed by an address (the sanitizer rewrites
+      // values, not keys).
+      const summaryInput = buildSummary({
+        poolInfo,
+        snapshot: {
+          ...current, ref: ref ? ref.value : null, d: ref && ref.value > 0 ? (read.mid - ref.value) / ref.value : null,
+          totalFee: read.totalFee, buyFee: read.buyFee, earlyBuyFeeUntil: read.earlyBuyFeeUntil, depth,
+        },
+        metrics, anomalies, recentSwaps: swaps.slice(-20),
+        portfolioView: lastCapital === null ? null : { mode, capitalQuote: lastCapital }, decisions: await decisionsPage(db, { limit: 5 }),
+        limits: state.limits, engine: config.engine,
+      });
+      const pending = intel.maybeRead({ trigger, summaryInput, rulesState: rules.state, nowMs });
+      if (pending) Promise.resolve(pending).catch((err) => log.warn(`intel read failed: ${err.message}`));
+      if (trigger === 'operator') await patchState(db, { intelRequested: false });
+    }
+    const latest = await latestIntel(db);
+    const effective = mergeStates({ rules, intel: latest, nowMs, intelConfig: config.intel });
+    const pauseMin = effective.suggest.pause_minutes;
+    if (pauseMin > 0 && latest) {
+      const at = new Date(latest.at);
+      const cur = state.pauses && state.pauses.claude;
+      if (!cur || new Date(cur.at).getTime() !== at.getTime()) {
+        await patchState(db, { 'pauses.claude': { reason: `Claude suggested a ${pauseMin} min pause (read #${latest.id})`, at, until: new Date(at.getTime() + pauseMin * 60_000) } });
+        await emitStatus(db, config, { reason: 'claude_pause' });
+      }
+    }
+
+    // 9. Valuation at liquidation value (never at mid), and the UTC day.
+    let portfolio = await portfolioFor(mode, balances, nowMs);
+    const tokenRaw = BigInt(portfolio.tokenRaw);
+    let liquidationQuoteRaw;
+    try {
+      liquidationQuoteRaw = tokenRaw > 0n ? await quoteExactInAt(readRpc, poolInfo, { side: 'sell', amountInRaw: tokenRaw, blockTag: read.blockNumber }) : 0n;
+    } catch (err) {
+      log.warn(`valuation quote failed: ${err.message}`);
+      return null;
+    }
+    const val = valuation(portfolio, { liquidationQuoteRaw, poolInfo });
+    const rolled = rollDay(portfolio, { day: utcDay(nowMs), capitalQuote: val.capitalQuote });
+    portfolio = rolled.portfolio;
+    if (rolled.closedDay) await upsertDaily(db, mode, rolled.closedDay);
+    lastCapital = val.capitalQuote;
+    // Saved before step 11: runFunding books into the stored live row, and must find this one.
+    await savePortfolio(db, mode, portfolio);
+    await lossLimits({ state, portfolio, val, nowMs });
+
+    // 10. The snapshot and the tick event. `effective` and `valuation` are kept for the API.
+    const snapshot = {
+      at: new Date(nowMs), blockNumber: read.blockNumber, blockTime: read.blockTime, mid: read.mid,
+      ref: ref ? ref.value : null, d: ref && ref.value > 0 ? (read.mid - ref.value) / ref.value : null,
+      totalFee: read.totalFee, buyFee: read.buyFee, earlyBuyFeeUntil: read.earlyBuyFeeUntil, tick: read.tick,
+      activeLiquidity: String(read.activeLiquidity), depth: probed, metrics, rulesState: rules.state, effectiveState: effective.state,
+      effective: { source: effective.source, reasons: effective.reasons, suggest: effective.suggest, intelId: effective.intelId },
+      valuation: { mode, ...val, liquidationQuoteRaw: String(liquidationQuoteRaw) },
+    };
+    await insertSnapshot(db, snapshot);
+    await emitEvent(db, 'tick', snapshot);
+    prevSnapshot = snapshot;
+    points = points.filter((p) => p.blockTime >= nowSec - 86400);
+    points.push({ at: snapshot.at, blockTime: snapshot.blockTime, mid: snapshot.mid });
+    await patchState(db, { ref, ingestCursor: cursor, lastGoodReadAt: new Date(nowMs) });
+    return { read, balances, portfolio, val, effective, ref, snapshot };
+  }
+
+  // Step 11: funding when due, and the gas top-up when live. Pause and kill stop both, and so does
+  // any unsettled send or a cycle still running. Funding is booked inside runFunding, never here.
+  // Returns true when money may have moved in or out of the trading wallet this tick.
+  async function funding({ state, mode, nowMs, m, sendsBlocked }) {
+    if (stopping || sendsBlocked || activePauses(state, nowMs).length) return false;
+    let moved = false;
+    if (fundingLive({ config, state }) && ctxs.trading) {
+      try {
+        const due = await fundingDue({ rpc: readRpc, poolInfo, config, tradingAddress, state, nowMs });
+        if (due.evaluated) await patchState(db, { lastFundingAt: new Date(nowMs), fundingRequested: false });
+        if (due.due && (await runningFunding(db)).length) log.warn('funding is due, but a cycle is still running: not starting another');
+        else if (due.due) {
+          moved = true;
+          await runFunding({ ctxTrading: ctxs.trading, ctxFee: ctxs.fee, db, poolInfo, config, fundingId: await nextSeq(db, 'funding') });
+        }
+      } catch (err) {
+        if (isBarred(err)) await setBarred(err, nowMs);
+        else log.warn(`funding failed: ${err.message}`);
+      }
+    }
+    if (mode === 'live' && m && ctxs.trading) {
+      try {
+        if (await topUpGas({ ctxTrading: ctxs.trading, poolInfo, config, db, balances: m.balances })) moved = true;
+      } catch (err) {
+        if (err && err.maybeSent) moved = true;
+        if (isBarred(err)) await setBarred(err, nowMs);
+        else log.warn(`gas top-up failed: ${err.message}`);
+      }
+    }
+    return moved;
+  }
+
+  // Step 12: propose, check, execute. Returns the portfolio to save.
+  async function trade({ state, mode, nowMs, m }) {
+    let portfolio = m.portfolio;
+    const { read, balances, val, effective, ref } = m;
+    const base = { mode, blockNumber: read.blockNumber, mid: read.mid, ref: ref ? ref.value : null, effective };
+    let proposal;
+    try {
+      const signal = decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits: state.limits });
+      proposal = await buildProposal({ rpc: readRpc, poolInfo, poolRead: read, signal, balances, engine: config.engine });
+    } catch (err) {
+      await writeDecision({ ...base, proposal: null, outcome: 'error', error: err.message }, nowMs);
+      return portfolio;
+    }
+    if (proposal.action === 'wait') {
+      await writeDecision({ ...base, proposal, outcome: 'wait' }, nowMs);
+      return portfolio;
+    }
+    const stats = await tradeStats(db, { mode, nowMs, blockTimeNow: read.blockTime, quoteDecimals: poolInfo.quoteDecimals });
+    const vol = await poolVolumeSince(db, read.blockTime - 3600);
+    const checks = runChecks({
+      now: nowMs, poolRead: read, snapshotAt: m.snapshot.at, proposal, limits: state.limits, state, effective,
+      lastBuyAt: stats.lastBuyAt, lastSellAt: stats.lastSellAt, lastTradeAt: stats.lastTradeAt, tradesLastHour: stats.tradesLastHour,
+      poolVol60mQuote: vol.poolVolQuote, ourVol60mQuote: stats.ourVol60mQuote, ourImpact60mBps: stats.ourImpact60mBps, netBuy24hQuote: stats.netBuy24hQuote,
+      capitalQuote: val.capitalQuote, peakCapitalQuote: portfolio.peakCapitalQuote, dayStartCapitalQuote: portfolio.dayStartCapitalQuote,
+      balances, gasReserveHype: config.gas.reserveHype, quoteIsNative: poolInfo.quoteIsNative, bandInRange: false,
+    });
+    await applyEffects(checks.effects || [], nowMs);
+    if (!checks.ok) {
+      await writeDecision({ ...base, proposal, checks: checks.results, outcome: 'blocked' }, nowMs);
+      return portfolio;
+    }
+
+    // Execute. The lock is checked first: a process that lost it never trades. A live decision is
+    // written before the swap, whose ledger key is trade:<decisionId>; a paper one once it is known.
+    await lockOrStop();
+    if (stopping) return portfolio;
+    const fields = { ...base, at: new Date(nowMs), proposal, checks: checks.results, tradeId: null, error: null };
+    let decision = mode === 'live' ? strip(await insertDecision(db, { ...fields, outcome: 'live_pending' })) : null;
+    let fill = null;
+    let error = null;
+    try {
+      fill = mode === 'live'
+        ? await liveSwap({ ctx: ctxs.trading, db, poolInfo, proposal, decisionId: decision.id, config })
+        : await paperFill({ rpc: readRpc, poolInfo, proposal, latencySec: config.paper.latencySec, waitForBlock, from: tradingAddress });
+    } catch (err) {
+      error = err.message;
+      if (isBarred(err)) await setBarred(err, nowMs);
+      else log.warn(`${mode} fill failed: ${err.message}`);
+    }
+    const outcome = fill ? `${mode}_${fill.status}` : 'error';
+    if (!decision) decision = strip(await insertDecision(db, { ...fields, outcome, error }));
+    let saved = null;
+    if (fill) {
+      // One trade per decision, booked only when this insert stored it (or completed a pending one).
+      const once = await insertTradeOnce(db, { ...fill, mode, decisionId: decision.id });
+      saved = strip(once.trade);
+      if (once.changed && saved.status !== 'pending') portfolio = mode === 'live' ? bookLive(portfolio, fill) : applyFill(portfolio, fill, { poolInfo });
+    }
+    decision = strip(await updateDecision(db, decision.id, { outcome, tradeId: saved ? saved.id : null, error }));
+    lastWritten = { sig: null, at: nowMs };
+    await emitEvent(db, 'decision', decision);
+    if (saved) await emitEvent(db, 'trade', saved);
+    log.info(`decision #${decision.id}: ${proposal.action} ${outcome}`);
+    return portfolio;
+  }
+
+  // One pass of the tick.
+  async function tick() {
+    if (lockLost) throw new LockLostError(owner);
+    await init();
+    ticks += 1;
+    const nowMs = now();
+
+    // 1. Operator commands.
+    await applyCommands({ db, config, nowMs });
+    let state = await getState(db, config);
+    const mode = modeOf({ config, state, tradingAddress });
+
+    // 2. Live: settle anything that may still be on its way; no new trade until it is.
+    let sendsBlocked = false;
+    if (mode === 'live' || fundingLive({ config, state })) {
+      const r = await recover({ db, ctxs, log });
+      sendsBlocked = r.unsettled > 0;
+      if (!sendsBlocked && ctxs.trading) await finishPendingTrades();
+    }
+
+    // 3-10.
+    const m = await market({ state, mode, nowMs });
+    state = await getState(db, config);
+
+    // 11.
+    const moved = await funding({ state, mode, nowMs, m, sendsBlocked });
+
+    // 12. Not while paused, killed, stopping or behind an unsettled send. Nor live on a tick whose
+    // funding or top-up moved money: step 3's balances are stale, and the stored live row holds what
+    // runFunding booked, which saving step 9's copy would undo. Step 9 already saved the portfolio.
+    const paused = activePauses(state, nowMs).length > 0 || (m && m.effective.suggest.pause_minutes > 0);
+    const canTrade = m && !sendsBlocked && !paused && !stopping && !(moved && mode === 'live') && (mode === 'paper' || ctxs.trading);
+    if (canTrade) {
+      const portfolio = await trade({ state, mode, nowMs, m });
+      if (portfolio !== m.portfolio) await savePortfolio(db, mode, portfolio);
+    }
+
+    // 13.
+    await patchState(db, { lastTickAt: new Date(nowMs) });
+    await lockOrStop();
+    log.debug(`tick ${ticks} ${mode}${m ? ` mid ${m.read.mid}` : ' (no read)'}`);
+  }
+
+  async function run() {
+    try {
+      while (!stopping) {
+        const started = now();
+        try {
+          await tick();
+        } catch (err) {
+          if (err instanceof LockLostError) throw err;
+          log.error(`tick failed: ${err.message}`);
+        }
+        if (stopping) break;
+        await Promise.race([sleep(Math.max(0, config.tickMs - (now() - started))), new Promise((r) => { wake = r; })]);
+      }
+    } finally {
+      if (!lockLost) await releaseLock(db, owner).catch(() => {});
+    }
+  }
+
+  // Takes the lock, recovers (spec 10), then ticks until stop(). Resolves when stopped; rejects
+  // with LockLostError when the lease is lost, or at once when another agent holds the lock.
+  async function start() {
+    if (loop) return loop;
+    if (!(await acquireLock(db, owner, LEASE_MS, { nowMs: now() }))) throw new Error('another ELYMM agent holds the lock; stop it first');
+    try {
+      await init();
+      await recover({ db, ctxs, log });
+      await patchState(db, { startedAt: new Date(now()) });
+      await emitStatus(db, config, { reason: 'started' });
+    } catch (err) {
+      await releaseLock(db, owner).catch(() => {});
+      throw err;
+    }
+    loop = run();
+    return loop;
+  }
+
+  // Finishes the current tick (no new send starts once stopping), then releases the lock.
+  async function stop() {
+    stopping = true;
+    if (wake) wake();
+    if (loop) {
+      try { await loop; } catch { /* a lost lock is reported by start() */ }
+    } else if (!lockLost) {
+      await releaseLock(db, owner).catch(() => {});
+    }
+  }
+
+  return { owner, start, stop, tick };
+}
+
+module.exports = { createAgent, LockLostError, LEASE_MS };

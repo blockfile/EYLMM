@@ -11,6 +11,22 @@ async function insertTrade(db, trade) {
   return saved;
 }
 
+// At most one trade per decision. liveSwap answers a swap that is already mined with its fill
+// again, so a second insert for a decisionId adds no row: a stored pending trade takes the new
+// fields, a settled one stays as it is. → { trade, changed }; `changed` is false when nothing was
+// written, and the caller then books nothing.
+async function insertTradeOnce(db, trade) {
+  if (trade.decisionId === null || trade.decisionId === undefined) return { trade: await insertTrade(db, trade), changed: true };
+  const col = db.collection('trades');
+  const prior = await col.findOne({ decisionId: trade.decisionId });
+  if (!prior) return { trade: await insertTrade(db, trade), changed: true };
+  const { id, _id, ...fields } = plain(trade);
+  const updated = prior.status === 'pending'
+    ? await col.findOneAndUpdate({ id: prior.id, status: 'pending' }, { $set: fields }, { returnDocument: 'after' })
+    : null;
+  return updated ? { trade: updated, changed: true } : { trade: await col.findOne({ id: prior.id }), changed: false };
+}
+
 async function tradesPage(db, { mode = null, limit = 50, before = null } = {}) {
   return db.collection('trades').find(pageFilter({ mode, before }, 'trade')).sort({ id: -1 }).limit(pageSize(limit)).toArray();
 }
@@ -61,4 +77,4 @@ async function tradeStats(db, { mode, nowMs, blockTimeNow, quoteDecimals }) {
   };
 }
 
-module.exports = { insertTrade, tradesPage, tradeStats };
+module.exports = { insertTrade, insertTradeOnce, tradesPage, tradeStats };
