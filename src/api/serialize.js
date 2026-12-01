@@ -4,6 +4,7 @@ const { shortHash } = require('../market/price');
 const { activePauses } = require('../db/state');
 const { modeOf, fundingLive, limitBounds, clampLimits } = require('../agent/commands');
 const { intelView } = require('../db/intel');
+const { strategyStateOf, BASELINE_ID } = require('../strategy/versions');
 
 // What the API shows (spec 8): amounts as decimal strings in token units plus `*Raw` integer
 // strings, times as ISO 8601 UTC, traders as short hashes, never a key, signed bytes or a full
@@ -51,18 +52,19 @@ function scrub(v) {
 const URL_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'`<>]+/g;
 const LONG_HEX = /(?:0x)?[0-9a-fA-F]{65,}/g;
 const MAX_ERROR = 300;
-function safeError(v) {
+// `max` is the cap: stage 1's 300 unless a caller allows more (Claude's prose, stage 2).
+function safeError(v, max = MAX_ERROR) {
   if (typeof v !== 'string') return v ?? null;
   const out = scrub(v.replace(URL_RE, '[url]').replace(LONG_HEX, '[hex]'));
-  return out.length > MAX_ERROR ? `${out.slice(0, MAX_ERROR)}...` : out;
+  return out.length > max ? `${out.slice(0, max)}...` : out;
 }
 // safeError on every string inside a value (a check's detail may be text or an object).
-function safeDeep(v) {
-  if (typeof v === 'string') return safeError(v);
-  if (Array.isArray(v)) return v.map(safeDeep);
+function safeDeep(v, max = MAX_ERROR) {
+  if (typeof v === 'string') return safeError(v, max);
+  if (Array.isArray(v)) return v.map((x) => safeDeep(x, max));
   if (v && typeof v === 'object') {
     const out = {};
-    for (const [k, x] of Object.entries(v)) out[k] = safeDeep(x);
+    for (const [k, x] of Object.entries(v)) out[k] = safeDeep(x, max);
     return out;
   }
   return v;
@@ -80,11 +82,13 @@ function statusView({ config, state, effectiveState = null, nowMs }) {
   const s = state || {};
   const info = s.info || {};
   const switches = { swaps: Boolean(s.switches && s.switches.swaps), funding: Boolean(s.switches && s.switches.funding) };
+  const learning = Boolean(s.switches && s.switches.learning);
   const tradingWallet = info.tradingAddress || null;
   const mode = modeOf({ config, state: { switches }, tradingAddress: tradingWallet });
   const active = activePauses({ pauses: s.pauses || {}, kill: s.kill || null }, nowMs).filter((p) => p.by !== 'kill');
   const lastTickAt = s.lastTickAt ? new Date(s.lastTickAt) : null;
   const pool = info.pool || null;
+  const st = strategyStateOf(s);
   return {
     version: info.version || null,
     mode,
@@ -94,6 +98,13 @@ function statusView({ config, state, effectiveState = null, nowMs }) {
         env: config.live.fundingAllowed && config.funding.mode !== 'off', runtime: switches.funding,
         live: fundingLive({ config, state: { switches } }) && Boolean(tradingWallet), mode: config.funding.mode,
       },
+      // Auto mode's two keys (stage 2 spec 9): the deployment's and the operator's. It never changes `mode`.
+      learning: { env: config.learn.autoAllowed, runtime: learning, live: config.learn.autoAllowed && learning },
+    },
+    strategy: {
+      active: st.activeId,
+      shadow: st.shadowId,
+      probation: st.probation ? { previousId: st.probation.previousId, until: iso(st.probation.until) } : null,
     },
     paused: active.length > 0,
     pauses: active.map((p) => ({ by: p.by, reason: p.reason ?? null, until: iso(p.until) })),
@@ -209,6 +220,7 @@ function decisionView(d, pool) {
     id: d.id,
     at: iso(d.at),
     mode: d.mode,
+    versionId: d.versionId ?? null,
     blockNumber: d.blockNumber ?? null,
     mid: num(d.mid),
     ref: num(d.ref),
@@ -228,6 +240,7 @@ function tradeView(t, pool) {
     id: t.id,
     mode: t.mode,
     decisionId: t.decisionId ?? null,
+    versionId: t.versionId ?? null,
     side,
     status: t.status,
     at: iso(t.at),
@@ -249,6 +262,9 @@ function tradeView(t, pool) {
     minOutRaw: str(t.minOutRaw),
     slippageBps: num(t.slippageBps),
     impactBps: num(t.impactBps),
+    // Written by the learner (stage 2 spec 6): the markouts once all three are due, the cost at once.
+    markouts: t.markouts ? { m1: num(t.markouts.m1), m5: num(t.markouts.m5), m30: num(t.markouts.m30) } : null,
+    costBps: num(t.costBps),
     fee: human(t.feeRaw, qd),
     feeRaw: str(t.feeRaw),
     gasWei: str(t.gasWei),
@@ -354,6 +370,187 @@ const publicIntel = (view) => ({
 });
 const intelJson = (doc) => publicIntel(intelView(doc));
 
+// ---- Stage 2: strategy versions and learning cycles (stage 2 spec 11) ----
+
+// Claude's prose (an explanation may be 120 words) keeps 1000 characters; it is cleaned like any stored text.
+const CLAUDE_TEXT_MAX = 1000;
+const HOUR_MS = 3_600_000;
+const STEP_NAMES = ['collect', 'measure', 'search', 'research', 'validate', 'explain', 'shadow'];
+const round2 = (x) => Math.round(x * 100) / 100;
+const hoursLeft = (endMs, nowMs) => (endMs === null || !Number.isFinite(endMs) ? null : Math.max(0, round2((endMs - nowMs) / HOUR_MS)));
+
+const changesView = (changes) => (Array.isArray(changes) ? changes.map((c) => ({ param: String(c.param), from: c.from ?? null, to: c.to ?? null })) : []);
+
+// The per-day replay rows a winner's evidence keeps (Task 14: evidence.replay.validation.segments and .baseline.segments,
+// one row per segment) are left out of a list; one version shows them.
+function withoutRows(x) {
+  if (Array.isArray(x)) return x.map(withoutRows);
+  if (x && typeof x === 'object') {
+    const out = {};
+    for (const [k, y] of Object.entries(x)) if (!(k === 'segments' && Array.isArray(y))) out[k] = withoutRows(y);
+    return out;
+  }
+  return x;
+}
+
+// One version. `rows: false` (a list) leaves out the evidence's per-day replay rows.
+function versionView(v, { rows = true } = {}) {
+  const evidence = safeDeep(toJson(v.evidence ?? null));
+  return {
+    id: v._id,
+    label: v.label ?? v._id,
+    seq: v.seq,
+    parentId: v.parentId ?? null,
+    source: v.source,
+    status: v.status,
+    statusAt: iso(v.statusAt),
+    createdAt: iso(v.createdAt),
+    activatedAt: iso(v.activatedAt),
+    retiredAt: iso(v.retiredAt),
+    cycleId: v.cycleId ?? null,
+    params: toJson(v.params ?? null),
+    changes: changesView(v.changes),
+    explanation: safeError(v.explanation ?? null, CLAUDE_TEXT_MAX),
+    reason: safeError(v.reason ?? null),
+    evidence: rows ? evidence : withoutRows(evidence),
+  };
+}
+
+// A version without its parameters or evidence: the shadow and the proposal inside GET /api/strategy.
+const versionBrief = (v) => ({
+  id: v._id, label: v.label ?? v._id, status: v.status, statusAt: iso(v.statusAt), changes: changesView(v.changes), explanation: safeError(v.explanation ?? null, CLAUDE_TEXT_MAX),
+});
+
+// The active version in full, the version being trialled (a shadow trial, or the previous version while the new one is on
+// probation), a rollback the agent has made due and not applied yet (state.strategy.rollbackDue, Task 5), the version
+// waiting for approval, and the two auto keys. `state` may be a stage 1 document without `strategy`.
+function strategyView({ config, state, active, shadow = null, proposed = null, nowMs }) {
+  const st = strategyStateOf(state || {});
+  const sw = (state && state.switches) || {};
+  const due = state && state.strategy ? state.strategy.rollbackDue : null;
+  let trial = null;
+  if (st.shadowId) {
+    const onProbation = Boolean(st.probation) && st.probation.previousId === st.shadowId;
+    const startMs = st.shadowStartedAt ? new Date(st.shadowStartedAt).getTime() : null;
+    const endMs = onProbation ? new Date(st.probation.until).getTime() : startMs === null ? null : startMs + config.learn.shadowHours * HOUR_MS;
+    trial = {
+      kind: onProbation ? 'probation' : 'trial',
+      version: shadow ? versionBrief(shadow) : null,
+      startedAt: iso(st.shadowStartedAt),
+      endsAt: endMs === null ? null : iso(endMs),
+      hoursLeft: hoursLeft(endMs, nowMs),
+    };
+  }
+  return {
+    baseline: BASELINE_ID,
+    active: versionView(active),
+    shadow: trial,
+    probation: st.probation ? { previousId: st.probation.previousId, until: iso(st.probation.until), hoursLeft: hoursLeft(new Date(st.probation.until).getTime(), nowMs) } : null,
+    rollbackDue: due ? { reason: safeError(due.reason ?? null), at: iso(due.at) } : null,
+    proposed: proposed ? versionBrief(proposed) : null,
+    auto: { env: config.learn.autoAllowed, runtime: Boolean(sw.learning), live: config.learn.autoAllowed && Boolean(sw.learning) },
+  };
+}
+
+// A candidate without its full parameter set (`changes` says what differs; Claude's may carry `clamped` and `clampedFrom`).
+const candidateView = (c) => ({
+  id: c.id ?? null,
+  source: c.source ?? null,
+  changes: safeDeep(toJson(c.changes ?? [])),
+  dropped: safeDeep(toJson(c.dropped ?? [])),
+  hypothesis: safeDeep(toJson(c.hypothesis ?? null), CLAUDE_TEXT_MAX),
+  expected: safeDeep(toJson(c.expected ?? null), CLAUDE_TEXT_MAX),
+  training: toJson(c.training ?? null),
+  validation: toJson(c.validation ?? null),
+  stress: toJson(c.stress ?? null),
+  own: toJson(c.own ?? null),
+  pass: typeof c.pass === 'boolean' ? c.pass : null,
+  reasons: safeDeep(toJson(Array.isArray(c.reasons) ? c.reasons : [])),
+});
+
+// Each step as recorded, or null when not reached. The validate step's per-day rows (`validationRows`, one list per
+// candidate) are not served; the winner's version keeps its own (GET /api/strategy/versions/:id).
+function stepsView(steps) {
+  const out = {};
+  for (const name of STEP_NAMES) {
+    const s = steps && steps[name];
+    if (!s) {
+      out[name] = null;
+      continue;
+    }
+    let result = s.result ?? null;
+    if (result && typeof result === 'object' && Object.hasOwn(result, 'validationRows')) {
+      const { validationRows, ...rest } = result;
+      result = rest;
+    }
+    out[name] = { status: s.status ?? null, at: iso(s.at), result: safeDeep(toJson(result)), error: safeDeep(toJson(s.error ?? null)) };
+  }
+  return out;
+}
+
+// Claude's track record as a cycle stores it (Task 9: from and to in ms), with ISO times.
+const trackRecordOf = (tr) => (tr ? { byState: toJson(tr.byState ?? {}), from: iso(tr.from), to: iso(tr.to) } : null);
+
+function cycleView(c) {
+  const r = c.research || null;
+  return {
+    id: c._id,
+    seq: c.seq,
+    trigger: c.trigger ?? null,
+    status: c.status,
+    startedAt: iso(c.startedAt),
+    finishedAt: iso(c.finishedAt),
+    baselineId: c.baselineId ?? null,
+    outcome: safeError(c.outcome ?? null),
+    steps: stepsView(c.steps),
+    measurement: safeDeep(toJson(c.measurement ?? null)),
+    trackRecord: trackRecordOf(c.trackRecord),
+    modelError: toJson(c.modelError ?? null),
+    candidates: (c.candidates || []).map(candidateView),
+    research: r ? {
+      diagnosis: safeDeep(toJson(r.diagnosis ?? []), CLAUDE_TEXT_MAX),
+      hypotheses: safeDeep(toJson(r.hypotheses ?? []), CLAUDE_TEXT_MAX),
+      note: safeDeep(toJson(r.note ?? null), CLAUDE_TEXT_MAX),
+      error: safeDeep(toJson(r.error ?? null)),
+      costUsd: num(r.costUsd),
+    } : null,
+    winner: toJson(c.winner ?? null),
+    explanation: safeError(c.explanation ?? null, CLAUDE_TEXT_MAX),
+    costUsd: num(c.costUsd),
+  };
+}
+
+// `m` is Task 8's measureMode answer. Means are numbers or null (nothing measured yet).
+function performanceView({ mode, windowDays, fromSec, toSec, m }) {
+  const mk = (m && m.markouts) || {};
+  const adv = (m && m.adverse) || {};
+  return {
+    mode,
+    windowDays,
+    from: iso(fromSec * 1000),
+    to: iso(toSec * 1000),
+    fills: (m && m.fills) || 0,
+    markouts: { m1: num(mk.m1), m5: num(mk.m5), m30: num(mk.m30) },
+    adverse: { share: num(adv.share), meanM5: num(adv.meanM5), byState: toJson(adv.byState ?? {}) },
+    costBps: num(m && m.costBps),
+    pnlByState: toJson((m && m.pnlByState) ?? {}),
+    outcomes: toJson((m && m.outcomes) ?? {}),
+    blockedBy: toJson((m && m.blockedBy) ?? {}),
+  };
+}
+
+// Claude's track record as a finished cycle stored it (the table Claude is shown): numbers only.
+function trackRecordView(cycle) {
+  const tr = cycle ? trackRecordOf(cycle.trackRecord) : null;
+  if (!tr) return { cycleId: null, at: null, from: null, to: null, byState: {} };
+  return { cycleId: cycle._id, at: iso(cycle.finishedAt), from: tr.from, to: tr.to, byState: tr.byState };
+}
+
+// The agent's and the learner's `learning` event (emitLearning; the learner's cycle_finished has the outcome as `detail`).
+const learningEventView = (d) => ({
+  reason: d.reason ?? null, versionId: d.versionId ?? null, cycleId: d.cycleId ?? null, detail: safeDeep(toJson(d.detail ?? null)),
+});
+
 // One `events` row as the SSE frame's { id, type, data }. `data` is the same object the matching
 // REST route returns for one item; `status` adds the `command` or `reason` that caused it.
 function eventView(ev, { config, pool, nowMs }) {
@@ -366,6 +563,7 @@ function eventView(ev, { config, pool, nowMs }) {
     case 'anomaly': data = anomalyView(d, nowMs); break;
     case 'funding': data = fundingView(d, pool); break;
     case 'intel': data = publicIntel(d); break; // the agent emits intelView(doc) already
+    case 'learning': data = learningEventView(d); break;
     case 'status':
       data = { ...statusView({ config, state: d.state, effectiveState: d.effectiveState ?? null, nowMs }), command: toJson(d.command ?? null), reason: d.reason ?? null };
       break;
@@ -375,6 +573,7 @@ function eventView(ev, { config, pool, nowMs }) {
 }
 
 module.exports = {
-  toJson, scrub, safeError, reasonsView, statusView, marketView, historyPoint, swapView, anomalyView, decisionView, tradeView, pnlView, dailyView,
-  fundingView, commandView, limitsView, eventView, intelJson, PAPER_BIAS, ALIVE_MS,
+  toJson, scrub, safeError, safeDeep, reasonsView, statusView, marketView, historyPoint, swapView, anomalyView, decisionView, tradeView, pnlView, dailyView,
+  fundingView, commandView, limitsView, eventView, intelJson, versionView, strategyView, cycleView, performanceView, trackRecordView, learningEventView,
+  PAPER_BIAS, ALIVE_MS,
 };

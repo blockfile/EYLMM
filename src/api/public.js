@@ -9,6 +9,7 @@ const { getPortfolio, dailyPage } = require('../db/portfolio');
 const { fundingPage } = require('../db/funding');
 const { rateLimit } = require('./ratelimit');
 const { sseHandler } = require('./sse');
+const { mountLearning } = require('./learning');
 const { modeOf } = require('../agent/commands');
 const {
   statusView, marketView, historyPoint, swapView, anomalyView, decisionView, tradeView, pnlView, dailyView, fundingView, limitsView, intelJson, reasonsView, ALIVE_MS,
@@ -30,6 +31,7 @@ class HttpError extends Error {
 // never reaches a repository (ObjectId.isValid, for one, accepts any number).
 const CURSORS = {
   id: { re: /^\d{1,15}$/, help: 'an id from the previous page' },
+  seq: { re: /^\d{1,15}$/, help: 'a seq from the previous page' },
   swap: { re: /^\d{1,15}:\d{1,15}$/, help: '<blockNumber>:<logIndex> from the previous page' },
   anomaly: { re: /^[0-9a-f]{24}$/i, help: 'an anomaly id from the previous page' },
   day: { re: /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/, help: 'a YYYY-MM-DD day from the previous page' },
@@ -41,14 +43,17 @@ function pageArgs(query, kind = 'id') {
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new HttpError(400, 'bad_request', 'limit: a whole number from 1 to 200');
   const given = query.before === undefined || query.before === '' ? null : query.before;
   if (given !== null && (typeof given !== 'string' || !CURSORS[kind].re.test(given))) throw new HttpError(400, 'bad_request', `before: ${CURSORS[kind].help}`);
-  return { limit, before: given === null ? null : kind === 'id' ? Number(given) : given };
+  return { limit, before: given === null ? null : kind === 'id' || kind === 'seq' ? Number(given) : given };
 }
 
 const page = (items, limit, cursorOf) => ({ items, next: items.length === limit && items.length ? cursorOf(items[items.length - 1]) : null });
 
+// ?mode=: paper, live, or the shadow trial's rows (stage 2 spec 4.2). Without it a decision or trade
+// list leaves the shadow out (pageFilter); the other routes default to the current mode.
+const MODES = ['paper', 'live', 'shadow'];
 function modeArg(query, fallback) {
   if (query.mode === undefined || query.mode === '') return fallback;
-  if (query.mode !== 'paper' && query.mode !== 'live') throw new HttpError(400, 'bad_request', 'mode: paper or live');
+  if (typeof query.mode !== 'string' || !MODES.includes(query.mode)) throw new HttpError(400, 'bad_request', 'mode: paper, live or shadow');
   return query.mode;
 }
 
@@ -187,6 +192,9 @@ function publicRouter({ db, config, now = Date.now, log = null }) {
   get('/limits', wrap(async (req, res) => {
     res.json(limitsView({ config, state: await readState(db) }));
   }));
+
+  // Stage 2: /strategy, /strategy/versions, /learning, /performance, /intel/track-record (src/api/learning.js).
+  mountLearning({ get, db, config, now, kit: { HttpError, pageArgs: (query) => pageArgs(query, 'seq'), page, wrap, readState, currentMode, modeArg } });
 
   get('/stream', sseHandler({ db, config, now, log }));
 
