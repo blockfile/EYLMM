@@ -79,3 +79,13 @@ test('a null entry in anomalies is skipped, and a critical anomaly beside it sti
 test('a critical anomaly still outranks unknown from non-finite metrics', () => {
   assert.equal(classify({ metrics: metrics({ vol: NaN }), anomalies: [{ type: 'sandwich', severity: 'critical' }] }).state, 'manipulated');
 });
+
+test('a 1x probe with both impacts null is unknown, not calm', () => {
+  const d = [{ mult: 1, buyImpactBps: null, sellImpactBps: null }];
+  assert.equal(classifyByRules({ metrics: metrics(), anomalies: [], depth: d, intelConfig: IC }).state, 'unknown');
+});
+
+test('a 1x probe with one side null is unknown even when the other side is small', () => {
+  const d = [{ mult: 1, buyImpactBps: null, sellImpactBps: 5 }];
+  assert.equal(classifyByRules({ metrics: metrics(), anomalies: [], depth: d, intelConfig: { ...IC, thinImpactBps: 20 } }).state, 'unknown');
+});

@@ -7,7 +7,9 @@ function oneXImpact(depth) {
   if (!Array.isArray(depth)) return undefined;
   const probe = depth.find((d) => d && d.mult === 1);
   if (!probe) return undefined;
-  return Math.max(Number(probe.buyImpactBps), Number(probe.sellImpactBps));
+  // No coercion: Number(null) is 0, which would read a missing side as no impact.
+  if (typeof probe.buyImpactBps !== 'number' || typeof probe.sellImpactBps !== 'number') return NaN;
+  return Math.max(probe.buyImpactBps, probe.sellImpactBps);
 }
 
 function classifyByRules({ metrics, anomalies = [], depth = null, intelConfig }) {
