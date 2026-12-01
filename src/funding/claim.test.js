@@ -10,7 +10,7 @@ const { createSendsRepo } = require('../db/sends');
 const { getPortfolio, savePortfolio } = require('../db/portfolio');
 const { newPortfolio } = require('../exec/portfolio');
 const { eventsAfter } = require('../db/events');
-const { runFunding, fundingDue, checkFundingSetup, RECIPIENT_RISK } = require('./claim');
+const { runFunding, fundingDue, checkFundingSetup, collectedAmount, RECIPIENT_RISK } = require('./claim');
 const { BarredError } = require('../exec/live');
 const { startMongo } = require('../../test/helpers/mongo');
 const { fakeClock } = require('../../test/helpers/clock');
@@ -84,6 +84,60 @@ test('splitter mode: what a collect brings over AI_MAX_CAPITAL_QUOTE goes to OWN
   assert.equal(doc.toTradingRaw, String(E18 / 2n));
   assert.equal(s.world.balanceOf(s.world.quoteAddr, W.owner), 3n * E18 / 2n);
   assert.equal((await getPortfolio(db, 'live')).fundingQuote, 0.5);
+});
+
+// Final review item 2: the over-cap sweep must not take the gas.
+const MAX_FEE = 2n * 500_000_000n; // the world's base fee, doubled (feeFieldsFromBase)
+const TRANSFER_ALLOWANCE = 200_000n * MAX_FEE; // the to-owner step's gas cap at that fee
+
+test('item 2: a HYPE quote with capital mostly in tokens: the sweep leaves GAS_RESERVE_HYPE and the transfer\'s gas', async () => {
+  const s = setup({ env: { ...SPLIT_ENV, AI_MAX_CAPITAL_QUOTE: '1' }, world: splitWorld });
+  s.world.setHype(trading.address, E18 / 10n); // 0.1 HYPE; 2.1 after the collect
+  s.world.setBalance(W.token, trading.address, 100_000n * E18); // about 100 HYPE of tokens: the excess is far over the HYPE held
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+  const held = 21n * E18 / 10n;
+  const sent = held - s.config.gas.reserveHype - TRANSFER_ALLOWANCE;
+  assert.equal(doc.status, 'done');
+  assert.equal(doc.toOwnerRaw, String(sent));
+  assert.equal(s.world.balanceOf(s.world.quoteAddr, W.owner), sent);
+  assert.ok(s.world.balanceOf(s.world.quoteAddr, trading.address) >= s.config.gas.reserveHype, 'at least the reserve is left');
+});
+
+test('item 2: when the HYPE held is within the reserve and the transfer gas, nothing is swept and the doc says why', async () => {
+  const s = setup({ env: { ...SPLIT_ENV, AI_MAX_CAPITAL_QUOTE: '1' }, world: { ...splitWorld, claimable: E18 / 5n } }); // collects 0.04 HYPE
+  s.world.setBalance(W.token, trading.address, 100_000n * E18);
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+  assert.deepEqual(sentNames(s.world), ['splitter.distribute', 'splitter.collect', 'token.distribute']);
+  assert.equal(doc.status, 'done');
+  assert.equal(doc.toOwnerRaw, '0');
+  assert.match(doc.error, /over AI_MAX_CAPITAL_QUOTE.*gas/);
+  assert.equal(s.world.balanceOf(s.world.quoteAddr, trading.address), E18 / 25n);
+});
+
+test('item 2: an ERC-20 quote keeps enough for one gas top-up: GAS_TOPUP_MAX_QUOTE, else 1% of the quote', async () => {
+  const run = async (env) => {
+    const s = setup({ quote: 'erc20', env: { ...SPLIT_ENV, AI_MAX_CAPITAL_QUOTE: '1', ...env }, world: splitWorld });
+    s.world.setBalance(W.quote, trading.address, 10n * E18); // 12 after the collect
+    s.world.setBalance(W.token, trading.address, 100_000n * E18);
+    const doc = await runFunding({ ctxTrading: s.ctxTrading, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+    return { s, doc };
+  };
+  const capped = await run({ GAS_TOPUP_MAX_QUOTE: '3' });
+  assert.equal(capped.doc.toOwnerRaw, String(9n * E18));
+  assert.equal(capped.s.world.balanceOf(W.quote, trading.address), 3n * E18);
+  const onePct = await run({});
+  assert.equal(onePct.doc.toOwnerRaw, String(12n * E18 - 12n * E18 / 100n));
+  assert.equal(onePct.s.world.balanceOf(W.quote, trading.address), 12n * E18 / 100n);
+});
+
+// Final review item 9: a mined collect with no Collected log is an error, as a claim with no
+// CreatorFeesClaimed is, never a silent zero.
+test('item 9: collectedAmount throws when the receipt has no Collected log for the trading wallet', () => {
+  const { SPLITTER: S } = require('../montra/abi');
+  const log = (recipient, to, amount) => ({ address: W.splitter, ...S.encodeEventLog('Collected', [recipient, to, amount]) });
+  assert.equal(collectedAmount({ logs: [log(trading.address, trading.address, 5n)] }, { splitter: W.splitter, me: trading.address }), 5n);
+  assert.throws(() => collectedAmount({ logs: [] }, { splitter: W.splitter, me: trading.address }), /no Collected/);
+  assert.throws(() => collectedAmount({ logs: [log(W.owner, W.owner, 5n)] }, { splitter: W.splitter, me: trading.address }), /no Collected/);
 });
 
 test('recipient mode: claim, split by FUNDING_AI_PCT from CreatorFeesClaimed (never the balance), pay both', async () => {

@@ -38,9 +38,11 @@ async function topUpGas({ ctxTrading: ctx, poolInfo, config, db, balances }) {
   const nowMs = ctx.now();
   const state = await getState(db, config);
   if (state.lastGasTopupAt && nowMs - new Date(state.lastGasTopupAt).getTime() < HOUR_MS) return null;
+  // The hour counts from the attempt, patched before anything can refuse: a missing route (or any
+  // later refusal) is then tried, and warned about, once an hour rather than on every tick.
+  await patchState(db, { lastGasTopupAt: new Date(nowMs) });
   const path = await gasRouteFor({ rpc: ctx.read, poolInfo, config });
   if (!path) throw new LegError('the trading wallet is short of HYPE and no gas route is known: set GAS_ROUTE');
-  await patchState(db, { lastGasTopupAt: new Date(nowMs) }); // the hour counts from the attempt
 
   const { permit2, universalRouter, quoter } = poolInfo.addresses;
   const quote = poolInfo.quote;

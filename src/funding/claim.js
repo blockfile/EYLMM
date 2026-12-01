@@ -1,10 +1,11 @@
 'use strict';
 const { getAddress } = require('ethers');
 const { HOLDERS, HOOK, LENS, SPLITTER, TOKEN } = require('../montra/abi');
-const { callView } = require('../montra/call');
+const { callView, latestBlock } = require('../montra/call');
 const { buildHypeTransfer, buildTransfer } = require('../montra/trade');
 const { runStep, findLogs, LegError } = require('../send/steps');
 const { SendError } = require('../send/sender');
+const { feeFieldsFromBase } = require('../send/fees');
 const { readBalances, quoteExactInAt } = require('../market/pool');
 const { toNum, toRaw } = require('../market/price');
 const { getPortfolio, savePortfolio } = require('../db/portfolio');
@@ -83,16 +84,33 @@ function claimedAmount(receipt, { hook, poolId, to }) {
   return logs.reduce((s, l) => s + BigInt(l.args.amount), 0n);
 }
 
-// What the splitter's Collected(recipient, to, amount) logs say we collected.
+// What the splitter's Collected(recipient, to, amount) logs say we collected. A mined collect with
+// no such log is an error, as a claim with no CreatorFeesClaimed is: never a silent zero.
 function collectedAmount(receipt, { splitter, me }) {
-  return findLogs(receipt, { address: splitter, iface: SPLITTER, event: 'Collected' })
-    .filter((l) => same(l.args.recipient, me) && same(l.args.to, me))
-    .reduce((s, l) => s + BigInt(l.args.amount), 0n);
+  const logs = findLogs(receipt, { address: splitter, iface: SPLITTER, event: 'Collected' })
+    .filter((l) => same(l.args.recipient, me) && same(l.args.to, me));
+  if (!logs.length) throw new LegError('the collect was mined but the splitter emitted no Collected for the trading wallet');
+  return logs.reduce((s, l) => s + BigInt(l.args.amount), 0n);
 }
 
 const payment = (poolInfo, to, amount) => (poolInfo.quoteIsNative
   ? buildHypeTransfer({ to: getAddress(to), amount })
   : buildTransfer({ token: poolInfo.quote, to: getAddress(to), amount }));
+
+// The gas cap of one transfer step (to-owner, to-trading).
+const TRANSFER_CAP = 200_000n;
+
+// What the over-cap sweep leaves in the trading wallet, in raw quote, so it can go on trading (final
+// review item 2). A HYPE quote is also the gas: keep GAS_RESERVE_HYPE plus the sweep's own transfer at
+// its gas cap and the current max fee. An ERC-20 quote buys the gas: keep one gas top-up's worth,
+// GAS_TOPUP_MAX_QUOTE when set, else 1% of the quote held (the top-up's own ceilings, gas.js).
+async function sweepKeep(ctx, poolInfo, config, quoteRaw) {
+  if (poolInfo.quoteIsNative) {
+    const { baseFeePerGas } = await latestBlock(ctx.read);
+    return config.gas.reserveHype + TRANSFER_CAP * feeFieldsFromBase(baseFeePerGas).maxFeePerGas;
+  }
+  return config.gas.topupMaxQuote ? rawOfNumber(config.gas.topupMaxQuote, poolInfo.quoteDecimals) : quoteRaw / 100n;
+}
 
 // The trading wallet's quote and its capital in raw quote: its quote plus what its whole token
 // balance would sell for.
@@ -136,20 +154,26 @@ async function splitterCycle({ ctx, poolInfo, config, step, record, book }) {
   await record({ claimedRaw: String(collected), toTradingRaw: String(collected), toOwnerRaw: '0' });
   if (collected > 0n) await book(collected);
   // Over AI_MAX_CAPITAL_QUOTE (spec 6.2): the wallet's whole excess goes to OWNER_ADDRESS, capped by its
-  // quote, so a cycle that failed earlier is healed by the next one.
+  // quote less what it keeps to go on trading (sweepKeep), so a cycle that failed earlier is healed by
+  // the next one and the sweep never strands the wallet without gas.
   let toOwner = 0n;
   const { quoteRaw, capital } = await capitalRaw(ctx, poolInfo, me);
   const excess = capital - rawOfNumber(config.funding.aiMaxCapitalQuote, poolInfo.quoteDecimals);
   if (excess > 0n) {
-    toOwner = excess < quoteRaw ? excess : quoteRaw;
-    if (toOwner > 0n && !config.ownerAddress) {
+    const keep = await sweepKeep(ctx, poolInfo, config, quoteRaw);
+    const room = quoteRaw - keep;
+    toOwner = excess < room ? excess : room;
+    if (toOwner <= 0n) {
+      toOwner = 0n;
+      await record({ error: `over AI_MAX_CAPITAL_QUOTE by ${excess} raw quote, but the trading wallet's ${quoteRaw} raw quote is within what it keeps for gas (${keep}): nothing is returned this cycle` });
+    } else if (!config.ownerAddress) {
       await record({ error: 'over AI_MAX_CAPITAL_QUOTE, but OWNER_ADDRESS is not set: the excess stays in the trading wallet' });
       toOwner = 0n;
     }
   }
   if (toOwner > 0n) {
     await record({ toTradingRaw: String(collected - toOwner), toOwnerRaw: String(toOwner) });
-    const sent = await step(ctx, 'to-owner', 'transfer', 200_000n, async () => payment(poolInfo, config.ownerAddress, toOwner));
+    const sent = await step(ctx, 'to-owner', 'transfer', TRANSFER_CAP, async () => payment(poolInfo, config.ownerAddress, toOwner));
     if (sent) await book(-toOwner);
   }
   await nudgeHolders({ ctx, poolInfo, splitter, step, record });
@@ -171,10 +195,10 @@ async function recipientCycle({ ctxTrading, ctxFee, poolInfo, config, step, reco
   // The split is written before any transfer, so the record says what was meant even if one fails.
   await record({ claimedRaw: String(claimed), toTradingRaw: String(toTrading), toOwnerRaw: String(toOwner) });
   if (toTrading > 0n) {
-    const sent = await step(ctxFee, 'to-trading', 'transfer', 200_000n, async () => payment(poolInfo, trading, toTrading));
+    const sent = await step(ctxFee, 'to-trading', 'transfer', TRANSFER_CAP, async () => payment(poolInfo, trading, toTrading));
     if (sent) await book(toTrading);
   }
-  if (toOwner > 0n) await step(ctxFee, 'to-owner', 'transfer', 200_000n, async () => payment(poolInfo, config.ownerAddress, toOwner));
+  if (toOwner > 0n) await step(ctxFee, 'to-owner', 'transfer', TRANSFER_CAP, async () => payment(poolInfo, config.ownerAddress, toOwner));
   return { claimedRaw: claimed, toTradingRaw: toTrading, toOwnerRaw: toOwner };
 }
 

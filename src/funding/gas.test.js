@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { MaxUint256, Wallet, ZeroAddress } = require('ethers');
-const { ERC20 } = require('../montra/abi');
+const { ERC20, LENS } = require('../montra/abi');
 const { PERMIT2, UNIVERSAL_ROUTER } = require('../montra/universal');
 const { createSendContext } = require('../send/context');
 const { buildAllowlist, guardAllowlist } = require('../send/allowlist');
@@ -11,6 +11,7 @@ const { getState, patchState } = require('../db/state');
 const { topUpGas, gasRouteFor } = require('./gas');
 const { startMongo } = require('../../test/helpers/mongo');
 const { fakeClock } = require('../../test/helpers/clock');
+const { overlayRpc } = require('../../test/helpers/fakeRpc');
 const { W, TRADING_KEY, liveWorld, liveConfig } = require('../../test/helpers/liveWorld');
 
 const trading = new Wallet(TRADING_KEY);
@@ -85,6 +86,18 @@ test('topUpGas runs at most once an hour, never for a HYPE quote, and not above 
   const n = await setup({ quote: 'native' });
   assert.equal(await topUpGas({ ctxTrading: n.ctx, poolInfo: n.poolInfo, config: n.config, db, balances: low }), null);
   await patchState(db, { lastGasTopupAt: null });
+});
+
+test('item 12: with no gas route known, lastGasTopupAt is patched before the refusal, so it is tried (and warned) once an hour, not every tick', async () => {
+  const s = await setup();
+  const tokenView = LENS.getFunction('tokenView').selector;
+  s.ctx.read = overlayRpc(s.world.rpc, { eth_call: (p, next) => (String(p[0].data).startsWith(tokenView) ? Promise.reject(new Error('lens down')) : next()) });
+  const balances = { quoteRaw: 100n * E18, tokenRaw: 0n, hypeRaw: 0n };
+  await assert.rejects(topUpGas({ ctxTrading: s.ctx, poolInfo: s.poolInfo, config: s.config, db, balances }), /no gas route/);
+  assert.ok((await getState(db, s.config)).lastGasTopupAt instanceof Date);
+  s.clock.advance(5000);
+  assert.equal(await topUpGas({ ctxTrading: s.ctx, poolInfo: s.poolInfo, config: s.config, db, balances }), null, 'the next tick does not throw again');
+  assert.equal(s.world.sent.length, 0);
 });
 
 test('topUpGas refuses to spend over GAS_TOPUP_MAX_QUOTE, sends nothing and does not retry within the hour', async () => {
