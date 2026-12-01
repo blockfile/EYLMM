@@ -7,7 +7,7 @@ const { RpcError } = require('../rpc/client');
 const { createSendContext } = require('../send/context');
 const { settleSend, runStep } = require('../send/steps');
 const { buildHypeTransfer } = require('../montra/trade');
-const { buildAllowlist, guardAllowlist, NotAllowedError } = require('../send/allowlist');
+const { buildAllowlist, NotAllowedError } = require('../send/allowlist');
 const { createSendsRepo } = require('../db/sends');
 const { liveSwap, resolvePendingTrades, BarredError, STUCK_AFTER } = require('./live');
 const { startMongo } = require('../../test/helpers/mongo');
@@ -27,8 +27,8 @@ function setup({ quote = 'native', env = {}, allowFor = trading.address, dryRun 
   const world = liveWorld({ now: clock.now, quote });
   const config = liveConfig({ LIVE_SWAPS_ALLOWED: 'true', ...env });
   const poolInfo = world.poolInfo();
-  const ctx = createSendContext({ config, wallet: trading, repo: createSendsRepo(db), dryRun, read: world.rpc, sendRpc: world.rpc, now: clock.now, sleep: clock.sleep });
-  ctx.sender = guardAllowlist(ctx.sender, buildAllowlist({ poolInfo, tradingAddress: allowFor, ownerAddress: W.owner }));
+  const allowlist = buildAllowlist({ poolInfo, tradingAddress: allowFor, ownerAddress: W.owner });
+  const ctx = createSendContext({ config, wallet: trading, repo: createSendsRepo(db), dryRun, allowlist, read: world.rpc, sendRpc: world.rpc, now: clock.now, sleep: clock.sleep });
   return { clock, world, config, poolInfo, ctx };
 }
 

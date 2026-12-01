@@ -5,7 +5,7 @@ const { AbiCoder, MaxUint256, Wallet, ZeroAddress } = require('ethers');
 const { ERC20, HOOK, ROUTER, SPLITTER, TOKEN } = require('../montra/abi');
 const { PERMIT2, UNIVERSAL_ROUTER, MAX_UINT160, encodeExactIn, buildExecute } = require('../montra/universal');
 const { buildBuy, buildSell, buildApprove, buildTransfer, buildHypeTransfer } = require('../montra/trade');
-const { buildAllowlist, guardAllowlist, NotAllowedError } = require('./allowlist');
+const { buildAllowlist, guardAllowlist, deferredAllowlist, NotAllowedError } = require('./allowlist');
 const { SendError } = require('./sender');
 const { W, TRADING_KEY, FEE_KEY, liveWorld } = require('../../test/helpers/liveWorld');
 
@@ -200,4 +200,21 @@ test('check is total: malformed input is a NotAllowedError, never a plain error'
   const dirty = buildApprove({ token: W.quote, spender: W.router, amount: 1n });
   dirty.data = dirty.data.slice(0, 10) + 'ff' + dirty.data.slice(12);
   refused(a, trading.address, dirty);
+});
+
+// Final review item 16: agent.js builds its live send contexts before the pool is known, so they
+// get a deferred allowlist: it refuses everything until the agent sets the real one, once.
+test('item 16: a deferred allowlist refuses every transaction until set, then checks as the real one; it is never swapped', () => {
+  const later = deferredAllowlist();
+  const sell = buildSell(swapArgs(erc));
+  refused(later, trading.address, sell, /not built yet/);
+  assert.equal(later.isSet(), false);
+  const real = list(erc);
+  later.set(real);
+  assert.equal(later.isSet(), true);
+  assert.equal(later.allows(trading.address, sell), true);
+  refused(later, fee.address, call(W.hook, HOOK, 'updateRecipient', [erc.poolId, W.stranger]), /claim/);
+  later.set(real); // the same list again: harmless (both contexts share one)
+  assert.throws(() => later.set(list(hype)), /already set/);
+  assert.throws(() => deferredAllowlist().set({}), /needs an allowlist/);
 });

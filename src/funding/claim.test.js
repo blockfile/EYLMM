@@ -36,9 +36,7 @@ function setup({ quote = 'native', env, world: worldOpts = {} }) {
   const poolInfo = world.poolInfo();
   const allowlist = buildAllowlist({ poolInfo, tradingAddress: trading.address, feeAddress: fee.address, ownerAddress: config.ownerAddress, splitter: config.funding.splitter });
   const ctx = (wallet) => {
-    const c = createSendContext({ config, wallet, repo: createSendsRepo(db), dryRun: false, read: world.rpc, sendRpc: world.rpc, now: clock.now, sleep: clock.sleep });
-    c.sender = guardAllowlist(c.sender, allowlist);
-    return c;
+    return createSendContext({ config, wallet, repo: createSendsRepo(db), dryRun: false, allowlist, read: world.rpc, sendRpc: world.rpc, now: clock.now, sleep: clock.sleep });
   };
   return { clock, world, config, poolInfo, ctxTrading: ctx(trading), ctxFee: ctx(fee) };
 }

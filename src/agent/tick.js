@@ -135,12 +135,25 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       poolInfo: info, tradingAddress, feeAddress, ownerAddress: config.ownerAddress,
       splitter: config.funding.mode === 'splitter' ? config.funding.splitter : null, gasRoute,
     });
-    for (const c of [ctxs.trading, ctxs.fee]) if (c) c.sender = guardAllowlist(c.sender, allowlist);
     await patchState(db, { info: { version: VERSION, tradingAddress, pool: publicPool(info) } });
     await clampStoredLimits(state);
     prevSnapshot = await latestSnapshot(db);
     points = await snapshotsSince(db, new Date(now() - DAY_MS), { projection: { _id: 0, at: 1, blockTime: 1, mid: 1 } });
+    // Last, after everything that can fail (a failed init is retried, and must not wrap twice).
+    installAllowlist(allowlist);
     poolInfo = info;
+  }
+
+  // The send allowlist on both senders (spec 6.3). A context built with a deferred allowlist (as
+  // agent.js builds them: its sender is guarded from construction) gets the real list set in it; a
+  // context built with no allowlist at all (a dry one) has its sender wrapped here; one built with a
+  // fixed allowlist is already guarded and left as it is. Nothing is wrapped twice.
+  function installAllowlist(allowlist) {
+    for (const c of [ctxs.trading, ctxs.fee]) {
+      if (!c) continue;
+      if (c.allowlist && typeof c.allowlist.set === 'function') c.allowlist.set(allowlist);
+      else if (!c.allowlist) c.sender = guardAllowlist(c.sender, allowlist);
+    }
   }
 
   async function recipientIsTrading(pool) {

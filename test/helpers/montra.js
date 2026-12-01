@@ -255,9 +255,14 @@ function memorySends() {
   };
 }
 
+// An allowlist that allows every transaction: only for the transport tests here (sender, steps,
+// ledger), which send arbitrary transactions. A live context needs an allowlist (createSendContext);
+// the real one has its own tests in src/send/allowlist.test.js.
+const ALLOW_ALL = Object.freeze({ check() {} });
+
 // A send context on the fake world: live by default, `dryRun: true` for a dry one.
-function testContext({ world, config = testConfig(), wallet = new Wallet(TEST_KEY), repo = memorySends(), clock = fakeClock(), dryRun = false } = {}) {
-  return createSendContext({ config, wallet, repo, dryRun, read: world.rpc, sendRpc: world.rpc, sleep: clock.sleep, now: clock.now });
+function testContext({ world, config = testConfig(), wallet = new Wallet(TEST_KEY), repo = memorySends(), clock = fakeClock(), dryRun = false, allowlist = ALLOW_ALL } = {}) {
+  return createSendContext({ config, wallet, repo, dryRun, allowlist, read: world.rpc, sendRpc: world.rpc, sleep: clock.sleep, now: clock.now });
 }
 
-module.exports = { A, POOL, TEST_KEY, TEST_ENV, TRANSFER,montraWorld, testConfig, testContext, memorySends, poolOf, log };
+module.exports = { A, POOL, TEST_KEY, TEST_ENV, TRANSFER, montraWorld, testConfig, testContext, memorySends, poolOf, log, ALLOW_ALL };

@@ -5,7 +5,7 @@ const { MaxUint256, Wallet, ZeroAddress } = require('ethers');
 const { ERC20, LENS } = require('../montra/abi');
 const { PERMIT2, UNIVERSAL_ROUTER } = require('../montra/universal');
 const { createSendContext } = require('../send/context');
-const { buildAllowlist, guardAllowlist } = require('../send/allowlist');
+const { buildAllowlist } = require('../send/allowlist');
 const { createSendsRepo } = require('../db/sends');
 const { getState, patchState } = require('../db/state');
 const { topUpGas, gasRouteFor } = require('./gas');
@@ -28,8 +28,8 @@ async function setup({ quote = 'erc20', env = {} } = {}) {
   const config = liveConfig({ LIVE_SWAPS_ALLOWED: 'true', GAS_TOPUP_MAX_QUOTE: '50', ...env });
   const poolInfo = world.poolInfo();
   const gasRoute = await gasRouteFor({ rpc: world.rpc, poolInfo, config });
-  const ctx = createSendContext({ config, wallet: trading, repo: createSendsRepo(db), dryRun: false, read: world.rpc, sendRpc: world.rpc, now: clock.now, sleep: clock.sleep });
-  ctx.sender = guardAllowlist(ctx.sender, buildAllowlist({ poolInfo, tradingAddress: trading.address, gasRoute }));
+  const allowlist = buildAllowlist({ poolInfo, tradingAddress: trading.address, gasRoute });
+  const ctx = createSendContext({ config, wallet: trading, repo: createSendsRepo(db), dryRun: false, allowlist, read: world.rpc, sendRpc: world.rpc, now: clock.now, sleep: clock.sleep });
   await getState(db, config);
   return { clock, world, config, poolInfo, ctx, gasRoute };
 }

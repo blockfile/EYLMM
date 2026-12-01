@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { Wallet, keccak256 } = require('ethers');
 const { createSendContext } = require('../send/context');
+const { buildAllowlist } = require('../send/allowlist');
 const { runStep } = require('../send/steps');
 const { buildHypeTransfer } = require('../montra/trade');
 const { createSendsRepo } = require('../db/sends');
@@ -27,7 +28,8 @@ function setup() {
   world.setHype(trading.address, 10n ** 19n);
   world.setHype(fee.address, 10n ** 19n);
   const config = liveConfig({ LIVE_SWAPS_ALLOWED: 'true' });
-  const ctx = (wallet, dryRun = false) => createSendContext({ config, wallet, repo: createSendsRepo(db), dryRun, read: world.rpc, sendRpc: world.rpc, now: clock.now, sleep: clock.sleep });
+  const allowlist = buildAllowlist({ poolInfo: world.poolInfo(), tradingAddress: trading.address, feeAddress: fee.address, ownerAddress: W.owner });
+  const ctx = (wallet, dryRun = false) => createSendContext({ config, wallet, repo: createSendsRepo(db), dryRun, allowlist, read: world.rpc, sendRpc: world.rpc, now: clock.now, sleep: clock.sleep });
   return { clock, world, config, ctx };
 }
 

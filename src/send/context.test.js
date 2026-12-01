@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { Wallet, getAddress } = require('ethers');
 const { createSendContext } = require('./context');
-const { DryRunError } = require('./dryrun');
+const { NotAllowedError, deferredAllowlist } = require('./allowlist');
 const { buildHypeTransfer } = require('../montra/trade');
 const { A, TEST_KEY, montraWorld, testConfig, testContext } = require('../../test/helpers/montra');
 const { fakeRpc } = require('../../test/helpers/fakeRpc');
@@ -18,26 +18,57 @@ test('dryRun must be given as true or false', () => {
   assert.throws(() => createSendContext({ config: testConfig(), wallet, read: rpc, sendRpc: rpc, dryRun: 'false' }), /needs dryRun/);
 });
 
-test('a dry-run context refuses every send method before the network', async () => {
-  const inner = fakeRpc({ eth_sendRawTransaction: () => '0xhash', eth_chainId: () => '0x1863d' });
+// The send transport, not the allowlist, is under test here: allowlist.test.js has its own tests.
+const ALLOW_ALL = { check() {} };
+const BLOCK = { number: '0x10', timestamp: '0x1', baseFeePerGas: '0x3b9aca00' };
+
+test('a dry-run context signs but never broadcasts, and exposes no raw send RPC', async () => {
+  const inner = fakeRpc({ eth_sendRawTransaction: () => '0xhash', eth_getBlockByNumber: () => BLOCK, eth_getTransactionCount: () => '0x0' });
   const ctx = createSendContext({ config: testConfig(), wallet, read: inner, sendRpc: inner, dryRun: true });
   assert.equal(ctx.dryRun, true);
-  await assert.rejects(ctx.sendRpc.call('eth_sendRawTransaction', ['0x02']), (e) => e instanceof DryRunError);
-  assert.equal(await ctx.sendRpc.call('eth_chainId'), '0x1863d');
-  assert.deepEqual(inner.calls.map((c) => c.method), ['eth_chainId']);
+  assert.equal(ctx.sendRpc, undefined, 'the unguarded send RPC is not on the context');
+  const out = await ctx.sender.send({ wallet, tx: { ...buildHypeTransfer({ to: A.dead, amount: 1n }), gasLimit: 21000n }, kind: 'transfer' });
+  assert.equal(out.dryRun, true);
+  assert.ok(!inner.calls.some((c) => c.method === 'eth_sendRawTransaction'));
+});
+
+test('item 16: a live context needs an allowlist, and its sender is guarded by it at construction', async () => {
+  const rpc = fakeRpc({});
+  assert.throws(() => createSendContext({ config: testConfig(), wallet, read: rpc, sendRpc: rpc, dryRun: false }), /live context .*needs an allowlist/);
+  assert.throws(() => createSendContext({ config: testConfig(), wallet, read: rpc, sendRpc: rpc, dryRun: false, allowlist: {} }), /needs an allowlist/);
+  const refuseAll = { check: () => { throw new NotAllowedError('nothing is allowed here'); } };
+  const ctx = createSendContext({ config: testConfig(), wallet, read: rpc, sendRpc: rpc, dryRun: false, allowlist: refuseAll });
+  assert.equal(ctx.sendRpc, undefined);
+  await assert.rejects(ctx.sender.send({ wallet, tx: { ...buildHypeTransfer({ to: A.dead, amount: 1n }), gasLimit: 21000n }, kind: 'transfer' }), NotAllowedError);
+  assert.equal(rpc.calls.length, 0, 'refused before any read, signature or send');
+  // A deferred allowlist (the agent builds it once the pool is known) refuses everything until set.
+  const later = deferredAllowlist();
+  const waiting = createSendContext({ config: testConfig(), wallet, read: rpc, sendRpc: rpc, dryRun: false, allowlist: later });
+  await assert.rejects(waiting.sender.send({ wallet, tx: { ...buildHypeTransfer({ to: A.dead, amount: 1n }), gasLimit: 21000n }, kind: 'transfer' }), /not built yet/);
+  assert.equal(waiting.allowlist, later, 'the agent sets it through the context');
 });
 
 test('reads go to READ_RPC_URL on a read-only client; sends go to MONTRA_RPC_URL', async () => {
   const config = testConfig({ MONTRA_RPC_URL: 'https://send.invalid', READ_RPC_URL: 'https://read.invalid' });
+  const answers = {
+    read: { eth_chainId: '0xread', eth_getBlockByNumber: BLOCK, eth_getTransactionReceipt: { status: '0x1', blockNumber: '0x10', logs: [], gasUsed: '0x5208', effectiveGasPrice: '0x1' } },
+    send: { eth_getTransactionCount: '0x0', eth_sendRawTransaction: '0xsent' },
+  };
   const f = fakeFetch([(url, init) => {
+    const side = url.includes('read') ? 'read' : 'send';
     const body = JSON.parse(init.body);
-    return { json: { jsonrpc: '2.0', id: body.id, result: url.includes('read') ? '0xread' : '0xsent' } };
+    const one = (b) => (Object.hasOwn(answers[side], b.method)
+      ? { jsonrpc: '2.0', id: b.id, result: answers[side][b.method] }
+      : { jsonrpc: '2.0', id: b.id, error: { code: -32601, message: `${side} has no ${b.method}` } });
+    return { json: Array.isArray(body) ? body.map(one) : one(body) };
   }]);
-  const ctx = createSendContext({ config, wallet, dryRun: false, fetchImpl: f });
+  const ctx = createSendContext({ config, wallet, dryRun: false, allowlist: ALLOW_ALL, fetchImpl: f });
   assert.equal(await ctx.read.call('eth_chainId'), '0xread');
   await assert.rejects(ctx.read.call('eth_sendRawTransaction', ['0x02']), /read-only/);
-  assert.equal(await ctx.sendRpc.call('eth_sendRawTransaction', ['0x02']), '0xsent');
-  assert.deepEqual(f.seen.map((s) => s.url), ['https://read.invalid', 'https://send.invalid']);
+  await ctx.sender.send({ wallet, tx: { ...buildHypeTransfer({ to: A.dead, amount: 1n }), gasLimit: 21000n }, kind: 'transfer' });
+  const methodsAt = (u) => f.seen.filter((s) => s.url === u).flatMap((s) => [].concat(JSON.parse(s.init.body)).map((b) => b.method));
+  assert.deepEqual(methodsAt('https://send.invalid'), ['eth_getTransactionCount', 'eth_sendRawTransaction']);
+  assert.ok(methodsAt('https://read.invalid').includes('eth_getTransactionReceipt'));
 });
 
 test('addresses() loads Montra\'s registry once and caches it', async () => {

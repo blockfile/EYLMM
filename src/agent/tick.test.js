@@ -6,8 +6,7 @@ const { HOLDERS, HOOK, LENS } = require('../montra/abi');
 const { RpcError } = require('../rpc/client');
 const { buildHypeTransfer } = require('../montra/trade');
 const { shortHash } = require('../market/price');
-const { DryRunError } = require('../send/dryrun');
-const { NotAllowedError } = require('../send/allowlist');
+const { NotAllowedError, buildAllowlist, deferredAllowlist } = require('../send/allowlist');
 const { createSendContext } = require('../send/context');
 const { runStep } = require('../send/steps');
 const { createSendsRepo } = require('../db/sends');
@@ -41,18 +40,21 @@ test.before(async () => { mongo = await startMongo(); db = mongo.db; });
 test.beforeEach(async () => { await db.dropDatabase(); await ensureIndexes(db); });
 test.after(async () => { await mongo.stop(); });
 
-// One agent on the fake chain. Each context's sender is wrapped in a spy before the agent wraps it
-// again in the allowlist, so `sends` (trading) and `feeSends` hold every send that reached the real
-// sender, and `resends` every re-send of held bytes from either. The contexts are dry unless the environment allows a live action, as agent.js builds them.
+// One agent on the fake chain, its contexts built as agent.js builds them: dry unless the
+// environment allows a live action, each sender guarded at construction by one shared deferred
+// allowlist that the agent's init() sets. Each guarded sender is wrapped in a spy, so `sends`
+// (trading) and `feeSends` hold every send handed to the sender, and `resends` every re-send of
+// held bytes from either (a refused one too: it never reaches signing).
 async function agentFor({ env = {}, world: worldOpts = {}, switches = null, anthropicClient = null, readRpc = null, sleep = null, withFee = false } = {}) {
   const clock = fakeClock(Date.parse('2026-12-01T12:00:00Z'));
   const world = liveWorld({ now: clock.now, ...worldOpts });
   const config = liveConfig(env);
   const log = quietLog();
   const dryRun = !(config.live.swapsAllowed || (config.live.fundingAllowed && config.funding.mode !== 'off'));
+  const allowlist = deferredAllowlist();
   const resends = [];
   const spied = (wallet, into) => {
-    const c = createSendContext({ config, wallet, repo: createSendsRepo(db), dryRun, read: world.rpc, sendRpc: world.rpc, now: clock.now, sleep: clock.sleep });
+    const c = createSendContext({ config, wallet, repo: createSendsRepo(db), dryRun, allowlist, read: world.rpc, sendRpc: world.rpc, now: clock.now, sleep: clock.sleep });
     const inner = c.sender;
     c.sender = { send: (a) => { into.push(a); return inner.send(a); }, resend: (a) => { resends.push(a); return inner.resend(a); } };
     return c;
@@ -86,6 +88,11 @@ async function dipAndTick(a, { lock = true } = {}) {
 }
 
 const sendCalls = (world) => world.rpc.calls.filter((c) => c.method === 'eth_sendRawTransaction');
+// A live context of an earlier run (its sends are the test's setup), on the same allowlist the agent builds.
+const earlierContext = (a) => createSendContext({
+  config: a.config, wallet: trading, repo: createSendsRepo(db), dryRun: false, read: a.world.rpc, sendRpc: a.world.rpc, now: a.clock.now, sleep: a.clock.sleep,
+  allowlist: buildAllowlist({ poolInfo: a.world.poolInfo(), tradingAddress: trading.address, ownerAddress: W.owner }),
+});
 const lock = (a) => acquireLock(db, OWNER, 60_000, { nowMs: a.clock.now() });
 const waitFor = async (check) => { for (let i = 0; i < 200 && !(await check()); i += 1) await new Promise((r) => setImmediate(r)); };
 const ADDRESS = /0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/;
@@ -117,11 +124,13 @@ test('ticks on the fake chain reach a paper fill, and with the live switches off
   const types = new Set((await db.collection('events').find().toArray()).map((e) => e.type));
   for (const t of ['tick', 'decision', 'trade']) assert.ok(types.has(t), `a ${t} event`);
 
-  // Live off: the sender was never reached, nothing was broadcast, and the send RPC refuses.
+  // Live off: the sender was never reached, nothing was broadcast, the context is dry, and no raw
+  // send RPC is exposed on it (guardSends' DryRunError fence is tested in dryrun.test.js).
   assert.equal(a.sends.length, 0);
   assert.equal(a.world.attempts.length, 0);
   assert.equal(sendCalls(a.world).length, 0);
-  await assert.rejects(a.ctx.sendRpc.call('eth_sendRawTransaction', ['0x00']), DryRunError);
+  assert.equal(a.ctx.dryRun, true);
+  assert.equal(a.ctx.sendRpc, undefined);
 });
 
 test('with LIVE_SWAPS_ALLOWED but the runtime switch off, it still trades on paper only', async () => {
@@ -204,7 +213,7 @@ test('start() settles an unsettled send before the first tick, which then books 
   const expectedOutRaw = a.world.outFor('buy', amountIn);
   const proposal = { action: 'buy', amountInRaw: amountIn, expectedOutRaw, minOutRaw: (expectedOutRaw * 99n) / 100n, impactBps: 1 };
   a.world.state.next = { hold: true };
-  const pending = await liveSwap({ ctx: a.ctx, db, poolInfo: a.world.poolInfo(), proposal, decisionId: decision.id, config: a.config });
+  const pending = await liveSwap({ ctx: earlierContext(a), db, poolInfo: a.world.poolInfo(), proposal, decisionId: decision.id, config: a.config });
   assert.equal(pending.status, 'pending');
   await insertTrade(db, pending);
   a.world.land(pending.txHash);
@@ -369,7 +378,7 @@ test('no funding cycle starts while a funding send may still land', async () => 
   // A previous cycle whose last send went out and was never seen again.
   await nextSeq(db, 'funding'); // the next cycle would be #2, so a second cycle would show
   await insertFunding(db, { id: 1, mode: 'splitter' });
-  const earlier = createSendContext({ config: a.config, wallet: trading, repo: createSendsRepo(db), dryRun: false, read: a.world.rpc, sendRpc: a.world.rpc, now: a.clock.now, sleep: a.clock.sleep });
+  const earlier = earlierContext(a);
   a.world.state.next = { hold: true };
   await assert.rejects(runStep(earlier, {
     cycleId: 'funding:1', leg: 'funding', step: 'to-owner', kind: 'transfer', cap: 21000n,
@@ -387,14 +396,18 @@ test('every live send context, trading and fee, is behind the allowlist: a trans
     env: { LIVE_SWAPS_ALLOWED: 'true', LIVE_FUNDING_ALLOWED: 'true', FUNDING_MODE: 'recipient', AI_MAX_CAPITAL_QUOTE: '1000000', OWNER_ADDRESS: W.owner },
     world: { recipient: fee.address }, withFee: true,
   });
+  const persist = async () => {};
+  const toOwner = { ...buildHypeTransfer({ to: W.owner, amount: 1n }), gasLimit: 21000n };
+  // Before the agent has resolved the pool, the deferred allowlist refuses even what it will allow.
+  await assert.rejects(a.ctx.sender.send({ wallet: trading, tx: toOwner, kind: 'transfer', persist }), /not built yet/);
   await lock(a);
   await a.agent.tick();
-  const persist = async () => {};
+  assert.equal(a.ctx.allowlist.isSet(), true, 'init() set the real list');
+  const calls = a.world.rpc.calls.length;
   await assert.rejects(a.ctx.sender.send({ wallet: trading, tx: { ...buildHypeTransfer({ to: W.stranger, amount: 1n }), gasLimit: 21000n }, kind: 'transfer', persist }), NotAllowedError);
   const redirect = { to: W.hook, data: HOOK.encodeFunctionData('updateRecipient', [a.world.pool.poolId, W.stranger]), value: 0n, gasLimit: 100_000n };
   await assert.rejects(a.feeCtx.sender.send({ wallet: fee, tx: redirect, kind: 'trade', persist }), NotAllowedError);
-  assert.equal(a.sends.length, 0);
-  assert.equal(a.feeSends.length, 0);
+  assert.equal(a.world.rpc.calls.length, calls, 'refused before any nonce read, signature or send');
   assert.equal(a.world.attempts.length, 0);
 });
 
@@ -459,7 +472,7 @@ test('with LIVE_SWAPS_ALLOWED but the swaps switch off, held trade bytes whose n
 test('with its switch off, a held send whose receipt exists is settled from the receipt alone', async () => {
   const a = await startOnce({ env: { LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner } });
   a.world.setHype(trading.address, 1000n * E18);
-  const earlier = createSendContext({ config: a.config, wallet: trading, repo: createSendsRepo(db), dryRun: false, read: a.world.rpc, sendRpc: a.world.rpc, now: a.clock.now, sleep: a.clock.sleep });
+  const earlier = earlierContext(a);
   a.world.state.next = { hold: true };
   await assert.rejects(runStep(earlier, {
     cycleId: 'trade:6', leg: 'swap', step: 'swap', kind: 'transfer', cap: 21000n,
@@ -739,7 +752,7 @@ test('item 3: a pending live trade whose receipt cannot be read as a fill never 
   a.world.setHype(trading.address, 1000n * E18);
   // A previous run's swap row is mined, but its receipt has no Swap log (here: a plain transfer).
   const decision = await insertDecision(db, { at: new Date(a.clock.now()), mode: 'live', outcome: 'live_pending', proposal: null, checks: [], tradeId: null, error: null });
-  const earlier = createSendContext({ config: a.config, wallet: trading, repo: createSendsRepo(db), dryRun: false, read: a.world.rpc, sendRpc: a.world.rpc, now: a.clock.now, sleep: a.clock.sleep });
+  const earlier = earlierContext(a);
   const r = await runStep(earlier, { cycleId: `trade:${decision.id}`, leg: 'swap', step: 'swap', kind: 'transfer', cap: 21000n, build: async () => buildHypeTransfer({ to: W.owner, amount: 1n }) });
   const t = await insertTrade(db, { id: null, mode: 'live', decisionId: decision.id, side: 'buy', status: 'pending', amountInRaw: '1', expectedOutRaw: '1', minOutRaw: '1', impactBps: 1, txHash: r.hash, at: new Date(a.clock.now()) });
   await lock(a);

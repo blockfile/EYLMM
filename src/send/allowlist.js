@@ -237,4 +237,29 @@ function guardAllowlist(sender, allowlist) {
   };
 }
 
-module.exports = { buildAllowlist, guardAllowlist, NotAllowedError };
+// The allowlist a live send context is built with before the pool is known (final review item 16):
+// agent.js builds both contexts at start, and only the agent's init() resolves the pool the real
+// list is made from. Until set() it refuses every transaction; set() takes the real list once (the
+// same list again is harmless, as both contexts share one), and a different list is refused, so
+// the list in force is never swapped.
+function deferredAllowlist() {
+  let current = null;
+  const self = {
+    isSet: () => current !== null,
+    set(list) {
+      if (!list || typeof list.check !== 'function') throw new Error('deferredAllowlist.set needs an allowlist (buildAllowlist)');
+      if (current && current !== list) throw new Error('the send allowlist is already set: it is never swapped');
+      current = list;
+    },
+    check(from, tx) {
+      if (!current) throw new NotAllowedError('the send allowlist is not built yet (the agent has not resolved the pool): nothing is signed before it is');
+      current.check(from, tx);
+    },
+    allows(from, tx) {
+      try { self.check(from, tx); return true; } catch { return false; }
+    },
+  };
+  return self;
+}
+
+module.exports = { buildAllowlist, guardAllowlist, deferredAllowlist, NotAllowedError };

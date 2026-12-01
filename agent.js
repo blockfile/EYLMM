@@ -9,6 +9,7 @@ const { createLog } = require('./src/log');
 const { connect, ensureIndexes } = require('./src/db');
 const { createRpc } = require('./src/rpc/client');
 const { createSendContext } = require('./src/send/context');
+const { deferredAllowlist } = require('./src/send/allowlist');
 const { createSendsRepo } = require('./src/db/sends');
 const { createAgent } = require('./src/agent/tick');
 
@@ -26,7 +27,10 @@ async function main() {
     // cycle, so both keys are needed for anything to be signed.
     const fundingAllowed = config.live.fundingAllowed && config.funding.mode !== 'off';
     const dryRun = !(config.live.swapsAllowed || fundingAllowed);
-    const ctx = (wallet) => (wallet ? createSendContext({ config, wallet, repo, dryRun, read: readRpc }) : null);
+    // Both senders are behind the send allowlist from construction. Its list is built from the
+    // pool, which the agent resolves at start: until then the deferred allowlist refuses everything.
+    const allowlist = deferredAllowlist();
+    const ctx = (wallet) => (wallet ? createSendContext({ config, wallet, repo, dryRun, allowlist, read: readRpc }) : null);
     const agent = createAgent({
       config, db, readRpc, sendCtxs: { trading: ctx(wallets.trading), fee: ctx(wallets.fee) }, wallets,
       anthropicClient: config.anthropicApiKey ? new Anthropic({ apiKey: config.anthropicApiKey }) : null, log,
