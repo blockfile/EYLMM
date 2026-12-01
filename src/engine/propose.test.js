@@ -77,3 +77,18 @@ test('a buy carries the buy fee it pays, which is higher inside an anti-snipe wi
   const p = await propose(rpc, { poolRead: { ...poolRead, buyFee: 30000 } });
   assert.equal(p.feePips, 30000);
 });
+
+test('a buy of 0.1 quote is exactly 0.1 in raw units, not rounded up by the double', async () => {
+  const { rpc } = routerRpc({ quote });
+  const p = await propose(rpc, { signal: signal({ sizeQuote: 0.1 }) });
+  assert.equal(p.amountInRaw, 10n ** 17n);
+});
+
+test('a buy sized at exactly MAX_TRADE_QUOTE never exceeds that cap in raw units', async () => {
+  const { toRaw } = require('../market/price');
+  const { rpc } = routerRpc({ quote });
+  const cap = 50.1;
+  const p = await propose(rpc, { signal: signal({ sizeQuote: cap }) });
+  assert.ok(p.amountInRaw <= toRaw(cap, poolInfo.quoteDecimals), `${p.amountInRaw} exceeds the cap`);
+  assert.equal(p.amountInRaw, toRaw(cap, poolInfo.quoteDecimals));
+});

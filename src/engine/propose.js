@@ -2,8 +2,8 @@
 const { toNum, toRaw, impactBps } = require('../market/price');
 const { quoteExactInAt } = require('../market/pool');
 
-// A JS number to raw units via a fixed-point string (never exponent notation).
-const rawOf = (value, decimals) => toRaw(value.toFixed(Math.min(decimals, 20)), decimals);
+// A number or decimal string to raw units, truncated, never rounded up (see toRaw).
+const rawOf = (value, decimals) => toRaw(value, decimals);
 
 function waitProposal(signal, poolRead, reason = signal.reason) {
   return {
