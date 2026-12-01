@@ -39,9 +39,45 @@ test('a wait proposal is never checked', () => {
 });
 
 test('a check that throws fails closed', () => {
-  const r = runChecks(riskCtx({ balances: { quoteRaw: 'not a number' } }));
-  const bal = r.results.find((x) => x.code === 'balance');
-  assert.equal(bal.ok, false);
-  assert.match(bal.detail, /^check failed/);
+  // limits: null makes opposite_side_gap throw. (balance no longer throws on bad input; it returns a block.)
+  const r = runChecks(Object.assign(riskCtx(), { limits: null }));
+  const gap = r.results.find((x) => x.code === 'opposite_side_gap');
+  assert.equal(gap.ok, false);
+  assert.match(gap.detail, /^check failed/);
   assert.equal(r.ok, false);
+});
+
+// Fix round 1: one runChecks case per malformed input that the old code let through
+const failedCodes = (r) => r.results.filter((x) => !x.ok).map((x) => x.code);
+
+test('a missing day-start capital stops the run (daily_loss)', () => {
+  const r = runChecks(riskCtx({ dayStartCapitalQuote: undefined }));
+  assert.equal(r.ok, false);
+  assert.ok(failedCodes(r).includes('daily_loss'));
+});
+
+test('a missing quote-currency flag stops a whole-balance native buy from spending the gas reserve (balance)', () => {
+  const r = runChecks(riskCtx({
+    quoteIsNative: undefined, balances: { quoteRaw: 10n * E18, hypeRaw: 10n * E18 }, proposal: { amountInRaw: 10n * E18 },
+  }));
+  assert.equal(r.ok, false);
+  assert.ok(failedCodes(r).includes('balance'));
+});
+
+test('a missing last-sell time stops a buy inside the 10-minute gap (opposite_side_gap)', () => {
+  const r = runChecks(riskCtx({ lastSellAt: undefined }));
+  assert.equal(r.ok, false);
+  assert.ok(failedCodes(r).includes('opposite_side_gap'));
+});
+
+test('a blank net-buy history stops a buy (net_buy)', () => {
+  const r = runChecks(riskCtx({ netBuy24hQuote: ' ' }));
+  assert.equal(r.ok, false);
+  assert.ok(failedCodes(r).includes('net_buy'));
+});
+
+test('a missing state stops the run (paused)', () => {
+  const r = runChecks(Object.assign(riskCtx(), { state: undefined }));
+  assert.equal(r.ok, false);
+  assert.ok(failedCodes(r).includes('paused'));
 });

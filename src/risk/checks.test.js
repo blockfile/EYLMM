@@ -212,3 +212,49 @@ test('band_in_range: stage 1 passes; the hook point blocks when a band covers th
   ok(C.band_in_range(riskCtx()), 'band_in_range');
   blocked(C.band_in_range(riskCtx({ bandInRange: true })), 'band_in_range');
 });
+
+// Fix round 1: malformed inputs block (the brief's rule: missing, NaN or malformed blocks)
+const withState = (v) => Object.assign(riskCtx(), { state: v });
+
+test('paused: a missing or non-object state blocks', () => {
+  for (const v of [undefined, null, 'calm', 0, []]) blocked(C.paused(withState(v)), 'paused');
+});
+
+test('daily_loss: a missing, NaN, non-number or non-positive day-start blocks; only null means no day-start yet', () => {
+  for (const v of [undefined, NaN, '100', true, 0, -5]) blocked(C.daily_loss(riskCtx({ dayStartCapitalQuote: v, capitalQuote: 95 })), 'daily_loss');
+  ok(C.daily_loss(riskCtx({ dayStartCapitalQuote: null, capitalQuote: 95 })), 'daily_loss');
+});
+
+test('balance: a missing or empty gas reserve blocks; a bigint or decimal-string reserve is read', () => {
+  blocked(C.balance(riskCtx({ gasReserveHype: undefined })), 'balance');
+  blocked(C.balance(riskCtx({ gasReserveHype: '' })), 'balance');
+  ok(C.balance(riskCtx({ gasReserveHype: 0n })), 'balance');
+  ok(C.balance(riskCtx({ gasReserveHype: '50000000000000000' })), 'balance');
+});
+
+test('balance: a missing or non-boolean quoteIsNative blocks, even when quote and HYPE are one balance', () => {
+  const same = { quoteRaw: 10n * E18, hypeRaw: 10n * E18 };
+  blocked(C.balance(riskCtx({ quoteIsNative: undefined, balances: same, proposal: { amountInRaw: 10n * E18 } })), 'balance');
+  blocked(C.balance(riskCtx({ quoteIsNative: 'true', balances: same, proposal: { amountInRaw: 10n * E18 } })), 'balance');
+});
+
+test('gap checks: a missing last-trade time blocks; null means no trade yet; 0, false and text are not times', () => {
+  blocked(C.opposite_side_gap(riskCtx({ lastSellAt: undefined })), 'opposite_side_gap');
+  blocked(C.min_trade_gap(riskCtx({ lastTradeAt: undefined })), 'min_trade_gap');
+  for (const v of [0, false, 'yesterday']) {
+    blocked(C.opposite_side_gap(riskCtx({ lastSellAt: v })), 'opposite_side_gap');
+    blocked(C.min_trade_gap(riskCtx({ lastTradeAt: v })), 'min_trade_gap');
+  }
+  ok(C.min_trade_gap(riskCtx({ lastTradeAt: null })), 'min_trade_gap');
+  ok(C.opposite_side_gap(riskCtx({ lastSellAt: null })), 'opposite_side_gap');
+});
+
+test('history counters: a blank, boolean or array value blocks; it is not zero', () => {
+  for (const v of [' ', false, true, []]) {
+    blocked(C.net_buy(riskCtx({ netBuy24hQuote: v })), 'net_buy');
+    blocked(C.volume_share(riskCtx({ ourVol60mQuote: v })), 'volume_share');
+    blocked(C.window_move(riskCtx({ ourImpact60mBps: v })), 'window_move');
+    blocked(C.trades_per_hour(riskCtx({ tradesLastHour: v })), 'trades_per_hour');
+  }
+  ok(C.trades_per_hour(riskCtx({ tradesLastHour: '19' })), 'trades_per_hour');
+});

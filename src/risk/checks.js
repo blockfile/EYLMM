@@ -13,16 +13,39 @@ const MIN_OPPOSITE_GAP_SEC = 600; // spec 5.2 and 7: never below 10 minutes, wha
 
 const pass = (code, detail = 'ok') => ({ ok: true, code, detail });
 const fail = (code, detail, effect) => (effect ? { ok: false, code, detail, effect } : { ok: false, code, detail });
-const num = (x) => (typeof x === 'number' ? x : x === null || x === undefined || x === '' ? NaN : Number(x));
+const DECIMAL = /^-?\d+(\.\d+)?$/;
+// Strict: a number, a bigint, or a decimal string. Anything else (blank, boolean, array, object) is NaN, which blocks.
+const num = (x) => {
+  if (typeof x === 'number') return x;
+  if (typeof x === 'bigint') return Number(x);
+  if (typeof x === 'string') {
+    const t = x.trim();
+    return DECIMAL.test(t) ? Number(t) : NaN;
+  }
+  return NaN;
+};
 const finite = (...xs) => xs.every(Number.isFinite);
-const msOf = (d) => (d === null || d === undefined ? null : new Date(d).getTime());
+// Only null means "none yet" (handled by the caller). A Date or a positive finite epoch-ms number is a time;
+// anything else, including 0, false and text, is NaN, which blocks.
+const msOf = (d) => {
+  if (d instanceof Date) return d.getTime();
+  if (typeof d === 'number') return d > 0 && Number.isFinite(d) ? d : NaN;
+  return NaN;
+};
+// A balance, reserve or amount is a bigint >= 0n, or a decimal string of wei. Anything else is null, which blocks.
+const rawOf = (x) => {
+  if (typeof x === 'bigint') return x >= 0n ? x : null;
+  if (typeof x === 'string' && /^\d+$/.test(x)) return BigInt(x);
+  return null;
+};
 // The chain's clock. A trade lands at or after the block that was read, so a gap measured from
 // that block's time is the shortest the chain will show.
 const chainNowMs = (ctx) => num(ctx.poolRead && ctx.poolRead.blockTime) * 1000;
 
 function paused(ctx) {
   const code = 'paused';
-  const state = ctx.state || {};
+  const state = ctx.state;
+  if (state === null || typeof state !== 'object' || Array.isArray(state)) return fail(code, 'pause state unknown');
   if (state.kill) return fail(code, `killed: ${state.kill.reason || 'no reason given'}`);
   const active = activePauses(state, ctx.now);
   if (active.length) return fail(code, `paused by ${active.map((p) => p.by).join(', ')}`);
@@ -34,7 +57,7 @@ function paused(ctx) {
 function stale_data(ctx) {
   const code = 'stale_data';
   const at = msOf(ctx.snapshotAt);
-  if (at === null || !Number.isFinite(at)) return fail(code, 'no snapshot');
+  if (!Number.isFinite(at)) return fail(code, 'no snapshot');
   const age = ctx.now - at;
   if (!(age <= STALE_MS)) return fail(code, `latest snapshot is ${Math.round(age / 1000)} s old`);
   const read = ctx.poolRead ? ctx.poolRead.blockNumber : undefined;
@@ -59,8 +82,9 @@ function anti_snipe(ctx) {
 function gapCheck(code, ctx, last, minSec, what) {
   const nowMs = chainNowMs(ctx);
   if (!Number.isFinite(nowMs)) return fail(code, 'no chain time');
+  if (last === null) return pass(code, `no ${what} yet`);
   const lastMs = msOf(last);
-  if (lastMs === null) return pass(code, `no ${what} yet`);
+  if (!Number.isFinite(lastMs)) return fail(code, `${what} time unknown`);
   const gapSec = (nowMs - lastMs) / 1000;
   if (!(gapSec >= minSec)) return fail(code, `${what} ${Math.floor(gapSec)} s ago < ${minSec} s`);
   return pass(code, `${what} ${Math.floor(gapSec)} s ago`);
@@ -146,11 +170,13 @@ function net_buy(ctx) {
 function balance(ctx) {
   const code = 'balance';
   const b = ctx.balances || {};
-  const quote = BigInt(b.quoteRaw ?? 0);
-  const token = BigInt(b.tokenRaw ?? 0);
-  const hype = BigInt(b.hypeRaw ?? 0);
-  const reserve = BigInt(ctx.gasReserveHype ?? 0);
-  const amount = BigInt(ctx.proposal.amountInRaw);
+  const quote = rawOf(b.quoteRaw);
+  const token = rawOf(b.tokenRaw);
+  const hype = rawOf(b.hypeRaw);
+  const reserve = rawOf(ctx.gasReserveHype);
+  const amount = rawOf(ctx.proposal.amountInRaw);
+  if (quote === null || token === null || hype === null || reserve === null || amount === null) return fail(code, 'balance, reserve or amount unknown');
+  if (typeof ctx.quoteIsNative !== 'boolean') return fail(code, 'quote currency unknown');
   if (amount <= 0n) return fail(code, 'nothing to trade');
   if (ctx.proposal.action === 'buy') {
     const spendable = ctx.quoteIsNative ? quote - reserve : quote;
@@ -170,11 +196,12 @@ function nextUtcMidnight(nowMs) {
 
 function daily_loss(ctx) {
   const code = 'daily_loss';
-  const start = num(ctx.dayStartCapitalQuote);
+  const start = ctx.dayStartCapitalQuote;
   const capital = num(ctx.capitalQuote);
   const pct = num(ctx.limits.maxDailyLossPct);
   if (!finite(capital, pct)) return fail(code, 'capital unknown');
-  if (!(start > 0)) return pass(code, 'no day-start capital yet');
+  if (start === null) return pass(code, 'no day-start capital yet');
+  if (!(Number.isFinite(start) && start > 0)) return fail(code, 'day-start capital unknown');
   const pnl = capital - start;
   if (pnl * 100 <= -start * pct) {
     return fail(code, `today's P&L ${pnl.toFixed(6)} <= -${pct}% of ${start}`, { pause: 'daily_loss', until: nextUtcMidnight(ctx.now) });
