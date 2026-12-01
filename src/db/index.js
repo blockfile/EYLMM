@@ -45,6 +45,11 @@ async function ensureIndexes(db) {
     c('events').createIndex({ at: 1 }, { expireAfterSeconds: DAY_SEC }),
     c('strategies').createIndex({ seq: -1 }, { unique: true }),
     c('strategies').createIndex({ status: 1 }), // versionsWithStatus
+    // The learner's cycles (stage 2 spec 12): pages and the notebook by seq, the day's learning spend
+    // (learnSpentToday) by startedAt, and the unfinished and latest finished cycle (latestTrackRecord).
+    c('learning_cycles').createIndex({ seq: -1 }, { unique: true }),
+    c('learning_cycles').createIndex({ startedAt: -1 }),
+    c('learning_cycles').createIndex({ status: 1, seq: -1 }),
     // The corpus (spec 12): the unique key of a corpus swap (also insertSwaps' upsert filter, which
     // adds a row's poolId), the replay's reads by pool and time, a log looked up by its transaction
     // and index, and pruneCorpus ({ blockTime }).

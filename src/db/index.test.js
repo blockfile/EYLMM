@@ -70,6 +70,15 @@ test('ensureIndexes creates stage 2 spec 12\'s indexes for the shadow and the le
   assert.ok(find(await indexes(db, 'decisions'), { mode: 1, versionId: 1, at: -1 }), 'decisions {mode:1,versionId:1,at:-1}');
 });
 
+test('ensureIndexes creates the learning cycles\' indexes (stage 2 spec 12)', async () => {
+  const { db } = mongo;
+  await ensureIndexes(db);
+  const list = await indexes(db, 'learning_cycles');
+  assert.equal(find(list, { seq: -1 }).unique, true);
+  assert.ok(find(list, { startedAt: -1 }), 'learning_cycles {startedAt:-1}');
+  assert.ok(find(list, { status: 1, seq: -1 }), 'unfinishedCycle, latestTrackRecord: learning_cycles {status:1,seq:-1}');
+});
+
 test('latestSnapshot\'s sort is served by an index, not a collection scan', async () => {
   const { db } = mongo;
   await ensureIndexes(db);
