@@ -16,7 +16,9 @@ beforeEach(async () => { await db.collection('trades').deleteMany({}); });
 const E18 = 10n ** 18n;
 const NOW = 100000; // chain time of the latest read
 const q = (n) => (BigInt(n) * E18).toString();
-const trade = (o) => ({ mode: 'paper', decisionId: 1, side: 'buy', status: 'filled', blockNumber: 1, blockTime: NOW - 10, amountInRaw: q(1), amountOutRaw: '0', quoteRaw: q(1), tokenRaw: '0', price: 1, expectedOutRaw: '0', minOutRaw: '0', slippageBps: 0, impactBps: 0, feeRaw: '0', gasWei: '0', txHash: null, at: new Date(), ...o });
+// Each trade its own decision by default: trades.decisionId is unique (one trade per decision).
+let nextDecision = 1000;
+const trade = (o) => ({ mode: 'paper', decisionId: (nextDecision += 1), side: 'buy', status: 'filled', blockNumber: 1, blockTime: NOW - 10, amountInRaw: q(1), amountOutRaw: '0', quoteRaw: q(1), tokenRaw: '0', price: 1, expectedOutRaw: '0', minOutRaw: '0', slippageBps: 0, impactBps: 0, feeRaw: '0', gasWei: '0', txHash: null, at: new Date(), ...o });
 const stats = () => tradeStats(db, { mode: 'paper', nowMs: NOW * 1000, blockTimeNow: NOW, quoteDecimals: 18 });
 
 test('insertTrade assigns ids; tradesPage is newest first, by mode, with before', async () => {
@@ -83,6 +85,30 @@ test('insertTradeOnce keeps one trade per decision: a pending one is completed, 
   await insertTradeOnce(db, trade({ decisionId: null }));
   await insertTradeOnce(db, trade({ decisionId: null }));
   assert.equal(await db.collection('trades').countDocuments({ decisionId: null }), 2);
+});
+
+// Two writers racing (check-then-insert): the first findOne sees nothing, then the unique index
+// on decisionId rejects the insert. insertTradeOnce must still keep one trade per decision.
+function racingDb() {
+  let hide = 1;
+  const col = db.collection('trades');
+  const trades = new Proxy(col, {
+    get(target, key) {
+      if (key === 'findOne') return (...args) => (hide-- > 0 ? Promise.resolve(null) : target.findOne(...args));
+      const v = target[key];
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+  return { collection: (name) => (name === 'trades' ? trades : db.collection(name)) };
+}
+
+test('insertTradeOnce stays one trade per decision when the unique index rejects a racing insert', async () => {
+  const first = await insertTradeOnce(db, trade({ mode: 'live', decisionId: 8, status: 'pending', quoteRaw: null, txHash: '0xcd' }));
+  const done = await insertTradeOnce(racingDb(), trade({ mode: 'live', decisionId: 8, status: 'filled', txHash: '0xcd' }));
+  assert.deepEqual([done.changed, done.trade.id, done.trade.status], [true, first.trade.id, 'filled']);
+  const again = await insertTradeOnce(racingDb(), trade({ mode: 'live', decisionId: 8, status: 'filled', txHash: '0xcd' }));
+  assert.deepEqual([again.changed, again.trade.id, again.trade.status], [false, first.trade.id, 'filled']);
+  assert.equal(await db.collection('trades').countDocuments({ decisionId: 8 }), 1);
 });
 
 test('hasPendingTrade says whether a mode has a trade still pending', async () => {

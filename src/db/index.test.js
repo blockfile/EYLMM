@@ -39,6 +39,43 @@ test('ensureIndexes creates every shared-shape index, and running it twice is ha
   }
 });
 
+test('ensureIndexes creates the indexes the hot queries need (final review item 6)', async () => {
+  const { db } = mongo;
+  await ensureIndexes(db);
+  assert.ok(find(await indexes(db, 'snapshots'), { at: -1, _id: -1 }), 'latestSnapshot: snapshots {at:-1,_id:-1}');
+  assert.ok(find(await indexes(db, 'anomalies'), { expiresAt: 1 }), 'liveAnomalies: anomalies {expiresAt:1}');
+  assert.ok(find(await indexes(db, 'trades'), { mode: 1, status: 1 }), 'hasPendingTrade, tradeStats: trades {mode:1,status:1}');
+  assert.ok(find(await indexes(db, 'trades'), { mode: 1, blockTime: -1 }), 'tradeStats: trades {mode:1,blockTime:-1}');
+  assert.ok(find(await indexes(db, 'intel'), { at: -1 }), 'spentToday: intel {at:-1}');
+  const byDecision = find(await indexes(db, 'trades'), { decisionId: 1 });
+  assert.ok(byDecision, 'trades {decisionId:1}');
+  assert.equal(byDecision.unique, true);
+  assert.deepEqual(byDecision.partialFilterExpression, { decisionId: { $type: 'number' } });
+});
+
+test('latestSnapshot\'s sort is served by an index, not a collection scan', async () => {
+  const { db } = mongo;
+  await ensureIndexes(db);
+  const snaps = db.collection('snapshots');
+  await snaps.insertMany([1, 2, 3].map((i) => ({ at: new Date(Date.UTC(2026, 11, 1, 12, 0, i)), mid: i })));
+  const plan = JSON.stringify((await snaps.find({}).sort({ at: -1, _id: -1 }).limit(1).explain('queryPlanner')).queryPlanner.winningPlan);
+  assert.match(plan, /IXSCAN/);
+  assert.doesNotMatch(plan, /COLLSCAN/);
+  assert.doesNotMatch(plan, /"stage":"SORT"/, 'no in-memory sort');
+});
+
+test('the decisionId index refuses a second trade for one decision, and leaves trades without one alone', async () => {
+  const { db } = mongo;
+  await ensureIndexes(db);
+  const trades = db.collection('trades');
+  await trades.insertOne({ id: 9101, decisionId: 77 });
+  await assert.rejects(trades.insertOne({ id: 9102, decisionId: 77 }), (e) => e.code === 11000);
+  await trades.insertOne({ id: 9103, decisionId: null });
+  await trades.insertOne({ id: 9104, decisionId: null });
+  await trades.insertOne({ id: 9105 });
+  await trades.insertOne({ id: 9106 });
+});
+
 test('the unique swap index refuses a second copy of a log', async () => {
   const swaps = mongo.db.collection('swaps');
   await swaps.insertOne({ txHash: '0x01', logIndex: 0 });

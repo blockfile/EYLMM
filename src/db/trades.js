@@ -14,12 +14,21 @@ async function insertTrade(db, trade) {
 // At most one trade per decision. liveSwap answers a swap that is already mined with its fill
 // again, so a second insert for a decisionId adds no row: a stored pending trade takes the new
 // fields, a settled one stays as it is. → { trade, changed }; `changed` is false when nothing was
-// written, and the caller then books nothing.
+// written, and the caller then books nothing. The unique index on decisionId backs the check: an
+// insert it rejects (another writer got there first) falls through to the stored row.
 async function insertTradeOnce(db, trade) {
   if (trade.decisionId === null || trade.decisionId === undefined) return { trade: await insertTrade(db, trade), changed: true };
   const col = db.collection('trades');
-  const prior = await col.findOne({ decisionId: trade.decisionId });
-  if (!prior) return { trade: await insertTrade(db, trade), changed: true };
+  let prior = await col.findOne({ decisionId: trade.decisionId });
+  if (!prior) {
+    try {
+      return { trade: await insertTrade(db, trade), changed: true };
+    } catch (err) {
+      if (!err || err.code !== 11000) throw err;
+      prior = await col.findOne({ decisionId: trade.decisionId });
+      if (!prior) throw err; // a duplicate on another key: not ours to resolve
+    }
+  }
   const { id, _id, ...fields } = plain(trade);
   const updated = prior.status === 'pending'
     ? await col.findOneAndUpdate({ id: prior.id, status: 'pending' }, { $set: fields }, { returnDocument: 'after' })

@@ -21,10 +21,18 @@ async function ensureIndexes(db) {
     c('swaps').createIndex({ blockTime: 1 }),
     c('swaps').createIndex({ blockNumber: -1, logIndex: -1 }),
     c('snapshots').createIndex({ at: 1 }, { expireAfterSeconds: 7 * DAY_SEC }),
+    c('snapshots').createIndex({ at: -1, _id: -1 }), // latestSnapshot's sort
     c('anomalies').createIndex({ key: 1 }, { unique: true }),
+    c('anomalies').createIndex({ expiresAt: 1 }), // liveAnomalies
     c('intel').createIndex({ id: 1 }, { unique: true }),
+    c('intel').createIndex({ at: -1 }), // the day's Claude spend (spentToday)
     c('decisions').createIndex({ id: 1 }, { unique: true }),
     c('trades').createIndex({ id: 1 }, { unique: true }),
+    c('trades').createIndex({ mode: 1, status: 1 }), // hasPendingTrade, tradeStats, resolvePendingTrades
+    c('trades').createIndex({ mode: 1, blockTime: -1 }), // tradeStats' windows and last trade
+    // One trade per decision (insertTradeOnce). Partial: a trade without a decision id (null or
+    // absent) is not constrained; `$type: 'number'` because `$exists` would also match a null.
+    c('trades').createIndex({ decisionId: 1 }, { unique: true, partialFilterExpression: { decisionId: { $type: 'number' } } }),
     c('pnl_daily').createIndex({ mode: 1, day: 1 }, { unique: true }),
     c('funding').createIndex({ id: 1 }, { unique: true }),
     c('sends').createIndex({ cycle_id: 1, leg: 1, step: 1 }, { unique: true }),
