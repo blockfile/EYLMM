@@ -49,3 +49,33 @@ test('when several rules fire, the most careful wins', () => {
 test('no metrics yet is unknown', () => {
   assert.equal(classify({ metrics: null }).state, 'unknown');
 });
+
+test('a NaN 15 min volatility is unknown, not calm', () => {
+  const r = classify({ metrics: metrics({ vol: NaN }) });
+  assert.equal(r.state, 'unknown');
+  assert.ok(r.reasons.some((x) => x.includes('not finite')));
+});
+
+test('an undefined 1 h priceChangePct is unknown, not calm', () => {
+  const m = metrics();
+  delete m.w1h.priceChangePct;
+  assert.equal(classifyByRules({ metrics: m, anomalies: [], depth: depth(10, 10), intelConfig: IC }).state, 'unknown');
+});
+
+test('an Infinity volatility or price change is unknown', () => {
+  assert.equal(classify({ metrics: metrics({ vol: Infinity }) }).state, 'unknown');
+  assert.equal(classify({ metrics: metrics({ change: -Infinity }) }).state, 'unknown');
+});
+
+test('a non-finite 1x depth impact is unknown when a probe exists', () => {
+  assert.equal(classify({ depth: depth(NaN, 10) }).state, 'unknown');
+});
+
+test('a null entry in anomalies is skipped, and a critical anomaly beside it still gives manipulated', () => {
+  assert.equal(classify({ anomalies: [null, { type: 'sandwich', severity: 'critical' }] }).state, 'manipulated');
+  assert.equal(classify({ anomalies: [null] }).state, 'calm');
+});
+
+test('a critical anomaly still outranks unknown from non-finite metrics', () => {
+  assert.equal(classify({ metrics: metrics({ vol: NaN }), anomalies: [{ type: 'sandwich', severity: 'critical' }] }).state, 'manipulated');
+});
