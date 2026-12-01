@@ -101,10 +101,19 @@ test('stale_data: 30 s without a good read is flagged, even with no snapshot; th
   const last = new Date(NOW_MS - 30000);
   const [s] = run({ snapshot: null, lastGoodReadAt: last });
   assert.equal(s.type, 'stale_data');
-  assert.equal(s.key, `stale_data:${last.getTime()}`);
+  assert.equal(s.key, `stale_data:${last.getTime()}:${Math.floor(NOW_MS / 300000)}`);
   const later = run({ snapshot: null, lastGoodReadAt: last, nowMs: NOW_MS + 5000 });
   assert.equal(later[0].key, s.key);
   assert.equal(run({ snapshot: null, lastGoodReadAt: new Date(NOW_MS - 29999) }).length, 0);
+});
+
+test('stale_data: a new 5-minute bucket of the same outage gets a new key', () => {
+  const last = new Date(NOW_MS - 30000);
+  const first = run({ snapshot: null, lastGoodReadAt: last });
+  const later = run({ snapshot: null, lastGoodReadAt: last, nowMs: NOW_MS + 300000 });
+  assert.equal(first.length, 1);
+  assert.equal(later.length, 1);
+  assert.notEqual(later[0].key, first[0].key);
 });
 
 test('no full address appears in any key or evidence', () => {

@@ -52,3 +52,16 @@ test('anomaliesPage is newest first, pages with before, and caps the limit', asy
   assert.equal((await M.anomaliesPage(db, { limit: 10000 })).length, 5);
   await assert.rejects(() => M.anomaliesPage(db, { before: 'nope' }), /before/);
 });
+
+test('stale_data stays live through a 6-minute outage that is still going on', async () => {
+  const { detectAnomalies } = require('../market/anomalies');
+  const lastGood = T;
+  let nowMs = lastGood;
+  for (let minute = 0; minute <= 6; minute += 1) {
+    nowMs = lastGood + 30000 + minute * 60000;
+    const found = detectAnomalies({ newSwaps: [], recentSwaps: [], prevSnapshot: null, snapshot: null, lastGoodReadAt: new Date(lastGood), nowMs });
+    await M.insertAnomalies(db, found);
+  }
+  const live = await M.liveAnomalies(db, new Date(nowMs));
+  assert.ok(live.some((a) => a.type === 'stale_data'), 'stale_data should still be live');
+});
