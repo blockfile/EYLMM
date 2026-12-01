@@ -4,10 +4,13 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { createApp } = require('./app');
+const { eventView } = require('./serialize');
+const { applyCommands } = require('../agent/commands');
+const { insertCommand } = require('../db/commands');
 const { patchState } = require('../db/state');
 const { startMongo } = require('../../test/helpers/mongo');
 const { listen, request } = require('../../test/helpers/http');
-const { seedApi, NOW } = require('../../test/helpers/apiSeed');
+const { seedApi, NOW, POOL } = require('../../test/helpers/apiSeed');
 const { seedLearning, STATE_STRATEGY } = require('../../test/helpers/learnSeed');
 const { liveConfig } = require('../../test/helpers/liveWorld');
 
@@ -26,6 +29,17 @@ function exampleUnder(heading) {
   const m = section.match(/```json\n([\s\S]*?)\n```/);
   assert.ok(m, `"### ${heading}" has no json example`);
   return JSON.parse(m[1]);
+}
+
+// One of the stream's "Examples of data": the json block after a line that is just the event type in backticks.
+function streamExample(type) {
+  const start = DOC.indexOf('\nExamples of `data`, one per type:\n');
+  assert.ok(start >= 0, 'docs/API.md has no stream examples');
+  const fence = '```';
+  const at = DOC.indexOf(`\n\`${type}\`\n\n${fence}json\n`, start);
+  assert.ok(at >= 0, `the stream examples have none for "${type}"`);
+  const from = DOC.indexOf(`${fence}json\n`, at) + `${fence}json\n`.length;
+  return JSON.parse(DOC.slice(from, DOC.indexOf(`\n${fence}`, from)));
 }
 
 function shapeDiff(real, example, where = '$') {
@@ -107,4 +121,16 @@ test('the status, decision and trade examples carry the stage 2 fields; the oper
   }
   assert.match(DOC, /\| `learning` \|/, 'the stream table lists the learning event');
   for (const reason of ['cycle_finished', 'shadow_started', 'proposed', 'activated', 'rejected', 'rolled_back', 'probation_passed']) assert.ok(DOC.includes(`"${reason}"`), `the learning reason ${reason} is documented`);
+});
+
+// Last: it applies a command, so the strategy the other tests read changes.
+test('the stream\'s learning example has the shape of the event the agent emits (an operator\'s approval)', async () => {
+  await insertCommand(db, { type: 'strategy_activate', body: { versionId: 'v1.2' }, by: 'e6392abc' });
+  await applyCommands({ db, config, nowMs: NOW });
+  const ev = await db.collection('events').findOne({ type: 'learning' }, { sort: { seq: -1 } });
+  const real = eventView(ev, { config, pool: POOL, nowMs: NOW }).data;
+  const doc = streamExample('learning');
+  assert.equal(real.reason, doc.reason);
+  assert.deepEqual(shapeDiff(real, doc), []);
+  assert.deepEqual(shapeDiff(real.detail, doc.detail), [], 'detail is a free map elsewhere, but this example\'s is the activated shape');
 });

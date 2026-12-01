@@ -112,14 +112,20 @@ async function trackRecord({ db, fromMs, toMs, quoteDecimals = 18, tokenDecimals
   return { byState, from, to: toMs };
 }
 
-// The track record of the latest finished learning cycle, or null. Read-only, by collection name
-// (the cycles are written by the learner): null when there is no cycle or it carries none.
-async function latestTrackRecord(db) {
-  const cycle = await db.collection('learning_cycles').findOne(
+// The latest finished learning cycle that carries a track record, as { _id, finishedAt, trackRecord },
+// or null. Read-only, by collection name (the cycles are written by the learner). Claude's market
+// read is given its table (latestTrackRecord), and GET /api/intel/track-record shows the same one.
+function latestTrackRecordCycle(db) {
+  return db.collection('learning_cycles').findOne(
     { status: 'finished', 'trackRecord.byState': { $type: 'object' } },
-    { sort: { seq: -1 }, projection: { trackRecord: 1 } },
+    { sort: { seq: -1 }, projection: { _id: 1, finishedAt: 1, trackRecord: 1 } },
   );
+}
+
+// The track record of the latest finished learning cycle, or null when there is no cycle or it carries none.
+async function latestTrackRecord(db) {
+  const cycle = await latestTrackRecordCycle(db);
   return cycle ? cycle.trackRecord : null;
 }
 
-module.exports = { trackRecord, latestTrackRecord, HORIZON_MS };
+module.exports = { trackRecord, latestTrackRecord, latestTrackRecordCycle, HORIZON_MS };

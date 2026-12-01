@@ -6,6 +6,7 @@ const { insertDecision } = require('../db/decisions');
 const { insertTrade } = require('../db/trades');
 const { insertSwaps } = require('../db/swaps');
 const { midAt, markoutsFor, costBpsFor, writeTradeMeasures, measureMode, measureAll, DUE_GRACE_SEC } = require('./measure');
+const { spyDb } = require('../../test/helpers/spyDb');
 
 let mongo;
 let db;
@@ -232,6 +233,33 @@ test('measureMode: outcome and blocked-by-check counts match the seeded decision
   const m = await measureMode({ db, mode: 'paper', fromSec: 1000, toSec: 5000 });
   assert.deepEqual(m.outcomes, { paper_filled: 4, paper_reverted: 1, wait: 2, blocked: 2, error: 1 });
   assert.deepEqual(m.blockedBy, { cooldown: 2, impact: 1 });
+});
+
+test('measureMode: only a blocked decision\'s failing checks count in blockedBy; every decision counts once in outcomes', async () => {
+  const t = 2000;
+  await seedDecision('paper', 'paper_filled', t, [{ code: 'cooldown', ok: false }]); // not blocked: its checks are not counted
+  await seedDecision('paper', 'blocked', t, [{ code: 'impact', ok: false }, { code: 'impact', ok: false }, { code: 'gap', ok: true }]);
+  await seedDecision('paper', 'blocked', t, [{ code: 'gap', ok: 0 }, null, { code: 'impact', ok: false }]); // only ok === false counts
+  await seedDecision('paper', 'blocked', t, []);
+  const m = await measureMode({ db, mode: 'paper', fromSec: 1000, toSec: 5000 });
+  assert.deepEqual(m.outcomes, { paper_filled: 1, blocked: 3 });
+  assert.deepEqual(m.blockedBy, { impact: 3 });
+});
+
+// GET /api/performance runs measureMode for anyone (spec 11): the decisions of a 30-day window may be tens of thousands
+// (a blocked run writes one per tick), so they are counted in MongoDB, and the fills' rows are read for their fields only.
+test('measureMode: counts the decisions in MongoDB and reads only the fields it needs', async () => {
+  await seedFill({ blockTime: 2000, markouts: { m1: 1, m5: -1, m30: 2 }, costBps: 3 });
+  await seedDecision('paper', 'blocked', 2000, [{ code: 'impact', ok: false }]);
+  const spy = spyDb(db);
+  const m = await measureMode({ db: spy.db, mode: 'paper', fromSec: 1000, toSec: 5000 });
+  assert.deepEqual([m.fills, m.outcomes, m.blockedBy, m.pnlByState.calm.buy.n], [1, { paper_filled: 1, blocked: 1 }, { impact: 1 }, 1]);
+  const finds = spy.calls.filter((c) => c.op === 'find' || c.op === 'findOne');
+  assert.ok(finds.length > 0);
+  const fieldsOnly = (opts) => Boolean(opts && opts.projection && Object.values(opts.projection).includes(1));
+  for (const c of finds) assert.ok(fieldsOnly(c.args[1]), `${c.collection}.${c.op} reads whole documents`);
+  assert.ok(!finds.some((c) => c.collection === 'decisions' && !('id' in (c.args[0] || {}))), 'the window\'s decisions are never loaded one by one');
+  assert.ok(spy.readsOf('decisions').some((c) => c.op === 'aggregate'), 'outcomes and blocked checks are counted in MongoDB');
 });
 
 test('measureMode: a mode with nothing in the window has zero fills and null means', async () => {

@@ -71,6 +71,26 @@ test('the unfinished, latest and latest finished cycles, the notebook\'s last fi
   assert.equal(await L.unfinishedCycle(db), null);
 });
 
+// The API's cycle routes leave in MongoDB what they never serve (the per-day validation rows, each candidate's full params).
+test('cyclesPage, latestFinishedCycle and unfinishedCycle take a projection; without one the whole cycle is read', async () => {
+  const leaveOut = { 'steps.validate.result.validationRows': 0, 'candidates.params': 0 };
+  const steps = { validate: { status: 'done', at: new Date(T0), result: { evaluated: 1, validationRows: { baseline: [{ id: 'p:d', score: 1 }] } }, error: null } };
+  const candidates = [{ id: 's1', changes: [{ param: 'edgeBps', from: 50, to: 60 }], params: { edgeBps: 60 }, pass: true }];
+  for (const status of ['finished', 'running']) {
+    const c = await L.insertCycle(db, { trigger: 'schedule', baselineId: 'v1.0', startedAt: new Date(T0) });
+    await L.patchCycle(db, c._id, { status, steps, candidates });
+  }
+  const trimmed = [...await L.cyclesPage(db, { projection: leaveOut }), await L.latestFinishedCycle(db, { projection: leaveOut }), await L.unfinishedCycle(db, { projection: leaveOut })];
+  assert.deepEqual(trimmed.map((c) => c._id), ['c2', 'c1', 'c1', 'c2']);
+  for (const c of trimmed) {
+    assert.deepEqual(c.steps.validate.result, { evaluated: 1 });
+    assert.deepEqual(c.candidates, [{ id: 's1', changes: [{ param: 'edgeBps', from: 50, to: 60 }], pass: true }]);
+    assert.equal(c.status === 'finished' || c.status === 'running', true);
+  }
+  const whole = [...await L.cyclesPage(db), await L.latestFinishedCycle(db), await L.unfinishedCycle(db)];
+  for (const c of whole) assert.deepEqual([c.steps.validate.result.validationRows.baseline.length, c.candidates[0].params], [1, { edgeBps: 60 }]);
+});
+
 test('the learner reads state without creating it, notes one key of a version\'s evidence, and finds its version and command', async () => {
   assert.equal(await L.stateForLearner(db), null);
   assert.equal(await db.collection('state').countDocuments(), 0, 'reading inserted nothing');

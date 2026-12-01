@@ -48,12 +48,16 @@ function pageArgs(query, kind = 'id') {
 
 const page = (items, limit, cursorOf) => ({ items, next: items.length === limit && items.length ? cursorOf(items[items.length - 1]) : null });
 
-// ?mode=: paper, live, or the shadow trial's rows (stage 2 spec 4.2). Without it a decision or trade
-// list leaves the shadow out (pageFilter); the other routes default to the current mode.
+// ?mode=: paper, live, or the shadow trial's rows (stage 2 spec 4.2) where a route serves them.
+// Without it a decision or trade list leaves the shadow out (pageFilter); the other routes default
+// to the current mode. The P&L routes take paper or live only: the shadow's valuation is in its
+// trial (GET /api/strategy, GET /api/performance?mode=shadow), so its P&L would read null.
 const MODES = ['paper', 'live', 'shadow'];
-function modeArg(query, fallback) {
+const PORTFOLIO_MODES = ['paper', 'live'];
+const modesText = (modes) => (modes.length === 2 ? modes.join(' or ') : `${modes.slice(0, -1).join(', ')} or ${modes[modes.length - 1]}`);
+function modeArg(query, fallback, modes = MODES) {
   if (query.mode === undefined || query.mode === '') return fallback;
-  if (typeof query.mode !== 'string' || !MODES.includes(query.mode)) throw new HttpError(400, 'bad_request', 'mode: paper, live or shadow');
+  if (typeof query.mode !== 'string' || !modes.includes(query.mode)) throw new HttpError(400, 'bad_request', `mode: ${modesText(modes)}`);
   return query.mode;
 }
 
@@ -168,7 +172,7 @@ function publicRouter({ db, config, now = Date.now, log = null }) {
 
   get('/pnl', wrap(async (req, res) => {
     const { state, pool } = await context();
-    const mode = modeArg(req.query, currentMode(state));
+    const mode = modeArg(req.query, currentMode(state), PORTFOLIO_MODES);
     const [p, snap] = await Promise.all([getPortfolio(db, mode), latestSnapshot(db)]);
     if (!p) throw new HttpError(503, 'no_data', `there is no ${mode} portfolio yet`);
     res.json(pnlView(p, { mode, pool, snapshot: snap }));
@@ -177,7 +181,7 @@ function publicRouter({ db, config, now = Date.now, log = null }) {
   get('/pnl/daily', wrap(async (req, res) => {
     const { limit, before } = pageArgs(req.query, 'day');
     const { state } = await context();
-    const mode = modeArg(req.query, currentMode(state));
+    const mode = modeArg(req.query, currentMode(state), PORTFOLIO_MODES);
     const rows = await dailyPage(db, { mode, limit, before });
     res.json({ mode, ...page(rows.map(dailyView), limit, (d) => d.day) });
   }));

@@ -6,7 +6,9 @@ const { createApp } = require('./app');
 const { sseHandler } = require('./sse');
 const { emitEvent } = require('../db/events');
 const { patchState } = require('../db/state');
+const { insertDecision } = require('../db/decisions');
 const { startMongo } = require('../../test/helpers/mongo');
+const { spyDb } = require('../../test/helpers/spyDb');
 const { listen, request, readSse } = require('../../test/helpers/http');
 const { seedApi, NOW, STRANGER } = require('../../test/helpers/apiSeed');
 const { seedLearning, STATE_STRATEGY, WINNER_EVIDENCE } = require('../../test/helpers/learnSeed');
@@ -210,9 +212,73 @@ test('the decision and trade lists leave the shadow out unless ?mode=shadow asks
   const shadowTrades = await get('/api/trades?mode=shadow');
   assert.equal(shadowTrades.body.mode, 'shadow');
   assert.deepEqual(shadowTrades.body.items.map((t) => [t.mode, t.versionId]), [['shadow', 'v1.2']]);
-  assert.equal((await get('/api/pnl?mode=shadow')).status, 503, 'no shadow portfolio in this seed');
-  assert.deepEqual((await get('/api/pnl/daily?mode=shadow')).body, { mode: 'shadow', items: [], next: null });
   assert.deepEqual([(await get('/api/trades?mode=moon')).status, (await get('/api/decisions?mode=moon')).body.error.message], [400, 'mode: paper, live or shadow']);
+});
+
+// The shadow's valuation is in its own trial (GET /api/strategy, GET /api/performance?mode=shadow): the P&L routes would show it
+// with null capital, so they refuse it.
+test('GET /api/pnl and /api/pnl/daily refuse ?mode=shadow with a 400; paper and live still answer', async () => {
+  await db.collection('portfolio').insertOne({ _id: 'shadow', versionId: 'v1.2', startedAt: new Date(NOW - 3_600_000), quoteRaw: '1', tokenRaw: '0' });
+  try {
+    for (const path of ['/api/pnl?mode=shadow', '/api/pnl/daily?mode=shadow']) {
+      const r = await get(path);
+      assert.deepEqual([r.status, r.body.error.code, r.body.error.message], [400, 'bad_request', 'mode: paper or live'], path);
+    }
+    assert.equal((await get('/api/pnl?mode=paper')).status, 200);
+    assert.equal((await get('/api/pnl/daily?mode=live')).status, 200);
+  } finally {
+    await db.collection('portfolio').deleteOne({ _id: 'shadow' });
+  }
+});
+
+// Task 8's measurement reads a mode's whole 30-day window, for anyone: each mode's answer is kept for 60 s (as stage 1 keeps
+// /market/history's), so a burst of requests reads MongoDB once.
+test('GET /api/performance is cached for 60 s per mode: a repeat reads neither decisions nor trades, and the counts stand', async () => {
+  let t = NOW;
+  const spy = spyDb(db);
+  const srv = await listen(createApp({ db: spy.db, config, now: () => t }));
+  const measured = () => spy.calls.filter((c) => c.collection === 'decisions' || c.collection === 'trades').length;
+  let added = null;
+  try {
+    const first = await request(srv.base, '/api/performance?mode=paper');
+    assert.deepEqual([first.status, first.body.outcomes], [200, { wait: 1, paper_filled: 2, blocked: 1 }]);
+    const reads = measured();
+    assert.ok(reads > 0);
+    added = await insertDecision(db, { at: new Date(NOW - 10_000), mode: 'paper', versionId: 'v1.1', mid: 0.001, checks: [], outcome: 'wait', tradeId: null, error: null });
+    t = NOW + 59_000;
+    const cached = await request(srv.base, '/api/performance');
+    assert.deepEqual(cached.body, first.body, 'the current mode (paper) shares the cache: the same answer, its own from and to');
+    assert.equal(measured(), reads, 'nothing measured again within 60 s');
+    const shadow = await request(srv.base, '/api/performance?mode=shadow');
+    assert.equal(shadow.body.mode, 'shadow', 'each mode has its own answer');
+    assert.ok(measured() > reads);
+    t = NOW + 60_001;
+    const fresh = await request(srv.base, '/api/performance?mode=paper');
+    assert.deepEqual([fresh.body.outcomes.wait, fresh.body.to], [2, new Date(NOW + 60_000).toISOString()]);
+  } finally {
+    if (added) await db.collection('decisions').deleteOne({ id: added.id });
+    await srv.close();
+  }
+});
+
+// The list routes leave in MongoDB what they never serve: each cycle's per-day validation rows and its candidates' full
+// params, and each version's per-day replay rows (one version, GET /api/strategy/versions/:id, keeps them).
+test('the cycle and version lists ask MongoDB to leave out what they never serve; the answers are unchanged', async () => {
+  const spy = spyDb(db);
+  const srv = await listen(createApp({ db: spy.db, config, now: () => NOW }));
+  try {
+    const projections = (name) => spy.readsOf(name).filter((c) => c.op === 'find' || c.op === 'findOne').map((c) => (c.args[1] && c.args[1].projection) || null);
+    const cycles = await request(srv.base, '/api/learning');
+    const latest = await request(srv.base, '/api/learning/latest');
+    assert.deepEqual(projections('learning_cycles'), Array(3).fill({ 'steps.validate.result.validationRows': 0, 'candidates.params': 0 }));
+    assert.deepEqual(cycles.body, (await get('/api/learning')).body);
+    assert.deepEqual(latest.body, (await get('/api/learning/latest')).body);
+    const versions = await request(srv.base, '/api/strategy/versions');
+    assert.deepEqual(projections('strategies'), [{ 'evidence.replay.validation.segments': 0, 'evidence.replay.baseline.segments': 0 }]);
+    assert.deepEqual(versions.body, (await get('/api/strategy/versions')).body);
+  } finally {
+    await srv.close();
+  }
 });
 
 test('GET /api/intel/track-record: the table of the latest finished cycle', async () => {

@@ -50,11 +50,12 @@ function costBpsFor(trade, decision) {
   return sign(trade.side) * ((trade.price - decision.mid) / decision.mid) * 1e4;
 }
 
-async function decisionsById(db, ids) {
+// The decisions with these ids, by id; `projection` keeps only some fields (it must keep `id`).
+async function decisionsById(db, ids, projection = NO_ID.projection) {
   const unique = [...new Set(ids)].filter((id) => id !== null && id !== undefined);
   const map = new Map();
   if (!unique.length) return map;
-  for (const d of await db.collection('decisions').find({ id: { $in: unique } }, NO_ID).toArray()) map.set(d.id, d);
+  for (const d of await db.collection('decisions').find({ id: { $in: unique } }, { projection }).toArray()) map.set(d.id, d);
   return map;
 }
 
@@ -92,11 +93,35 @@ async function writeTradeMeasures({ db, poolInfo, nowSec }) {
   return updated;
 }
 
-const inc = (obj, key, by = 1) => { obj[key] = (obj[key] || 0) + by; };
+// A mode's decisions in the window, counted by outcome, and the failing checks of its blocked ones counted by code (a check
+// counts when its `ok` is false). Counted in MongoDB: the window may hold tens of thousands of decisions (a blocked run
+// writes one per tick), and GET /api/performance runs this for anyone.
+async function decisionCounts(db, { mode, fromSec, toSec }) {
+  const match = { mode, at: { $gte: new Date(fromSec * 1000), $lte: new Date(toSec * 1000) } };
+  const col = db.collection('decisions');
+  const [byOutcome, byCheck] = await Promise.all([
+    col.aggregate([{ $match: match }, { $group: { _id: '$outcome', n: { $sum: 1 } } }, { $sort: { _id: 1 } }]).toArray(),
+    col.aggregate([
+      { $match: { ...match, outcome: 'blocked' } },
+      { $project: { _id: 0, checks: 1 } },
+      { $unwind: '$checks' },
+      { $match: { 'checks.ok': false } },
+      { $group: { _id: '$checks.code', n: { $sum: 1 } } },
+      { $sort: { _id: 1 } },
+    ]).toArray(),
+  ]);
+  const counts = (rows) => Object.fromEntries(rows.map((r) => [r._id, r.n]));
+  return { outcomes: counts(byOutcome), blockedBy: counts(byCheck) };
+}
+
+// The fields of a filled trade and of its decision that the measurement reads.
+const TRADE_FIELDS = { _id: 0, id: 1, decisionId: 1, side: 1, quoteRaw: 1, markouts: 1, costBps: 1 };
+const DECISION_FIELDS = { _id: 0, id: 1, 'effective.state': 1 };
 
 async function measureMode({ db, mode, fromSec, toSec, quoteDecimals = 18 }) {
-  const trades = await db.collection('trades').find({ mode, status: 'filled', blockTime: { $gte: fromSec, $lte: toSec } }, NO_ID).sort({ id: 1 }).toArray();
-  const decisions = await decisionsById(db, trades.map((t) => t.decisionId));
+  const trades = await db.collection('trades')
+    .find({ mode, status: 'filled', blockTime: { $gte: fromSec, $lte: toSec } }, { projection: TRADE_FIELDS }).sort({ id: 1 }).toArray();
+  const decisions = await decisionsById(db, trades.map((t) => t.decisionId), DECISION_FIELDS);
   const stateOf = (t) => {
     const d = decisions.get(t.decisionId);
     return (d && d.effective && d.effective.state) || 'unknown';
@@ -124,13 +149,7 @@ async function measureMode({ db, mode, fromSec, toSec, quoteDecimals = 18 }) {
     if (t.markouts && finite(t.markouts.m30)) row.m30Quote += (t.markouts.m30 / 1e4) * volume;
   }
 
-  const outcomes = {};
-  const blockedBy = {};
-  const window = { $gte: new Date(fromSec * 1000), $lte: new Date(toSec * 1000) };
-  for (const d of await db.collection('decisions').find({ mode, at: window }, NO_ID).toArray()) {
-    inc(outcomes, d.outcome);
-    if (d.outcome === 'blocked') for (const c of d.checks || []) if (c && c.ok === false) inc(blockedBy, c.code);
-  }
+  const { outcomes, blockedBy } = await decisionCounts(db, { mode, fromSec, toSec });
 
   return {
     fills: trades.length,

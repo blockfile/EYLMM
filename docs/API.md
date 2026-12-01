@@ -29,7 +29,7 @@ The quote asset is named by `quoteSymbol`; it is `HYPE` when the pool trades aga
 
 **Gas** is in HYPE: `gasWei` (an integer string) plus `gasHype` (a decimal string).
 
-**Times** are ISO 8601 in UTC (`"2026-12-01T11:59:58.000Z"`), with one exception: `blockTime` is the chain's own unix time in seconds.
+**Times** are ISO 8601 in UTC (`"2026-12-01T11:59:58.000Z"`), with one exception: `blockTime` is the chain's own unix time in seconds. Likewise, in a learning cycle's step results (`GET /api/learning` → `steps`), fields named `…Sec` (`nowSec`, `fromSec`, `antiSnipeUntilSec`, and the values of `antiSnipe`) are chain times in unix seconds.
 
 **Fees** are in pips, where 1,000,000 pips is 100%. Where a percent is handy, it is given too (`totalPct`).
 
@@ -38,7 +38,7 @@ The quote asset is named by `quoteSymbol`; it is `HYPE` when the pool trades aga
 **Paper and live.** The agent trades on paper unless two switches are both on: one in its deployment environment and one at runtime. A paper fill is priced on the real pool but never sent.
 - `GET /api/status` → `mode` says which mode is active now.
 - Trades, P&L and daily rows are kept per mode: pass `?mode=paper` or `?mode=live`.
-- A shadow trial (see [`GET /api/strategy`](#get-apistrategy)) trades on paper beside them, with its own rows: pass `?mode=shadow`. A decision or trade list without `mode` leaves the shadow's rows out.
+- A shadow trial (see [`GET /api/strategy`](#get-apistrategy)) trades on paper beside them, with its own rows. Decisions, trades and `GET /api/performance` take `?mode=shadow` for them; a decision or trade list without `mode` leaves them out. The P&L routes (`GET /api/pnl`, `GET /api/pnl/daily`) take only `paper` or `live` and answer `400 bad_request` to `shadow`: the shadow's results are in `GET /api/performance?mode=shadow` and in `GET /api/strategy`'s shadow trial.
 - Paper fills do not move the real pool, so paper results leave out our own price impact. `paper_bias` in the status says so.
 
 **Free text is cleaned.** The error and detail fields hold text that came from an exception, and the market state's reasons hold Claude's free text, so the API cleans it before it leaves: `decision.error`, a check's `detail`, `funding.error`, `intel.error`, `trade.error`, an operator command's `body` and `result`, and every `reasons` list (the market's and a decision's `effective.reasons`, and an intel read's `reasons` and `risk_flags`). In those fields:
@@ -104,6 +104,7 @@ The cursor depends on the route:
 - **Rate limit.** Each client address may make `PUBLIC_RATE_PER_MIN` public requests a minute (default 120). Past that, it gets `429` with `retry-after`. Opening the stream counts as one request. Operator routes are not rate-limited.
 - **Stream caps.** One client address may hold `SSE_MAX_PER_IP` open streams (default 5), and the server `SSE_MAX_STREAMS` in all (default 200). One more is answered `429 too_many_streams` with `retry-after`, before anything is streamed. A closed stream frees its place at once. Open one stream per page, not one per component.
 - **Market history** answers are kept for 5 seconds per `window`: a repeat within that time gets the same answer.
+- **Performance** answers (`GET /api/performance`) are kept for 60 seconds per `mode`, the same way.
 - **CORS.** Only the origins in the deployment's `CORS_ORIGINS` get `access-control-allow-origin`. Allowed request headers are `content-type`, `x-api-key` and `last-event-id`.
 
 ---
@@ -676,7 +677,7 @@ Fills and reverts, newest first, paged by `id`. `mode` (`paper`, `live` or `shad
 
 ### `GET /api/pnl?mode=`
 
-One mode's portfolio, valued at the latest tick. `mode` defaults to the current mode. It answers `503 no_data` when that mode has no portfolio yet.
+One mode's portfolio, valued at the latest tick. `mode` (`paper` or `live`) defaults to the current mode. It answers `503 no_data` when that mode has no portfolio yet.
 
 ```json
 {
@@ -1354,7 +1355,7 @@ The latest finished cycle, and the cycle running now.
 
 ### `GET /api/performance?mode=`
 
-How the agent's own fills and decisions did over the last `LEARN_WINDOW_DAYS` days (`windowDays`). `mode` is `paper`, `live` or `shadow`, and defaults to the current mode. With nothing measured it answers `0` fills and `null` means, never a 503.
+How the agent's own fills and decisions did over the last `LEARN_WINDOW_DAYS` days (`windowDays`). `mode` is `paper`, `live` or `shadow`, and defaults to the current mode. With nothing measured it answers `0` fills and `null` means, never a 503. Each mode's answer is kept for 60 seconds: a repeat within that time gets the same answer, with its own `from` and `to`.
 
 ```json
 {

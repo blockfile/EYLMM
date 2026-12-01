@@ -197,6 +197,18 @@ test('versionsPage is newest first, limited 1..200, and pages with before (a seq
   await assert.rejects(versionsPage(db, { before: 'abc' }), /before: not a version seq/);
 });
 
+test('versionsPage takes a projection: the API\'s list leaves the per-day replay rows in MongoDB', async () => {
+  await ensureBaseline(db, config);
+  const rows = [{ id: 'p:2026-11-20', poolId: 'p', weight: 1, score: 0.3, breached: false }];
+  await candidate({ evidence: { replay: { validation: { n: 1, score: 0.3, breached: 0, segments: rows }, baseline: { n: 1, score: 0.1, breached: 0, segments: rows } } } });
+  const leaveOut = { 'evidence.replay.validation.segments': 0, 'evidence.replay.baseline.segments': 0 };
+  const [v11, v10] = await versionsPage(db, { projection: leaveOut });
+  assert.deepEqual(v11.evidence.replay, { validation: { n: 1, score: 0.3, breached: 0 }, baseline: { n: 1, score: 0.1, breached: 0 } });
+  assert.deepEqual(v10.evidence, { replay: null, stress: null, own: null, shadow: null }, 'a version without the rows is untouched');
+  assert.deepEqual(v11.params, withParam(base(), 'edgeBps', 80));
+  assert.deepEqual((await versionsPage(db))[0].evidence.replay.validation.segments, rows);
+});
+
 test('versionsWithStatus returns the versions in any of the statuses, newest first', async () => {
   await ensureBaseline(db, config);
   const a = await candidate();

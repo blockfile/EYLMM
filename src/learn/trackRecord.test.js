@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { startMongo } = require('../../test/helpers/mongo');
-const { trackRecord, latestTrackRecord } = require('./trackRecord');
+const { trackRecord, latestTrackRecord, latestTrackRecordCycle } = require('./trackRecord');
 
 const E18 = 10n ** 18n;
 const T0 = Date.UTC(2026, 11, 1, 10, 0); // a whole minute, so snapshots fall on minutes
@@ -111,4 +111,16 @@ test('latestTrackRecord: the newest finished cycle that has one, else null', asy
     { _id: 'c5', seq: 5, status: 'failed', trackRecord: old },
   ]);
   assert.deepEqual(await latestTrackRecord(db), fresh);
+});
+
+test('latestTrackRecordCycle: that cycle\'s id, finish time and track record (what GET /api/intel/track-record serves), else null', async () => {
+  assert.equal(await latestTrackRecordCycle(db), null);
+  const tr = { byState: { calm: { n: 1, confirmedPct: 100, meanVol: 0.001, meanChangePct: 0, pnlQuote: 0 } }, from: 1, to: 2 };
+  const finishedAt = new Date(T0);
+  await db.collection('learning_cycles').insertMany([
+    { _id: 'c1', seq: 1, status: 'finished', finishedAt, trackRecord: tr, candidates: [{ id: 's1' }], steps: { collect: {} } },
+    { _id: 'c2', seq: 2, status: 'finished', finishedAt: new Date(T0 + 1), trackRecord: null },
+  ]);
+  assert.deepEqual(await latestTrackRecordCycle(db), { _id: 'c1', finishedAt, trackRecord: tr }, 'nothing else of the cycle is read');
+  assert.deepEqual(await latestTrackRecord(db), tr);
 });

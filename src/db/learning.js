@@ -56,18 +56,21 @@ async function addCycleCost(db, id, usd) {
   await db.collection(CYCLES).updateOne({ _id: id }, { $inc: { costUsd: Number(usd) } });
 }
 
-const unfinishedCycle = (db) => db.collection(CYCLES).findOne({ status: 'running' }, { sort: { seq: -1 } });
+// A `projection` leaves out what a reader never uses (the API: the per-day validation rows, the
+// candidates' full params); without one the whole cycle is read.
+const withProjection = (projection) => (projection ? { projection } : {});
+const unfinishedCycle = (db, { projection = null } = {}) => db.collection(CYCLES).findOne({ status: 'running' }, { sort: { seq: -1 }, ...withProjection(projection) });
 const latestCycle = (db) => db.collection(CYCLES).findOne({}, { sort: { seq: -1 } });
-const latestFinishedCycle = (db) => db.collection(CYCLES).findOne({ status: 'finished' }, { sort: { seq: -1 } });
+const latestFinishedCycle = (db, { projection = null } = {}) => db.collection(CYCLES).findOne({ status: 'finished' }, { sort: { seq: -1 }, ...withProjection(projection) });
 
 // Newest first; `before` is a cycle's seq. limit 1..200, default 50 (stage 1's paging).
-async function cyclesPage(db, { limit = 50, before = null } = {}) {
+async function cyclesPage(db, { limit = 50, before = null, projection = null } = {}) {
   const filter = {};
   if (before !== null && before !== undefined && before !== '') {
     if (!Number.isInteger(Number(before))) throw new Error('before: not a cycle seq');
     filter.seq = { $lt: Number(before) };
   }
-  return db.collection(CYCLES).find(filter).sort({ seq: -1 }).limit(pageSize(limit)).toArray();
+  return db.collection(CYCLES).find(filter, withProjection(projection)).sort({ seq: -1 }).limit(pageSize(limit)).toArray();
 }
 
 // The last n finished cycles, newest first: the researcher's notebook (spec 8.3).

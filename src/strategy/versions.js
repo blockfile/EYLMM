@@ -105,13 +105,14 @@ async function setVersionStatus(db, id, status, extra = {}) {
 }
 
 // Newest first. `before` is a seq: only versions with a smaller one. limit 1..200, default 50.
-async function versionsPage(db, { limit, before = null } = {}) {
+// `projection` leaves out what a reader never uses (the API's list: the per-day replay rows).
+async function versionsPage(db, { limit, before = null, projection = null } = {}) {
   const filter = {};
   if (before !== null && before !== undefined) {
     if (!Number.isInteger(Number(before))) throw new Error('before: not a version seq');
     filter.seq = { $lt: Number(before) };
   }
-  return coll(db).find(filter).sort({ seq: -1 }).limit(pageSize(limit)).toArray();
+  return coll(db).find(filter, projection ? { projection } : {}).sort({ seq: -1 }).limit(pageSize(limit)).toArray();
 }
 
 async function versionsWithStatus(db, statuses) {
