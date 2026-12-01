@@ -1,13 +1,16 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { insertSwaps, swapsSince, swapsPage, poolVolumeSince } = require('./swaps');
+const { insertSwaps, swapsSince, swapsPage, poolVolumeSince, fillSwapLiquidity } = require('./swaps');
 const { startMongo } = require('../../test/helpers/mongo');
 
 let mongo;
 test.before(async () => { mongo = await startMongo(); });
 test.after(async () => { if (mongo) await mongo.stop(); });
-test.beforeEach(async () => { await mongo.db.collection('swaps').deleteMany({}); });
+test.beforeEach(async () => {
+  await mongo.db.collection('swaps').deleteMany({});
+  await mongo.db.collection('corpus_swaps').deleteMany({});
+});
 
 const swap = (blockNumber, logIndex, over = {}) => ({
   txHash: `0x${String(blockNumber).padStart(4, '0')}${'0'.repeat(60)}`, logIndex, blockNumber, blockTime: 1_000 + blockNumber,
@@ -57,4 +60,76 @@ test('poolVolumeSince sums the pool\'s quote volume and ours', async () => {
   assert.deepEqual(await poolVolumeSince(db, 0), { poolVolQuote: 0, ourVolQuote: 0 });
   await insertSwaps(db, [swap(1, 0, { quote: 5 }), swap(2, 0, { quote: 3, ours: true }), swap(3, 0, { quote: 2, side: 'sell' }), swap(4, 0, { quote: 7, ours: true })]);
   assert.deepEqual(await poolVolumeSince(db, 1_002), { poolVolQuote: 12, ourVolQuote: 10 });
+});
+
+test('insertSwaps writes to the named collection and leaves swaps alone', async () => {
+  const { db } = mongo;
+  assert.equal(await insertSwaps(db, [swap(1, 0), swap(2, 0)], { collection: 'corpus_swaps' }), 2);
+  assert.equal(await insertSwaps(db, [swap(2, 0), swap(3, 0)], { collection: 'corpus_swaps' }), 1, 'idempotent there too');
+  assert.equal(await db.collection('corpus_swaps').countDocuments(), 3);
+  assert.equal(await db.collection('swaps').countDocuments(), 0);
+});
+
+test('a swap with a poolId is unique per pool, transaction and log index', async () => {
+  const { db } = mongo;
+  const opts = { collection: 'corpus_swaps' };
+  assert.equal(await insertSwaps(db, [swap(1, 0, { poolId: '0xaa' }), swap(1, 0, { poolId: '0xbb' })], opts), 2, 'same transaction and index in two pools');
+  assert.equal(await insertSwaps(db, [swap(1, 0, { poolId: '0xaa', trader: '0x00000000000000000000000000000000000000cc' })], opts), 0);
+  const rows = await db.collection('corpus_swaps').find({ blockNumber: 1 }).sort({ poolId: 1 }).toArray();
+  assert.deepEqual(rows.map((r) => [r.poolId, r.trader]), [
+    ['0xaa', '0x00000000000000000000000000000000000000aa'],
+    ['0xbb', '0x00000000000000000000000000000000000000aa'],
+  ]);
+});
+
+test('liquidity, tick and sqrtPriceX96 are stored as given', async () => {
+  const { db } = mongo;
+  await insertSwaps(db, [swap(1, 0, { liquidity: '340282366920938463463374607431768211455', tick: -8388608, sqrtPriceX96: SQRT })]);
+  const [row] = await swapsSince(db, 0);
+  assert.equal(row.liquidity, '340282366920938463463374607431768211455');
+  assert.equal(row.tick, -8388608);
+  assert.equal(row.sqrtPriceX96, SQRT);
+});
+
+const SQRT = '158456325028528675187087900672';
+
+test('fillSwapLiquidity fills rows that lack liquidity, once, and never overwrites', async () => {
+  const { db } = mongo;
+  await insertSwaps(db, [swap(1, 0), swap(2, 0), swap(3, 0, { liquidity: '777', tick: 5, sqrtPriceX96: '42' })]);
+  const a = swap(1, 0);
+  const b = swap(2, 0);
+  const c = swap(3, 0);
+  const missing = swap(9, 0);
+  const rows = [
+    { txHash: a.txHash, logIndex: 0, liquidity: '1000', tick: -600, sqrtPriceX96: SQRT },
+    { txHash: b.txHash, logIndex: 0, liquidity: '2000', tick: 12, sqrtPriceX96: '7' },
+    { txHash: c.txHash, logIndex: 0, liquidity: '5', tick: 1, sqrtPriceX96: '9' }, // already has one
+    { txHash: missing.txHash, logIndex: 0, liquidity: '5', tick: 1, sqrtPriceX96: '9' }, // no such swap
+  ];
+  assert.equal(await fillSwapLiquidity(db, rows), 2);
+  assert.equal(await fillSwapLiquidity(db, rows), 0, 'a second run changes nothing');
+  const got = await swapsSince(db, 0);
+  assert.deepEqual(got.map((s) => [s.blockNumber, s.liquidity, s.tick, s.sqrtPriceX96]), [[1, '1000', -600, SQRT], [2, '2000', 12, '7'], [3, '777', 5, '42']]);
+  assert.equal(await db.collection('swaps').countDocuments(), 3, 'no row is created');
+  assert.equal(await fillSwapLiquidity(db, []), 0);
+});
+
+test('fillSwapLiquidity refuses a malformed row and writes nothing', async () => {
+  const { db } = mongo;
+  await insertSwaps(db, [swap(1, 0)]);
+  const { txHash } = swap(1, 0);
+  await assert.rejects(fillSwapLiquidity(db, [{ txHash, logIndex: 0, liquidity: 1000, tick: 1, sqrtPriceX96: '5' }]), /liquidity must be a decimal string/);
+  await assert.rejects(fillSwapLiquidity(db, [{ txHash, logIndex: 0, liquidity: '10', tick: 1.5, sqrtPriceX96: '5' }]), /tick must be an integer/);
+  await assert.rejects(fillSwapLiquidity(db, [{ txHash, logIndex: 0, liquidity: '10', tick: 1, sqrtPriceX96: 5 }]), /sqrtPriceX96 must be a decimal string/);
+  assert.equal((await swapsSince(db, 0))[0].liquidity, undefined);
+});
+
+test('fillSwapLiquidity works on another collection', async () => {
+  const { db } = mongo;
+  await insertSwaps(db, [swap(1, 0, { poolId: '0xaa' })], { collection: 'corpus_swaps' });
+  const { txHash } = swap(1, 0);
+  assert.equal(await fillSwapLiquidity(db, [{ txHash, logIndex: 0, liquidity: '9', tick: 3, sqrtPriceX96: '11' }], { collection: 'corpus_swaps' }), 1);
+  const row = await db.collection('corpus_swaps').findOne({});
+  assert.equal(row.liquidity, '9');
+  assert.equal(row.sqrtPriceX96, '11');
 });

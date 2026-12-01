@@ -4,14 +4,42 @@
 const NO_ID = { projection: { _id: 0 } };
 const clampLimit = (n) => Math.min(200, Math.max(1, Number.isInteger(n) ? n : 50));
 
-// Idempotent: a swap already stored is left as it is. Returns how many were new.
-async function insertSwaps(db, swaps) {
+// Idempotent: a swap already stored is left as it is. Returns how many were new. `collection` is
+// 'swaps' (the own token) or 'corpus_swaps' (other tokens, whose rows carry a poolId: one row per
+// pool, transaction and log index).
+async function insertSwaps(db, swaps, { collection = 'swaps' } = {}) {
   if (!swaps.length) return 0;
-  const r = await db.collection('swaps').bulkWrite(
-    swaps.map((s) => ({ updateOne: { filter: { txHash: s.txHash, logIndex: s.logIndex }, update: { $setOnInsert: { ...s } }, upsert: true } })),
+  const r = await db.collection(collection).bulkWrite(
+    swaps.map((s) => {
+      const filter = { txHash: s.txHash, logIndex: s.logIndex };
+      if (s.poolId !== undefined) filter.poolId = s.poolId;
+      return { updateOne: { filter, update: { $setOnInsert: { ...s } }, upsert: true } };
+    }),
     { ordered: false },
   );
   return r.upsertedCount;
+}
+
+// Fills `liquidity`, `sqrtPriceX96` (decimal strings) and `tick` on rows stored without a liquidity
+// (stage 1 rows). A row that has a liquidity is left alone and a row that does not exist is not
+// created. Returns how many rows changed.
+async function fillSwapLiquidity(db, rows, { collection = 'swaps' } = {}) {
+  for (const r of rows) {
+    if (typeof r.liquidity !== 'string' || !/^\d+$/.test(r.liquidity)) throw new Error('fillSwapLiquidity: liquidity must be a decimal string');
+    if (typeof r.sqrtPriceX96 !== 'string' || !/^\d+$/.test(r.sqrtPriceX96)) throw new Error('fillSwapLiquidity: sqrtPriceX96 must be a decimal string');
+    if (!Number.isInteger(r.tick)) throw new Error('fillSwapLiquidity: tick must be an integer');
+  }
+  if (!rows.length) return 0;
+  const res = await db.collection(collection).bulkWrite(
+    rows.map((r) => ({
+      updateOne: {
+        filter: { txHash: r.txHash, logIndex: r.logIndex, liquidity: { $exists: false } },
+        update: { $set: { liquidity: r.liquidity, tick: r.tick, sqrtPriceX96: r.sqrtPriceX96 } },
+      },
+    })),
+    { ordered: false },
+  );
+  return res.modifiedCount;
 }
 
 // Swaps at or after a block time (unix seconds), oldest first.
@@ -45,4 +73,4 @@ async function poolVolumeSince(db, sinceBlockTime) {
   return { poolVolQuote: row ? row.pool : 0, ourVolQuote: row ? row.ours : 0 };
 }
 
-module.exports = { insertSwaps, swapsSince, swapsPage, poolVolumeSince };
+module.exports = { insertSwaps, fillSwapLiquidity, swapsSince, swapsPage, poolVolumeSince };

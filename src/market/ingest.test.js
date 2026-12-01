@@ -12,7 +12,10 @@ const { startMongo } = require('../../test/helpers/mongo');
 let mongo;
 test.before(async () => { mongo = await startMongo(); });
 test.after(async () => { if (mongo) await mongo.stop(); });
-test.beforeEach(async () => { await mongo.db.collection('swaps').deleteMany({}); });
+test.beforeEach(async () => {
+  await mongo.db.collection('swaps').deleteMany({});
+  await mongo.db.collection('corpus_swaps').deleteMany({});
+});
 
 const WALLET = '0x00000000000000000000000000000000000000AA';
 const STRANGER = '0x00000000000000000000000000000000000000bb';
@@ -22,8 +25,8 @@ const tx = (n) => '0x' + n.toString(16).padStart(64, '0');
 const at = (block, index, hash) => ({ blockNumber: toQuantity(block), logIndex: toQuantity(index), transactionHash: hash, removed: false });
 
 // The pool's quote (MONTRA) is currency0: a buy pays amount0 in (negative) and takes amount1 out.
-function swapLog({ block, index, hash, amount0, amount1, sqrtPriceX96 = 2n * 2n ** 96n }) {
-  const ev = POOL_MANAGER.encodeEventLog('Swap', [POOL_ID, A.router, amount0, amount1, sqrtPriceX96, 10n ** 20n, -600, 10_000]);
+function swapLog({ block, index, hash, amount0, amount1, sqrtPriceX96 = 2n * 2n ** 96n, liquidity = 10n ** 20n, tick = -600 }) {
+  const ev = POOL_MANAGER.encodeEventLog('Swap', [POOL_ID, A.router, amount0, amount1, sqrtPriceX96, liquidity, tick, 10_000]);
   return { address: A.poolManager, topics: ev.topics, data: ev.data, ...at(block, index, hash) };
 }
 function feeLog({ block, index, hash, zeroForOne, fee, protocolPart }) {
@@ -60,7 +63,7 @@ test('pairs each Swap with its FeeAccrued in the same transaction and stores buy
     from: { [tx(1)]: WALLET, [tx(2)]: STRANGER },
   });
   const out = await ingestSwaps({ rpc, db: mongo.db, poolInfo, ourAddress: WALLET, fromBlock: BLOCK0, toBlock: BLOCK0 + 5 });
-  const common = { priceAfter: 0.25 };
+  const common = { priceAfter: 0.25, liquidity: '100000000000000000000', tick: -600, sqrtPriceX96: '158456325028528675187087900672' };
   assert.deepEqual(out.swaps, [
     { txHash: tx(1), logIndex: 4, blockNumber: b, blockTime: timeOf(b), trader: WALLET.toLowerCase(), side: 'buy',
       quoteRaw: (990n * E15).toString(), tokenRaw: (3960n * E15).toString(), quote: 0.99, token: 3.96, ...common,
@@ -175,4 +178,52 @@ test('fromBlock past toBlock reads nothing and keeps the cursor', async () => {
   const { rpc, poolInfo } = await world();
   assert.deepEqual(await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: BLOCK0 + 6, toBlock: BLOCK0 + 5 }), { swaps: [], cursor: BLOCK0 + 5 });
   assert.equal(rpc.calls.length, 0);
+});
+
+test('a swap keeps the Swap event\'s liquidity and sqrtPriceX96 (decimal strings) and tick (a number)', async () => {
+  const b = BLOCK0 + 1;
+  const uint128Max = 2n ** 128n - 1n;
+  const uint160Max = 2n ** 160n - 1n;
+  const { rpc, poolInfo } = await world({
+    logs: [
+      swapLog({ block: b, index: 0, hash: tx(1), amount0: -E18, amount1: 4n * E18, liquidity: uint128Max, tick: -8388608, sqrtPriceX96: uint160Max }),
+      swapLog({ block: b + 1, index: 0, hash: tx(2), amount0: E18, amount1: -4n * E18, liquidity: 5n, tick: 887271 }),
+    ],
+    from: { [tx(1)]: STRANGER, [tx(2)]: STRANGER },
+  });
+  const { swaps } = await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: b, toBlock: b + 1 });
+  assert.deepEqual(swaps.map((s) => [s.liquidity, s.tick]), [[uint128Max.toString(), -8388608], ['5', 887271]]);
+  assert.equal(swaps[0].sqrtPriceX96, uint160Max.toString(), 'no precision lost to a JS number');
+  assert.equal(swaps[1].sqrtPriceX96, (2n * 2n ** 96n).toString());
+  assert.equal(typeof swaps[0].liquidity, 'string');
+  assert.equal(typeof swaps[0].tick, 'number');
+  const stored = await mongo.db.collection('swaps').find({}, { projection: { _id: 0 } }).sort({ blockNumber: 1 }).toArray();
+  assert.deepEqual(stored.map((s) => [s.liquidity, s.tick, s.sqrtPriceX96]), swaps.map((s) => [s.liquidity, s.tick, s.sqrtPriceX96]));
+});
+
+test('collection and extra send each swap, with the extra fields, to another collection', async () => {
+  const b = BLOCK0 + 1;
+  const { rpc, poolInfo } = await world({ logs: [buy(b, 0, tx(1)), sell(b + 1, 0, tx(2))], from: { [tx(1)]: STRANGER, [tx(2)]: STRANGER } });
+  const out = await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: b, toBlock: b + 1, collection: 'corpus_swaps', extra: { poolId: POOL_ID } });
+  assert.equal(out.cursor, b + 1);
+  assert.ok(out.swaps.every((s) => s.poolId === POOL_ID), 'the returned swaps carry the extra fields');
+  assert.equal(await mongo.db.collection('swaps').countDocuments(), 0, 'the own collection is untouched');
+  const stored = await mongo.db.collection('corpus_swaps').find({}, { projection: { _id: 0 } }).sort({ blockNumber: 1 }).toArray();
+  assert.deepEqual(stored, out.swaps);
+  assert.deepEqual(stored.map((s) => [s.poolId, s.side, s.liquidity, s.tick]), [
+    [POOL_ID, 'buy', '100000000000000000000', -600],
+    [POOL_ID, 'sell', '100000000000000000000', -600],
+  ]);
+  await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: b, toBlock: b + 1, collection: 'corpus_swaps', extra: { poolId: POOL_ID } });
+  assert.equal(await mongo.db.collection('corpus_swaps').countDocuments(), 2, 'a second read stores nothing twice');
+});
+
+test('the same transaction and log index under two poolIds are two corpus rows', async () => {
+  const b = BLOCK0 + 1;
+  const { rpc, poolInfo } = await world({ logs: [buy(b, 0, tx(1))], from: { [tx(1)]: STRANGER } });
+  for (const poolId of ['0xaa', '0xbb']) {
+    await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: b, toBlock: b, collection: 'corpus_swaps', extra: { poolId } });
+  }
+  const rows = await mongo.db.collection('corpus_swaps').find({}).sort({ poolId: 1 }).toArray();
+  assert.deepEqual(rows.map((r) => r.poolId), ['0xaa', '0xbb']);
 });

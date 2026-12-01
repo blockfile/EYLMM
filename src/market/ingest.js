@@ -44,7 +44,7 @@ const where = (log) => ({
 
 function decodeSwap(log) {
   const { args } = POOL_MANAGER.parseLog({ topics: log.topics, data: log.data });
-  return { ...where(log), amount0: args.amount0, amount1: args.amount1, sqrtPriceX96: args.sqrtPriceX96 };
+  return { ...where(log), amount0: args.amount0, amount1: args.amount1, sqrtPriceX96: args.sqrtPriceX96, liquidity: args.liquidity, tick: Number(args.tick) };
 }
 
 function decodeFee(log) {
@@ -96,6 +96,9 @@ function toSwap(sw, fee, poolInfo) {
     quote: toNum(abs(q), poolInfo.quoteDecimals),
     token: toNum(abs(t), poolInfo.tokenDecimals),
     priceAfter: midFromSqrt(sw.sqrtPriceX96, poolInfo),
+    sqrtPriceX96: sw.sqrtPriceX96.toString(),
+    liquidity: sw.liquidity.toString(),
+    tick: sw.tick,
     feeRaw: fee ? fee.fee.toString() : null,
     protocolPartRaw: fee ? fee.protocolPart.toString() : null,
     ours: false,
@@ -144,11 +147,12 @@ async function blockTimes(rpc, swaps) {
   return times;
 }
 
-// Reads the pool's swaps in [fromBlock, toBlock] (spec 3 step 4) and stores them once each.
-// Returns the swaps written this call (ascending) and the new cursor: the last block whose swaps
+// Reads the pool's swaps in [fromBlock, toBlock] (spec 3 step 4) and stores them once each, in
+// `collection` ('swaps' by default) with `extra` merged into every document (the corpus passes
+// { poolId }). Returns the swaps written this call (ascending) and the new cursor: the last block whose swaps
 // are all stored. Swaps whose trader is not known yet (past the lookup budget, or a transaction
 // the node did not return) are not written, and the cursor stops before their block.
-async function ingestSwaps({ rpc, db, poolInfo, ourAddress = null, fromBlock, toBlock, maxTxLookups = 50 }) {
+async function ingestSwaps({ rpc, db, poolInfo, ourAddress = null, fromBlock, toBlock, maxTxLookups = 50, collection = 'swaps', extra = {} }) {
   if (!Number.isInteger(fromBlock) || !Number.isInteger(toBlock)) throw new Error('ingestSwaps needs whole fromBlock and toBlock');
   if (fromBlock > toBlock) return { swaps: [], cursor: fromBlock - 1 };
   const range = { poolId: poolInfo.poolId, fromBlock, toBlock };
@@ -174,8 +178,9 @@ async function ingestSwaps({ rpc, db, poolInfo, ourAddress = null, fromBlock, to
     s.trader = traders.get(s.txHash);
     s.ours = ours !== null && s.trader === ours;
     s.blockTime = times.get(s.blockNumber);
+    Object.assign(s, extra);
   }
-  await insertSwaps(db, keep);
+  await insertSwaps(db, keep, { collection });
   return { swaps: keep, cursor: cut === null ? toBlock : cut - 1 };
 }
 
