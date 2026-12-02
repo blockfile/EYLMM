@@ -143,3 +143,65 @@ test('a tick that is not an integer is refused; a zero or corrupt rate drops the
     assert.equal(ranges(plan, 'bid').length, 3);
   }
 });
+
+const { decideBands, isConverted } = require('./ladder');
+const { sqrtAtTick } = require('../market/v4math');
+
+const NOW = 1_800_000_000;
+const ago = (sec) => new Date((NOW - sec) * 1000);
+const readAt = (tick) => ({ tick, sqrtPriceX96: sqrtAtTick(tick), blockTime: NOW });
+const calm = { state: 'calm', suggest: { allow_buys: true, allow_sells: true } };
+const bidBand = (o = {}) => ({ id: 74, side: 'bid', index: 0, tickLower: 105600, tickUpper: 105800, holds: 'currency0', liquidity: '131539408499387493098646', status: 'live', ...o });
+const askBand = (o = {}) => ({ id: 71, side: 'ask', index: 0, tickLower: 104400, tickUpper: 104600, holds: 'currency1', liquidity: '130283448870217649883609', status: 'live', ...o });
+const steady = { ladder: { id: 12, mode: 'paper', centreTick: 105000 }, lastPostAt: ago(400), removedAt: null };
+const fullBook = { valueQuote: 40, budgetQuote: 40, placeable: { asks: true, bids: true } };
+const decide = (o = {}) => decideBands({
+  nowSec: NOW, read: readAt(105004), settings, bandsState: steady, counted: [bidBand(), askBand()], inFlight: false,
+  effective: calm, v1Table: STATE_TABLE, holds: [], removal: null, book: fullBook, ...o,
+});
+
+test('isConverted: a band holds none of its own currency once the price has crossed it', () => {
+  assert.equal(isConverted(bidBand(), sqrtAtTick(105004)), false);
+  assert.equal(isConverted(bidBand(), sqrtAtTick(105700)), false, 'half converted');
+  assert.equal(isConverted(bidBand(), sqrtAtTick(105850)), true);
+  assert.equal(isConverted(askBand(), sqrtAtTick(104300)), true);
+});
+
+test('a removal comes ahead of everything, even with no read and under every hold (spec §A4.3 step 1)', () => {
+  assert.deepEqual(decide({ removal: { reason: 'kill', returnCapital: false }, read: null, holds: ['no_read', 'pause_operator'] }), { action: 'remove_all', reason: 'kill' });
+  assert.deepEqual(decide({ removal: { reason: 'kill' }, inFlight: true }), { action: 'none', reason: 'removal_waits_for_post' });
+  assert.deepEqual(decide({ removal: { reason: 'bands_off', returnCapital: true }, counted: [] }), { action: 'none', reason: 'nothing_to_remove' });
+});
+
+test('holds, then a post in flight, keep the bands and decide nothing (steps 2 and 3)', () => {
+  assert.deepEqual(decide({ holds: ['trade_pending'], read: readAt(105404) }), { action: 'none', reason: 'hold:trade_pending' });
+  assert.deepEqual(decide({ inFlight: true, read: readAt(105404) }), { action: 'none', reason: 'in_flight' });
+  assert.deepEqual(decide({ read: null }), { action: 'none', reason: 'hold:no_read' });
+});
+
+test('place: no bands, a fresh read, and BAND_MIN_RECENTER_SEC since the last post and the last removal (step 4)', () => {
+  assert.deepEqual(decide({ counted: [], bandsState: { ...steady, lastPostAt: ago(300) } }), { action: 'place', reason: 'no_bands' });
+  assert.deepEqual(decide({ counted: [], bandsState: { ...steady, lastPostAt: ago(299) } }), { action: 'none', reason: 'interval' });
+  assert.deepEqual(decide({ counted: [], bandsState: { ...steady, removedAt: ago(100) } }), { action: 'none', reason: 'interval' });
+  assert.deepEqual(decide({ counted: [], bandsState: { ladder: null, lastPostAt: null, removedAt: null } }), { action: 'place', reason: 'no_bands' });
+  assert.deepEqual(decide({ counted: [], book: { ...fullBook, placeable: { asks: false, bids: false } } }), { action: 'none', reason: 'nothing_to_place' });
+});
+
+test('re-centre when T0 has moved R spacings; R ≤ G + 1 makes it fire before the price reaches a band (step 5, §A5.5)', () => {
+  assert.deepEqual(decide({ read: readAt(105404) }), { action: 'recentre', reason: 'moved' });
+  assert.deepEqual(decide({ read: readAt(105399) }), { action: 'none', reason: 'steady' });
+  assert.deepEqual(decide({ read: readAt(104600) }), { action: 'recentre', reason: 'moved' });
+  assert.ok(settings.recentreSpacings <= settings.gapSpacings + 1, 'the nearest bid starts G + 1 spacings above T0');
+  assert.deepEqual(decide({ read: readAt(105404), bandsState: { ...steady, lastPostAt: ago(200) } }), { action: 'none', reason: 'interval' });
+});
+
+test('re-centre on a converted band, a book over 1.1 × the cap, or a side the state turned off or on (step 5)', () => {
+  const near = { ...steady, ladder: { ...steady.ladder, centreTick: 105600 } };
+  assert.deepEqual(decide({ read: readAt(105850), bandsState: near }), { action: 'recentre', reason: 'converted' });
+  assert.deepEqual(decide({ book: { ...fullBook, valueQuote: 44.01 } }), { action: 'recentre', reason: 'over_cap' });
+  assert.deepEqual(decide({ book: { ...fullBook, valueQuote: 44 } }), { action: 'none', reason: 'steady' });
+  const trendingDown = { state: 'trending_down', suggest: { allow_buys: true, allow_sells: true } };
+  assert.deepEqual(decide({ effective: trendingDown }), { action: 'recentre', reason: 'sides' });
+  assert.deepEqual(decide({ counted: [bidBand()] }), { action: 'recentre', reason: 'sides' }, 'asks are placeable but none is placed');
+  assert.deepEqual(decide({ counted: [bidBand()], book: { ...fullBook, placeable: { asks: false, bids: true } } }), { action: 'none', reason: 'steady' });
+});

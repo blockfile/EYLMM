@@ -1,5 +1,5 @@
 'use strict';
-const { sqrtAtTick, liquidityForAmount0, liquidityForAmount1, mintOwed } = require('../market/v4math');
+const { sqrtAtTick, liquidityForAmount0, liquidityForAmount1, holdingsAt, mintOwed } = require('../market/v4math');
 const { toNum, toRaw } = require('../market/price');
 const { rowFor } = require('../engine/states');
 const { clampSuggest } = require('../intel/merge');
@@ -144,6 +144,51 @@ function bandBudget({ capitalQuote, tokenValueShare, bandsMaxPct, rho, available
   };
 }
 
+// Whether a band holds none of the currency it was placed with: the price has crossed it whole.
+function isConverted(band, sqrtPriceX96) {
+  const sa = sqrtAtTick(band.tickLower);
+  const sb = sqrtAtTick(band.tickUpper);
+  const h = holdingsAt(BigInt(sqrtPriceX96), sa, sb, BigInt(band.liquidity));
+  return (band.holds === 'currency0' ? h.amount0 : h.amount1) === 0n;
+}
+
+// Seconds from a stored Date to nowSec; Infinity when there is none.
+const since = (nowSec, d) => (d === null || d === undefined ? Infinity : nowSec - Math.floor(new Date(d).getTime() / 1000));
+
+// What the band step does this tick (spec §A4.3), in order: a removal ahead of everything (it waits
+// only for a post in flight); then holds; then a post in flight; then place or re-centre, at most
+// once per BAND_MIN_RECENTER_SEC. `book.placeable` names the sides planLadder would place a band on
+// at the budget's targets now (Plan ruling 10).
+function decideBands({ nowSec, read, settings, bandsState, counted, inFlight, effective, v1Table, holds, removal, book }) {
+  if (removal) {
+    if (!counted.length) return { action: 'none', reason: 'nothing_to_remove' };
+    if (inFlight) return { action: 'none', reason: 'removal_waits_for_post' };
+    return { action: 'remove_all', reason: removal.reason };
+  }
+  if (holds.length) return { action: 'none', reason: `hold:${holds[0]}` };
+  if (inFlight) return { action: 'none', reason: 'in_flight' };
+  if (!read) return { action: 'none', reason: 'hold:no_read' };
+  const wait = settings.minRecentreSec;
+  const placeable = (book && book.placeable) || { asks: false, bids: false };
+  if (!counted.length) {
+    if (since(nowSec, bandsState.lastPostAt) < wait || since(nowSec, bandsState.removedAt) < wait) return { action: 'none', reason: 'interval' };
+    return placeable.asks || placeable.bids ? { action: 'place', reason: 'no_bands' } : { action: 'none', reason: 'nothing_to_place' };
+  }
+  if (since(nowSec, bandsState.lastPostAt) < wait) return { action: 'none', reason: 'interval' };
+  const ladder = bandsState.ladder;
+  const T0 = floorTo(read.tick);
+  if (ladder && Number.isInteger(ladder.centreTick) && Math.abs(T0 - ladder.centreTick) >= settings.recentreSpacings * S) return { action: 'recentre', reason: 'moved' };
+  if (counted.some((b) => b.status === 'live' && isConverted(b, read.sqrtPriceX96))) return { action: 'recentre', reason: 'converted' };
+  if (book && Number.isFinite(book.valueQuote) && Number.isFinite(book.budgetQuote) && book.valueQuote > OVER_CAP * book.budgetQuote) {
+    return { action: 'recentre', reason: 'over_cap' };
+  }
+  const sides = bandSides({ settings, effective, v1Table });
+  const has = { asks: counted.some((b) => b.side === 'ask'), bids: counted.some((b) => b.side === 'bid') };
+  if ((has.asks && !sides.asks) || (has.bids && !sides.bids)) return { action: 'recentre', reason: 'sides' };
+  if ((placeable.asks && !has.asks) || (placeable.bids && !has.bids)) return { action: 'recentre', reason: 'sides' };
+  return { action: 'none', reason: 'steady' };
+}
+
 module.exports = {
-  OVER_CAP, SIZE_MARGIN_PCT, orientation, openingTickOf, tokenCurrency, quoteCurrency, planLadder, bandSides, bandBudget,
+  OVER_CAP, SIZE_MARGIN_PCT, orientation, openingTickOf, tokenCurrency, quoteCurrency, planLadder, bandSides, bandBudget, isConverted, decideBands,
 };
