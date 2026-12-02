@@ -221,9 +221,11 @@ const STUCK_AFTER = 10;
 // Live trades left 'pending' are finished once their swap's ledger row is settled (step 2 of the
 // tick settles it first). Each finished trade is updated in `trades` and returned with the
 // decision outcome it earns. A row still signed or sent stays pending.
-// One trade whose fill cannot be read (a receipt with no Swap log, a node error) never stops the
-// others or the tick: it stays pending, its attempts are counted on the trade (resolveAttempts,
-// resolveError), and at STUCK_AFTER it is marked `stuck: true` with an `error`. `onError` (optional)
+// One trade whose fill cannot be read (a receipt with no Swap log, a receipt the node does not
+// return, a node error) never stops the others or the tick: it stays pending, its attempts are
+// counted on the trade (resolveAttempts, resolveError), and at STUCK_AFTER it is marked `stuck:
+// true` with an `error`. A reverted swap whose receipt is still not returned then is booked
+// reverted instead, from its ledger row (hd-1). `onError` (optional)
 // hears of each failure: ({ trade, err, attempts, stuck }), `stuck` true only on the attempt that
 // made it so.
 async function resolvePendingTrades({ ctx, db, poolInfo, onError = null }) {
@@ -241,10 +243,20 @@ async function resolvePendingTrades({ ctx, db, poolInfo, onError = null }) {
         note = row ? `the swap was ${row.status}: it never ran and cost nothing` : 'no ledger row for the swap: it never went out';
       } else if (row.status === 'mined' || row.status === 'reverted') {
         const receipt = await ctx.read.call('eth_getTransactionReceipt', [row.hash]);
-        if (!receipt) continue;
-        fields = row.status === 'mined'
-          ? await filledFields(ctx, { poolInfo, ...facts, hash: row.hash, receipt })
-          : await revertedFields(ctx, { ...facts, hash: row.hash, receipt });
+        if (receipt) {
+          fields = row.status === 'mined'
+            ? await filledFields(ctx, { poolInfo, ...facts, hash: row.hash, receipt })
+            : await revertedFields(ctx, { ...facts, hash: row.hash, receipt });
+        } else if (row.status === 'reverted' && (t.resolveAttempts || 0) + 1 >= STUCK_AFTER) {
+          // A reverted swap moved nothing but its gas, and the sender saw its failed receipt before it
+          // wrote the row: after STUCK_AFTER reads that return none, it is booked reverted from the
+          // ledger row, gas 0, and the note says so (a settle only takes a mined swap).
+          fields = await revertedFields(ctx, { ...facts, hash: row.hash, receipt: null });
+          note = `the swap reverted (its send ledger row says so), but the node returned no receipt in ${STUCK_AFTER} reads: gas is booked as 0`;
+        } else {
+          // Counted below; at STUCK_AFTER a mined swap is marked stuck, and trade_settle can reach it.
+          throw new LegError(`its swap is ${row.status} in the send ledger, but the node returns no receipt for ${row.hash}`);
+        }
       } else {
         continue;
       }

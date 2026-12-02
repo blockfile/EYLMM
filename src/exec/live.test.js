@@ -313,6 +313,84 @@ test('item 3: a pending trade whose fill cannot be read stays pending, counted, 
   }
 });
 
+// hd-1: a swap mined in the send ledger whose receipt the node does not return (a lagging node, a
+// pruned receipt, a reorg) was skipped without counting: never stuck, so trade_settle could not
+// reach it, and trading stayed blocked behind it with no way out.
+test('a mined row whose receipt reads null counts each attempt, is stuck at 10 and is then settled by trade_settle', async () => {
+  const { world, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  const id = (nextDecision += 1);
+  const hash = '0x' + 'ab'.repeat(32);
+  await ctx.repo.recordSend({ ...swapKey(id), status: 'mined', hash, nonce: 7, dryRun: false, from: trading.address });
+  await db.collection('trades').insertOne({ id: 9060, mode: 'live', decisionId: id, side: 'buy', status: 'pending', amountInRaw: String(E18), expectedOutRaw: String(1000n * E18), minOutRaw: String(990n * E18), impactBps: 1, txHash: hash, at: new Date() });
+  const real = ctx.read.call.bind(ctx.read);
+  ctx.read.call = async (m, a) => (m === 'eth_getTransactionReceipt' && a[0] === hash ? null : real(m, a));
+  const heard = [];
+  const onError = async (e) => { heard.push(e); };
+  try {
+    for (let i = 1; i <= STUCK_AFTER; i += 1) await resolvePendingTrades({ ctx, db, poolInfo, onError });
+    const t = await db.collection('trades').findOne({ id: 9060 });
+    assert.deepEqual([t.status, t.resolveAttempts, t.stuck], ['pending', STUCK_AFTER, true]);
+    assert.match(t.resolveError, /no receipt/);
+    const mine = heard.filter((h) => h.trade.id === 9060);
+    assert.equal(mine.length, STUCK_AFTER, 'each read that returned no receipt is heard');
+    assert.deepEqual(mine.filter((h) => h.stuck).map((h) => h.attempts), [STUCK_AFTER], 'stuck once, at attempt 10');
+    // The way out: the operator settles it (the gates are as before: its row is mined).
+    const out = await settleStuckTrade({ ctx, db, poolInfo, tradeId: 9060, amountOutRaw: String(995n * E18), reason: 'confirmed on explorer', deadlineSec: 45 });
+    assert.equal(out.outcome, 'live_filled');
+    assert.deepEqual([out.trade.status, out.trade.amountOutRaw, out.trade.gasWei, out.trade.settledBy], ['filled', String(995n * E18), '0', 'operator']);
+  } finally {
+    await db.collection('trades').deleteMany({ id: 9060 });
+  }
+});
+
+test('the receipt appearing later books the trade and clears stuck', async () => {
+  const { world, config, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  const decisionId = (nextDecision += 1);
+  const p = proposal(world, 'buy', E18);
+  const { txHash: hash } = await liveSwap({ ctx, db, poolInfo, proposal: p, decisionId, config }); // mined: its receipt is a fill
+  await db.collection('trades').insertOne({ id: 9061, mode: 'live', decisionId, side: 'buy', status: 'pending', amountInRaw: String(E18), expectedOutRaw: String(p.expectedOutRaw), minOutRaw: String(p.minOutRaw), impactBps: 1.5, txHash: hash, at: new Date() });
+  const real = ctx.read.call.bind(ctx.read);
+  let blind = true;
+  ctx.read.call = async (m, a) => (blind && m === 'eth_getTransactionReceipt' && a[0] === hash ? null : real(m, a));
+  try {
+    for (let i = 1; i <= STUCK_AFTER; i += 1) await resolvePendingTrades({ ctx, db, poolInfo });
+    assert.equal((await db.collection('trades').findOne({ id: 9061 })).stuck, true);
+    blind = false;
+    const done = (await resolvePendingTrades({ ctx, db, poolInfo })).find((d) => d.trade.id === 9061);
+    assert.equal(done.outcome, 'live_filled');
+    assert.deepEqual([done.trade.status, done.trade.tokenRaw], ['filled', String(p.expectedOutRaw)]);
+    assert.equal('stuck' in done.trade, false);
+    const stored = await db.collection('trades').findOne({ id: 9061 });
+    assert.deepEqual([stored.status, stored.stuck, stored.error, stored.resolveAttempts], ['filled', undefined, undefined, STUCK_AFTER]);
+  } finally {
+    await db.collection('trades').deleteMany({ id: 9061 });
+  }
+});
+
+test('a reverted row whose receipt reads null is booked reverted, gas 0, on its 10th read', async () => {
+  const { poolInfo, ctx } = setup();
+  const id = (nextDecision += 1);
+  const hash = '0x' + 'ac'.repeat(32); // the world has no receipt for it: the node returns null
+  await ctx.repo.recordSend({ ...swapKey(id), status: 'reverted', hash, nonce: 8, dryRun: false, from: trading.address });
+  await db.collection('trades').insertOne({ id: 9062, mode: 'live', decisionId: id, side: 'sell', status: 'pending', amountInRaw: '5', expectedOutRaw: '4', minOutRaw: '3', impactBps: 1, txHash: hash, at: new Date() });
+  try {
+    for (let i = 1; i < STUCK_AFTER; i += 1) {
+      assert.equal((await resolvePendingTrades({ ctx, db, poolInfo })).find((d) => d.trade.id === 9062), undefined, `read ${i}`);
+    }
+    const t = await db.collection('trades').findOne({ id: 9062 });
+    assert.deepEqual([t.status, t.resolveAttempts, t.stuck], ['pending', STUCK_AFTER - 1, undefined]);
+    const done = (await resolvePendingTrades({ ctx, db, poolInfo })).find((d) => d.trade.id === 9062);
+    assert.equal(done.outcome, 'live_reverted');
+    assert.deepEqual([done.trade.status, done.trade.gasWei, done.trade.blockNumber, done.trade.blockTime, done.trade.txHash], ['reverted', '0', null, null, hash]);
+    assert.match(done.note, /no receipt in 10 reads/);
+    assert.equal((await db.collection('trades').findOne({ id: 9062 })).status, 'reverted');
+  } finally {
+    await db.collection('trades').deleteMany({ id: 9062 });
+  }
+});
+
 test('a malformed transaction is refused before signing: a refused row, not pending', async () => {
   const { world, config, poolInfo, ctx } = setup();
   world.setHype(trading.address, 10n * E18);

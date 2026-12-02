@@ -18,7 +18,7 @@ const { getPortfolio, savePortfolio } = require('../db/portfolio');
 const { insertCommand, listCommands } = require('../db/commands');
 const { insertFunding } = require('../db/funding');
 const { nextSeq } = require('../db/counters');
-const { liveSwap } = require('../exec/live');
+const { liveSwap, STUCK_AFTER } = require('../exec/live');
 const { newPortfolio } = require('../exec/portfolio');
 const { overlayRpc } = require('../../test/helpers/fakeRpc');
 const { createAgent, LockLostError } = require('./tick');
@@ -773,6 +773,27 @@ test('item 3: a pending live trade whose receipt cannot be read as a fill never 
   const stuck = (await db.collection('events').find({ type: 'status' }).toArray()).filter((e) => e.data.reason === 'trade_stuck');
   assert.equal(stuck.length, 1, 'one status event, when it became stuck');
   assert.equal(await db.collection('decisions').countDocuments({ outcome: { $in: ['live_filled', 'paper_filled'] } }), 0, 'nothing traded behind it');
+});
+
+// hd-1: a mined swap whose receipt the node does not return counts as a failed read too.
+test('a pending live trade whose mined swap has no receipt is marked stuck and sends one trade_stuck status', async () => {
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner }, switches: { swaps: true, funding: false } });
+  a.world.setHype(trading.address, 1000n * E18);
+  const decision = await insertDecision(db, { at: new Date(a.clock.now()), mode: 'live', outcome: 'live_pending', proposal: null, checks: [], tradeId: null, error: null });
+  const hash = '0x' + 'ab'.repeat(32); // mined in the ledger; the node has no receipt for it
+  await createSendsRepo(db).recordSend({ cycleId: `trade:${decision.id}`, leg: 'swap', step: 'swap', status: 'mined', hash, nonce: 0, dryRun: false, from: trading.address });
+  const t = await insertTrade(db, {
+    mode: 'live', decisionId: decision.id, side: 'buy', status: 'pending', amountInRaw: String(E18), expectedOutRaw: String(1000n * E18), minOutRaw: String(990n * E18),
+    impactBps: 1, txHash: hash, at: new Date(a.clock.now()), resolveAttempts: STUCK_AFTER - 1, resolveError: 'no receipt yet',
+  });
+  await lock(a);
+  await a.agent.tick();
+  const row = await db.collection('trades').findOne({ id: t.id });
+  assert.deepEqual([row.status, row.resolveAttempts, row.stuck], ['pending', STUCK_AFTER, true]);
+  assert.match(row.error, /no receipt/);
+  const stuck = (await db.collection('events').find({ type: 'status' }).toArray()).filter((e) => e.data.reason === 'trade_stuck');
+  assert.equal(stuck.length, 1, 'one status event, when it became stuck');
+  assert.equal(await db.collection('snapshots').countDocuments(), 1, 'the tick went on to its snapshot');
 });
 
 test('item 4: with a trading key and live swaps allowed, start is refused while the pool\'s fee recipient is the trading wallet', async () => {
