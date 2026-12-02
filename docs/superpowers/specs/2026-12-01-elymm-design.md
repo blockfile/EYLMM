@@ -91,16 +91,16 @@ Each file has one job and is tested on its own (`*.test.js` beside it).
 4. **Swap logs** from the last processed block to the latest:
    - The PoolManager's `Swap` filtered by `poolId` (topic 1).
    - The hook's `FeeAccrued` filtered by `poolId`, paired one-to-one with `Swap` (docs 1445).
-   - At most 10,000 blocks a query; a larger gap is split.
+   - A query names a contract and an indexed topic, so it may span 100,000 blocks (docs 2192), and the node answers at most 10,000 logs: a range it refuses for holding more is split in two and asked again (`scanLogs`, `src/learn/rpc.js`). One call ingests at most 10,000 blocks.
    - Each swap is stored once (unique on `txHash + logIndex`) with:
-     - block, time, side (buy = quote in), quote and token amounts, price after;
+     - block, time, side (buy = quote in: the same direction rule that pairs its `FeeAccrued`), quote and token amounts, price after;
      - `fee` and `protocolPart` from `FeeAccrued`;
-     - the trader (the transaction's `from`, one `eth_getTransactionByHash` per new transaction, at most 50 per tick; the rest wait for the next tick);
+     - the trader (the transaction's `from`, one `eth_getTransactionByHash` per new transaction not already stored, at most 50 per tick; the rest wait for the next tick. A transaction the node does not return, or answers with an item error, stops the cursor before its block, and the stuck-cursor warning says why);
      - `ours: true` when the trader is our trading wallet.
    - The cursor lives in `state.ingestCursor` and moves only after the swaps are written.
 5. **Depth, every `DEPTH_EVERY_TICKS` (default 6).**
    - Ask the router (`quoteExactIn`, `eth_call`) what a buy and a sell would deliver, at probe sizes `P × [0.25, 1, 4]`. `P` is the current largest allowed trade: capital × `MAX_TRADE_PCT`/100, capped by `MAX_TRADE_QUOTE` when set. A sell probe's token amount is `P` converted at mid.
-   - Store each probe's **price impact**, the shortfall beyond the fee: `impact_bps = 1e4 × (1 − out / (in × p × (1 − totalFee/1e6)))`. Here `p` is mid in the trade's direction: tokens per quote for a buy, quote per token for a sell.
+   - Store each probe's **price impact**, the shortfall beyond the fee: `impact_bps = 1e4 × (1 − out / (in × p × (1 − fee/1e6)))`, where `fee` is the pool's `totalFee` for a sell probe and `buyFee` (what a buy pays now, higher inside an anti-snipe window) for a buy probe. Here `p` is mid in the trade's direction: tokens per quote for a buy, quote per token for a sell.
    - These are reads only. The same impact formula is used for proposals (5.1) and the risk checks (5.2).
 
 **Metrics** (pure functions over stored swaps and snapshots), for 5 min, 15 min, 1 h and 24 h windows:
@@ -117,9 +117,9 @@ Each file has one job and is tested on its own (`*.test.js` beside it).
 
 | Type | Rule (defaults) |
 | --- | --- |
-| `round_trip` | The same trader buys and sells within 3 blocks or 60 s |
+| `round_trip` | The same trader buys and sells, in either order, within 3 blocks or 60 s. `buyTx`/`sellTx` in the evidence name each trade by its side, not its time. Our own swaps count here and in `concentration`; the 600 s gap between our opposite-side trades and the 20% volume cap keep us out of both |
 | `sandwich` | Trader A buys, another trader swaps, A sells, all in one block |
-| `price_jump` | Mid moves ≥ 8% within 1 min |
+| `price_jump` | Mid moves ≥ 8% within 1 min. Keyed by direction and the time of the move's later extreme point, so ticks on either side of a minute boundary raise one anomaly |
 | `concentration` | One trader ≥ 50% of 1 h volume, with ≥ 5 trades in the hour |
 | `liquidity_change` | `activeLiquidity` changes ≥ 25% between two ticks while the pool's `tick` is unchanged |
 | `stale_data` | No successful pool read for 30 s |
