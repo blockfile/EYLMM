@@ -7,6 +7,7 @@ const { PARAMS } = require('./strategy/params');
 // (the entry files pass process.env after dotenv). Fail-closed: a value that is set but cannot be
 // read throws `<ENV_NAME>: <why>`; blank means the default.
 
+// Montra's RPC. Any Elysium RPC reads and sends (docs 2026-12-03 2527); see .env.example.
 const DEFAULT_RPC = 'https://rpc.montramarkets.xyz';
 const DEFAULT_REGISTRY = '0xf1e2fa75422f889e565f3142bdbf60b28dce2aa7';
 const FUNDING_MODES = ['off', 'splitter', 'recipient'];

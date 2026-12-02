@@ -1,8 +1,9 @@
 'use strict';
 
-// The Montra RPC's pending count may or may not include its own queued sends
-// (unverified), so the local tracker is authoritative once seeded, and the
-// sender corrects it from refusals (nonce-low/high/blocked) and receipts.
+// The pending count comes from an Elysium node, which may lag a block behind a
+// send the sequencer has just taken, so the local tracker is authoritative once
+// seeded, and the sender corrects it from refusals (nonce-low/high/blocked) and
+// receipts.
 function createNonces({ rpc }) {
   const next = new Map();
   const key = (a) => a.toLowerCase();

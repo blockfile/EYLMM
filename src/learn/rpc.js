@@ -4,10 +4,12 @@ const { createRpc } = require('../rpc/client');
 const { guardSends } = require('../send/dryrun');
 
 // The learner's chain access (spec 1, 5.2): a read-only, paced client, and the log reads its
-// history collection is built from. Montra's read limits (docs 2190-2192): a log query spans at
-// most 10,000 blocks, or 100,000 when it names a contract and an indexed topic, and answers at
-// most 10,000 logs. An answer over that cap is refused ("query returned more than 10000 results:
-// ask for a smaller range", as measured on Montra's RPC).
+// history collection is built from. Montra's read limits (docs 2026-12-03 2517-2519): a log query
+// spans at most 10,000 blocks, or 100,000 when it names a contract and an indexed topic, and
+// answers at most 10,000 logs. An answer over that cap is refused ("query returned more than 10000
+// results: ask for a smaller range", as measured on Montra's RPC), and so is a range over the limit
+// (-32005 with no data: "query exceeds max block range 10000: ask for 10000 blocks at a time, or
+// name a contract and an indexed topic to ask for up to 100000", measured on 2026-12-03).
 const MAX_BLOCKS = 10_000;
 const MAX_BLOCKS_INDEXED = 100_000;
 const LOG_CAP = 10_000;
@@ -34,7 +36,7 @@ function pacedFetch(fetchImpl, { perSec, now, sleep }) {
 // The learner's client (spec 1): READ_RPC_URL, paced at LEARN_RPC_PER_SEC calls a second, and
 // unable to send twice over: createRpc with allowSend: false, wrapped by guardSends in dry run as
 // scripts/check.js is. Montra's busy and rate-limit replies are retried by createRpc, reads only,
-// exactly as for the agent.
+// exactly as for the agent; a log query answered busy is halved by scanLogs instead.
 function createLearnerRpc(config, { fetchImpl = globalThis.fetch, now = Date.now, sleep = realSleep } = {}) {
   const perSec = config.learn.rpcPerSec;
   if (!(perSec > 0)) throw new Error(`createLearnerRpc: config.learn.rpcPerSec must be above 0, got ${perSec}`);

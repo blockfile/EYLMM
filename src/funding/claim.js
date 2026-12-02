@@ -130,7 +130,7 @@ async function capitalRaw(ctx, poolInfo, address) {
 }
 
 // Keep the holders' stream moving when they hold a slot (docs 1458, 1463). Best effort: a failure is
-// noted, never fatal; only Montra's bar propagates.
+// noted, never fatal; only an RPC's bar propagates.
 async function nudgeHolders({ ctx, poolInfo, splitter, step, record }) {
   try {
     const [recipients] = await callView(ctx.read, { to: splitter, iface: SPLITTER, fn: 'recipients' });
@@ -269,7 +269,7 @@ async function bookLandedFunding({ db, poolInfo, doc, repo, nowMs }) {
 // status 'done', 'empty' (nothing came in), 'failed' (a refusal, or a send mined and reverted: that
 // step moved nothing but its gas), or still 'running' with an error when a send may yet land (step 2
 // of a later tick settles it, and books what landed).
-// Throws BarredError on Montra's bar so the tick can pause.
+// Throws BarredError on an RPC's bar so the tick can pause.
 async function runFunding({ ctxTrading, ctxFee = null, db, poolInfo, config, fundingId }) {
   const mode = config.funding.mode;
   if (mode !== 'splitter' && mode !== 'recipient') throw new Error(`runFunding: FUNDING_MODE is "${mode}"`);

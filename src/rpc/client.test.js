@@ -100,7 +100,9 @@ test('a whole-batch non-rate-limit error object rejects with its own code and da
   await assert.rejects(rpc.batch([{ method: 'a', params: [] }]), (e) => e instanceof RpcError && e.code === -32600 && e.data.why === 'shape');
 });
 
-// Per-item rate limits: a busy node fails just that call (docs 2204), the rest of the batch answers.
+// Per-item rate limits: a busy node fails just that call, the rest of the batch answers (Montra's busy
+// answer, no longer in its docs; measured on 2026-12-03 as { code: -32005, message: 'this RPC is busy;
+// try again in a second' }, with no data).
 const busy = (id, retryAfter) => ({ jsonrpc: '2.0', id, error: { code: -32005, message: 'busy', data: { montra: 'busy', retryAfter } } });
 
 test('a per-item busy error in a read batch is retried alone and merged back by index', async () => {

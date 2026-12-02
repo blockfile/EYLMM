@@ -33,7 +33,7 @@ function decodeLaunch(log) {
 
 // TokenLaunched logs from the factory (docs 1885) into corpus_launches, from block 0 the first time
 // (no launch comes before the factory's deployment, docs 457) and from the stored cursor after.
-// The query names the factory and the event only, so 10,000 blocks a query (docs 2192); the cursor
+// The query names the factory and the event only, so 10,000 blocks a query (docs 2026-12-03 2519); the cursor
 // is stored after each one, and at most maxQueries are made a call.
 async function scanLaunches({ rpc, db, addresses, toBlock, maxQueries = 5_000 }) {
   const last = await launchScanCursor(db);

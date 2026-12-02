@@ -1,9 +1,9 @@
 'use strict';
 
 // A thin JSON-RPC client over fetch. Not ethers' provider: Montra's refusals
-// carry structured data (data.montra, retryAfter, next, need) that the send
-// layer must see unchanged, and ethers' provider would also try to fill fee
-// fields we set ourselves.
+// carry structured data (data.montra, scope, retryAfter; Montra's 2026-11-27
+// refusals also next and need) that the send layer must see unchanged, and
+// ethers' provider would also try to fill fee fields we set ourselves.
 
 const SEND_METHODS = new Set([
   'eth_sendRawTransaction', 'eth_sendTransaction', 'eth_sign', 'eth_signTransaction',
@@ -23,9 +23,9 @@ class RpcError extends Error {
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // A -32005 that names a Montra code is a rate limit only for the codes above. One that
-// names none is a node too busy for that call (docs 2204): live, it answers
-// { code: -32005, message: "this RPC is busy; try again in a second" } with no data.
-// Callers retry only reads, so this never re-sends a transaction.
+// names none is a node too busy for that call: Montra's busy answer, no longer in its docs;
+// measured on 2026-12-03 as { code: -32005, message: 'this RPC is busy; try again in a second' },
+// with no data. Callers retry only reads, so this never re-sends a transaction.
 // Another provider's limit (RPC_URL may be a node of one's own, such as QuickNode's) is a rate
 // limit too: -32007, or its message ("50/second request limit reached"). Reads only are retried.
 const PROVIDER_LIMIT = /request limit reached|rate limit|too many requests/i;

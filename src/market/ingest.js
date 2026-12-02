@@ -13,7 +13,7 @@ const { scanLogs, MAX_BLOCKS_INDEXED } = require('../learn/rpc');
 const SWAP = POOL_MANAGER.getEvent('Swap');
 const FEE_ACCRUED = HOOK.getEvent('FeeAccrued');
 const MAX_BLOCKS = 10_000; // the window callers ingest at once (a query may span more: MAX_BLOCKS_INDEXED)
-const BATCH = 50; // docs 2191: at most 50 calls a batch; a bigger one is refused whole
+const BATCH = 50; // docs 2026-12-03 2518: at most 50 calls a batch; a bigger one is refused whole
 
 const num = (hex) => Number(BigInt(hex));
 const abs = (x) => (x < 0n ? -x : x);
@@ -26,8 +26,8 @@ async function batchAll(rpc, requests) {
 }
 
 // One event's logs for the pool over [fromBlock, toBlock]. Montra allows 100,000 blocks for a query
-// naming a contract and an indexed topic, and answers at most 10,000 logs (docs 2192); scanLogs
-// splits a range the node refuses for holding more.
+// naming a contract and an indexed topic, and answers at most 10,000 logs (docs 2026-12-03 2519);
+// scanLogs splits a range the node refuses for holding more, and halves one it is too busy for.
 async function getLogs(rpc, { address, topic, poolId, fromBlock, toBlock }) {
   const out = [];
   await scanLogs(rpc, {

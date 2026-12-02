@@ -1,10 +1,12 @@
 'use strict';
 
 // One scheduler per process. Every send attempt, retries included, from every
-// job and user, takes a slot here first. The Montra RPC allows 20 sends a
-// minute per connection, 10 approvals a minute per connection, and a shared
-// 40-a-minute lane for plain transfers across all its users; the defaults sit
-// under each (docs 2190-2215).
+// job and user, takes a slot here first. These are ELYMM's own brakes. Since
+// its docs of 2026-12-03, the Montra RPC has had no per-account or
+// per-connection send budget and no lanes. Sends are limited across everyone
+// (96 on their way, 50 begun a second), and every attempt, refused or not,
+// counts against the connection's read budget of 6,000 a minute (docs
+// 2026-12-03 2517, 2520). The approval and transfer caps are ELYMM's own pacing.
 
 const WINDOW_MS = 60_000;
 const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));

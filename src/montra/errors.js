@@ -2,8 +2,9 @@
 const { ALL_ERRORS } = require('./abi');
 const { RpcError } = require('../rpc/client');
 
-// Montra RPC refusals (docs 2220-2239) → what the sender does next.
-// 'all-low-minute' is a scope of 'limit', not a code of its own (facts §5).
+// RPC refusals → what the sender does next: Montra's codes of 2026-11-27 (old docs 2220-2239), kept
+// for any RPC that still answers them; the sequencer's own refusals (docs 2026-12-03 2507); anything
+// else may have been sent (2509). A `limit` carries a `scope` and `retryAfter` (2523).
 const WAIT = new Set(['limit', 'busy', 'nodes', 'in-flight', 'budget', 'paused']);
 const PERMANENT = new Set(['scope', 'invalid', 'contract-sender', 'guard', 'gas-limit', 'gas-low']);
 

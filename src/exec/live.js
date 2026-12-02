@@ -8,8 +8,9 @@ const { SendError } = require('../send/sender');
 const { tradeSendKey } = require('../db/sends');
 const { toNum } = require('../market/price');
 
-// Montra holds an account's sends for an hour after 3 drops of its own doing (docs 2224). The tick
-// turns this into pauses.barred for an hour.
+// The 2026-11-27 Montra RPC held an account's sends for an hour after 3 drops of its own doing
+// (old docs 2228; its 2026-12-03 docs have no such answer). An RPC that still answers `barred`
+// pauses the agent for an hour: the tick turns this into pauses.barred.
 class BarredError extends Error {
   constructor(message) {
     super(message);
@@ -141,7 +142,7 @@ function pendingFields({ side, amountInRaw, expectedOutRaw, minOutRaw, impactBps
   };
 }
 
-// A refusal before broadcast: Montra's bar becomes BarredError, anything else is thrown as it is.
+// A refusal before broadcast: an RPC's bar becomes BarredError, anything else is thrown as it is.
 function refusal(err) {
   if (err instanceof SendError && err.code === 'barred') return new BarredError(err.message);
   return err;
@@ -153,7 +154,7 @@ function refusal(err) {
 // - status 'filled': read from the receipt;
 // - status 'reverted': mined but reverted, paying only gas;
 // - status 'pending': the send may have gone out; the tick settles it on a later tick.
-// Throws BarredError on Montra's bar, and any other refusal (nothing went out) as it is.
+// Throws BarredError on an RPC's bar, and any other refusal (nothing went out) as it is.
 async function liveSwap({ ctx, db, poolInfo, proposal, decisionId, config }) {
   if (ctx.dryRun) throw new Error('liveSwap needs a live send context; this one is a dry run');
   const side = proposal.action;

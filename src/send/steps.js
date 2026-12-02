@@ -55,7 +55,7 @@ const MOVED_NOTHING = new Set(['refused', 'dropped']);
 const movedNothing = (row) => MOVED_NOTHING.has(row.status);
 
 // Held bytes can never land once another transaction has taken their nonce. But Montra's RPC
-// serves each read from one of several nodes, which can be a block apart (docs 2160), so the count
+// serves each read from one of several nodes, which can be a block apart (docs 2026-12-03 2505), so the count
 // and the receipt may come from different nodes. A drop is therefore decided in two phases:
 //   suspicion     the mined count is past the row's nonce, and then (read after the count) the
 //                 node has neither a receipt nor the transaction: the row is marked drop_suspect

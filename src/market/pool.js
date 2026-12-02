@@ -43,7 +43,7 @@ async function resolvePool(rpc, { registry, token }) {
 
 // One consistent read: the block first, then poolView pinned to that block's number, so the
 // numbers and the block they came from always agree (Montra's RPC serves reads from several
-// nodes, docs 2160). `blockTag` defaults to the latest block.
+// nodes, docs 2026-12-03 2505). `blockTag` defaults to the latest block.
 async function readPool(rpc, poolInfo, { blockTag = 'latest' } = {}) {
   const block = await rpc.call('eth_getBlockByNumber', [tagOf(blockTag), false]);
   if (!block) throw new Error(`readPool: no block ${blockTag}`);

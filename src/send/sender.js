@@ -55,8 +55,9 @@ function createSender({ rpc, feeRpc = rpc, scheduler, receipts, nonces, chainId 
 
   function unconfirmed(address, { hash, nonce }, message) {
     // The bytes may still land; keep the tracker past this nonce so the
-    // account's next intent does not collide. Montra answers nonce-blocked /
-    // nonce-high with `next` if the transaction was in fact dropped.
+    // account's next intent does not collide. A nonce refusal names the next
+    // nonce (Montra's 2026-11-27 `next`, or the sequencer's `state:`, docs
+    // 2026-12-03 2507) if the transaction was in fact dropped.
     nonces.confirm(address, nonce);
     return new SendError(message, { action: 'unconfirmed', hash, nonce, maybeSent: true });
   }
@@ -106,7 +107,8 @@ function createSender({ rpc, feeRpc = rpc, scheduler, receipts, nonces, chainId 
       return null;
     }
 
-    // Bounded wait for any tried hash (the inbox takes up to minutes).
+    // Bounded wait for any tried hash (a send the sequencer took lands in
+    // seconds, docs 2026-12-03 136; this bound is generous).
     async function confirmWait() {
       const waits = [...tried].map(([h, t]) => receipts.wait(h, { timeoutMs: confirmWaitMs }).then(() => ({ hash: h, raw: t.raw, nonce: t.nonce })));
       try { return await Promise.any(waits); } catch { return null; }
