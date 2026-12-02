@@ -9,11 +9,10 @@ const { classifyByRules } = require('../../intel/rules');
 const { mergeStates } = require('../../intel/merge');
 const { waitProposal, orderSize, tradeProposal } = require('../../engine/propose');
 const { runChecks } = require('../../risk');
-const { paperBalances, lossEffects, lossTrips } = require('../../agent/checkContext');
+const { paperBalances, lossEffects, lossTrips } = require('../../agent/checkShared');
 const { newPortfolio, applyFill, valuation, rollDay, utcDay } = require('../../exec/portfolio');
 const { paperLegs, paperReverts } = require('../../exec/paper');
 const { quoteOut, MIN_SQRT_PRICE, MAX_SQRT_PRICE } = require('./impact');
-const { CLEAR_CROSS } = require('../../bands/selfCross');
 
 // Spec 7.3 and 7.4: one strategy version over one recorded segment, through the agent's own pure
 // functions, called in the order of the agent's tick (src/agent/tick.js, steps 5 to 12).
@@ -22,6 +21,9 @@ const DAY = 86400;
 const PIPS = 1_000_000n;
 const NONE = Object.freeze([]);
 const NO_PAUSES = Object.freeze({ pauses: Object.freeze({ operator: null, daily_loss: null, barred: null, claude: null }), kill: null });
+// The replay has no bands and the learner never loads band code (stage 3 D14), so band_in_range
+// gets a known, clear cross spelled out here: the shape of src/bands/selfCross.js's CLEAR_CROSS.
+const NO_BANDS_CROSS = Object.freeze({ known: true, why: null, inside: false, reaches: false, behind: false, postTick: null, bandId: null, edge: null, h: null, count: 0 });
 // Each prepareMarket output and the steps array it was built from, so a replay never runs one
 // segment's (or stress variant's) market under another's steps.
 const PREPARED_FROM = new WeakMap();
@@ -440,7 +442,7 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
       // Stage 3 (re-review N1): the replay has no bands (D14), so its whole row is the trading part
       // and its guard is known and empty.
       tradingCapitalQuote: val.capitalQuote,
-      bandCross: CLEAR_CROSS,
+      bandCross: NO_BANDS_CROSS,
       stateTable: strategy.table,
     });
     trip(checks.effects, nowMs);

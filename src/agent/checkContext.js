@@ -1,25 +1,17 @@
 'use strict';
 const { runChecks } = require('../risk');
-const { CHECKS } = require('../risk/checks');
 const { tradeStats } = require('../db/trades');
 const { poolVolumeSince } = require('../db/swaps');
 const { bandCross } = require('../bands/selfCross');
+const { paperBalances, lossEffects, lossTrips } = require('./checkShared');
 
 // The risk side of step 12, written once for the active version's trade (tick.js) and the
 // shadow's (shadow.js), so the shadow runs every check on the same kind of inputs (stage 2 spec
-// 4.2): the paper balances a proposal is checked against, the checks' context, the loss limits
-// and what they trip, and how often a repeated wait or block is written.
+// 4.2): the checks' context and how often a repeated wait or block is written. The paper balances,
+// the loss limits and what they trip are in checkShared.js (the replay's, which loads no band
+// code) and are re-exported here.
 
 const REPEAT_MS = 5 * 60_000; // the same wait or block is written again at most this often
-const DAILY_LOSS_REASON = 'the daily loss limit was reached';
-const DRAWDOWN_REASON = 'the drawdown limit was reached';
-
-// A paper portfolio row stands in for the wallet; paper trades spend no HYPE (stage 1 Task 10):
-// with a HYPE quote its quote is the HYPE, else the gas reserve is.
-function paperBalances(row, { poolInfo, config }) {
-  const quoteRaw = BigInt(row.quoteRaw);
-  return { quoteRaw, tokenRaw: BigInt(row.tokenRaw), hypeRaw: poolInfo.quoteIsNative ? quoteRaw : config.gas.reserveHype };
-}
 
 // Every check on one proposal (spec 5.2). The history is the trades of `mode`, of `versionId`
 // only when one is given (the shadow's; paper and live count every version's). `state` holds the
@@ -43,30 +35,6 @@ async function checkProposal({
     tradingCapitalQuote, bandCross: bandCross({ proposal, read, poolInfo, guard, settings: config.bands }),
     stateTable,
   });
-}
-
-// The loss limits on a valuation, every tick whatever the engine proposes, so a loss that builds
-// while it waits still trips: the same daily_loss and drawdown functions runChecks runs. → effects.
-function lossEffects({ capitalQuote, portfolio, limits, nowMs }) {
-  const ctx = { now: nowMs, capitalQuote, dayStartCapitalQuote: portfolio.dayStartCapitalQuote ?? null, peakCapitalQuote: portfolio.peakCapitalQuote, limits };
-  return [CHECKS.daily_loss(ctx), CHECKS.drawdown(ctx)].filter((r) => r.effect).map((r) => r.effect);
-}
-
-// What loss effects newly trip (spec 5.2), against the pause and kill in force: { pause:
-// 'daily_loss', until } pauses until 00:00 UTC, { kill: true } kills. Each is written once: a pause
-// already in force to that time, or a kill already there, is left as it is.
-// → { pause: { reason, at, until } | null, kill: { reason, at } | null }, null when nothing new.
-function lossTrips({ pause = null, kill = null }, effects, nowMs) {
-  const at = new Date(nowMs);
-  const out = { pause: null, kill: null };
-  for (const e of effects) {
-    if (e.pause === 'daily_loss') {
-      const holds = pause && pause.until && new Date(pause.until).getTime() >= new Date(e.until).getTime();
-      if (!holds) out.pause = { reason: DAILY_LOSS_REASON, at, until: new Date(e.until) };
-    }
-    if (e.kill && !kill) out.kill = { reason: DRAWDOWN_REASON, at };
-  }
-  return out;
 }
 
 // A wait, block or error decision is written when it differs from the last one written, or every

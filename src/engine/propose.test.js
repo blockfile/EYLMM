@@ -155,4 +155,21 @@ test('orderSize: a sell sized exactly at MIN_TRADE_QUOTE is not refused for the 
     assert.equal(out.reason, 'd -2.00% beyond t 1.00%, skew 0.00; fit to own bands');
     assert.equal(out.feePips, 10000);
   });
+  test('requoteProposal re-quotes a sale: its tokens\' worth at mid, the total fee (never the buy fee), and its impact', async () => {
+    // Mid 0.001, a 1% fee and exactly 100 bps of impact: 2000 tokens are worth 2 and fetch 1.9602.
+    const { rpc, quotes } = router({ quote: (side, amountIn) => (amountIn * 9801n) / 10_000_000n });
+    const read = { blockNumber: 4243, blockTime: 1_800_000_000, mid: 0.001, totalFee: 10000, buyFee: 30000 };
+    const p = { action: 'sell', reason: 'd 2.00% beyond t 1.00%, skew 0.00', d: 0.02, t: 0.01, amountInRaw: 5000n * RQ_E18, amountInQuote: 5, expectedOutRaw: 4900n * 10n ** 15n, minOutRaw: 0n, impactBps: 0, blockNumber: 4243, blockTime: 1_800_000_000, state: 'calm', feePips: 10000 };
+    const out = await requoteProposal({ rpc, poolInfo: fixture(), poolRead: read, proposal: p, amountInRaw: 2000n * RQ_E18, engine: { slippageBps: 50 } });
+    assert.equal(quotes[0].side, 'sell');
+    assert.equal(BigInt(quotes[0].blockTag), 4243n);
+    assert.equal(out.action, 'sell');
+    assert.equal(out.amountInRaw, 2000n * RQ_E18);
+    assert.ok(Math.abs(out.amountInQuote - 2) < 1e-9, `amountInQuote ${out.amountInQuote} is not 2`);
+    assert.equal(out.expectedOutRaw, 1_960_200_000_000_000_000n);
+    assert.equal(out.minOutRaw, (1_960_200_000_000_000_000n * 9950n) / 10000n);
+    assert.equal(out.feePips, 10000, 'a sale pays the total fee, never the buy fee');
+    assert.ok(Math.abs(out.impactBps - 100) < 1e-6, `impactBps ${out.impactBps} is not 100`);
+    assert.equal(out.reason, 'd 2.00% beyond t 1.00%, skew 0.00; fit to own bands');
+  });
 }

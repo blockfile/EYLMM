@@ -262,10 +262,11 @@ test('a database used for another token is refused at start, and the lock is let
 
 // Final review item 8: the learner holds no key and never sends, so it loads no wallet, no sender,
 // no funding and no agent command or tick code. From src/agent/, src/exec/ and src/send/ it loads
-// exactly these, each pure (no send, no write): the agent's check context (its paper balances and
-// loss effects, which the replay runs as the agent does), the paper accounting and paper fills, and
-// the guard that refuses every send on its RPC. Anything else showing up there fails this test.
-const LEARNER_MAY_LOAD = ['src/agent/checkContext.js', 'src/exec/paper.js', 'src/exec/portfolio.js', 'src/send/dryrun.js'];
+// exactly these, each pure (no send, no write): the agent's shared check parts (its paper balances
+// and loss effects, which the replay runs as the agent does), the paper accounting and paper fills,
+// and the guard that refuses every send on its RPC. Anything else showing up there fails this test.
+// Nor does it load any band code (stage 3 D14: the replay has no bands).
+const LEARNER_MAY_LOAD = ['src/agent/checkShared.js', 'src/exec/paper.js', 'src/exec/portfolio.js', 'src/send/dryrun.js'];
 
 test('the learner and every learn module load no wallet, sender, funding, or agent command or tick code', () => {
   const root = path.join(__dirname, '..');
@@ -280,6 +281,7 @@ test('the learner and every learn module load no wallet, sender, funding, or age
   assert.equal(r.status, 0, r.stderr);
   const loaded = JSON.parse(r.stdout).map((p) => path.relative(root, p).split(path.sep).join('/'));
   assert.ok(loaded.includes('src/learn/cycle.js') && loaded.includes('src/learn/trials.js'), 'the learn modules were loaded');
+  assert.deepEqual(loaded.filter((p) => p.startsWith('src/bands/')).sort(), [], 'the learner loads no band code');
   const outside = loaded.filter((p) => /^src\/(agent|exec|send|funding)\/|^src\/wallets\.js$/.test(p)).sort();
   assert.deepEqual(outside, LEARNER_MAY_LOAD);
 });

@@ -45,6 +45,17 @@ test('checkProposal without a guard fails closed', async () => {
   assert.equal(result(r, 'band_in_range').detail, 'own band state unknown: no guard was read');
 });
 
+test('checkProposal: a guard that is not known, or has no band list, fails band_in_range closed', async () => {
+  const unknown = result(await run({ guard: { known: false, why: 'own band #9 is unknown' } }), 'band_in_range');
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.detail, 'own band state unknown: own band #9 is unknown');
+  for (const guard of [{ known: true }, { known: true, bands: null }, { known: true, bands: {} }]) {
+    const r = result(await run({ guard }), 'band_in_range');
+    assert.equal(r.ok, false, JSON.stringify(guard));
+    assert.match(r.detail, /^own band state unknown: /, JSON.stringify(guard));
+  }
+});
+
 test('checkProposal sizes trade_size on the trading part it is given, not the total', async () => {
   assert.equal(result(await run(), 'trade_size').detail, '12 of max 30');
 });
