@@ -283,19 +283,24 @@ test('every call passes an abort signal, the timeout and no SDK retries', async 
 });
 
 test('on a timeout the request is aborted, and one read stays in flight until it settles', async () => {
+  // M14: the aborted call settles when the test settles it, inside the grace the read gives it
+  // (min(2 s, timeout) after the abort: 200 ms here, and the test does nothing slow in between), so
+  // "still in flight" is shown while the call is unsettled, not by a race with a 30 ms grace.
   let signal;
   let settle;
+  let abortSeen;
+  const aborted = new Promise((r) => { abortSeen = r; });
   const { intel, client } = setup([(req, opts) => new Promise((_, reject) => {
     signal = opts.signal;
     settle = () => reject(new Error('aborted'));
-    // The aborted call settles well after the abort, so the in-flight check below never races it.
-    opts.signal.addEventListener('abort', () => setTimeout(settle, 200));
-  })], { timeoutMs: 30 });
+    opts.signal.addEventListener('abort', () => abortSeen());
+  })], { timeoutMs: 200 });
   const p = mustRead(intel, args());
-  for (let i = 0; i < 200 && !(signal && signal.aborted); i += 1) await new Promise((r) => setTimeout(r, 5));
+  await aborted;
   assert.equal(signal.aborted, true);
   assert.equal(intel.inFlight(), true, 'still in flight until the aborted call settles');
   assert.equal(intel.maybeRead(args({ trigger: 'operator' })), null);
+  settle();
   const doc = await p;
   assert.equal(doc.error, 'timeout');
   assert.equal(intel.inFlight(), false);

@@ -350,25 +350,39 @@ test('a failed research call degrades: the step is marked failed, the search can
 test('the heartbeat keeps beating while a Claude call is out, and a lease lost meanwhile stops the cycle once the call returns', async () => {
   let calling = false;
   let during = 0;
+  // A research call that lasts until the heartbeat has beaten `want` times during it (M14: not a
+  // fixed 60 ms against 5 ms beats). Claude's calls take up to LEARN_TIMEOUT_MS, longer than the
+  // lease. A heartbeat that never beats fails the call after 10 s instead of hanging the suite.
+  let want = 0;
+  let beats = 0;
+  let wake = null;
+  const beat = () => { beats += 1; if (wake && beats >= want) { wake(); wake = null; } };
   const researcher = fakeResearcher();
   const research = researcher.research;
-  // A research call that takes 60 ms (Claude's take up to LEARN_TIMEOUT_MS, longer than the lease).
   researcher.research = async (input) => {
     calling = true;
+    beats = 0;
+    let timer;
     try {
-      await new Promise((r) => { setTimeout(r, 60); });
+      await Promise.race([
+        new Promise((r) => { wake = r; }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${beats} of ${want} heartbeats during the call`)), 10_000); }),
+      ]);
       return await research(input);
     } finally {
+      clearTimeout(timer);
       calling = false;
     }
   };
-  const s = await setup({ researcher, runnerOpts: { beatMs: 5, heartbeat: async () => { if (calling) during += 1; } } });
+  want = 3;
+  const s = await setup({ researcher, runnerOpts: { beatMs: 5, heartbeat: async () => { if (calling) { during += 1; beat(); } } } });
   const cycle = await s.runner.runCycle({ trigger: 'schedule' });
   assert.equal(cycle.status, 'finished');
   assert.ok(during >= 3, `${during} heartbeats while the research call was out`);
 
   // A lease lost during the call: the cycle stops at research, left for the next learner.
-  const lost = s.make({ beatMs: 5, heartbeat: async () => { if (calling) throw new LeaseLostError('learner-1'); } });
+  want = 1;
+  const lost = s.make({ beatMs: 5, heartbeat: async () => { if (calling) { beat(); throw new LeaseLostError('learner-1'); } } });
   await assert.rejects(lost.runCycle({ trigger: 'schedule' }), LeaseLostError);
   assert.deepEqual(Object.keys((await unfinishedCycle(db)).steps), ['collect', 'measure', 'search']);
 
@@ -377,10 +391,12 @@ test('the heartbeat keeps beating while a Claude call is out, and a lease lost m
   await db.collection('learning_cycles').deleteMany({});
   let beatsAfterBlip = 0;
   let blipped = false;
+  want = 2;
   const blip = s.make({
     beatMs: 5,
     heartbeat: async () => {
       if (!calling) return;
+      beat();
       if (!blipped) { blipped = true; throw new Error('connection reset'); }
       beatsAfterBlip += 1;
     },
