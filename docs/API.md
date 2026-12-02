@@ -77,6 +77,7 @@ Some errors add fields. `above_ceiling` adds `limit` and `ceiling`, and `below_f
 | 409 | `already_settled` | A settle names a trade that is no longer pending. |
 | 409 | `swap_not_mined` | A settle names a trade whose swap is not mined in the send ledger (reverted, dropped, refused, still on its way, or never sent). |
 | 413 | `too_large` | A body over 16 kB. |
+| 415 | `bad_request` | The body uses a charset or a content encoding the server cannot read. Any other 4xx the body parser raises answers the same way, with the message `the request body could not be read`. |
 | 422 | `above_ceiling` | A limit above its hard ceiling (`PUT /api/operator/limits`). |
 | 422 | `below_floor` | A gap limit below its floor (`PUT /api/operator/limits`). |
 | 422 | `invalid_amount` | A settle's `amountOutRaw` is under the trade's `minOutRaw`, or 10 times its `minOutRaw` or more; or the trade has no `minOutRaw` over 0 to check it against. |
@@ -94,7 +95,7 @@ List routes take two query parameters:
 
 They answer `{ "items": [...], "next": <cursor or null> }`, newest first. To get the next (older) page, pass `next` back as `before`. `next` is `null` on the last page. A full page always carries a `next`, so when the items run out exactly at a page's end, the request that follows answers an empty `items`.
 
-A `before` that is not a cursor of the route's kind (the exact patterns below) answers `400 bad_request`. `limit` outside 1 to 200 does too.
+A `before` that is not a cursor of the route's kind (the exact patterns below) answers `400 bad_request`. `limit` outside 1 to 200 does too, and so does a `limit` that is not written as 1 to 3 plain digits (`1e2`, `0x10` and ` 5` are refused).
 
 The cursor depends on the route:
 
@@ -1451,7 +1452,7 @@ The stream also sends:
 
 **Caps.** Each open stream costs the server a database read a second, so streams are capped: `SSE_MAX_PER_IP` per client address (default 5) and `SSE_MAX_STREAMS` in all (default 200). One more is answered at once with `429`, a JSON error `{"error": {"code": "too_many_streams", "message": "…"}}` and a `retry-after` header, never an event stream. The browser's `EventSource` does not retry after a `429`: its `onerror` fires with `readyState` `CLOSED`, so reconnect yourself after `retry-after` seconds. Share one `EventSource` per page.
 
-**Resuming.** A client that reconnects with the `Last-Event-ID` header gets every event after that `id`. The browser's `EventSource` sends that header by itself. A client that cannot send headers may pass `?lastEventId=` instead.
+**Resuming.** A client that reconnects with the `Last-Event-ID` header gets every event after that `id`. The browser's `EventSource` sends that header by itself. A client that cannot send headers may pass `?lastEventId=` instead. Events are kept for a day: when none is kept any more, every `Last-Event-ID` reads as 0, and the stream starts with the next event written.
 
 Events are kept for a day. If an event with a lower `id` is not in the database yet when a later one is, the stream holds for it, up to 5 seconds, so that `id`s arrive in order; it then moves on and the missing one is skipped. Without either, a client starts at the newest event and gets only what happens after it connects.
 
