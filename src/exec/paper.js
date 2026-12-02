@@ -43,12 +43,26 @@ async function swapGas(rpc, poolInfo, { side, amountInRaw, minOutRaw, from, bloc
   }
 }
 
-async function paperFill({ rpc, poolInfo, proposal, latencySec, waitForBlock, from = null }) {
+// A filled paper swap's executed path, for detection (stage 3 spec §A5.8): `readPathAt` reads the
+// pool at the landing block, and `fillPath` (src/bands/paper.js's, passed in by the agent: the
+// learner's replay loads this file and must load no band code) computes the path from that read.
+// Both fields null when either fails: the fill stands, and bands:check counts it unchecked.
+async function pathAt({ readPathAt, fillPath }, blockNumber, proposal, poolInfo) {
+  try {
+    const path = fillPath({ read: await readPathAt(blockNumber), proposal, poolInfo });
+    return { startSqrtPriceX96: path.startSqrtPriceX96 ?? null, endSqrtPriceX96: path.endSqrtPriceX96 ?? null };
+  } catch {
+    return { startSqrtPriceX96: null, endSqrtPriceX96: null };
+  }
+}
+
+async function paperFill({ rpc, poolInfo, proposal, latencySec, waitForBlock, from = null, readPathAt = null, fillPath = null }) {
   const side = proposal.action;
   if (side !== 'buy' && side !== 'sell') throw new Error(`paperFill: cannot fill a ${side} proposal`);
   if (!Number.isInteger(proposal.feePips) || proposal.feePips < 0 || proposal.feePips >= 1_000_000) {
     throw new Error(`paperFill: the proposal's feePips ${proposal.feePips} is not a whole number in [0, 1000000)`);
   }
+  if (readPathAt && typeof fillPath !== 'function') throw new Error('paperFill: readPathAt needs fillPath (src/bands/paper.js), passed in by the agent');
   const amountInRaw = big(proposal.amountInRaw);
   const expectedOutRaw = big(proposal.expectedOutRaw);
   const minOutRaw = big(proposal.minOutRaw);
@@ -79,6 +93,7 @@ async function paperFill({ rpc, poolInfo, proposal, latencySec, waitForBlock, fr
   }
 
   const gas = await swapGas(rpc, poolInfo, { side, amountInRaw, minOutRaw, from, block });
+  const path = readPathAt ? await pathAt({ readPathAt, fillPath }, block.number, proposal, poolInfo) : null;
   const { quoteRaw, tokenRaw, feeRaw } = paperLegs({ side, amountInRaw, outRaw, feePips: proposal.feePips });
   const tokens = toNum(tokenRaw, poolInfo.tokenDecimals);
   return {
@@ -90,6 +105,7 @@ async function paperFill({ rpc, poolInfo, proposal, latencySec, waitForBlock, fr
     price: tokens > 0 ? toNum(quoteRaw, poolInfo.quoteDecimals) / tokens : null,
     feeRaw: feeRaw.toString(),
     gasWei: (gas * baseFee).toString(),
+    ...(path || {}),
   };
 }
 

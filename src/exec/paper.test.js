@@ -189,3 +189,52 @@ test('the quote is read at the landing block, whichever block that is', async ()
   assert.deepEqual(quotes.map((q) => Number(BigInt(q.blockTag))), [101, 105]);
   assert.equal(t.blockNumber, 105);
 });
+
+// Stage 3 spec §A5.8: a filled paper swap stores its path. The path's maths is band code
+// (src/bands/paper.js's fillPath), which this file never loads (the learner's replay loads it), so
+// the agent passes it in with readPathAt (Task 8 amendment).
+{
+  const { sqrtAtTick, tickAtSqrt } = require('../market/v4math');
+  const { fillPath } = require('../bands/paper');
+  const PATH_SEED = 205600513195795932137885n;
+  test('a filled paper swap stores its path: the pool\'s price at the landing block, moved through the seed\'s liquidity (spec §A5.8)', async () => {
+    const { rpc } = routerRpc({ quote: () => 996n * E18, estimateGas: () => '0x30d40' });
+    const asked = [];
+    const readPathAt = async (n) => { asked.push(n); return { sqrtPriceX96: sqrtAtTick(105004), seedLiquidity: PATH_SEED, lpFee: 0 }; };
+    const t = await fillWith(rpc, { readPathAt, fillPath, proposal: buy({ amountInRaw: 5n * E18 }) });
+    assert.deepEqual(asked, [101]);
+    assert.equal(t.startSqrtPriceX96, sqrtAtTick(105004).toString());
+    assert.equal(t.endSqrtPriceX96, '15028325566912989927209486491620');
+    assert.equal(tickAtSqrt(BigInt(t.endSqrtPriceX96)), 104912);
+  });
+
+  test('a paper fill without readPathAt has no path; a failed path read stores nulls; a revert has none', async () => {
+    const { rpc } = routerRpc({ quote: () => 996n * E18, estimateGas: () => '0x30d40' });
+    const plain = await fillWith(rpc);
+    assert.equal('startSqrtPriceX96' in plain, false);
+    const failed = await fillWith(rpc, { readPathAt: async () => { throw new Error('node down'); }, fillPath });
+    assert.deepEqual([failed.startSqrtPriceX96, failed.endSqrtPriceX96], [null, null]);
+    const { rpc: low } = routerRpc({ quote: () => 1n, estimateGas: () => '0x30d40' });
+    const asked = [];
+    const reverted = await fillWith(low, { readPathAt: async (n) => { asked.push(n); return { sqrtPriceX96: sqrtAtTick(105004), seedLiquidity: PATH_SEED, lpFee: 0 }; }, fillPath });
+    assert.equal(reverted.status, 'reverted');
+    assert.equal('startSqrtPriceX96' in reverted, false);
+    assert.deepEqual(asked, [], 'a revert reads no path');
+  });
+
+  test('a path read without a seed liquidity stores the start only; a read the path cannot use stores nulls', async () => {
+    const { rpc } = routerRpc({ quote: () => 996n * E18, estimateGas: () => '0x30d40' });
+    const unseeded = await fillWith(rpc, { readPathAt: async () => ({ sqrtPriceX96: sqrtAtTick(105004), seedLiquidity: 0n, lpFee: 0 }), fillPath });
+    assert.deepEqual([unseeded.startSqrtPriceX96, unseeded.endSqrtPriceX96], [sqrtAtTick(105004).toString(), null]);
+    const priceless = await fillWith(rpc, { readPathAt: async () => ({ sqrtPriceX96: null, seedLiquidity: PATH_SEED, lpFee: 0 }), fillPath });
+    assert.deepEqual([priceless.startSqrtPriceX96, priceless.endSqrtPriceX96], [null, null]);
+  });
+
+  test('readPathAt without the band path helper is refused before the fill waits for its block', async () => {
+    const { rpc } = routerRpc({ quote: () => 996n * E18, estimateGas: () => '0x30d40' });
+    const w = waiter();
+    await assert.rejects(() => fillWith(rpc, { readPathAt: async () => ({}), waitForBlock: w.waitForBlock }), /readPathAt needs fillPath/);
+    assert.deepEqual(w.seen, []);
+    assert.equal(rpc.calls.length, 0);
+  });
+}
