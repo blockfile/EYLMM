@@ -37,6 +37,8 @@ const LOG_LIMIT = /exceeds max block range|more than [\d,]+ results|answer is to
 function isRateLimit(err) {
   if (!(err instanceof RpcError)) return false;
   if (err.code === 429 || err.code === -32007) return true;
+  // A revert is the node's answer, whatever its reason says ("Transfer rate exceeded"): never a rate limit.
+  if (err.code === 3 || /execution reverted/i.test(err.message || '')) return false;
   if (err.code !== -32005) return PROVIDER_LIMIT.test(err.message || '');
   const montra = err.data && typeof err.data === 'object' ? err.data.montra : undefined;
   return montra === undefined ? !LOG_LIMIT.test(err.message || '') : RATE_LIMIT_CODES.has(montra);

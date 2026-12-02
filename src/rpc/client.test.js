@@ -306,3 +306,16 @@ test('an eth_getLogs answered with a provider\'s -32005 rate limit (no data.mont
   assert.equal(n, 2);
   assert.ok(clock.now() - t0 >= 1000, 'the first back-off');
 });
+
+test('a revert whose reason reads like a rate limit is never retried', async () => {
+  for (const error of [
+    { code: 3, message: 'execution reverted: Transfer rate exceeded', data: '0x08c379a0' },
+    { code: -32000, message: 'execution reverted: rate limit' },
+  ]) {
+    let n = 0;
+    const f = fakeFetch([(url, init) => { n += 1; return { json: { jsonrpc: '2.0', id: JSON.parse(init.body).id, error } }; }]);
+    const rpc = createRpc({ url: 'https://x.invalid', fetchImpl: f, sleep: async () => {} });
+    await assert.rejects(rpc.call('eth_call', [{}, 'latest']), (e) => e instanceof RpcError && e.code === error.code);
+    assert.equal(n, 1, error.message);
+  }
+});
