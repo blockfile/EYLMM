@@ -106,3 +106,15 @@ test('M5: points and gapSec: a gap counts from the last price before the window;
   assert.deepEqual(keepSince([at(10), at(7200), at(9000), at(5)], now - 3600).map((p) => now - p.blockTime), [7200, 10, 5]);
   assert.deepEqual(keepSince([at(9000), at(7200)], now - 3600).map((p) => now - p.blockTime), [7200]);
 });
+
+// N3 (final re-review): each window counts its adjacent one-minute returns, what volatility is
+// measured on.
+test('N3: returns counts the adjacent one-minute returns in a window; a gap between minutes is none', () => {
+  const now = 1_000_050; // 50 s into a minute
+  const at = (ago) => ({ blockTime: now - ago, mid: 1 });
+  // 3 prices 10 s apart, all in one minute: no return.
+  assert.equal(computeMetrics({ snapshots: [at(20), at(10), at(0)], nowSec: now }).w15m.returns, 0);
+  // Minutes -2, -1 and 0: 2 returns. Minutes -4 and -2 (no -3) add none between them.
+  assert.equal(computeMetrics({ snapshots: [at(140), at(80), at(20)], nowSec: now }).w15m.returns, 2);
+  assert.equal(computeMetrics({ snapshots: [at(260), at(140), at(80), at(20)], nowSec: now }).w15m.returns, 2);
+});

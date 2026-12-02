@@ -18,25 +18,29 @@ const { replayVersion } = require('./run');
 const OWNER = 'same-code-test';
 const START_MS = Date.parse('2026-12-01T12:00:00Z');
 const STEP_SEC = 15;
-const TICKS = 200;
+// The rules' warm-up: from a fresh start they read unknown until the 15 min window holds 2
+// one-minute returns (final re-review N3), 2 minutes of 15 s ticks. The market below runs after it.
+const WARM = 8;
+const TICKS = 200 + WARM;
 const DEPTH_QUOTE = 3.16e10;
 const traderA = '0xa11ce00000000000000000000000000000000a11';
 const traderB = '0xb0b0000000000000000000000000000000000b0b';
 const traderC = '0xc0c0000000000000000000000000000000000c0c';
 // The recorded market: at tick k (15 s apart) the price moves to `mid` with another trader's swap.
 // Every |d| is either well inside the band or past 2t, so no decision sits on an edge.
+// (Every tick after the first is WARM later than when the market was written.)
 const PATH = [
   { tick: 0, mid: 0.001, trader: traderA, side: 'buy', quote: 200 },
-  { tick: 4, mid: 0.00097, trader: traderB, side: 'sell', quote: 200 }, // a 3 % dip: a buy every 75 s
-  { tick: 20, mid: 0.000999, trader: traderC, side: 'buy', quote: 500 }, // back inside the band (the buy decided at tick 19 reverts on it)
-  { tick: 42, mid: 0.00103, trader: traderA, side: 'buy', quote: 500 }, // a 3 % rise: sells once 10 min have passed since the last buy
+  { tick: WARM + 4, mid: 0.00097, trader: traderB, side: 'sell', quote: 200 }, // a 3 % dip: a buy every 75 s
+  { tick: WARM + 20, mid: 0.000999, trader: traderC, side: 'buy', quote: 500 }, // back inside the band (the buy decided the tick before reverts on it)
+  { tick: WARM + 42, mid: 0.00103, trader: traderA, side: 'buy', quote: 500 }, // a 3 % rise: sells once 10 min have passed since the last buy
   ...[84, 88, 92, 96, 100].map((tick, n) => ({ // 9 % swings a minute: volatile
-    tick, mid: n % 2 ? 0.00105 : 0.00096, trader: n % 2 ? traderC : traderB, side: n % 2 ? 'buy' : 'sell', quote: 300,
+    tick: WARM + tick, mid: n % 2 ? 0.00105 : 0.00096, trader: n % 2 ? traderC : traderB, side: n % 2 ? 'buy' : 'sell', quote: 300,
   })),
 ];
-const DROP_TICK = 140; // the pool's liquidity falls to DROP_DEPTH_QUOTE of depth: both read `thin`
+const DROP_TICK = WARM + 140; // the pool's liquidity falls to DROP_DEPTH_QUOTE of depth: both read `thin`
 const DROP_DEPTH_QUOTE = 4000;
-const SANDWICH_TICK = 170; // one block: a buy, a victim's buy, the first trader's sell (a critical anomaly): both make no trade
+const SANDWICH_TICK = WARM + 170; // one block: a buy, a victim's buy, the first trader's sell (a critical anomaly): both make no trade
 const close = (a, b, what) => assert.ok(Math.abs(a - b) <= 1e-9 * Math.abs(b), `${what}: ${a} is not ${b}`);
 const failingOf = (checks) => checks.filter((c) => !c.ok).map((c) => c.code);
 
@@ -155,7 +159,7 @@ test('the agent\'s tick and replayVersion over the same recorded market make the
   assert.ok(agentFills.filter((f) => f.side === 'sell').length >= 3, 'sells');
   const failing = new Set(decisions.flatMap((d) => failingOf(d.checks)));
   assert.ok(failing.has('min_trade_gap') && failing.has('opposite_side_gap'), [...failing].join(','));
-  // And unknown on the first ticks, before the rules hold 3 prices (M5).
+  // And unknown on the first ticks, the rules' warm-up (M5, N3).
   assert.deepEqual([...new Set(snapshots.map((s) => s.effectiveState))].sort(), ['calm', 'manipulated', 'thin', 'unknown', 'volatile']);
   // The liquidity drop reads `thin` in both (every snapshot above matched its replay step), and the
   // recorded sandwich is a critical anomaly in both: from its tick on, neither makes a trade.

@@ -8,9 +8,9 @@ function isOurs(swap, ourAddress) {
   return Boolean(ourAddress && swap.trader && swap.trader.toLowerCase() === ourAddress.toLowerCase());
 }
 
-// Sample standard deviation of 1-minute log returns. Each minute keeps its last mid, and a
-// return is taken only between adjacent minutes, so a gap in the data is not one big return.
-function volatilityOf(points) {
+// The 1-minute log returns of `points`: each minute keeps its last mid, and a return is taken only
+// between adjacent minutes, so a gap in the data is not one big return.
+function minuteReturns(points) {
   const lastByMinute = new Map();
   for (const p of [...points].sort((a, b) => a.blockTime - b.blockTime)) lastByMinute.set(Math.floor(p.blockTime / 60), p.mid);
   const minutes = [...lastByMinute.keys()].sort((a, b) => a - b);
@@ -19,6 +19,13 @@ function volatilityOf(points) {
     if (minutes[i] !== minutes[i - 1] + 1) continue;
     returns.push(Math.log(lastByMinute.get(minutes[i]) / lastByMinute.get(minutes[i - 1])));
   }
+  return returns;
+}
+
+// Sample standard deviation of 1-minute log returns (minuteReturns). Under 2 returns it is 0: the
+// rules then read the window as unknown (`returns`, final re-review N3), never as calm.
+function volatilityOf(points) {
+  const returns = minuteReturns(points);
   if (returns.length < 2) return 0;
   const mean = returns.reduce((s, r) => s + r, 0) / returns.length;
   const variance = returns.reduce((s, r) => s + (r - mean) ** 2, 0) / (returns.length - 1);
@@ -70,6 +77,8 @@ function windowMetrics(swaps, points, fromSec, nowSec, ourAddress) {
     // window as unknown): its prices, and its longest stretch without one.
     points: inWindow.length,
     gapSec: longestGap(points, inWindow, fromSec, nowSec),
+    // How many adjacent one-minute returns its volatility is measured on (final re-review N3).
+    returns: minuteReturns(inWindow).length,
     priceChangePct: inWindow.length >= 2 ? (last.mid / first.mid - 1) * 100 : 0,
     volatility: volatilityOf(inWindow),
     trades,

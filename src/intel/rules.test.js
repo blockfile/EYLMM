@@ -1,11 +1,11 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { classifyByRules, depthMaxAgeSec, MIN_POINTS } = require('./rules');
+const { classifyByRules, depthMaxAgeSec, MIN_POINTS, MIN_RETURNS } = require('./rules');
 
 const IC = { volHigh: 0.03, thinImpactBps: 100, trendPct: 10 };
 // A window whose history has no gap (M5: thin history is unknown).
-const win = (o = {}) => ({ priceChangePct: 0, volatility: 0.01, trades: 10, buyVolQuote: 5, sellVolQuote: 5, imbalance: 0, uniqueTraders: 4, topTraderShare: 0.3, ourShare: 0, poolVolQuote: 10, ourVolQuote: 0, points: 60, gapSec: 5, ...o });
+const win = (o = {}) => ({ priceChangePct: 0, volatility: 0.01, trades: 10, buyVolQuote: 5, sellVolQuote: 5, imbalance: 0, uniqueTraders: 4, topTraderShare: 0.3, ourShare: 0, poolVolQuote: 10, ourVolQuote: 0, points: 60, gapSec: 5, returns: 14, ...o });
 const metrics = ({ vol = 0.01, change = 0 } = {}) => ({ w5m: win(), w15m: win({ volatility: vol }), w1h: win({ priceChangePct: change }), w24h: win() });
 const depth = (buy1x, sell1x) => [{ mult: 0.25, buyImpactBps: 1, sellImpactBps: 1 }, { mult: 1, buyImpactBps: buy1x, sellImpactBps: sell1x }, { mult: 4, buyImpactBps: 900, sellImpactBps: 900 }];
 const classify = (o = {}) => classifyByRules({ metrics: metrics(), anomalies: [], depth: depth(10, 10), intelConfig: IC, ...o });
@@ -147,4 +147,17 @@ test('M5: a window with fewer than 3 prices, or a stretch over half of it withou
   assert.equal(classify({ metrics: m({}, { gapSec: NaN }) }).state, 'unknown');
   // A restart 10 min after a 2 h gap: the hour holds the 10 min since (50 min without a price).
   assert.equal(classify({ metrics: m({ points: 120, gapSec: 300 }, { points: 120, gapSec: 3000 }) }).state, 'unknown');
+});
+
+// N3 (final re-review): 3 prices do not make volatility measurable. Volatility is the spread of
+// one-minute returns between adjacent minutes, and under 2 of them it reads 0: calm, on nothing.
+test('N3: a 15 min window with fewer than 2 adjacent one-minute returns is unknown', () => {
+  assert.equal(MIN_RETURNS, 2);
+  const m = (returns) => ({ ...metrics(), w15m: win({ returns }) });
+  assert.equal(classify({ metrics: m(2) }).state, 'calm');
+  const one = classify({ metrics: m(1) });
+  assert.equal(one.state, 'unknown');
+  assert.ok(one.reasons.some((x) => /the 15 min window has 1 one-minute returns, under 2: its volatility is not measurable/.test(x)), one.reasons.join('; '));
+  assert.equal(classify({ metrics: m(0) }).state, 'unknown');
+  assert.equal(classify({ metrics: m(undefined) }).state, 'unknown', 'no count is unknown');
 });

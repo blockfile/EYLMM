@@ -23,6 +23,10 @@ function oneXImpact(depth) {
 //   (DEPTH_EVERY_TICKS ticks of TICK_MS; replay steps in a replay), and never under 5 minutes, so
 //   a probe that fails a few times in a row does not stop trading but one that keeps failing does.
 const MIN_POINTS = 3;
+// Volatility is the spread of one-minute returns between adjacent minutes: the 15 min window needs
+// at least MIN_RETURNS of them (3 minutes in a row with a price) before it is measured, so a fresh
+// start reads unknown for its first 2-3 minutes, not 0 volatility (final re-review N3).
+const MIN_RETURNS = 2;
 const WINDOW_SEC = Object.freeze({ w15m: 900, w1h: 3600 });
 const depthMaxAgeSec = (depthEveryTicks, tickSec) => Math.max(300, 3 * depthEveryTicks * tickSec);
 
@@ -57,6 +61,8 @@ function classifyByRules({ metrics, anomalies = [], depth = null, depthStale = f
     if (!(Number.isInteger(points) && points >= MIN_POINTS)) hits.push(['unknown', `too little history: the ${name} window holds ${points ?? 'no count of'} prices, under ${MIN_POINTS}`]);
     else if (!(Number.isFinite(gapSec) && gapSec <= WINDOW_SEC[w] / 2)) hits.push(['unknown', `too little history: the ${name} window has ${Number.isFinite(gapSec) ? `${Math.round(gapSec)} s` : 'an unknown stretch'} without a price, over half of it`]);
   }
+  const { returns } = metrics.w15m;
+  if (!(Number.isInteger(returns) && returns >= MIN_RETURNS)) hits.push(['unknown', `too little history: the 15 min window has ${returns ?? 'no count of'} one-minute returns, under ${MIN_RETURNS}: its volatility is not measurable`]);
   if (critical.length) hits.push(['manipulated', criticalReason]);
   if (Number.isFinite(vol) && vol >= intelConfig.volHigh) hits.push(['volatile', `15 min volatility ${vol.toFixed(4)} >= ${intelConfig.volHigh}`]);
   if (Number.isFinite(impact) && !depthStale && impact >= intelConfig.thinImpactBps) hits.push(['thin', `1x depth impact ${impact.toFixed(1)} bps >= ${intelConfig.thinImpactBps}`]);
@@ -67,4 +73,4 @@ function classifyByRules({ metrics, anomalies = [], depth = null, depthStale = f
   return { state, reasons: hits.map(([, reason]) => reason) };
 }
 
-module.exports = { classifyByRules, depthMaxAgeSec, MIN_POINTS };
+module.exports = { classifyByRules, depthMaxAgeSec, MIN_POINTS, MIN_RETURNS };

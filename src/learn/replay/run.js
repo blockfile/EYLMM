@@ -98,7 +98,7 @@ function prepareMarket({ steps }) {
       feePips: step.feePips,
       lpFeePips: step.lpFeePips,
       metrics: {
-        w15m: { volatility: metrics.w15m.volatility, points: metrics.w15m.points, gapSec: metrics.w15m.gapSec },
+        w15m: { volatility: metrics.w15m.volatility, points: metrics.w15m.points, gapSec: metrics.w15m.gapSec, returns: metrics.w15m.returns },
         w1h: { priceChangePct: metrics.w1h.priceChangePct, points: metrics.w1h.points, gapSec: metrics.w1h.gapSec },
       },
       anomalies: live.length ? live.slice() : NONE,

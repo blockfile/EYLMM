@@ -19,7 +19,7 @@ const { newPortfolio } = require('../exec/portfolio');
 const { clearDatabase } = require('../../test/helpers/mongo');
 const { dbFailing, dbOverriding } = require('../../test/helpers/dbProxy');
 const { W } = require('../../test/helpers/liveWorld');
-const { trading, fee, E18, OWNER, traderA, traderB, agentFor, dipAndTick, earlierContext, lock, FUND_ENV, FUND_WORLD, unbroadcast, swapRow, startOnce, setupDb } = require('../../test/helpers/agentHarness');
+const { NOT_SEEDED, trading, fee, E18, OWNER, traderA, traderB, agentFor, dipAndTick, earlierContext, lock, FUND_ENV, FUND_WORLD, unbroadcast, swapRow, startOnce, setupDb } = require('../../test/helpers/agentHarness');
 
 let db;
 setupDb((d) => { db = d; });
@@ -259,7 +259,7 @@ test('item 3: a pending live trade whose receipt cannot be read as a fill never 
   const t = await insertTrade(db, { id: null, mode: 'live', decisionId: decision.id, side: 'buy', status: 'pending', amountInRaw: '1', expectedOutRaw: '1', minOutRaw: '1', impactBps: 1, txHash: r.hash, at: new Date(a.clock.now()) });
   await lock(a);
   await a.agent.tick();
-  assert.equal(await db.collection('snapshots').countDocuments(), 1, 'the tick went on to its snapshot');
+  assert.equal(await db.collection('snapshots').countDocuments(NOT_SEEDED), 1, 'the tick went on to its snapshot');
   let row = await db.collection('trades').findOne({ id: t.id });
   assert.equal(row.status, 'pending', 'left pending: trading stays blocked behind it');
   assert.equal(row.resolveAttempts, 1);
@@ -269,7 +269,7 @@ test('item 3: a pending live trade whose receipt cannot be read as a fill never 
   assert.equal(row.status, 'pending');
   assert.equal(row.stuck, true);
   assert.match(row.error, /Swap/);
-  assert.equal(await db.collection('snapshots').countDocuments(), 11);
+  assert.equal(await db.collection('snapshots').countDocuments(NOT_SEEDED), 11);
   const stuck = (await db.collection('events').find({ type: 'status' }).toArray()).filter((e) => e.data.reason === 'trade_stuck');
   assert.equal(stuck.length, 1, 'one status event, when it became stuck');
   assert.equal(await db.collection('decisions').countDocuments({ outcome: { $in: ['live_filled', 'paper_filled'] } }), 0, 'nothing traded behind it');
@@ -293,7 +293,7 @@ test('a pending live trade whose mined swap has no receipt is marked stuck and s
   assert.match(row.error, /no receipt/);
   const stuck = (await db.collection('events').find({ type: 'status' }).toArray()).filter((e) => e.data.reason === 'trade_stuck');
   assert.equal(stuck.length, 1, 'one status event, when it became stuck');
-  assert.equal(await db.collection('snapshots').countDocuments(), 1, 'the tick went on to its snapshot');
+  assert.equal(await db.collection('snapshots').countDocuments(NOT_SEEDED), 1, 'the tick went on to its snapshot');
 });
 
 test('item 11: the MONTRA pairing (an ERC-20 quote that is currency1): pool read, mid, depth, ingest sides, and a live buy read from its receipt', async () => {
@@ -304,7 +304,7 @@ test('item 11: the MONTRA pairing (an ERC-20 quote that is currency1): pool read
   await dipAndTick(a);
 
   // Pool read and mid: quote per token, the right way up.
-  const [first] = await db.collection('snapshots').find().sort({ at: 1 }).limit(1).toArray();
+  const [first] = await db.collection('snapshots').find(NOT_SEEDED).sort({ at: 1 }).limit(1).toArray();
   assert.ok(Math.abs(first.mid - 0.001) / 0.001 < 1e-6, `mid ${first.mid}`);
   assert.equal(first.valuation.mode, 'live');
   assert.ok(Math.abs(first.valuation.capitalQuote - 1000) < 1e-9, `capital ${first.valuation.capitalQuote}`);
@@ -541,7 +541,7 @@ test('trade_settle: a settle that throws (a database error) is rejected settle_f
   const row = await db.collection('trades').findOne({ id: t.id });
   assert.deepEqual([row.status, row.stuck], ['pending', true], 'nothing was settled');
   assert.ok(a.log.lines.some((l) => l.level === 'error' && new RegExp(`settling trade #${t.id} failed: mongo down`).test(l.message)));
-  assert.equal(await db.collection('snapshots').countDocuments(), 1, 'the tick went on to its snapshot');
+  assert.equal(await db.collection('snapshots').countDocuments(NOT_SEEDED), 1, 'the tick went on to its snapshot');
 });
 
 // C1 (final review), the live twin: a step 12 live fill read from its receipt at once is written

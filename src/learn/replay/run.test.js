@@ -213,13 +213,16 @@ test('our own impact is carried only to the same side and only within LEARN_IMPA
 });
 
 test('an unreadable step on a depth-probe turn uses that turn: the next probe is DEPTH_EVERY_TICKS steps after it, as the agent tick counter does', () => {
-  // Thin liquidity from step 4 on; step 4 (a probe turn at every 4) cannot be read. Its turn is used, so
-  // the last probe (calm, step 0) holds through steps 5-7 and the next probe at step 8 reads thin.
-  // Steps 0-1 hold fewer than 3 prices: unknown (M5).
-  const steps = stepsFrom(midsOf(12, () => 0.001));
-  for (let i = 4; i < 12; i += 1) steps[i] = { ...steps[i], liquidity: i === 4 ? null : 10n ** 21n };
+  // Steps 0-7 are the rules' warm-up: under 2 one-minute returns (steps 15 s apart, minutes 0 and
+  // 1), so unknown whatever the probe says (M5, N3); the probe turns are those of the original test,
+  // 8 steps later. Thin liquidity from step 12 on; step 12 (a probe turn at every 4) cannot be read.
+  // Its turn is used, so the last probe (calm, step 8) holds through steps 13-15 and the next probe
+  // at step 16 reads thin.
+  const steps = stepsFrom(midsOf(20, () => 0.001));
+  for (let i = 12; i < 20; i += 1) steps[i] = { ...steps[i], liquidity: i === 12 ? null : 10n ** 21n };
   const r = replay(steps, { cfg: liveConfig({ DEPTH_EVERY_TICKS: '4' }), params: withParam(BASE, 'targetTokenPct', 0), startTokenPct: 0 });
-  assert.deepEqual(r.trace.map((e) => e.rulesState), ['unknown', 'unknown', 'calm', 'calm', 'calm', 'calm', 'calm', 'thin', 'thin', 'thin', 'thin'], 'no step 4 in the trace; thin only from step 8');
+  const [C, T, U] = ['calm', 'thin', 'unknown'];
+  assert.deepEqual(r.trace.map((e) => e.rulesState), [U, U, U, U, U, U, U, U, C, C, C, C, C, C, C, T, T, T, T], 'no step 12 in the trace; thin only from step 16');
 });
 
 test('the pool\'s LP fee counts: the engine\'s cost floor is the hook\'s fee plus the LP fee, and a fill pays both', () => {
@@ -249,14 +252,16 @@ test('the volume_share check runs as in production: a pool with little volume bl
 });
 
 test('depth is probed every DEPTH_EVERY_TICKS steps, as the agent probes, and the last probe holds in between', () => {
-  // Thin liquidity at steps 1-2 and 4-5 (no tokens to value, so only the probe sees it).
-  const steps = stepsFrom(midsOf(12, () => 0.001));
-  for (const i of [1, 2, 4, 5]) steps[i] = { ...steps[i], liquidity: 10n ** 21n };
+  // Steps 0-7 are the rules' warm-up (under 2 one-minute returns: unknown, M5 and N3); the original
+  // test follows, 8 steps later. Thin liquidity at steps 9-10 and 12-13 (no tokens to value, so only
+  // the probe sees it).
+  const steps = stepsFrom(midsOf(20, () => 0.001));
+  for (const i of [9, 10, 12, 13]) steps[i] = { ...steps[i], liquidity: 10n ** 21n };
   const states = (every) => replay(steps, { cfg: liveConfig({ DEPTH_EVERY_TICKS: every }), params: withParam(BASE, 'targetTokenPct', 0), startTokenPct: 0 }).trace.map((e) => e.rulesState);
-  // Steps 0-1 hold fewer than 3 prices: unknown, whatever the probe says (M5).
   const [C, T, U] = ['calm', 'thin', 'unknown'];
-  assert.deepEqual(states('4'), [U, U, C, C, T, T, T, T, C, C, C, C]);
-  assert.deepEqual(states('1'), [U, U, T, C, T, T, C, C, C, C, C, C]);
+  const warm = [U, U, U, U, U, U, U, U];
+  assert.deepEqual(states('4'), [...warm, C, C, C, C, T, T, T, T, C, C, C, C]);
+  assert.deepEqual(states('1'), [...warm, C, T, T, C, T, T, C, C, C, C, C, C]);
 });
 
 test('inventoryDevPct is time-weighted: a step that could not be read or valued holds the last share', () => {

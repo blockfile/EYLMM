@@ -21,6 +21,7 @@ const { rollbackDueOf } = require('./commandShared');
 const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { fakeClock } = require('../../test/helpers/clock');
 const { TRADING_KEY, liveWorld, liveConfig, quietLog } = require('../../test/helpers/liveWorld');
+const { warmHistory, NOT_SEEDED } = require('../../test/helpers/agentHarness');
 
 const trading = new Wallet(TRADING_KEY);
 const E18 = 10n ** 18n;
@@ -73,6 +74,7 @@ async function agentFor({ env = {}, switches = null, sleep = null } = {}) {
   });
   await getState(db, config);
   if (switches) await patchState(db, { switches });
+  await warmHistory(db, world, clock); // three minutes of history before the test (N3)
   await acquireLock(db, OWNER, 60_000, { nowMs: clock.now() });
   return { clock, world, config, log, ctx, sends, agent };
 }
@@ -268,7 +270,7 @@ test('a fresh shadow is seeded once per trial, from the paper row\'s actual bala
   const v = await startShadow(a, { changes: { targetTokenPct: 60 } });
   const started = strategyStateOf(await getState(db, a.config)).shadowStartedAt;
   await a.agent.tick();
-  const { mid } = await db.collection('snapshots').findOne();
+  const { mid } = await db.collection('snapshots').findOne(NOT_SEEDED);
   let row = await getPortfolio(db, 'shadow');
   assert.deepEqual([row.mode, row.versionId, row.startedAt], ['shadow', v._id, started]);
   assert.deepEqual([row.quoteRaw, row.tokenRaw], [String(700n * E18), String(300000n * E18)], 'the paper row\'s 700 and 300,000 tokens, not 60 % of its capital');

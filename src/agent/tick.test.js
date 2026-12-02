@@ -12,7 +12,7 @@ const { dbFailing, dbOverriding } = require('../../test/helpers/dbProxy');
 const { LockLostError, createAgent } = require('./tick');
 const { fakeAnthropic, okReply, CALM_READ } = require('../../test/helpers/fakeAnthropic');
 const { W, quietLog } = require('../../test/helpers/liveWorld');
-const { trading, fee, E18, OWNER, traderA, agentFor, dipAndTick, sendCalls, lock, ADDRESS, FUND_ENV, FUND_WORLD, unbroadcast, setupDb, waitForIntel } = require('../../test/helpers/agentHarness');
+const { NOT_SEEDED, trading, fee, E18, OWNER, traderA, agentFor, dipAndTick, sendCalls, lock, ADDRESS, FUND_ENV, FUND_WORLD, unbroadcast, setupDb, waitForIntel } = require('../../test/helpers/agentHarness');
 
 let db;
 setupDb((d) => { db = d; });
@@ -24,7 +24,7 @@ test('ticks on the fake chain reach a paper fill, and with the live switches off
 
   const swaps = await db.collection('swaps').find().toArray();
   assert.equal(swaps.length, 2, 'the other traders\' swaps were ingested');
-  assert.ok(await db.collection('snapshots').countDocuments() >= 4);
+  assert.ok(await db.collection('snapshots').countDocuments(NOT_SEEDED) >= 4);
   const trades = await db.collection('trades').find().toArray();
   assert.equal(trades.length, 1);
   assert.equal(trades[0].mode, 'paper');
@@ -66,7 +66,7 @@ test('Claude\'s read never blocks the tick, and once it lands the next tick merg
   await a.agent.tick(); // resolves while Claude has not answered
   assert.equal(client.calls.length, 1);
   assert.equal(await db.collection('intel').countDocuments(), 0);
-  assert.equal((await db.collection('snapshots').findOne()).effective.source, 'rules');
+  assert.equal((await db.collection('snapshots').findOne(NOT_SEEDED)).effective.source, 'rules');
   // M5: the rules need 3 prices before they read calm (an unknown state Claude cannot loosen).
   a.clock.advance(5000);
   await a.agent.tick();
@@ -113,7 +113,7 @@ test('a failed read writes no snapshot, and 30 s without a good read is a stale_
   failing = true;
   a.clock.advance(35_000);
   await a.agent.tick();
-  assert.equal(await db.collection('snapshots').countDocuments(), 1);
+  assert.equal(await db.collection('snapshots').countDocuments(NOT_SEEDED), 1);
   const stale = await db.collection('anomalies').findOne({ type: 'stale_data' });
   assert.ok(stale);
   assert.ok((await db.collection('events').find({ type: 'anomaly' }).toArray()).length >= 1);
@@ -173,7 +173,7 @@ test('Claude\'s input carries inventory and P&L from the last valuation: numbers
   await a.agent.tick();
   await waitForIntel(db, 1);
   assert.equal((await db.collection('intel').findOne({ id: 1 })).input.summary.inventory, null, 'nothing valued before the first tick');
-  const { valuation: v } = await db.collection('snapshots').findOne();
+  const { valuation: v } = await db.collection('snapshots').findOne(NOT_SEEDED);
   await insertCommand(db, { type: 'intel_run', body: {}, by: 'ab12cd34' });
   a.clock.advance(5000);
   await a.agent.tick();
@@ -379,4 +379,26 @@ test('M12: a log node a block behind the pool read never lets the ingest cursor 
   a.clock.advance(5000);
   await a.agent.tick();
   assert.equal((await db.collection('swaps').find({ txHash: hash }).toArray()).length, 1, 'ingested once the node has the block');
+});
+
+// N3 (final re-review): 3 prices made the windows readable, but volatility (the spread of returns
+// between adjacent minutes) read 0 on them: a fresh database read calm for its first 2-3 minutes.
+test('N3: a fresh database with 3 prices in under 2 minutes reads unknown, not calm; 3 minutes on it reads calm', async () => {
+  const a = await agentFor({ history: false });
+  await lock(a);
+  for (let i = 0; i < 3; i += 1) {
+    if (i) a.clock.advance(5000);
+    await a.agent.tick();
+  }
+  let latest = await db.collection('snapshots').find().sort({ at: -1 }).limit(1).next();
+  assert.equal(latest.rulesState, 'unknown');
+  assert.ok(latest.effective.reasons.some((r) => /15 min window has 0 one-minute returns, under 2: its volatility is not measurable/.test(r)), latest.effective.reasons.join('; '));
+  // A tick a minute, three minutes in a row: 2 returns, and the market reads calm.
+  for (let i = 0; i < 3; i += 1) {
+    a.clock.advance(55_000);
+    await lock(a);
+    await a.agent.tick();
+  }
+  latest = await db.collection('snapshots').find().sort({ at: -1 }).limit(1).next();
+  assert.equal(latest.rulesState, 'calm', latest.effective.reasons.join('; '));
 });
