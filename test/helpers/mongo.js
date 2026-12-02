@@ -7,8 +7,13 @@ const { connect, ensureIndexes } = require('../../src/db/index');
 // Call stop() in test.after: it closes the client and the mongod. The mongod runs with its TTL monitor
 // off: fixtures are dated by a fake clock (2026-12-01) and the monitor deletes by real time, so a row
 // older than a TTL index's window (events 1 day, snapshots 7) would vanish mid-test. The indexes stay.
+// The mongod binary is pinned to the version already in mongodb-memory-server's cache
+// (~/.cache/mongodb-binaries), so a new package default never downloads another one mid-run (final
+// review M14). In CI, set MONGOMS_RUNTIME_DOWNLOAD=false so a missing binary fails at once instead.
+const MONGOD_VERSION = '7.0.24';
+
 async function startMongo({ indexes = true } = {}) {
-  const mongod = await MongoMemoryServer.create({ instance: { args: ['--setParameter', 'ttlMonitorEnabled=false'] } });
+  const mongod = await MongoMemoryServer.create({ binary: { version: MONGOD_VERSION }, instance: { args: ['--setParameter', 'ttlMonitorEnabled=false'] } });
   const uri = mongod.getUri();
   let client = null;
   try {
@@ -35,4 +40,4 @@ async function clearDatabase(db) {
   await Promise.all(collections.filter((c) => !c.name.startsWith('system.')).map((c) => db.collection(c.name).deleteMany({})));
 }
 
-module.exports = { startMongo, clearDatabase };
+module.exports = { startMongo, clearDatabase, MONGOD_VERSION };

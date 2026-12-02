@@ -9,7 +9,7 @@
     "start": "node server.js",
     "agent": "node agent.js",
     "learner": "node learner.js",
-    "test": "node --test \"src/**/*.test.js\" \"test/**/*.test.js\" \"scripts/**/*.test.js\"",
+    "test": "node --test --import ./test/helpers/noNetwork.js \"src/**/*.test.js\" \"test/**/*.test.js\" \"scripts/**/*.test.js\"",
     "check": "node scripts/check.js"
   },
   "engines": {
