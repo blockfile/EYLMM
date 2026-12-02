@@ -1,5 +1,5 @@
 'use strict';
-const { getVersions, versionsWithStatus, strategyStateOf, rangesAround, checkVersionParams, rollbackRefusal, BASELINE_ID } = require('../strategy/versions');
+const { getVersions, versionsWithStatus, strategyStateOf, rangesAround, checkVersionParams, rollbackRefusal, latestRetired, BASELINE_ID } = require('../strategy/versions');
 const { switchesSideOn } = require('../strategy/params');
 const { STRATEGY_TYPES, refuse, actor, rollbackDueOf } = require('./commandShared');
 
@@ -187,15 +187,19 @@ function planStrategy(type, body, { by, state, config, nowMs, versions }) {
   }
 }
 
-// The versions a strategy command may need: those it names, the active one, the shadow, the
-// probation's previous one, v1.0 (the ranges are built around it), and every proposed and retired
-// version. → Map<id, version>.
-async function strategyContext(db, body, state) {
+// The versions a strategy command of `type` may need: those it names, the active one, the shadow,
+// the probation's previous one, v1.0 (the ranges are built around it), every proposed version, and,
+// for a strategy_rollback that names no toId, the version retired last (latestRetired: one read,
+// not every retired version, whole). → Map<id, version>.
+async function strategyContext(db, body, state, type = null) {
   const st = strategyStateOf(state);
   const b = body && typeof body === 'object' ? body : {};
   const ids = [b.versionId, b.toId, st.activeId, st.shadowId, st.probation && st.probation.previousId, BASELINE_ID].filter((x) => typeof x === 'string');
-  const [versions, waiting] = await Promise.all([getVersions(db, [...new Set(ids)]), versionsWithStatus(db, ['proposed', 'retired'])]);
-  for (const x of waiting) if (!versions.has(x._id)) versions.set(x._id, x);
+  const wantsLast = type === 'strategy_rollback' && !b.toId;
+  const [versions, waiting, last] = await Promise.all([
+    getVersions(db, [...new Set(ids)]), versionsWithStatus(db, ['proposed']), wantsLast ? latestRetired(db, st.activeId) : null,
+  ]);
+  for (const x of [...waiting, ...(last ? [last] : [])]) if (!versions.has(x._id)) versions.set(x._id, x);
   return versions;
 }
 

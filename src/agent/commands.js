@@ -361,7 +361,7 @@ async function applyCommands({ db, config, nowMs, settleTrade = null, log = null
     const state = await getState(db, config);
     let out = cmd.plan ? replayOf(cmd, cmd.plan, state) : null;
     if (!out) {
-      const versions = STRATEGY_TYPES.includes(cmd.type) ? await strategyContext(db, cmd.body, state) : null;
+      const versions = STRATEGY_TYPES.includes(cmd.type) ? await strategyContext(db, cmd.body, state, cmd.type) : null;
       const settle = cmd.type === 'trade_settle' ? await settleContext(db, cmd.body) : {};
       out = planCommand(cmd, { state, config, nowMs, portfolioModes, versions, ...settle });
       if (!out.reject && out.writes && !(await setCommandPlan(db, cmd.id, out))) continue;
@@ -393,7 +393,7 @@ async function applyCommands({ db, config, nowMs, settleTrade = null, log = null
 async function applyRollback({ db, config, nowMs, reason = null, by = 'agent', toId = null }) {
   const state = await getState(db, config);
   const cmd = { type: 'strategy_rollback', body: { ...(toId ? { toId } : {}), ...(reason ? { reason } : {}) }, by };
-  const out = planCommand(cmd, { state, config, nowMs, versions: await strategyContext(db, cmd.body, state) });
+  const out = planCommand(cmd, { state, config, nowMs, versions: await strategyContext(db, cmd.body, state, cmd.type) });
   if (out.reject) return { status: 'rejected', result: out.reject };
   await writePlan(db, out);
   await emitStatus(db, config, { reason: 'strategy_rollback' });

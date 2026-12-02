@@ -12,6 +12,8 @@ const { insertTrade } = require('../db/trades');
 const { createSendsRepo } = require('../db/sends');
 const { newPortfolio } = require('../exec/portfolio');
 const { eventsAfter } = require('../db/events');
+const { strategyContext } = require('./strategyCommands');
+const { spyDb } = require('../../test/helpers/spyDb');
 const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { liveConfig, quietLog } = require('../../test/helpers/liveWorld');
 
@@ -693,6 +695,35 @@ test('an activation leaves state.switches alone', async () => {
   assert.equal((await strategyNow(config)).activeId, 'v1.1');
   assert.deepEqual((await getState(db, config)).switches, before);
   assert.deepEqual(before, { swaps: true, funding: false, learning: true });
+});
+
+// s2-18: the context of a strategy command used to load every retired version, whole.
+test('the context of a strategy command holds no retired version, except the latest for a rollback with no toId', async () => {
+  const config = await strategyWorld();
+  await retire('v1.0', NOW - 100 * DAY);
+  for (let i = 1; i <= 50; i += 1) await putVersion(config, `v1.${i}`, { status: 'retired', activatedAt: new Date(NOW - (100 - i) * DAY), retiredAt: new Date(NOW - (60 - i) * DAY) });
+  await putVersion(config, 'v1.51', { status: 'proposed' });
+  await putVersion(config, 'v1.52', { status: 'active', activatedAt: new Date(NOW - DAY) });
+  await setStrategy({ activeId: 'v1.52' });
+  const state = await getState(db, config);
+  // v1.0 is always loaded (the ranges are built around it), and here it is retired too.
+  const retiredIn = (versions) => [...versions.values()].filter((v) => v.status === 'retired' && v._id !== 'v1.0').map((v) => v._id);
+
+  const activate = spyDb(db);
+  const forActivate = await strategyContext(activate.db, { versionId: 'v1.51' }, state, 'strategy_activate');
+  assert.deepEqual(retiredIn(forActivate), [], 'no retired version for an activation');
+  assert.ok(forActivate.has('v1.51') && forActivate.has('v1.52') && forActivate.has('v1.0'));
+  assert.equal(activate.readsOf('strategies').some((c) => JSON.stringify(c.args).includes('retired')), false, 'and none is even read');
+
+  const rollback = await strategyContext(db, {}, state, 'strategy_rollback');
+  assert.deepEqual(retiredIn(rollback), ['v1.50'], 'only the latest');
+  assert.equal(rollback.has('v1.49'), false);
+  const named = await strategyContext(db, { toId: 'v1.3' }, state, 'strategy_rollback');
+  assert.deepEqual(retiredIn(named), ['v1.3'], 'a toId loads that version, not the latest');
+
+  const [r] = await run(config, ['strategy_rollback', {}]);
+  assert.equal(r.status, 'applied');
+  assert.deepEqual(r.result.versions.map((v) => v.id), ['v1.52', 'v1.51', 'v1.50'], 'the version retired last, as before');
 });
 
 test('strategy_rollback during probation returns to the previous version and ends the probation', async () => {
