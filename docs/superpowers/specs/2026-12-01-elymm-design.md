@@ -141,7 +141,7 @@ A snapshot of every tick goes to `snapshots`, with a TTL of 7 days. These snapsh
 - the last 5 decisions;
 - the current engine settings and the operator's limits.
 
-It contains no keys and no addresses other than the pool's public ones. A trader appears as a short hash, never a full address. An address is hidden wherever it appears: in a value, as an object key, left-padded to 32 bytes (a log topic), or bare without `0x`. A 64-hex hash is left alone.
+It contains no keys and no addresses other than the pool's public ones. A trader appears as a short hash, never a full address. An address is hidden wherever it appears: in a value, as an object key, left-padded to 32 bytes (a log topic), or bare without `0x`. A 64-hex hash is left alone. A hex run longer than 64 digits (calldata, revert data, where an address has no hex boundary to be found by) is replaced whole by `[hex]` first, as the API's error cleaning does (final review M6).
 
 Each message also carries `Confidence floor: <INTEL_MIN_CONFIDENCE>`; the fixed system prompt only says a read below "the confidence floor given in the message" is ignored.
 
