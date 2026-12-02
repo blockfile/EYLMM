@@ -6,7 +6,7 @@ const BLOCK_TIME = NOW_MS / 1000;
 const LIMITS = Object.freeze({
   maxTradePct: 5, maxTradeQuote: null, maxImpactBps: 100, maxWindowMoveBps: 300, maxVolumeSharePct: 20,
   maxNetBuyPct24h: 20, oppositeSideGapSec: 600, minTradeGapSec: 60, maxTradesPerHour: 20,
-  maxDailyLossPct: 5, maxDrawdownPct: 15,
+  maxDailyLossPct: 5, maxDrawdownPct: 15, bandsMaxPct: 40,
 });
 const NEUTRAL = Object.freeze({ threshold_mult: 1, size_mult: 1, allow_buys: true, allow_sells: true, pause_minutes: 0 });
 

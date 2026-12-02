@@ -76,6 +76,26 @@ Montra's site already gives wallets Elysium's own RPC, and is ready to tell them
 | `GAS_RESERVE_HYPE`, `GAS_TOPUP_HYPE` | The HYPE the trading wallet keeps for gas, and how much one top-up buys | 0.05, 0.2 |
 | `GAS_TOPUP_MAX_QUOTE` | The most one gas top-up may spend, in quote units | required for live swaps when the quote is not HYPE; blank: 1% of the trading wallet's quote balance |
 
+**Bands (stage 3 Part A: paper only, nothing is ever sent).** The ladder of range bands is simulated against the real pool. Spacings are 200-tick spacings.
+
+| Variable | What | Default and bounds |
+| --- | --- | --- |
+| `BANDS_MAX_PCT` | The band book's share of capital; a runtime limit (0 removes every band) | 40, 0 to 100, at most its ceiling |
+| `BANDS_MAX_PCT_CEILING` | The most the operator may raise `BANDS_MAX_PCT` to | 60, 0 to 100 |
+| `BAND_COUNT` | Bands a side | 3, 1 to 3 |
+| `BAND_SIDES` | Which sides carry bands: `both`, `asks` or `bids` | both |
+| `BAND_WIDTH_SPACINGS` | Each band's width | 1, 1 to 10 |
+| `BAND_GAP_SPACINGS` | The gap before the first band | 2, 2 to 10 |
+| `BAND_GUARD_SPACINGS` | The guard ahead of a swap | 1, 1 to `BAND_GAP_SPACINGS` - 1 |
+| `BAND_BEHIND_GUARD_SPACINGS` | The guard behind a swap | 1, 1 to `BAND_GAP_SPACINGS` |
+| `BAND_RECENTER_SPACINGS` | Re-centre when the price has moved this far | 2, 1 to `BAND_GAP_SPACINGS` + 1 |
+| `BAND_MIN_RECENTER_SEC` | The least time between re-centres | 300, 60 to 86400 |
+| `BAND_MIN_QUOTE` | The smallest band, in quote units | `MIN_TRADE_QUOTE`, above 0 |
+| `BAND_PAPER_LATENCY_SEC` | Seconds from a paper post's decision to its landing | 3, 0 to 300 |
+| `OURS_ADDRESS` | For a key-less paper instance beside a live one: the live trading wallet, so its swaps are marked ours | blank |
+
+`SLIPPAGE_BPS` may not exceed `BAND_GUARD_SPACINGS` x 100, or the agent refuses to start.
+
 Then check the setup, read-only, against the real RPCs:
 
 ```bash

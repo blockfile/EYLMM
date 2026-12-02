@@ -9,6 +9,9 @@ const GAPS = ['oppositeSideGapSec', 'minTradeGapSec'];
 const WHOLE = ['oppositeSideGapSec', 'minTradeGapSec', 'maxTradesPerHour'];
 const envName = (key) => key.replace(/([a-z])([A-Z0-9])/g, '$1_$2').toUpperCase(); // maxNetBuyPct24h → MAX_NET_BUY_PCT_24H
 
+// A ceiling's env name: HARD_<limit>, except the band cap's (stage 3 spec §A12).
+const CEILING_ENV = { bandsMaxPct: 'BANDS_MAX_PCT_CEILING' };
+
 // For each runtime limit: which way is more careful, and how far the operator may go the other way.
 // Lower is more careful for every limit but the two gaps. The bound is the HARD_ ceiling when the
 // environment has one, else the environment's own value (spec 7). A gap's bound is a floor: its
@@ -19,7 +22,7 @@ function limitBounds(config) {
     if (GAPS.includes(key)) {
       out[key] = { moreCareful: 'higher', floor: Math.max(config.limits[key], key === 'oppositeSideGapSec' ? 600 : 0), env: envName(key), whole: true };
     } else if (Object.hasOwn(config.ceilings, key)) {
-      out[key] = { moreCareful: 'lower', ceiling: config.ceilings[key], env: `HARD_${envName(key)}`, whole: false };
+      out[key] = { moreCareful: 'lower', ceiling: config.ceilings[key], env: CEILING_ENV[key] || `HARD_${envName(key)}`, whole: false };
     } else {
       out[key] = { moreCareful: 'lower', ceiling: config.limits[key], env: envName(key), whole: WHOLE.includes(key), nullable: key === 'maxTradeQuote' };
     }

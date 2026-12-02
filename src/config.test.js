@@ -32,9 +32,9 @@ test('the minimal env gives every default of the shared config shape', () => {
   assert.deepEqual(c.engine, { refHalflifeMin: 30, edgeBps: 50, targetTokenPct: 50, minTradeQuote: '5', slippageBps: 50, deadlineSec: 60 });
   assert.deepEqual(c.limits, {
     maxTradePct: 5, maxTradeQuote: null, maxImpactBps: 100, maxWindowMoveBps: 300, maxVolumeSharePct: 20,
-    maxNetBuyPct24h: 20, oppositeSideGapSec: 600, minTradeGapSec: 60, maxTradesPerHour: 20, maxDailyLossPct: 5, maxDrawdownPct: 15,
+    maxNetBuyPct24h: 20, oppositeSideGapSec: 600, minTradeGapSec: 60, maxTradesPerHour: 20, maxDailyLossPct: 5, maxDrawdownPct: 15, bandsMaxPct: 40,
   });
-  assert.deepEqual(c.ceilings, { maxTradePct: 10, maxImpactBps: 200, maxVolumeSharePct: 40, maxNetBuyPct24h: 40, maxDailyLossPct: 10, maxDrawdownPct: 25 });
+  assert.deepEqual(c.ceilings, { maxTradePct: 10, maxImpactBps: 200, maxVolumeSharePct: 40, maxNetBuyPct24h: 40, maxDailyLossPct: 10, maxDrawdownPct: 25, bandsMaxPct: 60 });
   assert.deepEqual(c.intel, {
     model: 'claude-opus-5-5', everyMin: 10, minGapSec: 120, minConfidence: 0.5, timeoutMs: 60000,
     dailyBudgetUsd: 10, priceInPerMtok: 4, priceOutPerMtok: 20, volHigh: 0.03, thinImpactBps: 100, trendPct: 10,
@@ -88,9 +88,9 @@ test('each env name sets its leaf', () => {
   assert.deepEqual(c.engine, { refHalflifeMin: 15, edgeBps: 25, targetTokenPct: 40, minTradeQuote: '5', slippageBps: 75, deadlineSec: 90 });
   assert.deepEqual(c.limits, {
     maxTradePct: 4, maxTradeQuote: 250, maxImpactBps: 80, maxWindowMoveBps: 200, maxVolumeSharePct: 10,
-    maxNetBuyPct24h: 15, oppositeSideGapSec: 900, minTradeGapSec: 120, maxTradesPerHour: 6, maxDailyLossPct: 3, maxDrawdownPct: 10,
+    maxNetBuyPct24h: 15, oppositeSideGapSec: 900, minTradeGapSec: 120, maxTradesPerHour: 6, maxDailyLossPct: 3, maxDrawdownPct: 10, bandsMaxPct: 40,
   });
-  assert.deepEqual(c.ceilings, { maxTradePct: 8, maxImpactBps: 150, maxVolumeSharePct: 30, maxNetBuyPct24h: 30, maxDailyLossPct: 6, maxDrawdownPct: 20 });
+  assert.deepEqual(c.ceilings, { maxTradePct: 8, maxImpactBps: 150, maxVolumeSharePct: 30, maxNetBuyPct24h: 30, maxDailyLossPct: 6, maxDrawdownPct: 20, bandsMaxPct: 60 });
   assert.deepEqual(c.intel, {
     model: 'claude-test', everyMin: 5, minGapSec: 60, minConfidence: 0.7, timeoutMs: 30000,
     dailyBudgetUsd: 2.5, priceInPerMtok: 3, priceOutPerMtok: 15, volHigh: 0.05, thinImpactBps: 150, trendPct: 8,
@@ -353,4 +353,52 @@ test('API_TRUST_PROXY: loopback by default, and strictly one of false, true, a h
 test('item 6.4: a bad FUNDING_MODE echoes the trimmed lowercased value, cut to 40 characters', () => {
   throwsFor({ FUNDING_MODE: '  Bogus  ' }, /got "bogus"$/);
   throwsFor({ FUNDING_MODE: 'x'.repeat(200) }, new RegExp(`got "${'x'.repeat(40)}\.\.\."$`));
+});
+
+const BAND_BASE = { MONGODB_URI: 'mongodb://127.0.0.1:27017', TOKEN: '0x7a11000000000000000000000000000000007a11', PAPER_START_QUOTE: '1000', MIN_TRADE_QUOTE: '5' };
+const bandCfg = (over = {}) => loadConfig({ ...BAND_BASE, ...over });
+
+test('config.bands: the spec §A12 defaults, BAND_MIN_QUOTE defaulting to MIN_TRADE_QUOTE', () => {
+  const c = bandCfg();
+  assert.deepEqual({ ...c.bands }, {
+    count: 3, sides: 'both', widthSpacings: 1, gapSpacings: 2, guardSpacings: 1, behindGuardSpacings: 1,
+    recentreSpacings: 2, minRecentreSec: 300, minQuote: '5', paperLatencySec: 3, oursAddress: null,
+  });
+  assert.equal(c.limits.bandsMaxPct, 40);
+  assert.equal(c.ceilings.bandsMaxPct, 60);
+});
+
+test('config.bands: each key is parsed strictly within its bounds', () => {
+  assert.throws(() => bandCfg({ BAND_COUNT: '4' }), /BAND_COUNT/);
+  assert.throws(() => bandCfg({ BAND_COUNT: '1.5' }), /BAND_COUNT/);
+  assert.throws(() => bandCfg({ BAND_SIDES: 'middle' }), /BAND_SIDES/);
+  assert.throws(() => bandCfg({ BAND_WIDTH_SPACINGS: '11' }), /BAND_WIDTH_SPACINGS/);
+  assert.throws(() => bandCfg({ BAND_GAP_SPACINGS: '1' }), /BAND_GAP_SPACINGS/);
+  assert.throws(() => bandCfg({ BAND_MIN_RECENTER_SEC: '59' }), /BAND_MIN_RECENTER_SEC/);
+  assert.throws(() => bandCfg({ BAND_MIN_QUOTE: '0' }), /BAND_MIN_QUOTE/);
+  assert.throws(() => bandCfg({ BAND_PAPER_LATENCY_SEC: '301' }), /BAND_PAPER_LATENCY_SEC/);
+  assert.throws(() => bandCfg({ OURS_ADDRESS: '0x123' }), /OURS_ADDRESS/);
+  assert.throws(() => bandCfg({ BANDS_MAX_PCT: '101' }), /BANDS_MAX_PCT/);
+  assert.equal(bandCfg({ BAND_SIDES: 'BIDS' }).bands.sides, 'bids');
+  assert.equal(bandCfg({ OURS_ADDRESS: '0xA11CE00000000000000000000000000000000A11' }).bands.oursAddress, '0xa11ce00000000000000000000000000000000a11');
+});
+
+test('config.bands: the cross-key bounds of spec §A5.5 (g ≤ G − 1, h ≤ G, R ≤ G + 1)', () => {
+  assert.throws(() => bandCfg({ BAND_GUARD_SPACINGS: '2' }), /BAND_GUARD_SPACINGS: must be at most 1 with BAND_GAP_SPACINGS=2/);
+  assert.equal(bandCfg({ BAND_GAP_SPACINGS: '3', BAND_GUARD_SPACINGS: '2' }).bands.guardSpacings, 2);
+  assert.throws(() => bandCfg({ BAND_BEHIND_GUARD_SPACINGS: '3' }), /BAND_BEHIND_GUARD_SPACINGS/);
+  assert.equal(bandCfg({ BAND_BEHIND_GUARD_SPACINGS: '2' }).bands.behindGuardSpacings, 2);
+  assert.throws(() => bandCfg({ BAND_RECENTER_SPACINGS: '4' }), /BAND_RECENTER_SPACINGS/);
+  assert.equal(bandCfg({ BAND_RECENTER_SPACINGS: '3' }).bands.recentreSpacings, 3);
+});
+
+test('config: SLIPPAGE_BPS above BAND_GUARD_SPACINGS × 100 is refused (spec §A5.7); stage 1\'s 50 passes', () => {
+  assert.equal(bandCfg().engine.slippageBps, 50);
+  assert.equal(bandCfg({ SLIPPAGE_BPS: '100' }).engine.slippageBps, 100);
+  assert.throws(() => bandCfg({ SLIPPAGE_BPS: '101' }), /SLIPPAGE_BPS: 101 is above BAND_GUARD_SPACINGS × 100 = 100/);
+});
+
+test('config: BANDS_MAX_PCT above BANDS_MAX_PCT_CEILING is refused, naming the ceiling', () => {
+  assert.throws(() => bandCfg({ BANDS_MAX_PCT: '61' }), /BANDS_MAX_PCT: 61 is above its ceiling BANDS_MAX_PCT_CEILING=60/);
+  assert.equal(bandCfg({ BANDS_MAX_PCT: '70', BANDS_MAX_PCT_CEILING: '80' }).limits.bandsMaxPct, 70);
 });

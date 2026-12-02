@@ -94,3 +94,15 @@ test('the README says how to run the learner and names the learning routes', () 
     '/api/operator/strategy/rollback', '/api/operator/learning/run',
   ]) assert.ok(readme.includes(route), `${route} is missing from the README`);
 });
+
+test('every BAND_*, BANDS_* and OURS_ADDRESS setting config.js reads is in .env.example and the README', () => {
+  const config = fs.readFileSync(path.join(root, 'src/config.js'), 'utf8');
+  const found = new Set(config.match(/\b(?:BANDS?_[A-Z0-9_]*[A-Z0-9]|OURS_ADDRESS)\b/g) ?? []);
+  for (const name of ['BANDS_MAX_PCT', 'BANDS_MAX_PCT_CEILING', 'BAND_COUNT', 'BAND_SIDES', 'BAND_WIDTH_SPACINGS', 'BAND_GAP_SPACINGS',
+    'BAND_GUARD_SPACINGS', 'BAND_BEHIND_GUARD_SPACINGS', 'BAND_RECENTER_SPACINGS', 'BAND_MIN_RECENTER_SEC', 'BAND_MIN_QUOTE',
+    'BAND_PAPER_LATENCY_SEC', 'OURS_ADDRESS']) assert.ok(found.has(name), `${name} is not read by src/config.js`);
+  for (const name of found) {
+    assert.ok(Object.hasOwn(example, name), `${name} is missing from .env.example`);
+    assert.ok(mentioned(readme, name), `${name} is missing from the README`);
+  }
+});

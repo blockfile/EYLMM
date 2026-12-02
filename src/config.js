@@ -26,8 +26,11 @@ const LIMIT_ENV = {
   maxTradePct: 'MAX_TRADE_PCT', maxTradeQuote: 'MAX_TRADE_QUOTE', maxImpactBps: 'MAX_IMPACT_BPS',
   maxWindowMoveBps: 'MAX_WINDOW_MOVE_BPS', maxVolumeSharePct: 'MAX_VOLUME_SHARE_PCT', maxNetBuyPct24h: 'MAX_NET_BUY_PCT_24H',
   oppositeSideGapSec: 'OPPOSITE_SIDE_GAP_SEC', minTradeGapSec: 'MIN_TRADE_GAP_SEC', maxTradesPerHour: 'MAX_TRADES_PER_HOUR',
-  maxDailyLossPct: 'MAX_DAILY_LOSS_PCT', maxDrawdownPct: 'MAX_DRAWDOWN_PCT',
+  maxDailyLossPct: 'MAX_DAILY_LOSS_PCT', maxDrawdownPct: 'MAX_DRAWDOWN_PCT', bandsMaxPct: 'BANDS_MAX_PCT',
 };
+// A ceiling's env name: HARD_<limit> for stage 1's, BANDS_MAX_PCT_CEILING for the band cap (spec §A12).
+const CEILING_ENV = { bandsMaxPct: 'BANDS_MAX_PCT_CEILING' };
+const ceilingEnvOf = (key) => CEILING_ENV[key] || `HARD_${LIMIT_ENV[key]}`;
 
 const { redactUrl } = require('./redact');
 
@@ -226,6 +229,36 @@ function learnConfig(r, env) {
   };
 }
 
+// Stage 3 Part A (spec §A12). The guard, behind-guard and re-centre spacings are bounded by the gap
+// (spec §A5.5: g ≤ G − 1, h ≤ G, R ≤ G + 1), and SLIPPAGE_BPS by the guard (spec §A5.7).
+function bandConfig(r, { minTradeQuote, slippageBps }) {
+  const gap = r.num('BAND_GAP_SPACINGS', 2, INT(2, 10));
+  const bounded = (name, d, max) => {
+    const v = r.num(name, d, INT(1));
+    if (v > max) fail(name, `must be at most ${max} with BAND_GAP_SPACINGS=${gap}, got ${v}`);
+    return v;
+  };
+  const minQuote = r.decimal('BAND_MIN_QUOTE', minTradeQuote);
+  if (!(Number(minQuote) > 0)) fail('BAND_MIN_QUOTE', `must be above 0, got ${minQuote}`);
+  const bands = {
+    count: r.num('BAND_COUNT', 3, INT(1, 3)),
+    sides: r.oneOf('BAND_SIDES', 'both', ['both', 'asks', 'bids']),
+    widthSpacings: r.num('BAND_WIDTH_SPACINGS', 1, INT(1, 10)),
+    gapSpacings: gap,
+    guardSpacings: bounded('BAND_GUARD_SPACINGS', 1, gap - 1),
+    behindGuardSpacings: bounded('BAND_BEHIND_GUARD_SPACINGS', 1, gap),
+    recentreSpacings: bounded('BAND_RECENTER_SPACINGS', 2, gap + 1),
+    minRecentreSec: r.num('BAND_MIN_RECENTER_SEC', 300, INT(60, 86_400)),
+    minQuote,
+    paperLatencySec: r.num('BAND_PAPER_LATENCY_SEC', 3, { min: 0, max: 300 }),
+    oursAddress: r.address('OURS_ADDRESS'),
+  };
+  if (slippageBps > bands.guardSpacings * 100) {
+    fail('SLIPPAGE_BPS', `${slippageBps} is above BAND_GUARD_SPACINGS × 100 = ${bands.guardSpacings * 100}: a start price moved that far toward a band ahead would still fill`);
+  }
+  return bands;
+}
+
 function deepFreeze(o) {
   for (const v of Object.values(o)) if (v && typeof v === 'object' && !Object.isFrozen(v)) deepFreeze(v);
   return Object.freeze(o);
@@ -277,6 +310,7 @@ function loadConfig(env = {}) {
     maxTradesPerHour: r.num('MAX_TRADES_PER_HOUR', 20, INT(1)),
     maxDailyLossPct: r.num('MAX_DAILY_LOSS_PCT', 5, PCT),
     maxDrawdownPct: r.num('MAX_DRAWDOWN_PCT', 15, PCT),
+    bandsMaxPct: r.num('BANDS_MAX_PCT', 40, { min: 0, max: 100 }),
   };
   const ceilings = {
     maxTradePct: r.num('HARD_MAX_TRADE_PCT', 10, PCT),
@@ -285,9 +319,10 @@ function loadConfig(env = {}) {
     maxNetBuyPct24h: r.num('HARD_MAX_NET_BUY_PCT_24H', 40, PCT),
     maxDailyLossPct: r.num('HARD_MAX_DAILY_LOSS_PCT', 10, PCT),
     maxDrawdownPct: r.num('HARD_MAX_DRAWDOWN_PCT', 25, PCT),
+    bandsMaxPct: r.num('BANDS_MAX_PCT_CEILING', 60, { min: 0, max: 100 }),
   };
   for (const [k, ceiling] of Object.entries(ceilings)) {
-    if (limits[k] > ceiling) fail(LIMIT_ENV[k], `${limits[k]} is above its ceiling HARD_${LIMIT_ENV[k]}=${ceiling}`);
+    if (limits[k] > ceiling) fail(LIMIT_ENV[k], `${limits[k]} is above its ceiling ${ceilingEnvOf(k)}=${ceiling}`);
   }
 
   const keys = Object.freeze({
@@ -306,6 +341,15 @@ function loadConfig(env = {}) {
     fail('OPERATOR_API_KEY', `must be at least ${OPERATOR_KEY_MIN} characters (got ${operatorApiKey.length})`);
   }
 
+  const engine = {
+    refHalflifeMin: r.num('REF_HALFLIFE_MIN', 30, { gt: 0 }),
+    edgeBps: r.num('EDGE_BPS', 50, { min: 0, max: 10_000 }),
+    targetTokenPct: r.num('TARGET_TOKEN_PCT', 50, { min: 0, max: 100 }),
+    minTradeQuote,
+    slippageBps: r.num('SLIPPAGE_BPS', 50, INT(0, 9_999)),
+    deadlineSec: r.num('DEADLINE_SEC', 60, INT(1)),
+  };
+
   const config = {
     mongoUri,
     mongoDb: r.str('MONGODB_DB', 'elymm'),
@@ -323,14 +367,7 @@ function loadConfig(env = {}) {
     funding,
     gas: { reserveHype: r.wei('GAS_RESERVE_HYPE', '0.05'), topupHype: r.wei('GAS_TOPUP_HYPE', '0.2'), topupMaxQuote: r.num('GAS_TOPUP_MAX_QUOTE', null, { gt: 0 }), route: gasRoute(env) },
     approveUnlimited: r.bool('APPROVE_UNLIMITED', false),
-    engine: {
-      refHalflifeMin: r.num('REF_HALFLIFE_MIN', 30, { gt: 0 }),
-      edgeBps: r.num('EDGE_BPS', 50, { min: 0, max: 10_000 }),
-      targetTokenPct: r.num('TARGET_TOKEN_PCT', 50, { min: 0, max: 100 }),
-      minTradeQuote,
-      slippageBps: r.num('SLIPPAGE_BPS', 50, INT(0, 9_999)),
-      deadlineSec: r.num('DEADLINE_SEC', 60, INT(1)),
-    },
+    engine,
     limits,
     ceilings,
     intel: {
@@ -347,6 +384,7 @@ function loadConfig(env = {}) {
       trendPct: r.num('TREND_PCT', 10, { gt: 0 }),
     },
     learn: learnConfig(r, env),
+    bands: bandConfig(r, { minTradeQuote, slippageBps: engine.slippageBps }),
     api: {
       port: r.num('PORT', 3200, INT(1, 65_535)),
       corsOrigins: r.list('CORS_ORIGINS'),
@@ -372,4 +410,4 @@ function loadConfig(env = {}) {
   return deepFreeze(config);
 }
 
-module.exports = { loadConfig, redactUrl, ConfigError, LIMIT_ENV, DEFAULT_RPC, DEFAULT_REGISTRY, OPERATOR_KEY_MIN };
+module.exports = { loadConfig, redactUrl, ConfigError, LIMIT_ENV, CEILING_ENV, DEFAULT_RPC, DEFAULT_REGISTRY, OPERATOR_KEY_MIN };

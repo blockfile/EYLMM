@@ -479,6 +479,8 @@ function liveConfig(env = {}) {
   return loadConfig({
     MONGODB_URI: 'mongodb://127.0.0.1:27017', TOKEN: W.token, PAPER_START_QUOTE: '1000', MIN_TRADE_QUOTE: '1',
     MONTRA_RPC_URL: 'http://montra.invalid', REGISTRY: W.registry,
+    // Plan ruling 3: stage 1/2 agent tests run with an empty band book; band tests pass '40'.
+    BANDS_MAX_PCT: '0',
     SEND_PER_MIN: '1000', SEND_GAP_MS: '0', APPROVALS_PER_MIN: '1000', TRANSFERS_PER_MIN: '1000', RECEIPT_POLL_MS: '1', RECEIPT_TIMEOUT_MS: '5000',
     ...env,
   });
