@@ -39,7 +39,8 @@ const CURSORS = {
 
 // ?limit= (default 50, 1..200) and ?before= (the cursor of the last item already shown).
 function pageArgs(query, kind = 'id') {
-  const limit = query.limit === undefined || query.limit === '' ? 50 : Number(query.limit);
+  const rawLimit = query.limit === undefined || query.limit === '' ? null : query.limit;
+  const limit = rawLimit === null ? 50 : typeof rawLimit === 'string' && /^\d{1,3}$/.test(rawLimit) ? Number(rawLimit) : NaN;
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new HttpError(400, 'bad_request', 'limit: a whole number from 1 to 200');
   const given = query.before === undefined || query.before === '' ? null : query.before;
   if (given !== null && (typeof given !== 'string' || !CURSORS[kind].re.test(given))) throw new HttpError(400, 'bad_request', `before: ${CURSORS[kind].help}`);

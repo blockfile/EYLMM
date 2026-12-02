@@ -34,6 +34,10 @@ function createApp({ db, config, now = Date.now, log = null, operator = operator
     if (err instanceof HttpError) return res.status(err.status).json({ error: { code: err.code, message: err.message, ...err.extra } });
     if (err && err.type === 'entity.parse.failed') return res.status(400).json({ error: { code: 'bad_json', message: 'the body is not valid JSON' } });
     if (err && err.type === 'entity.too.large') return res.status(413).json({ error: { code: 'too_large', message: 'the body is larger than 16 kB' } });
+    // Any other body-parser 4xx (an unsupported charset or encoding: 415, a bad length: 400) is the client's, not a server error.
+    if (err && err.expose === true && Number.isInteger(err.status) && err.status >= 400 && err.status < 500) {
+      return res.status(err.status).json({ error: { code: 'bad_request', message: 'the request body could not be read' } });
+    }
     if (log) log.error(`${req.method} ${req.path} failed: ${err && err.message}`);
     return res.status(500).json({ error: { code: 'internal', message: 'something went wrong' } });
   });

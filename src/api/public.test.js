@@ -266,3 +266,8 @@ test('item 13: Claude\'s reasons are scrubbed on /api/market, /api/decisions and
     await db.collection('decisions').updateOne({ _id: decision._id }, { $set: { effective: decision.effective } });
   }
 });
+
+test('item 6.7: ?limit= takes only 1 to 3 digits: 1e2, 0x10 and " 5" are 400', async () => {
+  for (const v of ['1e2', '0x10', '%205', '5.0', '-1']) assert.equal((await get(`/api/decisions?limit=${v}`)).status, 400, v);
+  assert.equal((await get('/api/decisions?limit=5')).status, 200);
+});

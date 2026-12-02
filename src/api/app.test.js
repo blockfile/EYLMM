@@ -118,3 +118,11 @@ test('the API never loads a wallet, a sender or the funding code', () => {
   const forbidden = loaded.filter((p) => /^src\/(send\/|wallets\.js|funding\/|exec\/live\.js|agent\/tick\.js)/.test(p));
   assert.deepEqual(forbidden, []);
 });
+
+test('item 6.6: a body-parser 4xx other than a parse error is that 4xx, not a 500', async () => {
+  await withApp({}, async (base) => {
+    const r = await request(base, '/api/operator/pause', { method: 'POST', headers: { 'content-type': 'application/json; charset=utf-16' }, body: '{}' });
+    assert.equal(r.status, 415);
+    assert.equal(r.body.error.code, 'bad_request');
+  }, db, { operator: express.Router().post('/pause', (req, res) => res.json({})) });
+});
