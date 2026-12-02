@@ -279,3 +279,41 @@ test('anti_snipe: a buy with earlyBuyFeeUntil undefined or null blocks; a sell w
   blocked(C.anti_snipe(riskCtx({ poolRead: { earlyBuyFeeUntil: null } })), 'anti_snipe');
   ok(C.anti_snipe(riskCtx({ proposal: sell(), poolRead: { earlyBuyFeeUntil: undefined } })), 'anti_snipe');
 });
+
+// ---- cleanup task 2: fail closed ----
+test('gap checks: a unix-seconds value or a Date before 1973 is an unknown time, not a 1970 epoch-ms time', () => {
+  for (const v of [1_800_000_000, new Date(1_800_000_000)]) {
+    const a = C.opposite_side_gap(riskCtx({ lastSellAt: v }));
+    blocked(a, 'opposite_side_gap');
+    assert.match(a.detail, /time unknown/);
+    const b = C.min_trade_gap(riskCtx({ lastTradeAt: v }));
+    blocked(b, 'min_trade_gap');
+    assert.match(b.detail, /time unknown/);
+  }
+});
+test('trade_size: an undefined MAX_TRADE_QUOTE blocks; null means no cap', () => {
+  blocked(C.trade_size(riskCtx({ limits: { maxTradeQuote: undefined } })), 'trade_size');
+  ok(C.trade_size(riskCtx({ limits: { maxTradeQuote: null } })), 'trade_size');
+});
+test('stale_data: a snapshot dated in the future blocks', () => {
+  const r = C.stale_data(riskCtx({ snapshotAt: new Date(NOW_MS + 60_000) }));
+  blocked(r, 'stale_data');
+  assert.match(r.detail, /future/);
+});
+test('trades_per_hour and net_buy: a negative count or amount blocks', () => {
+  blocked(C.trades_per_hour(riskCtx({ tradesLastHour: -5 })), 'trades_per_hour');
+  blocked(C.net_buy(riskCtx({ proposal: { amountInQuote: -1 } })), 'net_buy');
+});
+test('daily_loss: with no time it blocks and writes no pause, breached or not', () => {
+  const breached = C.daily_loss(riskCtx({ capitalQuote: 90, dayStartCapitalQuote: 100, now: undefined }));
+  blocked(breached, 'daily_loss');
+  assert.equal(breached.effect, undefined);
+  const fine = C.daily_loss(riskCtx({ capitalQuote: 100, dayStartCapitalQuote: 100, now: undefined }));
+  blocked(fine, 'daily_loss');
+  assert.equal(fine.effect, undefined);
+});
+test('paused: a NaN or missing pause_minutes in a suggest blocks; 0 passes', () => {
+  blocked(C.paused(riskCtx({ effective: { suggest: { pause_minutes: NaN } } })), 'paused');
+  blocked(C.paused(riskCtx({ effective: { suggest: { pause_minutes: undefined } } })), 'paused');
+  ok(C.paused(riskCtx({ effective: { suggest: { pause_minutes: 0 } } })), 'paused');
+});

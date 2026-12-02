@@ -25,12 +25,13 @@ const num = (x) => {
   return NaN;
 };
 const finite = (...xs) => xs.every(Number.isFinite);
-// Only null means "none yet" (handled by the caller). A Date or a positive finite epoch-ms number is a time;
-// anything else, including 0, false and text, is NaN, which blocks.
+// Only null means "none yet" (handled by the caller). The earliest time the agent can meet, in epoch ms:
+// 1e11 ms is 1973-03-03. A number or Date below it is a seconds value read as ms (1.8e9 s would be
+// 21 Jan 1970) or garbage: no time, which blocks. Anything else, including 0, false and text, is NaN.
+const MIN_EPOCH_MS = 1e11;
 const msOf = (d) => {
-  if (d instanceof Date) return d.getTime();
-  if (typeof d === 'number') return d > 0 && Number.isFinite(d) ? d : NaN;
-  return NaN;
+  const ms = d instanceof Date ? d.getTime() : typeof d === 'number' ? d : NaN;
+  return Number.isFinite(ms) && ms >= MIN_EPOCH_MS ? ms : NaN;
 };
 // A balance, reserve or amount is a bigint >= 0n, or a decimal string of wei. Anything else is null, which blocks.
 const rawOf = (x) => {
@@ -49,7 +50,10 @@ function paused(ctx) {
   if (state.kill) return fail(code, `killed: ${state.kill.reason || 'no reason given'}`);
   const active = activePauses(state, ctx.now);
   if (active.length) return fail(code, `paused by ${active.map((p) => p.by).join(', ')}`);
-  const claudePause = num(ctx.effective && ctx.effective.suggest && ctx.effective.suggest.pause_minutes);
+  // A wholly absent effective is the state check's job; a suggest whose pause is not a number is unknown.
+  const suggest = ctx.effective && ctx.effective.suggest;
+  const claudePause = num(suggest && suggest.pause_minutes);
+  if (suggest && !Number.isFinite(claudePause)) return fail(code, 'pause unknown');
   if (claudePause > 0) return fail(code, `Claude asks for a ${claudePause} min pause`);
   return pass(code);
 }
@@ -59,7 +63,9 @@ function stale_data(ctx) {
   const at = msOf(ctx.snapshotAt);
   if (!Number.isFinite(at)) return fail(code, 'no snapshot');
   const age = ctx.now - at;
-  if (!(age <= STALE_MS)) return fail(code, `latest snapshot is ${Math.round(age / 1000)} s old`);
+  if (!(age >= 0 && age <= STALE_MS)) {
+    return fail(code, age < 0 ? `latest snapshot is ${Math.round(-age / 1000)} s in the future` : `latest snapshot is ${Math.round(age / 1000)} s old`);
+  }
   const read = ctx.poolRead ? ctx.poolRead.blockNumber : undefined;
   if (!Number.isInteger(read) || ctx.proposal.blockNumber !== read) return fail(code, `quoted at block ${ctx.proposal.blockNumber}, latest read is ${read}`);
   return pass(code, `snapshot ${Math.round(age / 1000)} s old`);
@@ -105,7 +111,7 @@ function trades_per_hour(ctx) {
   const code = 'trades_per_hour';
   const count = num(ctx.tradesLastHour);
   const max = num(ctx.limits.maxTradesPerHour);
-  if (!finite(count, max)) return fail(code, 'trade count unknown');
+  if (!finite(count, max) || !(count >= 0)) return fail(code, 'trade count unknown');
   if (count >= max) return fail(code, `${count} trades in the last hour, max ${max}`);
   return pass(code, `${count} of ${max}`);
 }
@@ -118,7 +124,8 @@ function trade_size(ctx) {
   if (!finite(capital, pct, amount) || !(capital > 0) || amount < 0) return fail(code, 'capital or size unknown');
   if (amount * 100 > capital * pct) return fail(code, `${amount} > ${pct}% of capital ${capital}`);
   const capQuote = ctx.limits.maxTradeQuote;
-  if (capQuote !== null && capQuote !== undefined && !(amount <= num(capQuote))) return fail(code, `${amount} > MAX_TRADE_QUOTE ${capQuote}`);
+  if (capQuote === undefined) return fail(code, 'MAX_TRADE_QUOTE unknown');
+  if (capQuote !== null && !(amount <= num(capQuote))) return fail(code, `${amount} > MAX_TRADE_QUOTE ${capQuote}`);
   return pass(code, `${amount} of max ${(capital * pct) / 100}`);
 }
 
@@ -160,9 +167,10 @@ function net_buy(ctx) {
   const code = 'net_buy';
   if (ctx.proposal.action !== 'buy') return pass(code, 'a sale reduces net buying');
   const capital = num(ctx.capitalQuote);
-  const net = num(ctx.netBuy24hQuote) + num(ctx.proposal.amountInQuote);
+  const amount = num(ctx.proposal.amountInQuote);
+  const net = num(ctx.netBuy24hQuote) + amount;
   const pct = num(ctx.limits.maxNetBuyPct24h);
-  if (!finite(capital, net, pct) || !(capital > 0)) return fail(code, 'net buying or capital unknown');
+  if (!finite(capital, net, pct) || !(capital > 0) || !(amount >= 0)) return fail(code, 'net buying or capital unknown');
   if (net * 100 > capital * pct) return fail(code, `net buying over 24 h would be ${net} > ${pct}% of capital ${capital}`);
   return pass(code, `net ${net} of ${(capital * pct) / 100}`);
 }
@@ -199,7 +207,8 @@ function daily_loss(ctx) {
   const start = ctx.dayStartCapitalQuote;
   const capital = num(ctx.capitalQuote);
   const pct = num(ctx.limits.maxDailyLossPct);
-  if (!finite(capital, pct)) return fail(code, 'capital unknown');
+  // A check that cannot date its pause blocks this trade and writes none.
+  if (!finite(capital, pct, num(ctx.now))) return fail(code, 'capital or time unknown');
   if (start === null) return pass(code, 'no day-start capital yet');
   if (!(Number.isFinite(start) && start > 0)) return fail(code, 'day-start capital unknown');
   const pnl = capital - start;

@@ -234,13 +234,13 @@ Every proposal runs every check, and one failure blocks it. Each check returns `
 
 | Code | Blocks when (defaults) |
 | --- | --- |
-| `paused` | Operator pause, kill, auto-pause or a Claude `pause_minutes` is in force |
-| `stale_data` | The tick's successful pool read is more than 30 s old when the checks run, or the quote's block is not that read's block |
+| `paused` | Operator pause, kill, auto-pause or a Claude `pause_minutes` is in force; a non-finite `pause_minutes` in a suggest blocks |
+| `stale_data` | The tick's successful pool read is more than 30 s old when the checks run, or the quote's block is not that read's block; a snapshot dated in the future counts as stale |
 | `anti_snipe` | A buy while `poolView.buyFee > poolView.totalFee` (the pool's anti-snipe window) |
-| `opposite_side_gap` | The other side traded less than `OPPOSITE_SIDE_GAP_SEC` (600) ago |
+| `opposite_side_gap` | The other side traded less than `OPPOSITE_SIDE_GAP_SEC` (600) ago; a last-trade time before 1973 (a seconds value read as ms) is unknown and blocks |
 | `min_trade_gap` | Any trade less than `MIN_TRADE_GAP_SEC` (60) ago |
 | `trades_per_hour` | `MAX_TRADES_PER_HOUR` (20) reached |
-| `trade_size` | Amount > `MAX_TRADE_PCT` (5) % of capital, or > `MAX_TRADE_QUOTE` when set |
+| `trade_size` | Amount > `MAX_TRADE_PCT` (5) % of capital, or > `MAX_TRADE_QUOTE` when set; an undefined `MAX_TRADE_QUOTE` blocks (only null means no cap) |
 | `price_impact` | Proposal's impact > `MAX_IMPACT_BPS` (100) |
 | `window_move` | Our own trades' summed price impact over 60 min plus this one > `MAX_WINDOW_MOVE_BPS` (300) |
 | `volume_share` | (our 60 min volume + this) / (pool 60 min volume + this) > `MAX_VOLUME_SHARE_PCT` (20) |
