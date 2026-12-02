@@ -89,3 +89,25 @@ test('a 1x probe with one side null is unknown even when the other side is small
   const d = [{ mult: 1, buyImpactBps: null, sellImpactBps: 5 }];
   assert.equal(classifyByRules({ metrics: metrics(), anomalies: [], depth: d, intelConfig: { ...IC, thinImpactBps: 20 } }).state, 'unknown');
 });
+
+test('a missing or NaN classifier threshold is unknown, not calm', () => {
+  const r = classifyByRules({ metrics: metrics(), anomalies: [], depth: depth(10, 10), intelConfig: {} });
+  assert.equal(r.state, 'unknown');
+  assert.ok(r.reasons.some((x) => x.includes('volHigh, thinImpactBps, trendPct')));
+  assert.equal(classify({ intelConfig: { ...IC, trendPct: NaN } }).state, 'unknown');
+  assert.equal(classify({ intelConfig: { ...IC, volHigh: '0.03' } }).state, 'unknown');
+  assert.equal(classifyByRules({ metrics: metrics(), anomalies: [], depth: null, intelConfig: undefined }).state, 'unknown');
+});
+
+test('anomalies null does not throw: calm metrics are calm, a non-finite volatility is unknown', () => {
+  assert.equal(classify({ anomalies: null }).state, 'calm');
+  assert.equal(classify({ anomalies: null, metrics: metrics({ vol: NaN }) }).state, 'unknown');
+});
+
+test('no metrics plus a critical anomaly is manipulated, with the no-metrics reason', () => {
+  const r = classify({ metrics: null, anomalies: [{ severity: 'critical', type: 'sandwich' }] });
+  assert.equal(r.state, 'manipulated');
+  assert.ok(r.reasons.some((x) => x.includes('sandwich')));
+  assert.ok(r.reasons.includes('no metrics yet'));
+  assert.deepEqual(classify({ metrics: null, anomalies: null }), { state: 'unknown', reasons: ['no metrics yet'] });
+});

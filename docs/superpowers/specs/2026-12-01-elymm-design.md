@@ -177,8 +177,9 @@ It contains no keys and no addresses other than the pool's public ones. A trader
    - the 1× depth probe's impact (the worse of buy and sell) ≥ `THIN_IMPACT_BPS` → `thin`;
    - 1 h change beyond ±`TREND_PCT` → `trending_*`;
    - otherwise `calm`.
+   - Fail closed: a classifier threshold (`VOL_HIGH`, `THIN_IMPACT_BPS`, `TREND_PCT`) that is missing or not a finite number makes the answer `unknown`, never `calm`. A critical anomaly is `manipulated` even with no metrics yet (without one, no metrics is `unknown`); both block trading.
 2. **The effective state is the more careful of the two.** Order, most careful first: manipulated > unknown > volatile > thin > trending_* > calm.
-   - Claude's state is ignored when its confidence < `INTEL_MIN_CONFIDENCE` (default 0.5), or when the read is older than `2 × INTEL_EVERY_MIN`.
+   - Claude's state is ignored when its confidence is not within [`INTEL_MIN_CONFIDENCE` (default 0.5), 1], when the read is older than `2 × INTEL_EVERY_MIN`, or when it is dated more than a minute ahead of now (clock skew allowed, no more).
 3. **Claude's suggestions can only make the engine more careful:**
    - `threshold_mult` is clamped to [1, 3];
    - `size_mult` to [0, 1];
