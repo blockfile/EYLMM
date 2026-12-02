@@ -17,6 +17,7 @@ const { insertCommand, listCommands } = require('../db/commands');
 const { liveSwap, STUCK_AFTER } = require('../exec/live');
 const { newPortfolio } = require('../exec/portfolio');
 const { clearDatabase } = require('../../test/helpers/mongo');
+const { dbFailing, dbOverriding } = require('../../test/helpers/dbProxy');
 const { W } = require('../../test/helpers/liveWorld');
 const { trading, fee, E18, OWNER, traderA, traderB, agentFor, dipAndTick, earlierContext, lock, FUND_ENV, FUND_WORLD, unbroadcast, swapRow, startOnce, setupDb } = require('../../test/helpers/agentHarness');
 
@@ -539,4 +540,49 @@ test('trade_settle: a settle that throws (a database error) is rejected settle_f
   assert.deepEqual([row.status, row.stuck], ['pending', true], 'nothing was settled');
   assert.ok(a.log.lines.some((l) => l.level === 'error' && new RegExp(`settling trade #${t.id} failed: mongo down`).test(l.message)));
   assert.equal(await db.collection('snapshots').countDocuments(), 1, 'the tick went on to its snapshot');
+});
+
+// C1 (final review), the live twin: a step 12 live fill read from its receipt at once is written
+// `booked: false` and booked onto the live row as step 2 books, so a throw after its insert never
+// loses it (avgCost, today, the self-rebate), and nothing books it twice.
+test('C1: a step 12 live fill whose trade event fails is booked once: today.trades, avgCost and bookedTradeIds hold it exactly once', async () => {
+  const a = await agentFor({
+    env: { LIVE_SWAPS_ALLOWED: 'true' }, switches: { swaps: true, funding: false },
+    agentDb: dbOverriding(db, 'events', 'insertOne', (call, [doc, ...rest]) => (doc.type === 'trade' ? Promise.reject(new Error('events down')) : call(doc, ...rest))),
+  });
+  a.world.setHype(trading.address, 1000n * E18);
+  await dipAndTick(a);
+  const before = await getPortfolio(db, 'live');
+  await a.agent.tick();
+  const t = await db.collection('trades').findOne();
+  assert.deepEqual([t.mode, t.status], ['live', 'filled']);
+  a.clock.advance(5000);
+  await a.agent.tick();
+  const live = await getPortfolio(db, 'live');
+  assert.deepEqual([live.today.trades, live.bookedTradeIds], [1, [t.id]]);
+  assert.ok(live.avgCost !== before.avgCost && live.avgCost > 0, 'the fill moved the cost basis');
+  assert.equal((await db.collection('trades').findOne({ id: t.id })).booked, true);
+});
+
+test('C1: a step 12 live fill whose decision update fails is booked by the next tick\'s step 2, once, and its decision finished', async () => {
+  const a = await agentFor({
+    env: { LIVE_SWAPS_ALLOWED: 'true' }, switches: { swaps: true, funding: false },
+    agentDb: dbFailing(db, 'decisions', 'updateOne', 1, 'transient db error'),
+  });
+  a.world.setHype(trading.address, 1000n * E18);
+  await dipAndTick(a);
+  await assert.rejects(a.agent.tick(), /transient db error/);
+  const t = await db.collection('trades').findOne();
+  assert.deepEqual([t.mode, t.status], ['live', 'filled']);
+  a.clock.advance(5000);
+  await a.agent.tick();
+  a.clock.advance(5000);
+  await a.agent.tick();
+  const live = await getPortfolio(db, 'live');
+  assert.deepEqual([live.today.trades, live.bookedTradeIds], [1, [t.id]]);
+  assert.equal(live.feesQuote, Number(BigInt(t.feeRaw)) / 1e18);
+  assert.equal((await db.collection('trades').findOne({ id: t.id })).booked, true);
+  const decision = await db.collection('decisions').findOne({ id: t.decisionId });
+  assert.deepEqual([decision.outcome, decision.tradeId], ['live_filled', t.id]);
+  assert.equal(a.world.sent.length, 1, 'nothing more was sent');
 });

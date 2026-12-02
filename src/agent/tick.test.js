@@ -8,6 +8,7 @@ const { getState } = require('../db/state');
 const { getPortfolio } = require('../db/portfolio');
 const { insertCommand, listCommands } = require('../db/commands');
 const { overlayRpc } = require('../../test/helpers/fakeRpc');
+const { dbFailing, dbOverriding } = require('../../test/helpers/dbProxy');
 const { LockLostError } = require('./tick');
 const { fakeAnthropic, okReply, CALM_READ } = require('../../test/helpers/fakeAnthropic');
 const { W } = require('../../test/helpers/liveWorld');
@@ -276,4 +277,44 @@ test('Claude\'s input carries the latest finished cycle\'s track record: numbers
   const second = (await db.collection('intel').findOne({ id: 2 })).input.summary;
   assert.equal('trackRecord' in second, false, 'no learning cycle: the stage 1 input');
   assert.equal(client.calls[1].messages[0].content.includes('trackRecord'), false);
+});
+
+// C1 (final review): step 12's own fill is booked exactly once, as step 2 books: written `booked:
+// false`, booked onto its row and saved at once, then marked booked. A throw between the trade's
+// insert and the booking (here the decision's update, or the trade's event) never loses it: the next
+// tick books it.
+test('C1: a paper fill whose decision update fails is booked once by the next tick, with its decision finished', async () => {
+  const a = await agentFor({ agentDb: dbFailing(db, 'decisions', 'updateOne', 1, 'transient db error') });
+  await dipAndTick(a);
+  const before = await getPortfolio(db, 'paper');
+  await assert.rejects(a.agent.tick(), /transient db error/);
+  const [t] = await db.collection('trades').find().toArray();
+  assert.deepEqual([t.mode, t.status], ['paper', 'filled']);
+  a.clock.advance(5000);
+  await a.agent.tick();
+  a.clock.advance(5000);
+  await a.agent.tick();
+  assert.equal(await db.collection('trades').countDocuments(), 1, 'no second trade');
+  const after = await getPortfolio(db, 'paper');
+  assert.equal(BigInt(after.tokenRaw) - BigInt(before.tokenRaw), BigInt(t.tokenRaw));
+  assert.deepEqual([after.today.trades, after.bookedTradeIds], [1, [t.id]]);
+  assert.equal((await db.collection('trades').findOne({ id: t.id })).booked, true);
+  const decision = await db.collection('decisions').findOne({ id: t.decisionId });
+  assert.deepEqual([decision.outcome, decision.tradeId, decision.error], ['paper_filled', t.id, null]);
+});
+
+test('C1: a paper fill whose trade event fails is booked in the same tick, once', async () => {
+  const a = await agentFor({ agentDb: dbOverriding(db, 'events', 'insertOne', (call, [doc, ...rest]) => (
+    doc.type === 'trade' ? Promise.reject(new Error('events down')) : call(doc, ...rest))) });
+  await dipAndTick(a);
+  const before = await getPortfolio(db, 'paper');
+  await a.agent.tick();
+  const [t] = await db.collection('trades').find().toArray();
+  assert.deepEqual([t.status, t.booked], ['filled', true]);
+  a.clock.advance(5000);
+  await a.agent.tick();
+  const after = await getPortfolio(db, 'paper');
+  assert.equal(BigInt(after.tokenRaw) - BigInt(before.tokenRaw), BigInt(t.tokenRaw));
+  assert.deepEqual([after.today.trades, after.bookedTradeIds], [1, [t.id]]);
+  assert.ok(a.log.lines.some((l) => l.level === 'warn' && /paper trade #\d+ .*is booked, but its events were not sent: events down/.test(l.message)));
 });
