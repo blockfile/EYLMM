@@ -66,7 +66,7 @@ test('known-safe names with "token", "pass" or "seed" in them are not redacted',
   const safe = {
     token: ADDR('a1'), tokens: 3, tokenAddress: ADDR('aa'), tokenAddr: ADDR('ab'), tokenPct: 50, targetTokenPct: 40, startTokenPct: 10, tokenRaw: '12', startTokenRaw: '5',
     tokenDecimals: 18, tokenSymbol: 'ELY', tokenValueShare: 0.4, tokenValue: 1, tokenAmt: 2, tokenAt: 3, tokensBefore: 4, ownToken: ADDR('ac'), storedToken: ADDR('ad'),
-    corpusTokens: ['0xae'], corpus_tokens: 2, own_token: ADDR('af'), max_tokens: 100, input_tokens: 7, output_tokens: 8, cache_read_input_tokens: 9,
+    corpusTokens: [ADDR('ae')], corpus_tokens: 2, own_token: ADDR('af'), max_tokens: 100, input_tokens: 7, output_tokens: 8, cache_read_input_tokens: 9,
     cache_creation_input_tokens: 10, inputTokens: 11, toToken: ADDR('b0'), tokenDec: 18,
     pass: true, passes: 2, passed: 3, passing: 1, passthrough: 0, seeded: true, seededAt: 5, seedBalances: 1, seedShadow: 2, keystoreName: 'TRADING_KEYSTORE',
     probation_passed: 1, strategy_probation_pass: 1, authority: 'a', unauthorized: 'u',
@@ -118,4 +118,15 @@ test('an allowlisted name shows only a boolean, a number or an address: other va
   const { log: l2, lines: out } = capture('info');
   l2.info('y', { token: addr, pass: false, tokenRaw: '12345', tokensBefore: 7n });
   assert.ok(out[0].includes(addr) && out[0].includes('"pass":false') && out[0].includes('"tokenRaw":"12345"') && out[0].includes('"tokensBefore":"7"'), out[0]);
+});
+
+test('an allowlisted name holding a container shows it only when every leaf is a safe value', () => {
+  const { log, lines } = capture('info');
+  log.info('x', { pass: ['hunter2'], token: { v: 'x' }, tokens: [{ a: 'secret-text' }] });
+  assert.ok(!/hunter2|secret-text|"x"/.test(lines[0]), lines[0]);
+  assert.equal((lines[0].match(/\[redacted\]/g) || []).length, 3);
+  const addr = `0x${'cd'.repeat(20)}`;
+  const { log: l2, lines: out } = capture('info');
+  l2.info('y', { corpusTokens: [addr, addr], tokens: { a: 1, b: '5', c: false } });
+  assert.ok(out[0].includes(`"corpusTokens":["${addr}","${addr}"]`) && out[0].includes('"tokens":{"a":1,"b":"5","c":false}'), out[0]);
 });

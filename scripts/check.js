@@ -52,6 +52,12 @@ async function runCheck({ config, rpc, print = (line) => process.stdout.write(`$
 // An RPC error can carry the request URL (and its API key): the failure line is redacted like a log line.
 const failureLine = (err) => `check failed: ${redactText(err && err.message)}`;
 
+// What main's catch does: the redacted failure line to stderr, then a non-zero exit.
+function handleFailure(err, { stderr = process.stderr, exit = process.exit } = {}) {
+  stderr.write(`${failureLine(err)}\n`);
+  exit(1);
+}
+
 async function main() {
   require('dotenv').config();
   const env = { ...process.env };
@@ -61,10 +67,7 @@ async function main() {
 }
 
 if (require.main === module) {
-  main().catch((err) => {
-    process.stderr.write(`check failed: ${err.message}\n`);
-    process.exit(1);
-  });
+  main().catch((err) => handleFailure(err));
 }
 
-module.exports = { runCheck, failureLine, PLACEHOLDERS };
+module.exports = { runCheck, failureLine, handleFailure, PLACEHOLDERS };

@@ -20,15 +20,23 @@ const SAFE_NAMES = new Set([
 // Names whose value is free text, so the name alone says nothing: these stay as they are.
 const FREE_TEXT = new Set(['tokenSymbol', 'keystoreName', 'authority', 'authoritative', 'unauthorized'].map((n) => n.toLowerCase()));
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
+const SAFE_LEAF_DEPTH = 6;
 const NUMERIC = /^\d+(\.\d+)?$/;
 
 // An allowlisted name is shown only when its value is a boolean, a number, a decimal string (a raw
-// amount) or a 0x address, or a container (its own keys are checked on the way in). A string such as
+// amount) or a 0x address, or a container whose leaves are all such values. A string such as
 // { pass: 'hunter2' } is redacted: the name alone does not make a value safe.
+const safeScalar = (v) => v === null || typeof v === 'boolean' || typeof v === 'number' || typeof v === 'bigint'
+  || (typeof v === 'string' && (ADDRESS.test(v) || NUMERIC.test(v)));
+// A container is safe when every leaf inside it is (so { pass: ['hunter2'] } is not).
+function safeLeaves(v, depth = 0) {
+  if (safeScalar(v)) return true;
+  if (v === undefined || typeof v !== 'object' || depth >= SAFE_LEAF_DEPTH) return false;
+  return Object.values(v).every((x) => safeLeaves(x, depth + 1));
+}
 function allowedValue(k, v) {
   if (FREE_TEXT.has(k.toLowerCase())) return true;
-  if (v === null || typeof v === 'boolean' || typeof v === 'number' || typeof v === 'bigint' || typeof v === 'object') return true;
-  return typeof v === 'string' && (ADDRESS.test(v) || NUMERIC.test(v));
+  return v === undefined || safeLeaves(v);
 }
 
 const isSecretName = (k, v) => SECRET.test(k) && (!SAFE_NAMES.has(k.toLowerCase()) || !allowedValue(k, v));

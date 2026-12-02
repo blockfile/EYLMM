@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { SEND_METHODS } = require('../src/rpc/client');
-const { runCheck, failureLine } = require('./check');
+const { runCheck, failureLine, handleFailure } = require('./check');
 const { liveWorld, liveConfig } = require('../test/helpers/liveWorld');
 
 const E18 = 10n ** 18n;
@@ -48,4 +48,12 @@ test('check reports an anti-snipe window', async () => {
 test('the failure line redacts an RPC URL in the error: host kept, key gone', () => {
   const line = failureLine(new Error('request to https://node.example/v2/KEY123?apikey=s3cret failed'));
   assert.equal(line, 'check failed: request to https://node.example failed');
+});
+
+test('the failure handler main uses writes the redacted line to stderr and exits 1', () => {
+  const written = [];
+  const exits = [];
+  handleFailure(new Error('request to https://node.example/v2/KEY123 failed'), { stderr: { write: (s) => written.push(s) }, exit: (n) => exits.push(n) });
+  assert.deepEqual(written, ['check failed: request to https://node.example failed\n']);
+  assert.deepEqual(exits, [1]);
 });
