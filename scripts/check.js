@@ -1,7 +1,8 @@
 'use strict';
-// npm run check (spec 11): a read-only smoke test against the real RPC. It resolves the token's
-// pool, reads it, quotes a buy and a sell of MIN_TRADE_QUOTE, reads what the creator could claim,
-// and prints it all. Every call goes through guardSends with dryRun: nothing can be signed or sent.
+// npm run check (spec 11): a read-only smoke test against the real RPCs. It checks that both the read
+// RPC and the send RPC answer Elysium's chain id, resolves the token's pool, reads it, quotes a buy
+// and a sell of MIN_TRADE_QUOTE, reads what the creator could claim, and prints it all. Every call
+// goes through guardSends with dryRun: nothing can be signed or sent.
 const { toQuantity } = require('ethers');
 const { LENS } = require('../src/montra/abi');
 const { callView } = require('../src/montra/call');
@@ -15,8 +16,20 @@ const { redactText } = require('../src/log');
 // Required settings the check does not use: it can run before the database and paper settings exist.
 const PLACEHOLDERS = { MONGODB_URI: 'mongodb://unused.invalid', PAPER_START_QUOTE: '1', MIN_TRADE_QUOTE: '1' };
 
-async function runCheck({ config, rpc, print = (line) => process.stdout.write(`${line}\n`) }) {
+// The chain an RPC answers, as a number, or what it answered when that is no chain id.
+async function chainOf(rpc) {
+  const id = await rpc.call('eth_chainId', []);
+  return typeof id === 'string' && /^0x[0-9a-f]+$/i.test(id) ? Number(BigInt(id)) : JSON.stringify(id);
+}
+
+// `sendRpc` is MONTRA_RPC_URL's (any Elysium RPC sends, docs 2026-12-03 2527); it is only asked its
+// chain id, so that a send RPC on another chain shows up here and not as sends held for good.
+async function runCheck({ config, rpc, sendRpc = rpc, print = (line) => process.stdout.write(`${line}\n`) }) {
   const read = guardSends(rpc, { dryRun: true });
+  const readChain = await chainOf(read);
+  if (readChain !== config.chainId) throw new Error(`READ_RPC_URL answers chain ${readChain}, not ${config.chainId}`);
+  const sendChain = await chainOf(guardSends(sendRpc, { dryRun: true }));
+  if (sendChain !== config.chainId) throw new Error(`MONTRA_RPC_URL answers chain ${sendChain}, not ${config.chainId}`);
   const pool = await resolvePool(read, { registry: config.registry, token: config.token });
   const p = await readPool(read, pool, {});
   const tag = p.blockNumber;
@@ -37,8 +50,9 @@ async function runCheck({ config, rpc, print = (line) => process.stdout.write(`$
     sell: { in: t(sellIn), out: q(sellOut) },
     claimable: q(claimable),
   };
-  // The RPC as scheme and host only: READ_RPC_URL may carry an API key in its path or query.
+  // The RPCs as scheme and host only: either URL may carry an API key in its path or query.
   print(`ELYMM check (read-only) via ${redactUrl(rpc.url)}`);
+  print(`sends     via ${redactUrl(sendRpc.url)}, chain ${sendChain}`);
   print(`pool      ${report.tokenSymbol}/${report.quoteSymbol}  ${report.poolId}  hook ${report.hook}`);
   print(`block     ${report.blockNumber} at ${new Date(report.blockTime * 1000).toISOString()}`);
   print(`mid       ${report.mid} ${report.quoteSymbol} per ${report.tokenSymbol}`);
@@ -63,7 +77,11 @@ async function main() {
   const env = { ...process.env };
   for (const [k, v] of Object.entries(PLACEHOLDERS)) if (!env[k] || !String(env[k]).trim()) env[k] = v;
   const config = loadConfig(env);
-  await runCheck({ config, rpc: createRpc({ url: config.readRpcUrl, allowSend: false }) });
+  await runCheck({
+    config,
+    rpc: createRpc({ url: config.readRpcUrl, allowSend: false }),
+    sendRpc: createRpc({ url: config.montraRpcUrl, allowSend: false }),
+  });
 }
 
 if (require.main === module) {

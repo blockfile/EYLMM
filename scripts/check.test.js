@@ -45,6 +45,29 @@ test('check reports an anti-snipe window', async () => {
   assert.equal(report.antiSnipe, true);
 });
 
+test('check refuses a send RPC on another chain, and sends nothing', async () => {
+  const world = liveWorld({ quote: 'native' });
+  const asked = [];
+  const sendRpc = { url: 'https://other.example', call: async (m) => { asked.push(m); return m === 'eth_chainId' ? '0x1' : null; }, batch: async () => [] };
+  await assert.rejects(runCheck({ config: liveConfig(), rpc: world.rpc, sendRpc, print: () => {} }), /MONTRA_RPC_URL answers chain 1, not 99901/);
+  assert.deepEqual(asked, ['eth_chainId'], 'the send RPC is only asked its chain id');
+  assert.equal(world.attempts.length, 0);
+});
+
+test('check refuses a read RPC on another chain', async () => {
+  const world = liveWorld({ quote: 'native' });
+  const rpc = { ...world.rpc, call: (m, p) => (m === 'eth_chainId' ? Promise.resolve('0x2105') : world.rpc.call(m, p)) };
+  await assert.rejects(runCheck({ config: liveConfig(), rpc, sendRpc: world.rpc, print: () => {} }), /READ_RPC_URL answers chain 8453, not 99901/);
+});
+
+test('check prints the send RPC by scheme and host', async () => {
+  const world = liveWorld({ quote: 'native' });
+  const lines = [];
+  await runCheck({ config: liveConfig(), rpc: world.rpc, sendRpc: { ...world.rpc, url: 'https://u:p@send.example/KEY' }, print: (l) => lines.push(l) });
+  assert.equal(lines[1], 'sends     via https://send.example, chain 99901');
+  assert.doesNotMatch(lines.join('\n'), /KEY|u:p/);
+});
+
 test('the failure line redacts an RPC URL in the error: host kept, key gone', () => {
   const line = failureLine(new Error('request to https://node.example/v2/KEY123?apikey=s3cret failed'));
   assert.equal(line, 'check failed: request to https://node.example failed');
