@@ -14,7 +14,7 @@ function loadOne(config, { keystoreName, keyName, keystore, privateKey }) {
     try { return Wallet.fromEncryptedJsonSync(json, pass); } catch { throw new Error(`${keystoreName}: could not decrypt ${keystore} with KEYSTORE_PASSPHRASE`); }
   }
   if (privateKey) {
-    try { return new Wallet(privateKey.startsWith('0x') ? privateKey : `0x${privateKey}`); } catch { throw new Error(`${keyName}: not a valid private key`); }
+    try { return new Wallet(`0x${privateKey.replace(/^0x/i, '')}`); } catch { throw new Error(`${keyName}: not a valid private key`); }
   }
   throw new Error(`${keystoreName} or ${keyName}: required`);
 }

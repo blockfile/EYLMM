@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { ObjectId } = require('mongodb');
-const { toJson, scrub, statusView, marketView, decisionView, tradeView, anomalyView, eventView, limitsView, intelJson } = require('./serialize');
+const { toJson, scrub, statusView, marketView, decisionView, tradeView, anomalyView, eventView, limitsView, intelJson, safeError } = require('./serialize');
 const { shortHash } = require('../market/price');
 const { liveConfig } = require('../../test/helpers/liveWorld');
 const { POOL, snapshot, NOW } = require('../../test/helpers/apiSeed');
@@ -112,4 +112,38 @@ test('anomalyView is live until it expires; eventView renders each type with its
   assert.equal(anomalyView(a, NOW + 1).live, false);
   const ev = eventView({ seq: 9, type: 'anomaly', data: a }, { config: liveConfig(), pool: POOL, nowMs: NOW });
   assert.deepEqual([ev.id, ev.type, ev.data.type], [9, 'anomaly', 'stale_data']);
+});
+
+test('safeError strips a bare hostname from getaddrinfo ENOTFOUND, EAI_AGAIN and refused-connect messages', () => {
+  assert.equal(safeError('getaddrinfo ENOTFOUND rpc.private-node.example'), 'getaddrinfo ENOTFOUND [host]');
+  assert.equal(safeError('request failed: getaddrinfo ENOTFOUND eth-mainnet.g.alchemy.com:443 (retrying)'), 'request failed: getaddrinfo ENOTFOUND [host] (retrying)');
+  assert.equal(safeError('getaddrinfo EAI_AGAIN node-7.internal'), 'getaddrinfo EAI_AGAIN [host]');
+  assert.equal(safeError('connect ECONNREFUSED 10.1.2.3:8545'), 'connect ECONNREFUSED [host]');
+  assert.equal(safeError('connect ETIMEDOUT node.example:8545'), 'connect ETIMEDOUT [host]');
+  assert.doesNotMatch(safeError('getaddrinfo ENOTFOUND rpc.private-node.example'), /private-node/);
+  assert.equal(safeError('plain reason: drawdown'), 'plain reason: drawdown');
+});
+
+test('statusView passes kill.reason and pauses[].reason through safeError', () => {
+  const config = liveConfig();
+  const leak = 'read failed https://node.example/v2/KEY123 getaddrinfo ENOTFOUND rpc.private-node.example';
+  const state = {
+    pauses: { operator: { reason: leak, at: new Date(NOW), until: null } },
+    kill: { reason: leak, at: new Date(NOW), by: 'ab12cd34' },
+    info: { pool: POOL },
+  };
+  const s = statusView({ config, state, nowMs: NOW });
+  for (const text of [s.kill.reason, s.pauses[0].reason]) {
+    assert.doesNotMatch(text, /KEY123|private-node|node\.example/);
+    assert.match(text, /\[url\]/);
+  }
+});
+
+test('the status event on the SSE stream scrubs its reason and its command', () => {
+  const leak = 'rpc failed at https://node.example/v2/KEY123 getaddrinfo ENOTFOUND rpc.private-node.example';
+  const ev = eventView({ seq: 3, type: 'status', data: { state: { pauses: {}, info: { pool: POOL } }, reason: leak, command: { type: 'kill', body: { reason: leak } } } }, { config: liveConfig(), pool: POOL, nowMs: NOW });
+  const text = JSON.stringify(ev.data);
+  assert.doesNotMatch(text, /KEY123|private-node/);
+  assert.equal(ev.data.command.type, 'kill');
+  assert.equal(eventView({ seq: 4, type: 'status', data: { state: { pauses: {}, info: { pool: POOL } } } }, { config: liveConfig(), pool: POOL, nowMs: NOW }).data.reason, null);
 });

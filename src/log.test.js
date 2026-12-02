@@ -49,3 +49,54 @@ test('fields that name key material are redacted at any depth', () => {
 test('an unknown level is refused', () => {
   assert.throws(() => createLog({ name: 'x', level: 'verbose' }), /log level must be one of debug, info, warn, error/);
 });
+
+test('redaction is by pattern: names that smell of a secret are redacted at any depth', () => {
+  const { log, lines } = capture('info');
+  log.info('cfg', {
+    authorization: 'Bearer abc', Authorization: 'x', 'x-api-key': 'k1', api_key: 'k2', apikey: 'k3', secretValue: 's', dbPassword: 'p', passwd: 'q',
+    nested: [{ accessToken: 'tok1', refreshToken: 'tok2', seedPhrase: 'w', mnemonicWords: 'm', keystoreJson: '{}', userPrivKey: 'z' }],
+  });
+  for (const leak of ['Bearer abc', '"x"', 'k1', 'k2', 'k3', '"s"', '"p"', 'tok1', 'tok2', '"w"', '"m"', '"{}"', '"z"']) assert.ok(!lines[0].includes(leak), `${leak} in ${lines[0]}`);
+  assert.equal((lines[0].match(/\[redacted\]/g) || []).length, 14);
+});
+
+test('known-safe names with "token", "pass" or "seed" in them are not redacted', () => {
+  const { log, lines } = capture('info');
+  const safe = {
+    token: '0x7a11', tokens: 3, tokenAddress: '0xaa', tokenAddr: '0xab', tokenPct: 50, targetTokenPct: 40, startTokenPct: 10, tokenRaw: '12', startTokenRaw: '5',
+    tokenDecimals: 18, tokenSymbol: 'ELY', tokenValueShare: 0.4, tokenValue: 1, tokenAmt: 2, tokenAt: 3, tokensBefore: 4, ownToken: '0xac', storedToken: '0xad',
+    corpusTokens: ['0xae'], corpus_tokens: 2, own_token: '0xaf', max_tokens: 100, input_tokens: 7, output_tokens: 8, cache_read_input_tokens: 9,
+    cache_creation_input_tokens: 10, inputTokens: 11, toToken: '0xb0', tokenDec: 18,
+    pass: true, passes: 2, passed: 3, passing: 1, passthrough: 0, seeded: true, seededAt: 5, seedBalances: 1, seedShadow: 2, keystoreName: 'TRADING_KEYSTORE',
+    probation_passed: 1, strategy_probation_pass: 1, authority: 'a', unauthorized: 'u',
+  };
+  log.info('data', safe);
+  assert.ok(!lines[0].includes('[redacted]'), lines[0]);
+  const parsed = JSON.parse(lines[0].slice(lines[0].indexOf('{')));
+  assert.deepEqual(parsed, safe);
+});
+
+test('a 64-hex 0x string next to "key" or "private" is redacted in values and error messages; a tx hash is not', () => {
+  const { log, lines } = capture('info');
+  const k = `0x${'ab12'.repeat(16)}`;
+  const upper = `0X${'CD34'.repeat(16)}`;
+  const tx = `0x${'ef56'.repeat(16)}`;
+  log.error('bad', { text: `private key ${k} rejected`, other: `key=${k}`, after: `${k} is the private key`, up: `private key: ${upper}`, err: new Error(`invalid private key ${k}`), hash: `tx hash ${tx} mined`, bare: tx });
+  assert.ok(!lines[0].includes(k) && !lines[0].includes(upper.slice(2)), lines[0]);
+  assert.ok(lines[0].includes(tx), 'a tx hash stays');
+  assert.equal(lines[0].split(tx).length - 1, 2);
+  assert.match(lines[0], /private key \[redacted\] rejected/);
+  const { log: l2, lines: out } = capture('info');
+  l2.info(`loaded private key ${k}`);
+  assert.ok(!out[0].includes(k));
+});
+
+test('a circular structure does not throw: a placeholder is written', () => {
+  const { log, lines } = capture('info');
+  const a = { name: 'a' };
+  a.self = a;
+  assert.doesNotThrow(() => log.info('loop', a));
+  assert.match(lines[0], /^2026-12-01T00:00:00.000Z INFO \[agent\] loop /);
+  assert.match(lines[0], /\[unserializable\]/);
+  assert.equal(lines.length, 1);
+});

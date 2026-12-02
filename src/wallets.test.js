@@ -84,3 +84,11 @@ test('live splitter funding needs only the trading key; live funding with mode o
   assert.equal(splitter.fee, null);
   assert.deepEqual(loadWallets(cfg({ LIVE_FUNDING_ALLOWED: 'true', TRADING_PRIVATE_KEY: KEY_A })), { trading: null, fee: null });
 });
+
+test('a raw key with an uppercase 0X prefix is accepted the same as 0x', () => {
+  const upper = '0X' + '11'.repeat(32);
+  const { trading } = loadWallets(cfg({ LIVE_SWAPS_ALLOWED: 'true', TRADING_PRIVATE_KEY: upper }));
+  assert.equal(trading.address, new Wallet(KEY_A).address);
+  const bare = loadWallets(cfg({ LIVE_SWAPS_ALLOWED: 'true', TRADING_PRIVATE_KEY: '11'.repeat(32) }));
+  assert.equal(bare.trading.address, new Wallet(KEY_A).address);
+});

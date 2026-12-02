@@ -51,11 +51,14 @@ function scrub(v) {
 // the length capped. A tx hash (64 hex) is left alone.
 const URL_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'`<>]+/g;
 const LONG_HEX = /(?:0x)?[0-9a-fA-F]{65,}/g;
+// Node's DNS and socket errors name the host they could not reach, which may be a private RPC node.
+// ENOTFOUND and EAI_AGAIN are followed by a host; the others only when the token looks like host:port or a dotted name.
+const HOST_RE = /\b(ENOTFOUND|EAI_AGAIN|(?:ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH)(?=\s+[^\s]*[.:]))\s+[^\s"'`<>,;()]+/g;
 const MAX_ERROR = 300;
 // `max` is the cap: stage 1's 300 unless a caller allows more (Claude's prose, stage 2).
 function safeError(v, max = MAX_ERROR) {
   if (typeof v !== 'string') return v ?? null;
-  const out = scrub(v.replace(URL_RE, '[url]').replace(LONG_HEX, '[hex]'));
+  const out = scrub(v.replace(URL_RE, '[url]').replace(HOST_RE, '$1 [host]').replace(LONG_HEX, '[hex]'));
   return out.length > max ? `${out.slice(0, max)}...` : out;
 }
 // safeError on every string inside a value (a check's detail may be text or an object).
@@ -107,9 +110,9 @@ function statusView({ config, state, effectiveState = null, nowMs }) {
       probation: st.probation ? { previousId: st.probation.previousId, until: iso(st.probation.until) } : null,
     },
     paused: active.length > 0,
-    pauses: active.map((p) => ({ by: p.by, reason: p.reason ?? null, until: iso(p.until) })),
+    pauses: active.map((p) => ({ by: p.by, reason: safeError(p.reason ?? null), until: iso(p.until) })),
     killed: Boolean(s.kill),
-    kill: s.kill ? { reason: s.kill.reason, at: iso(s.kill.at), by: s.kill.by === 'agent' ? 'agent' : 'operator' } : null,
+    kill: s.kill ? { reason: safeError(s.kill.reason), at: iso(s.kill.at), by: s.kill.by === 'agent' ? 'agent' : 'operator' } : null,
     token: config.token,
     pool: pool ? {
       poolId: pool.poolId, hook: pool.hook, quote: pool.quote, quoteIsNative: pool.quoteIsNative,
@@ -572,7 +575,7 @@ function eventView(ev, { config, pool, nowMs }) {
     case 'intel': data = publicIntel(d); break; // the agent emits intelView(doc) already
     case 'learning': data = learningEventView(d); break;
     case 'status':
-      data = { ...statusView({ config, state: d.state, effectiveState: d.effectiveState ?? null, nowMs }), command: toJson(d.command ?? null), reason: d.reason ?? null };
+      data = { ...statusView({ config, state: d.state, effectiveState: d.effectiveState ?? null, nowMs }), command: safeDeep(toJson(d.command ?? null)), reason: safeError(d.reason ?? null) };
       break;
     default: data = scrub(toJson(d));
   }

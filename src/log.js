@@ -1,16 +1,47 @@
 'use strict';
 
 const LEVELS = { debug: 10, info: 20, warn: 30, error: 40 };
-// A last fence for "no key material in logs": fields with these names are never written.
-const SECRET = /^(privateKey|mnemonic|passphrase|keystorePassphrase|tradingPrivateKey|feePrivateKey|anthropicApiKey|operatorApiKey|apiKey|x-api-key)$/i;
+
+// A last fence for "no key material in logs": a field whose name smells of a secret is never written.
+const SECRET = /(priv|secret|pass(word|phrase)?|auth(orization)?|api[-_]?key|token|keystore|mnemonic|seed)/i;
+// Names the pattern catches that are trading or bookkeeping data, not secrets (grep of src/ for
+// token, pass, seed, auth, keystore). Over-redaction hides trading data, so these stay visible.
+const SAFE_NAMES = new Set([
+  'token', 'tokens', 'tokenAddress', 'tokenAddr', 'tokenPct', 'targetTokenPct', 'startTokenPct', 'tokenRaw', 'startTokenRaw', 'tokenDecimals',
+  'tokenSymbol', 'tokenValueShare', 'tokenValue', 'tokenAmt', 'tokenAt', 'tokensBefore', 'ownToken', 'storedToken', 'corpusTokens', 'corpus_tokens',
+  'own_token', 'max_tokens', 'input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'inputTokens',
+  'outputTokens', 'toToken', 'tokenDec', 'startToken',
+  'pass', 'passes', 'passed', 'passing', 'passthrough', 'probation_pass', 'probation_passed', 'strategy_probation_pass',
+  'seeded', 'seededAt', 'seeds', 'seedBalances', 'seedShadow', 'keystoreName', 'authority', 'authoritative', 'unauthorized',
+].map((n) => n.toLowerCase()));
+
+const isSecretName = (k) => SECRET.test(k) && !SAFE_NAMES.has(k.toLowerCase());
+
+// A 64-hex 0x value (a private key is one) with the word "key" or "private" within a few characters of
+// it. A bare 64-hex string is a tx hash or pool id and stays.
+const HEX64 = /0x[0-9a-f]{64}(?![0-9a-f])/gi;
+const KEY_WORD = /(key|private)/i;
+function redactKeys(s) {
+  return s.replace(HEX64, (m, at) => {
+    const before = s.slice(Math.max(0, at - 24), at);
+    const after = s.slice(at + m.length, at + m.length + 24);
+    return KEY_WORD.test(before) || KEY_WORD.test(after) ? '[redacted]' : m;
+  });
+}
 
 function serialize(data) {
-  return JSON.stringify(data, (k, v) => {
-    if (k && SECRET.test(k)) return '[redacted]';
-    if (typeof v === 'bigint') return v.toString();
-    if (v instanceof Error) return { name: v.name, message: v.message, ...(v.code !== undefined ? { code: v.code } : {}) };
-    return v;
-  });
+  try {
+    return JSON.stringify(data, (k, v) => {
+      if (k && isSecretName(k)) return '[redacted]';
+      if (typeof v === 'bigint') return v.toString();
+      if (v instanceof Error) return { name: v.name, message: v.message, ...(v.code !== undefined ? { code: v.code } : {}) };
+      if (typeof v === 'string') return redactKeys(v);
+      return v;
+    });
+  } catch {
+    // A circular structure (or a getter that throws): a log call must never throw.
+    return '"[unserializable]"';
+  }
 }
 
 // One line per call: `<ISO time> <LEVEL> [<name>] <message> <json data>`.
@@ -20,7 +51,7 @@ function createLog({ name, level = 'info', write = (line) => process.stdout.writ
   const at = (lvl) => (message, data) => {
     if (LEVELS[lvl] < floor) return;
     const tail = data === undefined ? '' : ` ${serialize(data)}`;
-    write(`${now().toISOString()} ${lvl.toUpperCase()} [${name}] ${message}${tail}`);
+    write(`${now().toISOString()} ${lvl.toUpperCase()} [${name}] ${redactKeys(String(message))}${tail}`);
   };
   return { debug: at('debug'), info: at('info'), warn: at('warn'), error: at('error') };
 }
