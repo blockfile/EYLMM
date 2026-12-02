@@ -38,7 +38,7 @@ async function swapGas(rpc, poolInfo, { side, amountInRaw, minOutRaw, from, bloc
     return gas > 0n ? gas : GAS.swapCap;
   } catch (err) {
     // Only the node's answer falls back to the cap; a transport error throws and the tick retries.
-    if (isRevert(err) || err instanceof RpcError) return GAS.swapCap;
+    if (err instanceof RpcError) return GAS.swapCap;
     throw err;
   }
 }

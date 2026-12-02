@@ -66,6 +66,17 @@ test('a read failure that is not a revert throws', async () => {
   await assert.rejects(probeDepth(w.rpc, pool, { probeQuote: 100, mid: 1, totalFee: 10_000 }), /internal error/);
 });
 
+test('a probe answered with decodable revert data under another code (no "execution reverted") is still refused, full impact', async () => {
+  const big = toRaw('400', 18);
+  const { w, pool } = await setup((zeroForOne, amountIn) => {
+    if (!zeroForOne && amountIn === big) throw new RpcError({ code: -32000, message: 'reverted', data: ALL_ERRORS.encodeErrorResult('PoolNotInitialized', []) });
+    return (amountIn * 99n) / 100n;
+  });
+  const depth = await probeDepth(w.rpc, pool, { probeQuote: 100, mid: 1, totalFee: 10_000 });
+  assert.equal(depth[2].sellImpactBps, REFUSED_BPS);
+  near(depth[2].buyImpactBps, 0);
+});
+
 test('probeQuote and mid must be above 0', async () => {
   const { w, pool } = await setup();
   await assert.rejects(probeDepth(w.rpc, pool, { probeQuote: 0, mid: 1, totalFee: 0 }), /probeQuote > 0 and mid > 0/);

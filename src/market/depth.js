@@ -1,7 +1,8 @@
 'use strict';
 const { ROUTER } = require('../montra/abi');
 const { txFor } = require('../montra/call');
-const { isRevert } = require('../montra/errors');
+const { isRevert, decodeRevert } = require('../montra/errors');
+const { RpcError } = require('../rpc/client');
 const { keyTuple, buyDirection, sellDirection } = require('../montra/trade');
 const { toRaw, impactBps } = require('./price');
 const { tagOf } = require('./pool');
@@ -9,6 +10,9 @@ const { tagOf } = require('./pool');
 const MULTS = [0.25, 1, 4];
 // A probe the pool refuses (the quote reverts) cannot be filled at any price: full impact.
 const REFUSED_BPS = 10_000;
+// A batch item's error is raw (callView's decoding never ran on it), so revert data under a code
+// other than 3 is decoded here too.
+const refused = (err) => isRevert(err) || (err instanceof RpcError && decodeRevert(err.data) !== null);
 
 // Depth (spec 3 step 5): what a buy and a sell of P × [0.25, 1, 4] would deliver, as price impact
 // beyond the fee: a buy probe is priced with `buyFee` (what a buy pays now, higher than the pool's
@@ -32,7 +36,7 @@ async function probeDepth(rpc, poolInfo, { probeQuote, mid, totalFee, buyFee = t
   const impacts = results.map((r, i) => {
     const p = probes[i];
     if (r.error) {
-      if (isRevert(r.error)) return REFUSED_BPS;
+      if (refused(r.error)) return REFUSED_BPS;
       throw r.error;
     }
     const amountOutRaw = BigInt(ROUTER.decodeFunctionResult('quoteExactIn', r.result)[0]);
