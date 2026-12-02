@@ -237,4 +237,34 @@ test('the quote is read at the landing block, whichever block that is', async ()
     assert.deepEqual(w.seen, []);
     assert.equal(rpc.calls.length, 0);
   });
+
+  test('readPathAt and fillPath must both be functions: a truthy non-function, or either one alone, is refused before the wait', async () => {
+    const { rpc } = routerRpc({ quote: () => 996n * E18, estimateGas: () => '0x30d40' });
+    const w = waiter();
+    const read = async () => ({});
+    const wrong = [{ readPathAt: 'readPool', fillPath }, { readPathAt: {}, fillPath }, { readPathAt: false, fillPath }, { readPathAt: read, fillPath: {} }, { readPathAt: read, fillPath: 'fillPath' }, { fillPath }];
+    for (const o of wrong) await assert.rejects(() => fillWith(rpc, { ...o, waitForBlock: w.waitForBlock }), /both must be functions/);
+    assert.deepEqual(w.seen, []);
+    assert.equal(rpc.calls.length, 0);
+  });
+
+  test('a path that cannot be read or computed stores a short, redacted reason as pathError; a stored path has pathError null', async () => {
+    const { rpc } = routerRpc({ quote: () => 996n * E18, estimateGas: () => '0x30d40' });
+    const readOk = async () => ({ sqrtPriceX96: sqrtAtTick(105004), seedLiquidity: PATH_SEED, lpFee: 0 });
+    assert.equal((await fillWith(rpc, { readPathAt: readOk, fillPath })).pathError, null);
+    assert.equal('pathError' in (await fillWith(rpc)), false, 'no path asked for: no field');
+    const { rpc: low } = routerRpc({ quote: () => 1n, estimateGas: () => '0x30d40' });
+    assert.equal('pathError' in (await fillWith(low, { readPathAt: readOk, fillPath })), false, 'a revert has no path');
+    const down = await fillWith(rpc, { readPathAt: async () => { throw new Error('node down'); }, fillPath });
+    assert.deepEqual([down.startSqrtPriceX96, down.endSqrtPriceX96, down.pathError], [null, null, 'read: node down']);
+    const priceless = await fillWith(rpc, { readPathAt: async () => ({ sqrtPriceX96: null, seedLiquidity: PATH_SEED, lpFee: 0 }), fillPath });
+    assert.equal(priceless.pathError, 'path: fillPath: the read has no price');
+    const KEY = 'ab'.repeat(32);
+    const leaky = await fillWith(rpc, { readPathAt: async () => { throw new Error(`request to https://rpc.example.org/v1/${KEY} failed: from 0x${'cd'.repeat(20)} ${'x'.repeat(400)}`); }, fillPath });
+    assert.ok(leaky.pathError.startsWith('read: request to [url] failed: from [hex] xxx'), leaky.pathError);
+    assert.ok(!leaky.pathError.includes(KEY) && !leaky.pathError.includes('rpc.example.org') && !leaky.pathError.includes('cdcd'), leaky.pathError);
+    assert.ok(leaky.pathError.length <= 'read: '.length + 160 + 3, `${leaky.pathError.length} characters`);
+    const odd = await fillWith(rpc, { readPathAt: async () => { throw 'not an Error'; }, fillPath }); // eslint-disable-line no-throw-literal
+    assert.equal(odd.pathError, 'read: not an Error');
+  });
 }

@@ -32,12 +32,15 @@ function revertedMints(minting, landingSqrtX96) {
 }
 
 // A post and its new bands, as documents (pending; the bands pending_mint). Throws when a planned
-// band has no id, or when the post has no landing time (a post that never lands would hold the one
-// in-flight slot, removals included, for ever).
+// band has no id, or when the decision time or the latency is not a finite number: a post that never
+// lands would hold the one in-flight slot, removals included, for ever, and a null one (null + 3 is
+// 3) would land at once.
 function paperPost({ postId, purpose, ladderId, planned, burnIds, bandIds, reason, decidedAt, decidedSec, decidedSqrtPriceX96, settings, budget = null, prevLadder = null, mode = 'paper' }) {
   if (bandIds.length !== planned.length) throw new Error(`paperPost: ${planned.length} planned bands but ${bandIds.length} ids`);
+  if (!Number.isFinite(decidedSec) || !Number.isFinite(settings.paperLatencySec)) {
+    throw new Error(`paperPost: post #${postId} has no landing time (decided ${decidedSec}, latency ${settings.paperLatencySec})`);
+  }
   const landsAt = decidedSec + settings.paperLatencySec;
-  if (!Number.isFinite(landsAt)) throw new Error(`paperPost: post #${postId} has no landing time (decided ${decidedSec}, latency ${settings.paperLatencySec})`);
   const bands = planned.map((b, i) => ({
     id: bandIds[i], mode, ladderId, side: b.side, index: b.index, tickLower: b.tickLower, tickUpper: b.tickUpper, liquidity: String(b.liquidity), holds: b.holds,
     amountRaw: String(b.amountRaw), amount0Max: String(b.amount0Max), amount1Max: String(b.amount1Max), status: 'pending_mint', tokenId: null,
@@ -55,15 +58,21 @@ function paperPost({ postId, purpose, ladderId, planned, burnIds, bandIds, reaso
 
 // The landing price (spec §A7.2): the last recorded swap at or before the landing time, else the
 // decision's price, else (a removal decided with no read) the read's. A price outside v4's range is
-// passed over; throws when none of the three has one.
+// unusable. A recorded swap whose price is unusable never falls back to the decision's price: that
+// swap came after the decision, so the decision's price is stale, and a mint the real price has
+// entered could land; the read's price stands in. Throws when no usable price is left (the book
+// then goes unvalued, which fails closed).
 function landingPrice({ lastSwap, post, read }) {
-  const swap = sqrtOrNull(lastSwap && lastSwap.sqrtPriceX96);
-  if (swap !== null) return { sqrtPriceX96: swap, from: 'swap' };
-  const decided = sqrtOrNull(post.decidedSqrtPriceX96);
-  if (decided !== null) return { sqrtPriceX96: decided, from: 'decision' };
+  if (lastSwap) {
+    const swap = sqrtOrNull(lastSwap.sqrtPriceX96);
+    if (swap !== null) return { sqrtPriceX96: swap, from: 'swap' };
+  } else {
+    const decided = sqrtOrNull(post.decidedSqrtPriceX96);
+    if (decided !== null) return { sqrtPriceX96: decided, from: 'decision' };
+  }
   const atRead = sqrtOrNull(read && read.sqrtPriceX96);
   if (atRead !== null) return { sqrtPriceX96: atRead, from: 'read' };
-  throw new Error(`landingPrice: post #${post.id} has no usable price (no swap, decision or read price)`);
+  throw new Error(`landingPrice: post #${post.id} has no usable price (swap, decision or read)`);
 }
 
 // One post landing on the row: reverted (the input row plus its gas and a revert count), or landed

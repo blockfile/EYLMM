@@ -178,10 +178,29 @@ test('paperPost refuses bands without ids and a post that could never land', () 
   assert.throws(() => paper.paperPost({ ...args, settings: { ...settings, paperLatencySec: undefined } }), /land/);
 });
 
+test('paperPost refuses a null or non-number decision time or latency: null + 3 would land the post at once', () => {
+  const planned = [{ side: 'bid', index: 0, tickLower: 105600, tickUpper: 105800, liquidity: 1n, holds: 'currency0', amountRaw: 1n, amount0Max: 1n, amount1Max: 0n }];
+  const args = { postId: 5, purpose: 'place', ladderId: 12, planned, burnIds: [], bandIds: [74], reason: 'no_bands', decidedAt: new Date(0), decidedSec: 1000, decidedSqrtPriceX96: null, settings };
+  for (const decidedSec of [null, '1000', NaN, Infinity]) assert.throws(() => paper.paperPost({ ...args, decidedSec }), /land/, `decidedSec ${decidedSec}`);
+  for (const paperLatencySec of [null, '3', NaN]) assert.throws(() => paper.paperPost({ ...args, settings: { ...settings, paperLatencySec } }), /land/, `latency ${paperLatencySec}`);
+  assert.equal(paper.paperPost({ ...args, settings: { ...settings, paperLatencySec: 0 } }).post.landsAt, 1000, 'a zero latency is a number');
+});
+
+test('landingPrice: a recorded swap whose price is unusable never falls back to the older decision price: the read\'s, else a throw', () => {
+  const post = { decidedSqrtPriceX96: s(105004).toString() };
+  for (const sqrtPriceX96 of ['0', 'x', undefined, MAX_SQRT_PRICE.toString()]) {
+    const out = paper.landingPrice({ lastSwap: { sqrtPriceX96 }, post, read: { sqrtPriceX96: s(105700) } });
+    assert.deepEqual([out.from, out.sqrtPriceX96], ['read', s(105700)], `swap price ${sqrtPriceX96}`);
+    assert.throws(() => paper.landingPrice({ lastSwap: { sqrtPriceX96 }, post, read: { sqrtPriceX96: null } }), /no usable price/, `swap price ${sqrtPriceX96}, no read price`);
+    assert.throws(() => paper.landingPrice({ lastSwap: { sqrtPriceX96 }, post, read: null }), /no usable price/);
+  }
+  assert.equal(paper.landingPrice({ lastSwap: null, post, read: { sqrtPriceX96: null } }).from, 'decision', 'no swap at all: the decision\'s price');
+});
+
 test('landingPrice passes over a price outside v4\'s range, and refuses when none is usable', () => {
   const post = { decidedSqrtPriceX96: s(105004).toString() };
-  assert.equal(paper.landingPrice({ lastSwap: { sqrtPriceX96: '0' }, post, read: { sqrtPriceX96: s(1) } }).from, 'decision');
-  assert.equal(paper.landingPrice({ lastSwap: { sqrtPriceX96: 'x' }, post, read: { sqrtPriceX96: s(1) } }).from, 'decision');
+  assert.equal(paper.landingPrice({ lastSwap: { sqrtPriceX96: '0' }, post, read: { sqrtPriceX96: s(1) } }).from, 'read');
+  assert.equal(paper.landingPrice({ lastSwap: { sqrtPriceX96: 'x' }, post, read: { sqrtPriceX96: s(1) } }).from, 'read');
   assert.equal(paper.landingPrice({ lastSwap: {}, post: { decidedSqrtPriceX96: '0' }, read: { sqrtPriceX96: s(1) } }).from, 'read');
   assert.equal(paper.landingPrice({ lastSwap: null, post: { decidedSqrtPriceX96: MAX_SQRT_PRICE.toString() }, read: { sqrtPriceX96: s(1) } }).from, 'read');
   assert.throws(() => paper.landingPrice({ lastSwap: null, post: { decidedSqrtPriceX96: null }, read: { sqrtPriceX96: null } }), /no usable price/);
@@ -209,4 +228,14 @@ test('fillPath: a move the seed cannot hold runs to v4\'s limit in the swap\'s d
   assert.equal(paper.fillPath({ read: thin, proposal: big('buy'), poolInfo: pool }).endSqrtPriceX96, MIN_SQRT_PRICE.toString(), 'a buy moves this pool\'s price down');
   assert.equal(paper.fillPath({ read: thin, proposal: big('sell'), poolInfo: pool }).endSqrtPriceX96, (MAX_SQRT_PRICE - 1n).toString());
   assert.equal(paper.fillPath({ read: thin, proposal: BUY, poolInfo: pool }).startSqrtPriceX96, s(105004).toString());
+});
+
+test('fillPath: with the token as currency0, a buy runs up to v4\'s upper limit and a sale down to its lower one', () => {
+  const tokenFirst = poolInfoFixture({ quoteIsCurrency0: false, quoteIsNative: false });
+  const thin = { ...READ, seedLiquidity: 1n };
+  const big = (action) => ({ action, amountInRaw: (10n ** 24n).toString(), feePips: 10000 });
+  assert.equal(paper.fillPath({ read: thin, proposal: big('buy'), poolInfo: tokenFirst }).endSqrtPriceX96, (MAX_SQRT_PRICE - 1n).toString(), 'the quote (currency1) in moves the price up');
+  assert.equal(paper.fillPath({ read: thin, proposal: big('sell'), poolInfo: tokenFirst }).endSqrtPriceX96, MIN_SQRT_PRICE.toString());
+  const moved = BigInt(paper.fillPath({ read: READ, proposal: BUY, poolInfo: tokenFirst }).endSqrtPriceX96);
+  assert.ok(moved > s(105004), 'an ordinary buy moves it up too');
 });

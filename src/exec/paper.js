@@ -5,6 +5,7 @@ const { big, toNum } = require('../market/price');
 const { quoteExactInAt } = require('../market/pool');
 const { RpcError } = require('../rpc/client');
 const { isRevert } = require('../montra/errors');
+const { URL_RE } = require('../redact');
 
 // Spec 5.3 "Paper". The fill is priced at the landing block: the first block whose timestamp is
 // at least the decision block's time plus PAPER_LATENCY_SEC. Paper fills do not move the pool.
@@ -43,18 +44,38 @@ async function swapGas(rpc, poolInfo, { side, amountInRaw, minOutRaw, from, bloc
   }
 }
 
+// Why a path is missing, short and redacted, as it is stored on the fill: the read's error may embed
+// the RPC's URL (which can carry an API key) and long hex (addresses, call data). Never served: the
+// trade serializer is a whitelist.
+const PATH_ERROR_MAX = 160;
+const HEX_RUN = /(?:0x)?[0-9a-fA-F]{40,}/g;
+function pathErrorOf(stage, err) {
+  const text = String(err instanceof Error ? err.message : err).replace(URL_RE, '[url]').replace(HEX_RUN, '[hex]');
+  return `${stage}: ${text.length > PATH_ERROR_MAX ? `${text.slice(0, PATH_ERROR_MAX)}...` : text}`;
+}
+
 // A filled paper swap's executed path, for detection (stage 3 spec §A5.8): `readPathAt` reads the
 // pool at the landing block, and `fillPath` (src/bands/paper.js's, passed in by the agent: the
 // learner's replay loads this file and must load no band code) computes the path from that read.
-// Both fields null when either fails: the fill stands, and bands:check counts it unchecked.
+// Both fields null when either fails, with the reason in `pathError` ('read: …' or 'path: …') so a
+// systematic cause shows: the fill stands, and bands:check counts it unchecked.
 async function pathAt({ readPathAt, fillPath }, blockNumber, proposal, poolInfo) {
+  const none = (stage, err) => ({ startSqrtPriceX96: null, endSqrtPriceX96: null, pathError: pathErrorOf(stage, err) });
+  let read;
   try {
-    const path = fillPath({ read: await readPathAt(blockNumber), proposal, poolInfo });
-    return { startSqrtPriceX96: path.startSqrtPriceX96 ?? null, endSqrtPriceX96: path.endSqrtPriceX96 ?? null };
-  } catch {
-    return { startSqrtPriceX96: null, endSqrtPriceX96: null };
+    read = await readPathAt(blockNumber);
+  } catch (err) {
+    return none('read', err);
+  }
+  try {
+    const path = fillPath({ read, proposal, poolInfo });
+    return { startSqrtPriceX96: path.startSqrtPriceX96 ?? null, endSqrtPriceX96: path.endSqrtPriceX96 ?? null, pathError: null };
+  } catch (err) {
+    return none('path', err);
   }
 }
+
+const given = (x) => x !== null && x !== undefined;
 
 async function paperFill({ rpc, poolInfo, proposal, latencySec, waitForBlock, from = null, readPathAt = null, fillPath = null }) {
   const side = proposal.action;
@@ -62,7 +83,10 @@ async function paperFill({ rpc, poolInfo, proposal, latencySec, waitForBlock, fr
   if (!Number.isInteger(proposal.feePips) || proposal.feePips < 0 || proposal.feePips >= 1_000_000) {
     throw new Error(`paperFill: the proposal's feePips ${proposal.feePips} is not a whole number in [0, 1000000)`);
   }
-  if (readPathAt && typeof fillPath !== 'function') throw new Error('paperFill: readPathAt needs fillPath (src/bands/paper.js), passed in by the agent');
+  const wantsPath = given(readPathAt) || given(fillPath);
+  if (wantsPath && (typeof readPathAt !== 'function' || typeof fillPath !== 'function')) {
+    throw new Error('paperFill: readPathAt needs fillPath (src/bands/paper.js\'s, passed in by the agent), and both must be functions');
+  }
   const amountInRaw = big(proposal.amountInRaw);
   const expectedOutRaw = big(proposal.expectedOutRaw);
   const minOutRaw = big(proposal.minOutRaw);
@@ -93,7 +117,7 @@ async function paperFill({ rpc, poolInfo, proposal, latencySec, waitForBlock, fr
   }
 
   const gas = await swapGas(rpc, poolInfo, { side, amountInRaw, minOutRaw, from, block });
-  const path = readPathAt ? await pathAt({ readPathAt, fillPath }, block.number, proposal, poolInfo) : null;
+  const path = wantsPath ? await pathAt({ readPathAt, fillPath }, block.number, proposal, poolInfo) : null;
   const { quoteRaw, tokenRaw, feeRaw } = paperLegs({ side, amountInRaw, outRaw, feePips: proposal.feePips });
   const tokens = toNum(tokenRaw, poolInfo.tokenDecimals);
   return {
