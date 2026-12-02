@@ -10,7 +10,8 @@ const { mergeStates } = require('../intel/merge');
 const { createIntel } = require('../intel/claude');
 const { buildSummary } = require('../intel/summary');
 const { updateRef } = require('../engine/reference');
-const { newPortfolio, valuation, rollDay, utcDay } = require('../exec/portfolio');
+const { newPortfolio, valuation, rollDay, rollTrading, utcDay } = require('../exec/portfolio');
+const { openingTickOf } = require('../bands/ladder');
 const { patchState } = require('../db/state');
 const { emitEvent } = require('../db/events');
 const { insertSnapshot, latestSnapshot, snapshotsSince, insertAnomalies, liveAnomalies } = require('../db/market');
@@ -36,9 +37,19 @@ const { strip } = require('./strip');
 // the environment's (stage 2 spec 3.2). Same keys as stage 1, so the baseline's input is unchanged.
 const engineFor = (engine, view) => ({ ...engine, refHalflifeMin: view.refHalflifeMin, edgeBps: view.edgeBps, targetTokenPct: view.targetTokenPct });
 
+// The band book on the snapshot (stage 3 spec §A6 step 10), strings for amounts.
+const bandsSnapshot = (valued, val, capPct) => ({
+  valueQuote: val.bandBookQuote, capPct: Number.isFinite(capPct) ? capPct : null, rho: val.rho,
+  idleQuoteRaw: String(valued.book.idle.quoteRaw), idleTokenRaw: String(valued.book.idle.tokenRaw),
+  positionsQuoteRaw: String(valued.book.positions.quoteRaw), positionsTokenRaw: String(valued.book.positions.tokenRaw),
+  uncollectedQuoteRaw: String(valued.book.uncollected.quoteRaw), uncollectedTokenRaw: String(valued.book.uncollected.tokenRaw),
+  degraded: Boolean(valued.degraded),
+});
+
 // One per agent. init() seeds the history (seedHistory) and gives it the pool (setPool); tick()
-// passes its tick count to market(). → the functions tick.js calls.
-function createMarketStep({ config, db, readRpc, anthropicClient, now, log, tradingAddress, rebaseline, lossLimits }) {
+// passes its tick count to market(). `bands` is the band runtime (src/bands/runtime.js): step 4's
+// detection, step 6's own liquidity and step 9's band book. → the functions tick.js calls.
+function createMarketStep({ config, db, readRpc, anthropicClient, now, log, tradingAddress, rebaseline, lossLimits, bands }) {
   const intel = createIntel({ client: anthropicClient, db, config, now, log });
   let poolInfo = null;
   let reread = new Set(); // the swaps (txHash:logIndex) of the block the cursor stopped short of (M12)
@@ -48,9 +59,42 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
   let prevSnapshot = null;
   let lastCapital = null;
   let lastView = null; // inventory and P&L of the last valuation, for Claude's input (numbers only)
+  let unvaluedWhy = null; // why the band book could not be valued, as last logged (null while it values)
 
   function setPool(info) {
     poolInfo = info;
+  }
+
+  // The pool's LP stage and line and the opening, for GET /api/bands (the server has no RPC). The
+  // opening is the seed tick openingTickOf reads (the upper one when the quote is currency0, else the
+  // lower one), and null unless that tick is a whole number.
+  function lpOf(read) {
+    const opening = openingTickOf(read, poolInfo);
+    return {
+      stage: read.stage ?? null, poolLpFee: read.poolLpFee ?? null, lpFee: read.lpFee ?? null, lpLineTick: read.lpLineTick ?? null,
+      lpLineHeldSeconds: read.lpLineHeldSeconds ?? null, lpLineHoldSeconds: read.lpLineHoldSeconds ?? null,
+      openingTick: Number.isInteger(opening) ? opening : null,
+      seedLiquidity: read.seedLiquidity === undefined || read.seedLiquidity === null ? null : String(read.seedLiquidity),
+    };
+  }
+
+  // Step 9's band book (stage 3 spec §A8.6). valueBook answers a book it cannot value ({ ok: false,
+  // why }: its 60 s alert and 600 s removal run inside it); its one throw, a read with no usable price
+  // (nothing can be valued without one), is an unvalued book here too, never a failed tick.
+  async function bookOf(args) {
+    try {
+      return await bands.valueBook(args);
+    } catch (err) {
+      return { ok: false, why: `the band book could not be valued: ${err.message}` };
+    }
+  }
+
+  // A walk failure is not logged inside valueBook: the reason is logged here at the start of each
+  // episode of unvalued ticks, and again when it changes.
+  function noteUnvalued(mode, why) {
+    if (why === unvaluedWhy) return;
+    unvaluedWhy = why;
+    log.warn(`the ${mode} row is not valued this tick: ${why}; no loss limits, trading or placement on it until it is (stage 3 spec §A8.6)`);
   }
 
   // init(): the last snapshot, and the mids of the last 24 h for computeMetrics.
@@ -119,12 +163,16 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     // clamps a log range past its own head with no error would let the cursor pass a block it never
     // read. So the head block is read again on the next tick; its swaps already seen are not new
     // again (`reread`), and a swap stored twice is stored once (insertSwaps).
+    // Stage 3 (re-review N8, Plan ruling 18): a key-less paper instance may name the live trading
+    // wallet (OURS_ADDRESS), so its swaps are marked ours (their fees are left out of paper bands,
+    // their crosses reported only). Only at ingest: metrics keep the trading address.
+    const ourAddress = tradingAddress || config.bands.oursAddress;
     let newSwaps = [];
     let cursor = state.ingestCursor;
     const fromBlock = cursor === null || cursor === undefined ? read.blockNumber : cursor + 1;
     if (fromBlock <= read.blockNumber) {
       try {
-        const ing = await ingestSwaps({ rpc: readRpc, db, poolInfo, ourAddress: tradingAddress, fromBlock, toBlock: read.blockNumber });
+        const ing = await ingestSwaps({ rpc: readRpc, db, poolInfo, ourAddress, fromBlock, toBlock: read.blockNumber });
         const keyOf = (s) => `${s.txHash}:${s.logIndex}`;
         newSwaps = ing.swaps.filter((s) => !reread.has(keyOf(s)));
         cursor = Math.min(ing.cursor, read.blockNumber - 1);
@@ -133,6 +181,15 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
         if (ing.cursor < fromBlock) log.warn(`swap ingest: the cursor is stuck at block ${ing.cursor}: block ${fromBlock} has swaps whose trader could not be looked up: ${ing.stuck ? ing.stuck.reason : 'unknown'}`);
       } catch (err) {
         log.warn(`swap ingest failed: ${err.message}`);
+      }
+    }
+    // Step 4's detection (spec §A5.8): each new ours swap's path against own bands. ingestSwaps has
+    // stored them first: detection reads each one's predecessor from the database.
+    if (newSwaps.some((x) => x.ours)) {
+      try {
+        await bands.detectSwaps({ swaps: newSwaps, tradingKey: Boolean(tradingAddress), nowMs });
+      } catch (err) {
+        log.warn(`band detection of the new swaps failed: ${err.message}`);
       }
     }
 
@@ -156,7 +213,17 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     // 6. Metrics and anomalies.
     const nowSec = read.blockTime;
     const swaps = await swapsSince(db, nowSec - 86400);
-    const current = { at: new Date(nowMs), blockNumber: read.blockNumber, blockTime: read.blockTime, mid: read.mid, tick: read.tick, activeLiquidity: String(read.activeLiquidity) };
+    // Own live bands in range (none in Part A) are left out of liquidity_change (spec §A6, review M18).
+    let ownActiveLiquidity = 0n;
+    try {
+      ownActiveLiquidity = await bands.ownActiveLiquidity(read);
+    } catch (err) {
+      log.warn(`own active liquidity could not be read: ${err.message}`);
+    }
+    const current = {
+      at: new Date(nowMs), blockNumber: read.blockNumber, blockTime: read.blockTime, mid: read.mid, tick: read.tick, activeLiquidity: String(read.activeLiquidity),
+      ownActiveLiquidity: String(ownActiveLiquidity),
+    };
     const metrics = computeMetrics({ swaps, snapshots: [...points, current], nowSec, ourAddress: tradingAddress });
     const inserted = await recordAnomalies(detectAnomalies({
       newSwaps, recentSwaps: swaps.filter((s) => s.blockTime >= nowSec - 3600), prevSnapshot, snapshot: current, lastGoodReadAt: state.lastGoodReadAt, nowMs,
@@ -210,50 +277,80 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
       }
     }
 
-    // 9. Valuation at liquidation value (never at mid), and the UTC day.
+    // 9. The band book first (stage 3 spec §A6 step 9: posts due land, fills, fees), then the
+    // valuation at liquidation value (never at mid) of every token the row holds, the trading part's
+    // measure and its baselines, and the UTC day. valueBook gets step 4's cursor this tick (`cursor`,
+    // the last block whose swaps are all recorded): a post lands only once the swaps up to its landing
+    // time are. A book that cannot be valued leaves the row unvalued for up to 600 s: no loss limits,
+    // nothing saved, and the snapshot's valuation null (spec §A8.6, Plan ruling 16).
     const found = await portfolioFor(mode, balances, nowMs);
     let portfolio = found.portfolio;
-    const tokenRaw = BigInt(portfolio.tokenRaw);
-    let liquidationQuoteRaw;
-    try {
-      liquidationQuoteRaw = tokenRaw > 0n ? await quoteExactInAt(readRpc, poolInfo, { side: 'sell', amountInRaw: tokenRaw, blockTag: read.blockNumber }) : 0n;
-    } catch (err) {
-      log.warn(`valuation quote failed: ${err.message}`);
-      return null;
+    const valued = await bookOf({ mode, read, portfolio, state, nowMs, ingestCursor: cursor });
+    let val = null;
+    let liquidationQuoteRaw = null;
+    let tradingLiquidationQuoteRaw = null;
+    let rollbackEffects = null;
+    if (!valued.ok) noteUnvalued(mode, valued.why);
+    else {
+      unvaluedWhy = null;
+      portfolio = valued.portfolio;
+      // One liquidation figure for every token (spec §A8.1), and with a book the trading tokens' own
+      // (the trading measure, §A8.5): both by the router's quote at the read's block, as the band
+      // step's moves value them, so the baselines' after/before ratios never mix two methods.
+      const tradingTokens = BigInt(portfolio.tokenRaw);
+      const sell = async (amountInRaw) => (amountInRaw > 0n ? quoteExactInAt(readRpc, poolInfo, { side: 'sell', amountInRaw, blockTag: read.blockNumber }) : 0n);
+      try {
+        liquidationQuoteRaw = await sell(tradingTokens + valued.book.tokenRaw);
+        tradingLiquidationQuoteRaw = valued.hasBook ? await sell(tradingTokens) : liquidationQuoteRaw;
+      } catch (err) {
+        log.warn(`valuation quote failed: ${err.message}`);
+        return null;
+      }
+      val = valuation(portfolio, { liquidationQuoteRaw, poolInfo, book: valued.hasBook ? valued.book : null, tradingLiquidationQuoteRaw });
+      // A funding send step 2 left unsettled may have landed before step 3 read the wallet: the
+      // capital can then hold money funding has not booked yet (a collect, a to-trading) or lack money
+      // that has left (a to-owner). Until a later tick's recovery books it, the live row's day, day
+      // start and peak stay as stored (no roll, no re-baseline), and its loss limits wait: the
+      // unsettled send stops every new trade and send meanwhile (step 2's sendsBlocked).
+      const holdBaselines = mode === 'live' && (await fundingSendUnsettled());
+      let rb = null;
+      if (!holdBaselines) {
+        const rolled = rollDay(portfolio, { day: utcDay(nowMs), capitalQuote: val.capitalQuote });
+        portfolio = rolled.portfolio;
+        if (rolled.closedDay) await upsertDaily(db, mode, rolled.closedDay);
+        // The trading part's measure and baselines, on every valuation (R1): after valueBook (whose
+        // landings' band gas this scales out) and before the loss limits.
+        portfolio = rollTrading(portfolio, { day: utcDay(nowMs), measureQuote: val.tradingMeasureQuote, hasBook: valued.hasBook });
+        rb = await rebaseline({ state, mode, portfolio, val, nowMs });
+        portfolio = rb.portfolio;
+      }
+      // While a live trade is pending, the wallet already shows what its fill will book when it
+      // settles: the stored row keeps its own balances, and only rollDay's fields (and a re-baseline)
+      // are saved, so the fill is counted once. This is also the row step 12 books onto. The same
+      // while a finished trade is not yet booked (its booking failed, or step 2 could not run): step 2
+      // books it onto this row on a later tick.
+      if (mode === 'live' && found.stored && ((await hasPendingTrade(db, 'live')) || (await hasUnbookedTrade(db, 'live')))) {
+        portfolio = {
+          ...found.stored, day: portfolio.day, dayStartCapitalQuote: portfolio.dayStartCapitalQuote, peakCapitalQuote: portfolio.peakCapitalQuote, today: portfolio.today,
+          ...(portfolio.trading ? { trading: portfolio.trading } : {}),
+        };
+      }
+      lastCapital = val.capitalQuote;
+      lastView = { mode, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, unrealizedQuote: val.unrealizedQuote, realizedQuote: Number(portfolio.realizedQuote) || 0 };
+      // Saved before step 11: runFunding books into the stored live row, and must find this one.
+      await savePortfolio(db, mode, portfolio);
+      // The flag clears and the status goes out only now the re-baselined row is stored: a crash
+      // before this leaves the flag, and the next tick re-baselines again. The band documents are
+      // written only now too (Plan ruling 5); the row is their ledger of record, so a write that fails
+      // is logged and the next valuation writes them again.
+      if (rb) await rb.commit();
+      try {
+        await valued.commit();
+      } catch (err) {
+        log.error(`the band book's documents could not be written (the row is saved; the next valuation writes them again): ${err.message}`);
+      }
+      if (!holdBaselines) rollbackEffects = await lossLimits({ state, mode, portfolio, val, nowMs, hasBook: valued.hasBook });
     }
-    const val = valuation(portfolio, { liquidationQuoteRaw, poolInfo });
-    // A funding send step 2 left unsettled may have landed before step 3 read the wallet: the
-    // capital can then hold money funding has not booked yet (a collect, a to-trading) or lack money
-    // that has left (a to-owner). Until a later tick's recovery books it, the live row's day, day
-    // start and peak stay as stored (no roll, no re-baseline), and its loss limits wait: the
-    // unsettled send stops every new trade and send meanwhile (step 2's sendsBlocked).
-    const holdBaselines = mode === 'live' && (await fundingSendUnsettled());
-    let rb = null;
-    if (!holdBaselines) {
-      const rolled = rollDay(portfolio, { day: utcDay(nowMs), capitalQuote: val.capitalQuote });
-      portfolio = rolled.portfolio;
-      if (rolled.closedDay) await upsertDaily(db, mode, rolled.closedDay);
-      rb = await rebaseline({ state, mode, portfolio, val, nowMs });
-      portfolio = rb.portfolio;
-    }
-    // While a live trade is pending, the wallet already shows what its fill will book when it
-    // settles: the stored row keeps its own balances, and only rollDay's fields (and a re-baseline)
-    // are saved, so the fill is counted once. This is also the row step 12 books onto. The same
-    // while a finished trade is not yet booked (its booking failed, or step 2 could not run): step 2
-    // books it onto this row on a later tick.
-    if (mode === 'live' && found.stored && ((await hasPendingTrade(db, 'live')) || (await hasUnbookedTrade(db, 'live')))) {
-      portfolio = {
-        ...found.stored, day: portfolio.day, dayStartCapitalQuote: portfolio.dayStartCapitalQuote, peakCapitalQuote: portfolio.peakCapitalQuote, today: portfolio.today,
-      };
-    }
-    lastCapital = val.capitalQuote;
-    lastView = { mode, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, unrealizedQuote: val.unrealizedQuote, realizedQuote: Number(portfolio.realizedQuote) || 0 };
-    // Saved before step 11: runFunding books into the stored live row, and must find this one.
-    await savePortfolio(db, mode, portfolio);
-    // The flag clears and the status goes out only now the re-baselined row is stored: a crash
-    // before this leaves the flag, and the next tick re-baselines again.
-    if (rb) await rb.commit();
-    if (!holdBaselines) await lossLimits({ state, mode, portfolio, val, nowMs });
 
     // 10. The snapshot and the tick event. `effective` and `valuation` are kept for the API.
     const snapshot = {
@@ -262,7 +359,9 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
       totalFee: read.totalFee, buyFee: read.buyFee, earlyBuyFeeUntil: read.earlyBuyFeeUntil, tick: read.tick,
       activeLiquidity: String(read.activeLiquidity), depth: probed, metrics, rulesState: rules.state, effectiveState: effective.state,
       effective: { source: effective.source, reasons: effective.reasons, suggest: effective.suggest, intelId: effective.intelId },
-      valuation: { mode, ...val, liquidationQuoteRaw: String(liquidationQuoteRaw) },
+      valuation: val ? { mode, ...val, liquidationQuoteRaw: String(liquidationQuoteRaw), bands: valued.hasBook ? bandsSnapshot(valued, val, limits.bandsMaxPct) : null } : null,
+      ownActiveLiquidity: String(ownActiveLiquidity),
+      lp: lpOf(read),
     };
     await insertSnapshot(db, snapshot);
     await emitEvent(db, 'tick', snapshot);
@@ -270,7 +369,10 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     points = keepSince(points, nowSec - 86400);
     points.push({ at: snapshot.at, blockTime: snapshot.blockTime, mid: snapshot.mid });
     await patchState(db, { ref, ingestCursor: cursor, lastGoodReadAt: new Date(readAt) });
-    return { read, readAt, balances, portfolio, val, effective, ref, snapshot };
+    return {
+      read, readAt, balances, portfolio, val, effective, ref, snapshot,
+      book: valued.ok ? valued.book : null, hasBook: Boolean(valued.ok && valued.hasBook), tradingLiquidationQuoteRaw, rollbackEffects, bandsUnvalued: !valued.ok,
+    };
   }
 
   return { setPool, seedHistory, market };

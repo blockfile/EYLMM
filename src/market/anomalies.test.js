@@ -192,3 +192,10 @@ test('liquidity_change: 0 before never divides by 0; 0 to 0 does not fire, 0 to 
   const [l] = ofType(run({ prevSnapshot: prev, snapshot: snap({ activeLiquidity: '750' }) }), 'liquidity_change');
   assert.equal(l.evidence.changePct, null);
 });
+
+test('liquidity_change leaves out own active liquidity at both snapshots (stage 3 spec §A6, review M18)', () => {
+  const prev = snap({ blockNumber: 399, blockTime: T0 + 995, activeLiquidity: '1000', ownActiveLiquidity: '400' });
+  assert.equal(ofType(run({ prevSnapshot: prev, snapshot: snap({ activeLiquidity: '600', ownActiveLiquidity: '0' }) }), 'liquidity_change').length, 0, 'only our own band left');
+  const [l] = ofType(run({ prevSnapshot: prev, snapshot: snap({ activeLiquidity: '800', ownActiveLiquidity: '400' }) }), 'liquidity_change');
+  assert.deepEqual([l.evidence.from, l.evidence.to], ['600', '400'], 'others\' liquidity fell by a third');
+});

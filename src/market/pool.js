@@ -61,6 +61,23 @@ async function readPool(rpc, poolInfo, { blockTag = 'latest' } = {}) {
     buyFee: Number(v.buyFee),
     earlyBuyFeeUntil: Number(v.config.earlyBuyFeeUntil),
     mid: midFromSqrt(sqrtPriceX96, poolInfo),
+    // Stage 3 (spec §A6 step 3; docs 1509-1564): the LP fee and stage, the LP line, the seed, what
+    // makes a pool unusable for bands, and the block's base fee (a paper band post's gas). ethers
+    // decodes int24 and uint24 as bigint: ticks, fees and the stage are whole Numbers here, as the
+    // ladder and the self-cross guard (which reads any other lpFee as no price) need them.
+    tickSpacing: Number(v.key.tickSpacing),
+    poolLpFee: Number(v.poolLpFee),
+    lpFee: Number(v.lpFee),
+    stage: Number(v.config.stage),
+    lpLineTick: Number(v.config.lpLineTick),
+    lpLineHeldSeconds: Number(v.lpLineHeldSeconds),
+    lpLineHoldSeconds: Number(v.lpLineHoldSeconds),
+    seedLiquidity: BigInt(v.config.seedLiquidity),
+    seedTickLower: Number(v.config.seedTickLower),
+    seedTickUpper: Number(v.config.seedTickUpper),
+    liquiditySealed: Boolean(v.config.liquiditySealed),
+    liquidityPolicy: String(v.config.liquidityPolicy).toLowerCase(),
+    baseFeePerGas: block.baseFeePerGas === undefined || block.baseFeePerGas === null ? null : BigInt(block.baseFeePerGas),
   };
 }
 

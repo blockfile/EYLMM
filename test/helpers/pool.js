@@ -47,6 +47,14 @@ function poolViewOf(s) {
   cfg[ci('exists')] = true;
   cfg[ci('quoteIsCurrency0')] = s.quoteIsCurrency0;
   cfg[ci('earlyBuyFeeUntil')] = BigInt(s.earlyBuyFeeUntil);
+  cfg[ci('stage')] = BigInt(s.stage ?? 0);
+  cfg[ci('lpLineTick')] = BigInt(s.lpLineTick ?? 0);
+  cfg[ci('lpFeePips')] = BigInt(s.lpFee ?? 0);
+  cfg[ci('seedLiquidity')] = s.seedLiquidity ?? 0n;
+  cfg[ci('seedTickLower')] = BigInt(s.seedTickLower ?? 0);
+  cfg[ci('seedTickUpper')] = BigInt(s.seedTickUpper ?? 0);
+  cfg[ci('liquiditySealed')] = Boolean(s.liquiditySealed);
+  cfg[ci('liquidityPolicy')] = s.liquidityPolicy ?? ZeroAddress;
   v[at('config')] = cfg;
   v[at('sqrtPriceX96')] = s.sqrtPriceX96;
   v[at('tick')] = BigInt(s.tick);
@@ -54,13 +62,20 @@ function poolViewOf(s) {
   v[at('totalFee')] = BigInt(s.totalFee);
   v[at('creatorFee')] = BigInt(s.creatorFee);
   v[at('buyFee')] = BigInt(s.buyFee);
+  v[at('poolLpFee')] = BigInt(s.poolLpFee ?? 0);
+  v[at('lpFee')] = BigInt(s.lpFee ?? 0);
+  v[at('lpLineHeldSeconds')] = BigInt(s.lpLineHeldSeconds ?? 0);
+  v[at('lpLineHoldSeconds')] = BigInt(s.lpLineHoldSeconds ?? 0);
   return [v];
 }
 
 // opts: { quote (address; ZeroAddress = native HYPE), tokenDecimals, quoteDecimals, tokenSymbol,
 //         quoteSymbol, sqrtPriceX96, tick, activeLiquidity, totalFee, creatorFee, buyFee,
 //         earlyBuyFeeUntil, latest (block number), knownHook, balances ({ [token|quote]: { [owner]: bigint } }),
-//         hype ({ [owner]: bigint }), quoteOut ((zeroForOne, amountIn) => bigint, may throw), extra }
+//         hype ({ [owner]: bigint }), quoteOut ((zeroForOne, amountIn) => bigint, may throw), extra,
+//         and stage 3's LP and seed fields: stage, lpFee, poolLpFee, lpLineTick, lpLineHeldSeconds,
+//         lpLineHoldSeconds, seedLiquidity (bigint), seedTickLower, seedTickUpper, liquiditySealed,
+//         liquidityPolicy (address) }
 function poolWorld(opts = {}) {
   const quote = getAddress(opts.quote ?? A.montra);
   const quoteIsCurrency0 = BigInt(quote) < BigInt(TOKEN_ADDR);
@@ -76,6 +91,17 @@ function poolWorld(opts = {}) {
     buyFee: opts.buyFee ?? opts.totalFee ?? 10_000,
     earlyBuyFeeUntil: opts.earlyBuyFeeUntil ?? 0,
     latest: opts.latest ?? BLOCK0,
+    stage: opts.stage ?? 0,
+    lpFee: opts.lpFee ?? 0,
+    poolLpFee: opts.poolLpFee ?? 0,
+    lpLineTick: opts.lpLineTick ?? 0,
+    lpLineHeldSeconds: opts.lpLineHeldSeconds ?? 0,
+    lpLineHoldSeconds: opts.lpLineHoldSeconds ?? 0,
+    seedLiquidity: opts.seedLiquidity ?? 0n,
+    seedTickLower: opts.seedTickLower ?? 0,
+    seedTickUpper: opts.seedTickUpper ?? 0,
+    liquiditySealed: Boolean(opts.liquiditySealed),
+    liquidityPolicy: opts.liquidityPolicy ?? ZeroAddress,
     quoteOut: opts.quoteOut || ((zeroForOne, amountIn) => amountIn * 99n / 100n),
   };
   const book = {

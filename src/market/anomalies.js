@@ -141,8 +141,13 @@ function concentration(all, snapshot, nowMs) {
 
 function liquidityChange(prevSnapshot, snapshot, nowMs) {
   if (!prevSnapshot || prevSnapshot.tick !== snapshot.tick) return [];
-  const before = BigInt(String(prevSnapshot.activeLiquidity ?? 0));
-  const after = BigInt(String(snapshot.activeLiquidity ?? 0));
+  // Own live bands in range are left out at both snapshots (stage 3 spec §A6, review M18).
+  const others = (s) => {
+    const x = BigInt(String(s.activeLiquidity ?? 0)) - BigInt(String(s.ownActiveLiquidity ?? 0));
+    return x > 0n ? x : 0n;
+  };
+  const before = others(prevSnapshot);
+  const after = others(snapshot);
   const diff = after > before ? after - before : before - after;
   if (diff === 0n) return [];
   if (before > 0n && diff * 100n < before * BigInt(RULES.liquidityChangePct)) return [];

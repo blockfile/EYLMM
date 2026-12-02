@@ -10,7 +10,7 @@ const { feeFieldsFromBase } = require('../send/fees');
 const { readBalances, quoteExactInAt } = require('../market/pool');
 const { toNum, toRaw } = require('../market/price');
 const { getPortfolio, savePortfolio } = require('../db/portfolio');
-const { newPortfolio } = require('../exec/portfolio');
+const { newPortfolio, shiftTrading } = require('../exec/portfolio');
 const { emitEvent } = require('../db/events');
 const { insertFunding, updateFunding } = require('../db/funding');
 const { createSendsRepo } = require('../db/sends');
@@ -224,9 +224,22 @@ async function recipientCycle({ ctxTrading, ctxFee, poolInfo, config, step, reco
 // and drawdown compare like with like. Each step is booked once, by `key` ("<fundingId>:<step>"): the
 // live row keeps the keys it booked last (fundingBooked), written in the same save as the booking, so
 // a step booked at once is never booked again by recovery (bookLandedFunding), nor twice by either.
+// A row with a trading part (stage 3 spec §A8.5) also has that part's baselines scaled by its measure
+// after the receipt over its measure before it (unitised): the measure is its quote plus its tokens'
+// own liquidation, read now through `read` (the read RPC), which a row holding tokens needs.
 const FUNDING_BOOKED_KEEP = 50;
 
-async function bookFunding(db, poolInfo, signedRaw, nowMs, key) {
+// The trading part's measure (stage 3 spec §A8.5): its quote plus what its tokens sell for, by the
+// router's quote at the latest block, the method step 9 and the band step value it by. Never guessed:
+// tokens with no read to value them are refused. → a number of quote units.
+async function tradingMeasureOf(p, poolInfo, read) {
+  const tokens = BigInt(p.tokenRaw || 0);
+  if (tokens > 0n && !read) throw new Error('bookFunding: the trading part holds tokens, and its measure needs the read RPC to value them');
+  const liq = tokens > 0n ? await quoteExactInAt(read, poolInfo, { side: 'sell', amountInRaw: tokens }) : 0n;
+  return toNum(BigInt(p.quoteRaw || 0), poolInfo.quoteDecimals) + toNum(liq, poolInfo.quoteDecimals);
+}
+
+async function bookFunding(db, poolInfo, signedRaw, nowMs, key, { read = null } = {}) {
   if (typeof key !== 'string' || !key) throw new Error('bookFunding needs the step\'s key, "<fundingId>:<step>"');
   const day = new Date(nowMs).toISOString().slice(0, 10);
   const found = await getPortfolio(db, 'live');
@@ -242,7 +255,14 @@ async function bookFunding(db, poolInfo, signedRaw, nowMs, key) {
   // loss counts from there).
   if (p.dayStartCapitalQuote > 0) out.dayStartCapitalQuote = Math.max(0, p.dayStartCapitalQuote + amount);
   if (p.peakCapitalQuote > 0) out.peakCapitalQuote = Math.max(0, p.peakCapitalQuote + amount);
-  await savePortfolio(db, 'live', out);
+  // Stage 3 spec §A8.5: funding is neutral to the trading part's measure too. The receipt changes only
+  // the quote, so the measure after it is the measure before it plus the amount, at one price.
+  let shifted = out;
+  if (p.trading) {
+    const before = await tradingMeasureOf(p, poolInfo, read);
+    shifted = shiftTrading(out, { before, after: before + amount });
+  }
+  await savePortfolio(db, 'live', shifted);
 }
 
 // What each funding step moves into (+) or out of (-) the trading wallet, from what the cycle
@@ -254,14 +274,15 @@ const BOOKED_STEPS = {
 
 // A cycle recovery is about to abandon (all its sends settled), or one runFunding is about to mark
 // failed: each step of it that was mined but not booked (a send held, then landed; a booking that
-// failed) is booked now, once (bookFunding's key).
-async function bookLandedFunding({ db, poolInfo, doc, repo, nowMs }) {
+// failed) is booked now, once (bookFunding's key). `read` is the read RPC bookFunding values a
+// trading part's tokens with.
+async function bookLandedFunding({ db, poolInfo, doc, repo, nowMs, read = null }) {
   const steps = BOOKED_STEPS[doc.mode] || {};
   for (const row of await repo.getSends({ cycleId: `funding:${doc.id}`, leg: 'funding' })) {
     const amountOf = steps[row.step];
     const raw = row.status === 'mined' && amountOf ? amountOf(doc) : null;
     if (raw === null || raw === undefined || !/^-?\d+$/.test(String(raw))) continue;
-    await bookFunding(db, poolInfo, BigInt(raw), nowMs, `${doc.id}:${row.step}`);
+    await bookFunding(db, poolInfo, BigInt(raw), nowMs, `${doc.id}:${row.step}`, { read });
   }
 }
 
@@ -328,7 +349,7 @@ async function runFunding({ ctxTrading, ctxFee = null, db, poolInfo, config, fun
     }
     return r;
   };
-  const book = (step, signedRaw) => bookFunding(db, poolInfo, signedRaw, nowMs, `${fundingId}:${step}`);
+  const book = (step, signedRaw) => bookFunding(db, poolInfo, signedRaw, nowMs, `${fundingId}:${step}`, { read: ctxTrading.read });
   try {
     const out = mode === 'splitter'
       ? await splitterCycle({ ctx: ctxTrading, poolInfo, config, step, record, book })
@@ -348,7 +369,7 @@ async function runFunding({ ctxTrading, ctxFee = null, db, poolInfo, config, fun
     // Should that throw too, the cycle is left running, and recovery books it.
     // Its record then says what each step moved (landedPatch), as recovery's does for a cycle it abandons.
     const repo = createSendsRepo(db);
-    if (!maybeSent) await bookLandedFunding({ db, poolInfo, doc, repo, nowMs });
+    if (!maybeSent) await bookLandedFunding({ db, poolInfo, doc, repo, nowMs, read: ctxTrading.read });
     await record(maybeSent
       ? { error: `${err.message} (a send may still land; it is settled on a later tick)`, steps }
       : { status: 'failed', error: reverted ? `${err.message} (it was mined and reverted: it moved nothing but its gas)` : err.message, ...(await landedRecord({ doc: { ...doc, steps }, repo })) });

@@ -61,7 +61,7 @@ async function recover({ db, ctxs = {}, log, mayResend = () => false, poolInfo =
   const abandoned = [];
   for (const f of await runningFunding(db)) {
     if (left.some((r) => r.cycle_id === `funding:${f.id}`)) continue;
-    if (poolInfo) await bookLandedFunding({ db, poolInfo, doc: f, repo, nowMs: now() });
+    if (poolInfo) await bookLandedFunding({ db, poolInfo, doc: f, repo, nowMs: now(), read: readOf(ctxs) });
     else log.warn(`funding cycle ${f.id}: the pool is not known here, so a step of it that landed late is not booked`);
     const doc = await updateFunding(db, f.id, { status: 'failed', error: f.error ? `${f.error}; ${ABANDONED}` : ABANDONED, ...(await landedRecord({ doc: f, repo })) });
     await emitEvent(db, 'funding', doc);
@@ -70,6 +70,10 @@ async function recover({ db, ctxs = {}, log, mayResend = () => false, poolInfo =
   }
   return { settled, unsettled: left.length, abandoned };
 }
+
+// A read RPC from the contexts this process has (the trading wallet's first): what bookFunding values
+// a trading part's tokens with (stage 3 spec §A8.5). null when there is none.
+const readOf = (ctxs) => [ctxs.trading, ctxs.fee].map((c) => (c && c.read) || null).find(Boolean) || null;
 
 // The variable naming the RPC a held send's receipt is read through: the read RPC, READ_RPC_URL
 // when it is set apart, else MONTRA_RPC_URL, where every read then goes (final re-review N1).

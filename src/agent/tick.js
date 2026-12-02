@@ -29,7 +29,8 @@ const { rollbackDueOf } = require('./commandShared');
 const { createLimitEffects } = require('./limitEffects');
 const { createPendingTrades } = require('./pendingTrades');
 const { createMarketStep } = require('./marketStep');
-const { validateParams } = require('../strategy/params');
+const { validateParams, strategyOf } = require('../strategy/params');
+const { createBandRuntime } = require('../bands/runtime');
 const { ensureBaseline, baselineRanges, learnRangesOf, strategyStateOf } = require('../strategy/versions');
 const { version: VERSION } = require('../../package.json');
 
@@ -87,8 +88,11 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   const { setBaseline, reconcileVersions, loadStrategy, strategyView, loadShadow, rollbackIfDue } = createStrategyRuntime({ db, config, log, now });
   const { clampStoredLimits, applyEffects, lossLimits, rebaseline } = createLimitEffects({ db, config, log, now });
   const { setPool: setBookingPool, finishPendingTrades, finishUnbooked, recordStep12, settleHook } = createPendingTrades({ db, config, log, now, ctxs });
+  // The band runtime (stage 3; Task 13 gives it the rest of the tick): step 9's book, step 4's
+  // detection and step 6's own liquidity, through the market step.
+  const bands = createBandRuntime({ config, db, readRpc, now, log });
   const { setPool: setMarketPool, seedHistory, market } = createMarketStep({
-    config, db, readRpc, anthropicClient, now, log, tradingAddress, rebaseline, lossLimits,
+    config, db, readRpc, anthropicClient, now, log, tradingAddress, rebaseline, lossLimits, bands,
   });
 
   // Once, before the first tick (and retried by the next tick if it failed): the pool, the startup
@@ -154,6 +158,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     await reconcileVersions(strategyStateOf(state).activeId);
     await clampStoredLimits(state);
     await seedHistory();
+    // The band state can be read (stage 3 spec §A6 step 0). It can fail, so it comes before the part
+    // below that must run once; a retried init loads it again with the same pool.
+    await bands.init(info, { v1Table: strategyOf(v1.params).table });
     // Last, after everything that can fail (a failed init is retried, and must not wrap twice nor
     // warn twice).
     for (const w of baselineWarnings(config, v1.params)) log.warn(w);
@@ -351,7 +358,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       // Until the band runtime is wired in (stage 3 Task 13): no bands, so the whole row trades.
       guard: { known: true, why: null, bands: [] }, tradingCapitalQuote: val.capitalQuote,
     });
-    await applyEffects(checks.effects || [], { mode, nowMs });
+    // With a band book only the trading part's measure (step 9's) makes a probation's rollback due: a
+    // trip here, on the total, pauses or kills but never makes it due (stage 3 spec §A8.5).
+    await applyEffects(checks.effects || [], { mode, nowMs, rollbackEffects: m.hasBook ? [] : null });
     if (!checks.ok) {
       await writeDecision({ ...base, proposal, checks: checks.results, outcome: 'blocked' }, nowMs);
       return;
@@ -469,11 +478,12 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
 
     // 12. Not while paused, killed, stopping or behind an unsettled send. Nor live on a tick whose
     // funding or top-up moved money: step 3's balances are stale. Step 9 already saved the portfolio;
-    // a fill is booked onto the row as stored (recordStep12).
+    // a fill is booked onto the row as stored (recordStep12). Nor on a row step 9 could not value
+    // (a band book that cannot be valued, stage 3 spec §A8.6: `m.val` null).
     // Nor while a rollback is due (final review item 2): the version it replaces breached a loss
     // limit, and must not trade again (once its daily-loss pause ends, say) before it is rolled back.
     const paused = activePauses(state, nowMs).length > 0 || (m && m.effective.suggest.pause_minutes > 0);
-    const canTrade = m && !sendsBlocked && !settleFailed && !paused && !rollbackDueOf(state) && !stopping && !(moved && mode === 'live') && (mode === 'paper' || ctxs.trading);
+    const canTrade = m && m.val && !sendsBlocked && !settleFailed && !paused && !rollbackDueOf(state) && !stopping && !(moved && mode === 'live') && (mode === 'paper' || ctxs.trading);
     if (canTrade) await trade({ state, mode, nowMs, m, strategy });
 
     // A loss limit that step 12's checks set rolls back as well, before the shadow decides; then the

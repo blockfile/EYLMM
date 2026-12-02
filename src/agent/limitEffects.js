@@ -7,6 +7,7 @@ const { emitStatus, corruptLimitsPause } = require('./commands');
 const { lossEffects, lossTrips } = require('./checkContext');
 const { strategyStateOf } = require('../strategy/versions');
 const { rebaselineExpired, commandIdsOf, rollbackDueOf } = require('./commandShared');
+const { tradingOf } = require('../exec/portfolio');
 
 // What the agent writes itself from its runtime limits, for tick.js: the stored limits re-clamped
 // to the environment at start, the pause or kill a loss limit trips (with the rollback it makes
@@ -38,31 +39,44 @@ function createLimitEffects({ db, config, log, now }) {
 
   // The risk checks' effects on the `mode` row (spec 5.2), written as lossTrips says: the daily
   // loss pauses until 00:00 UTC, the drawdown kills, and a pause already in force to that time or a
-  // kill already stored is left as it is. During probation (stage 2 spec 4.3) a new pause or kill
-  // also makes the rollback due: state.strategy.rollbackDue, with the trigger, goes in the same
-  // patch, so a trip is never stored without its rollback; rollbackIfDue acts on it.
-  async function applyEffects(effects, { mode, nowMs }) {
-    if (!effects.length) return;
+  // kill already stored is left as it is. During probation (stage 2 spec 4.3) a rollback is due when
+  // the measure of the row the swaps trade on trips (stage 3 spec §A8.5): with no band book
+  // (`rollbackEffects` null) that is the total, and only a new pause or kill makes it due, as in
+  // stage 2; with a book it is the trading part's own measure (`rollbackEffects`), and a trip on the
+  // total alone never makes it due. state.strategy.rollbackDue, with the trigger, goes in the same
+  // patch as the trip, so a trip is never stored without its rollback; rollbackIfDue acts on it.
+  async function applyEffects(effects, { mode, nowMs, rollbackEffects = null }) {
+    const tradingTrip = Array.isArray(rollbackEffects) && rollbackEffects.length > 0;
+    if (!effects.length && !tradingTrip) return;
     const s = await getState(db, config);
     const trips = lossTrips({ pause: s.pauses && s.pauses.daily_loss, kill: s.kill }, effects, nowMs);
-    if (!trips.pause && !trips.kill) return;
     const patch = {};
     if (trips.pause) patch['pauses.daily_loss'] = trips.pause;
     if (trips.kill) patch.kill = { ...trips.kill, by: 'agent' };
-    if (strategyStateOf(s).probation && !rollbackDueOf(s)) {
-      const limits = [trips.pause && 'daily_loss', trips.kill && 'drawdown'].filter(Boolean).join(' and ');
-      patch['strategy.rollbackDue'] = { reason: `loss_limit: ${limits} on the ${mode} row`, at: new Date(nowMs) };
+    const rollbackTrip = rollbackEffects === null ? Boolean(trips.pause || trips.kill) : tradingTrip;
+    if (rollbackTrip && strategyStateOf(s).probation && !rollbackDueOf(s)) {
+      const fx = rollbackEffects === null ? [trips.pause && { pause: true }, trips.kill && { kill: true }].filter(Boolean) : rollbackEffects;
+      const limits = [fx.some((e) => e.pause) && 'daily_loss', fx.some((e) => e.kill) && 'drawdown'].filter(Boolean).join(' and ');
+      patch['strategy.rollbackDue'] = { reason: `loss_limit: ${limits} on the ${mode} row${rollbackEffects === null ? '' : '\'s trading part'}`, at: new Date(nowMs) };
     }
+    if (!Object.keys(patch).length) return;
     await patchState(db, patch);
     await emitStatus(db, config, { reason: 'risk' });
-    log.warn([trips.pause, trips.kill].filter(Boolean).map((p) => p.reason).join('; '));
+    log.warn([trips.pause && trips.pause.reason, trips.kill && trips.kill.reason, patch['strategy.rollbackDue'] && patch['strategy.rollbackDue'].reason].filter(Boolean).join('; '));
   }
 
   // The loss limits on every tick that has a valuation, whatever the engine proposes, so a loss
-  // that builds while it waits still pauses or kills (and so stops funding too). Stored limits
-  // that are not an object read as none (runtimeLimitsOf): each loss check then fails closed.
-  async function lossLimits({ state, mode, portfolio, val, nowMs }) {
-    await applyEffects(lossEffects({ capitalQuote: val.capitalQuote, portfolio, limits: runtimeLimitsOf(state), nowMs }), { mode, nowMs });
+  // that builds while it waits still pauses or kills (and so stops funding too), on the total
+  // capital (spec 5.2). Stored limits that are not an object read as none (runtimeLimitsOf): each
+  // loss check then fails closed. With a band book the trading part's measure runs too, on its own
+  // baselines (stage 3 spec §A8.5, Plan ruling 1): only it can make a probation's rollback due.
+  // → its effects, or null without a book.
+  async function lossLimits({ state, mode, portfolio, val, nowMs, hasBook = false }) {
+    const limits = runtimeLimitsOf(state);
+    const total = lossEffects({ capitalQuote: val.capitalQuote, portfolio, limits, nowMs });
+    const rollbackEffects = hasBook ? lossEffects({ capitalQuote: val.tradingMeasureQuote, portfolio: tradingOf(portfolio), limits, nowMs }) : null;
+    await applyEffects(total, { mode, nowMs, rollbackEffects });
+    return rollbackEffects;
   }
 
   // A resume that cleared a kill or the daily-loss pause asked for a re-baseline of each portfolio
@@ -104,6 +118,9 @@ function createLimitEffects({ db, config, log, now }) {
         const field = k === 'drawdown' ? 'peakCapitalQuote' : 'dayStartCapitalQuote';
         const change = { field, from: portfolio[field], to: val.capitalQuote, at };
         out[field] = val.capitalQuote;
+        // Stage 3 spec §A8.5: the trading part's baselines are re-baselined by the same command, at
+        // the same valuation, to its own measure (left as they are when it is unknown).
+        if (out.trading && Number.isFinite(val.tradingMeasureQuote)) out.trading = { ...out.trading, [field]: val.tradingMeasureQuote };
         const rest = asked[k].modes.filter((x) => x !== mode);
         patch[`rebaseline.${k}`] = rest.length ? { ...asked[k], modes: rest } : null;
         for (const id of commandIdsOf(asked[k])) byCommand.set(id, { ...(byCommand.get(id) || {}), [k]: change });

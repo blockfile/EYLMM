@@ -515,3 +515,81 @@ test('L35: landedPatch: each step as its ledger row settled it, steps the record
     steps: [{ name: 'distribute', hash: '0xd', status: 'mined' }, { name: 'collect', hash: '0xk', status: 'mined' }], claimedRaw: '2', toTradingRaw: '2', toOwnerRaw: '0',
   });
 });
+
+// ---- stage 3 spec §A8.5: funding is neutral to the trading part's measure (unitised baselines) ----
+
+test('bookFunding shifts the trading part\'s baselines by the receipt, as it shifts the row\'s (stage 3 spec §A8.5)', async () => {
+  const { savePortfolio: save, getPortfolio: load } = require('../db/portfolio');
+  const { bookFunding: book } = require('./claim');
+  const pool = { quoteDecimals: 18 };
+  // The amendment (Task 7's fix): the trading baselines scale by the measure after the receipt over
+  // the measure before it. Here the trading part is 50 of quote and no token: 50 → 55 scales by 1.1.
+  await save(db, 'live', { quoteRaw: (50n * E18).toString(), tokenRaw: '0', avgCost: 0, day: '2026-12-03', dayStartCapitalQuote: 100, peakCapitalQuote: 120, fundingQuote: 0, trading: { day: '2026-12-03', dayStartCapitalQuote: 60, peakCapitalQuote: 70 } });
+  await book(db, pool, 5n * 10n ** 18n, Date.UTC(2026, 11, 3), '9:collect');
+  const p = await load(db, 'live');
+  assert.deepEqual([p.dayStartCapitalQuote, p.peakCapitalQuote, p.trading.dayStartCapitalQuote, p.trading.peakCapitalQuote], [105, 125, 60 * (55 / 50), 70 * (55 / 50)]);
+  assert.equal(p.trading.day, '2026-12-03');
+});
+
+test('bookFunding values the trading part\'s tokens by their own liquidation, read now, and keeps its day loss: a receipt neither trips nor hides it', async () => {
+  const s = setup({ env: SPLIT_ENV, world: splitWorld });
+  const tokens = 50_000n * E18; // 50 of quote at mid 0.001, less the fee and the impact
+  const liq = s.world.outFor('sell', tokens);
+  const before = 100 + Number(liq) / 1e18;
+  // The part is down 4% on the day: its baselines are its measure over 0.96.
+  const dayStart = before / 0.96;
+  await savePortfolio(db, 'live', { ...newPortfolio({ startQuoteRaw: 100n * E18, startTokenRaw: tokens, day: '2026-12-03' }), dayStartCapitalQuote: 200, peakCapitalQuote: 220, trading: { day: '2026-12-03', dayStartCapitalQuote: dayStart, peakCapitalQuote: dayStart } });
+  await bookFunding(db, s.poolInfo, 30n * E18, s.clock.now(), '61:collect', { read: s.world.rpc });
+  const p = await getPortfolio(db, 'live');
+  assert.deepEqual([p.dayStartCapitalQuote, p.peakCapitalQuote], [230, 250], 'the row\'s own baselines still shift by the receipt');
+  const after = before + 30;
+  assert.ok(Math.abs(p.trading.dayStartCapitalQuote - dayStart * (after / before)) < 1e-9);
+  assert.ok(Math.abs(after / p.trading.dayStartCapitalQuote - 0.96) < 1e-12, 'still down 4% on the day after the receipt');
+});
+
+test('bookFunding refuses to book a row whose trading part holds tokens without a read to value them: the measure is never guessed', async () => {
+  const s = setup({ env: SPLIT_ENV, world: splitWorld });
+  const stored = { ...newPortfolio({ startQuoteRaw: 100n * E18, startTokenRaw: E18, day: '2026-12-03' }), dayStartCapitalQuote: 200, peakCapitalQuote: 220, trading: { day: '2026-12-03', dayStartCapitalQuote: 100, peakCapitalQuote: 100 } };
+  await savePortfolio(db, 'live', stored);
+  await assert.rejects(bookFunding(db, s.poolInfo, 30n * E18, s.clock.now(), '62:collect'), /read/);
+  const p = await getPortfolio(db, 'live');
+  assert.deepEqual([p.fundingQuote, p.dayStartCapitalQuote, p.trading.dayStartCapitalQuote], [0, 200, 100], 'nothing was booked');
+  assert.deepEqual(p.fundingBooked || [], []);
+});
+
+test('bookFunding on a row with no trading part (no band book) keeps stage 2\'s booking and adds none', async () => {
+  const s = setup({ env: SPLIT_ENV, world: splitWorld });
+  await savePortfolio(db, 'live', { ...newPortfolio({ startQuoteRaw: 100n * E18, startTokenRaw: E18, day: '2026-12-03' }), dayStartCapitalQuote: 200, peakCapitalQuote: 220 });
+  await bookFunding(db, s.poolInfo, 30n * E18, s.clock.now(), '63:collect');
+  const p = await getPortfolio(db, 'live');
+  assert.deepEqual([p.fundingQuote, p.dayStartCapitalQuote, p.peakCapitalQuote], [30, 230, 250]);
+  assert.equal('trading' in p, false);
+});
+
+test('a funding cycle books its receipt onto the trading part through the trading wallet\'s read, and so does the recovery of a cycle whose booking failed', async () => {
+  const tokens = 50_000n * E18;
+  const seed = (dayStart) => savePortfolio(db, 'live', { ...newPortfolio({ startQuoteRaw: 100n * E18, startTokenRaw: tokens, day: '2026-12-03' }), dayStartCapitalQuote: 500, peakCapitalQuote: 500, trading: { day: '2026-12-03', dayStartCapitalQuote: dayStart, peakCapitalQuote: dayStart } });
+
+  // Splitter mode: the collect brings 2 (the wallet's 2000 of 10000, of 10 claimable).
+  const s = setup({ env: SPLIT_ENV, world: splitWorld });
+  const before = 100 + Number(s.world.outFor('sell', tokens)) / 1e18;
+  await seed(before);
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+  assert.equal(doc.status, 'done', 'booked at once, as the collect lands: not by the failed cycle\'s catch-up');
+  assert.equal(doc.error ?? null, null);
+  let p = await getPortfolio(db, 'live');
+  assert.equal(p.fundingQuote, 2);
+  assert.ok(Math.abs(p.trading.dayStartCapitalQuote - (before + 2)) < 1e-9, 'scaled by (before + 2) / before: still flat on the day');
+
+  // Recipient mode, the booking failing twice: recovery books the 7 later, with the trading wallet's read.
+  await db.collection('portfolio').deleteMany({});
+  const r = setup({ quote: 'erc20', env: { ...RECIPIENT_ENV, FUNDING_AI_PCT: '70' }, world: { recipient: fee.address, claimable: 10n * E18 } });
+  const before2 = 100 + Number(r.world.outFor('sell', tokens)) / 1e18;
+  await seed(before2);
+  const fundingId = (nextId += 1);
+  await assert.rejects(runFunding({ ctxTrading: r.ctxTrading, ctxFee: r.ctxFee, db: dbFailing(db, 'portfolio', 'replaceOne', 2, 'portfolio write down'), poolInfo: r.poolInfo, config: r.config, fundingId }), /portfolio write down/);
+  await recover({ db, ctxs: { trading: r.ctxTrading, fee: r.ctxFee }, log: quietLog(), poolInfo: r.poolInfo, now: r.clock.now });
+  p = await getPortfolio(db, 'live');
+  assert.equal(p.fundingQuote, 7);
+  assert.ok(Math.abs(p.trading.dayStartCapitalQuote - (before2 + 7)) < 1e-9);
+});

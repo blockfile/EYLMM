@@ -17,7 +17,9 @@ const { ALL_ERRORS, HOOK, HOLDERS, LENS, POOL_MANAGER, REGISTRY, ROUTER, SPLITTE
 const { PERMIT2, QUOTER, UNIVERSAL_ROUTER } = require('../../src/montra/universal');
 const { RpcError } = require('../../src/rpc/client');
 const { loadConfig } = require('../../src/config');
+const { tickAtSqrt } = require('../../src/market/v4math');
 const { fakeChain } = require('./fakeChain');
+const { liquidityForDepth } = require('./v4');
 
 const coder = AbiCoder.defaultAbiCoder();
 const TRANSFER = new Interface(['event Transfer(address indexed from, address indexed to, uint256 value)']);
@@ -77,7 +79,11 @@ const logOf = (address, iface, name, args) => ({ address, ...iface.encodeEventLo
 //         quoteDecimals, recipient (the hook's fee recipient), claimable, baseFee,
 //         split: { recipients: [address], shares: [bps] }, routeOut(amountIn) (HYPE out of the gas route),
 //         onSend(rec, state) (may throw a refusal or return { receipt: false }),
-//         estimateGas(params) (eth_estimateGas: a hex string, or throw; left out, fakeChain answers 60000) }
+//         estimateGas(params) (eth_estimateGas: a hex string, or throw; left out, fakeChain answers 60000),
+//         and the pool's LP and seed (stage 3, Plan ruling 27): tick (null: the tick of the world's own
+//         price), stage, lpFee, poolLpFee (lpFee's by default), lpLineTick, liquiditySealed,
+//         liquidityPolicy, seedLiquidity (default: the single range whose virtual quote reserve is
+//         seedDepthQuote, else depthQuote, at the starting price), seedTicks ([lower, upper]) }
 function liveWorld(opts = {}) {
   const now = opts.now || (() => 1_800_000_000_000);
   const native = (opts.quote || 'native') === 'native';
@@ -94,7 +100,15 @@ function liveWorld(opts = {}) {
     creatorFee: 1000,
     earlyBuyFeeUntil: 0,
     depthQuote: opts.depthQuote ?? 1e6,
-    tick: -69000,
+    tick: opts.tick ?? null, // null: the tick of the world's own price (it used to be a fixed -69,000 that did not match it)
+    stage: opts.stage ?? 0,
+    lpFee: opts.lpFee ?? 0,
+    poolLpFee: opts.poolLpFee ?? opts.lpFee ?? 0,
+    lpLineTick: opts.lpLineTick ?? 0,
+    liquiditySealed: Boolean(opts.liquiditySealed),
+    liquidityPolicy: opts.liquidityPolicy ?? ZeroAddress,
+    seedLiquidity: null, // set once the pool's price is known, below
+    seedTicks: null,
     activeLiquidity: 10n ** 24n,
     recipient: opts.recipient ? at(opts.recipient) : null,
     claimable: opts.claimable ?? 0n,
@@ -142,6 +156,12 @@ function liveWorld(opts = {}) {
     const ratio = p.quoteIsCurrency0 ? (1 / s.mid) * 10 ** (dt - dq) : s.mid * 10 ** (dq - dt); // currency1 per currency0
     return BigInt(Math.round(Math.sqrt(ratio) * 2 ** 48)) * (1n << 48n);
   }
+  const tickOf = (p) => (s.tick === null ? tickAtSqrt(sqrtOf(p)) : s.tick);
+  const tickNow = () => tickOf(pool);
+  // The seed (facts §1.7): by default the single range whose virtual quote reserve is the world's
+  // depth (seedDepthQuote, else depthQuote) at its starting price; HYPE-row ticks by orientation.
+  s.seedLiquidity = opts.seedLiquidity ?? liquidityForDepth({ sqrtPriceX96: sqrtOf(pool), depthQuote: opts.seedDepthQuote ?? s.depthQuote, quoteDecimals: dq, quoteIsCurrency0: pool.quoteIsCurrency0 });
+  s.seedTicks = opts.seedTicks ?? (pool.quoteIsCurrency0 ? [-887200, 169800] : [-169800, 887200]);
   function outFor(side, amountIn) {
     const f = 1 - s.totalFee / 1e6;
     if (side === 'buy') {
@@ -174,16 +194,27 @@ function liveWorld(opts = {}) {
     set(cfgType, cfg, 'totalFeePips', BigInt(s.totalFee));
     set(cfgType, cfg, 'earlyBuyFeeUntil', BigInt(s.earlyBuyFeeUntil));
     set(cfgType, cfg, 'recipient', s.recipient || ZeroAddress);
+    set(cfgType, cfg, 'stage', BigInt(s.stage));
+    set(cfgType, cfg, 'lpLineTick', BigInt(s.lpLineTick));
+    set(cfgType, cfg, 'lpFeePips', BigInt(s.lpFee));
+    set(cfgType, cfg, 'seedLiquidity', s.seedLiquidity);
+    set(cfgType, cfg, 'seedTickLower', BigInt(s.seedTicks[0]));
+    set(cfgType, cfg, 'seedTickUpper', BigInt(s.seedTicks[1]));
+    set(cfgType, cfg, 'liquiditySealed', s.liquiditySealed);
+    set(cfgType, cfg, 'liquidityPolicy', s.liquidityPolicy);
     set(out, v, 'key', [p.key.currency0, p.key.currency1, p.key.fee, p.key.tickSpacing, p.key.hooks]);
     set(out, v, 'config', cfg);
     set(out, v, 'sqrtPriceX96', sqrtOf(p));
-    set(out, v, 'tick', BigInt(s.tick));
+    set(out, v, 'tick', BigInt(tickOf(p)));
     set(out, v, 'activeLiquidity', s.activeLiquidity);
     set(out, v, 'totalFee', BigInt(s.totalFee));
     set(out, v, 'creatorFee', BigInt(s.creatorFee));
     set(out, v, 'buyFee', BigInt(s.buyFee));
     set(out, v, 'effectiveTotalFee', BigInt(s.totalFee));
     set(out, v, 'buyEffectiveTotalFee', BigInt(s.buyFee));
+    set(out, v, 'poolLpFee', BigInt(s.poolLpFee));
+    set(out, v, 'lpFee', BigInt(s.lpFee));
+    set(out, v, 'lpLineHoldSeconds', 600n);
     return [v];
   }
 
@@ -195,7 +226,7 @@ function liveWorld(opts = {}) {
     const tokenDelta = side === 'buy' ? amountOut : -amountIn;
     const [a0, a1] = pool.quoteIsCurrency0 ? [quoteDelta, tokenDelta] : [tokenDelta, quoteDelta];
     const feeLog = logOf(W.hook, HOOK, 'FeeAccrued', [pool.poolId, zeroForOne, -amountIn, fee, fee / 4n]);
-    const swapLog = logOf(W.poolManager, POOL_MANAGER, 'Swap', [pool.poolId, W.router, a0, a1, sqrtOf(pool), s.activeLiquidity, s.tick, 0]);
+    const swapLog = logOf(W.poolManager, POOL_MANAGER, 'Swap', [pool.poolId, W.router, a0, a1, sqrtOf(pool), s.activeLiquidity, tickNow(), s.lpFee]);
     const swapped = logOf(W.router, ROUTER, 'Swapped', [pool.poolId, sender, recipient, zeroForOne, amountIn, amountOut]);
     return side === 'buy' ? [feeLog, swapLog, swapped] : [swapLog, feeLog, swapped];
   }
@@ -445,6 +476,10 @@ function liveWorld(opts = {}) {
     head,
     timeOf: (n) => t0 + (n - BASE),
     setMid: (m) => { s.mid = m; },
+    setLp: ({ stage, lpFee, poolLpFee }) => {
+      if (stage !== undefined) s.stage = stage;
+      if (lpFee !== undefined) { s.lpFee = lpFee; s.poolLpFee = poolLpFee ?? lpFee; }
+    },
     setHype: (owner, v) => s.hype.set(at(owner), v),
     setBalance: (token, owner, v) => s.balances.set(k(token, owner), v),
     setQuote: (owner, v) => (native ? s.hype.set(at(owner), v) : s.balances.set(k(W.quote, owner), v)),

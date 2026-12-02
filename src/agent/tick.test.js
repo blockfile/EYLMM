@@ -402,3 +402,19 @@ test('N3: a fresh database with 3 prices in under 2 minutes reads unknown, not c
   latest = await db.collection('snapshots').find().sort({ at: -1 }).limit(1).next();
   assert.equal(latest.rulesState, 'calm', latest.effective.reasons.join('; '));
 });
+
+test('a band book that cannot be valued leaves the tick without a valuation: no trade, and snapshots with valuation null (stage 3 spec §A8.6, Plan ruling 16)', async () => {
+  const repo = require('../db/bands');
+  const a = await agentFor({ env: { BANDS_MAX_PCT: '40' } });
+  // An unknown paper band (unproven): within its 600 s the book is not valued.
+  await repo.insertBands(db, [{ id: 9, mode: 'paper', ladderId: 1, side: 'bid', index: 0, holds: 'currency0', tickLower: 80000, tickUpper: 80200, liquidity: '1', amountRaw: '1', status: 'unknown', liveAt: null, removedAt: null, convertedAt: null }]);
+  await dipAndTick(a);
+  await a.agent.tick();
+  assert.equal(await db.collection('trades').countDocuments(), 0, 'the dip that buys in the first test buys nothing here');
+  assert.equal(await db.collection('decisions').countDocuments(), 0);
+  const own = await db.collection('snapshots').find(NOT_SEEDED).toArray();
+  assert.ok(own.length >= 4);
+  assert.ok(own.every((s) => s.valuation === null), 'each tick still writes its snapshot, unvalued');
+  assert.equal(a.log.lines.filter((l) => /not valued this tick: own band #9 unknown/.test(l.message)).length, 1, 'the why, once for the episode (the runtime has loaded)');
+  assert.ok((await getState(db, a.config)).bands.unvaluedSince);
+});

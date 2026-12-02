@@ -70,6 +70,7 @@ test('readPool reads the latest block, then poolView pinned to that block number
     buyFee: 40_000,
     earlyBuyFeeUntil: 1_800_000_300,
     mid: 0.25, // quote is currency0: 4 tokens per quote
+    tickSpacing: 200, poolLpFee: 0, lpFee: 0, stage: 0, lpLineTick: 0, lpLineHeldSeconds: 0, lpLineHoldSeconds: 0, seedLiquidity: 0n, seedTickLower: 0, seedTickUpper: 0, liquiditySealed: false, liquidityPolicy: '0x0000000000000000000000000000000000000000', baseFeePerGas: 500000000n,
   });
   assert.deepEqual(w.rpc.calls.map((c) => c.method), ['eth_getBlockByNumber', 'eth_call']);
   assert.deepEqual(w.rpc.calls[0].params, ['latest', false]);
@@ -113,4 +114,45 @@ test('quoteExactInAt: a buy spends the quote side, a sell the token side, at the
   assert.equal(await quoteExactInAt(w.rpc, pool, { side: 'buy', amountInRaw: 0n }), 0n);
   assert.equal(w.rpc.calls.length, 2, 'zero in makes no call');
   await assert.rejects(quoteExactInAt(w.rpc, pool, { side: 'hold', amountInRaw: 1n }), /side must be buy or sell/);
+});
+
+test('readPool also returns the LP stage and fees, the LP line, the seed, the pool checks and the block\'s base fee (stage 3 spec §A6 step 3)', async () => {
+  const w = poolWorld({
+    latest: BLOCK0 + 5, stage: 4, lpFee: 3000, poolLpFee: 3000, lpLineTick: 120200, lpLineHeldSeconds: 600, lpLineHoldSeconds: 600,
+    seedLiquidity: 205600513195795932137885n, seedTickLower: -887200, seedTickUpper: 169800, liquiditySealed: false,
+  });
+  const pool = await resolvePool(w.rpc, { registry: A.registry, token: TOKEN_ADDR });
+  const r = await readPool(w.rpc, pool);
+  assert.deepEqual(
+    [r.tickSpacing, r.stage, r.lpFee, r.poolLpFee, r.lpLineTick, r.lpLineHeldSeconds, r.lpLineHoldSeconds, r.seedLiquidity, r.seedTickLower, r.seedTickUpper, r.liquiditySealed, r.liquidityPolicy, r.baseFeePerGas],
+    [200, 4, 3000, 3000, 120200, 600, 600, 205600513195795932137885n, -887200, 169800, false, '0x0000000000000000000000000000000000000000', 500000000n],
+  );
+});
+
+test('readPool\'s stage 3 fields have the types their readers need: ticks, fees, the stage and the LP line as whole Numbers (ethers decodes int24 and uint24 as bigint), the seed and the base fee as bigints (Task 12 amendment)', async () => {
+  const policy = '0x00000000000000000000000000000000000000AB'; // checksummed: the read returns it lowercased
+  const w = poolWorld({
+    latest: BLOCK0 + 5, stage: 2, lpFee: 2500, poolLpFee: 2400, lpLineTick: -120200, lpLineHeldSeconds: 12, lpLineHoldSeconds: 600,
+    seedLiquidity: 7n, seedTickLower: -169800, seedTickUpper: 887200, liquiditySealed: true, liquidityPolicy: policy,
+  });
+  const pool = await resolvePool(w.rpc, { registry: A.registry, token: TOKEN_ADDR });
+  const r = await readPool(w.rpc, pool);
+  for (const k of ['tickSpacing', 'stage', 'lpFee', 'poolLpFee', 'lpLineTick', 'lpLineHeldSeconds', 'lpLineHoldSeconds', 'seedTickLower', 'seedTickUpper']) {
+    assert.equal(typeof r[k], 'number', `${k} is a Number`);
+    assert.ok(Number.isInteger(r[k]), `${k} is whole`);
+  }
+  assert.deepEqual([r.lpFee, r.poolLpFee, r.seedTickLower, r.seedTickUpper, r.lpLineTick], [2500, 2400, -169800, 887200, -120200]);
+  assert.equal(typeof r.seedLiquidity, 'bigint');
+  assert.equal(typeof r.baseFeePerGas, 'bigint');
+  assert.equal(r.liquiditySealed, true);
+  assert.equal(r.liquidityPolicy, policy.toLowerCase());
+});
+
+test('readPool reads a block with no base fee as baseFeePerGas null (a paper landing then waits)', async () => {
+  const w = poolWorld({
+    latest: BLOCK0 + 5,
+    extra: { eth_getBlockByNumber: () => ({ number: toQuantity(BLOCK0 + 5), timestamp: toQuantity(timeOf(BLOCK0 + 5)) }) },
+  });
+  const pool = await resolvePool(w.rpc, { registry: A.registry, token: TOKEN_ADDR });
+  assert.equal((await readPool(w.rpc, pool)).baseFeePerGas, null);
 });
