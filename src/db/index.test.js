@@ -54,7 +54,7 @@ test('ensureIndexes creates the indexes the hot queries need (final review item 
   await ensureIndexes(db);
   assert.ok(find(await indexes(db, 'snapshots'), { at: -1, _id: -1 }), 'latestSnapshot: snapshots {at:-1,_id:-1}');
   assert.ok(find(await indexes(db, 'anomalies'), { expiresAt: 1 }), 'liveAnomalies: anomalies {expiresAt:1}');
-  assert.ok(find(await indexes(db, 'trades'), { mode: 1, status: 1 }), 'hasPendingTrade, tradeStats: trades {mode:1,status:1}');
+  assert.equal(find(await indexes(db, 'trades'), { mode: 1, status: 1 }), undefined, '{mode:1,status:1} is a prefix of the lastTradeAt index, so it is not kept');
   assert.ok(find(await indexes(db, 'trades'), { mode: 1, blockTime: -1 }), 'tradeStats: trades {mode:1,blockTime:-1}');
   assert.ok(find(await indexes(db, 'trades'), { mode: 1, side: 1, status: 1, blockTime: -1, id: -1 }), 'lastBuyAt, lastSellAt: trades {mode:1,side:1,status:1,blockTime:-1,id:-1}');
   assert.ok(find(await indexes(db, 'trades'), { mode: 1, status: 1, blockTime: -1, id: -1 }), 'lastTradeAt: trades {mode:1,status:1,blockTime:-1,id:-1}');
@@ -134,4 +134,14 @@ test('ensureIndexes creates no corpus_swaps index on { txHash, logIndex } alone:
   const list = await indexes(db, 'corpus_swaps');
   assert.equal(find(list, { txHash: 1, logIndex: 1 }), undefined);
   assert.equal(find(list, { poolId: 1, txHash: 1, logIndex: 1 }).unique, true);
+});
+
+test('ensureIndexes drops the old trades {mode, status} index that an earlier version created, and is fine without it', async () => {
+  const { db } = mongo;
+  await db.collection('trades').createIndex({ mode: 1, status: 1 });
+  assert.ok(find(await indexes(db, 'trades'), { mode: 1, status: 1 }), 'the old index is there');
+  await ensureIndexes(db);
+  assert.equal(find(await indexes(db, 'trades'), { mode: 1, status: 1 }), undefined);
+  await ensureIndexes(db);
+  assert.ok(find(await indexes(db, 'trades'), { mode: 1, status: 1, blockTime: -1, id: -1 }));
 });

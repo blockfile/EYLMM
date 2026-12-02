@@ -12,10 +12,21 @@ async function connect(uri, dbName) {
 
 const DAY_SEC = 86_400;
 
+// Drops an index a later one makes redundant; one that is not there (a fresh database, or a second run) is fine.
+async function dropIndex(collection, name) {
+  try {
+    await collection.dropIndex(name);
+  } catch (err) {
+    if (err && (err.codeName === 'IndexNotFound' || err.codeName === 'NamespaceNotFound' || err.code === 27 || err.code === 26)) return;
+    throw err;
+  }
+}
+
 // Every index the shared document shapes name, plus the ones their queries need. Idempotent:
 // both entries call it at start. Later tasks add theirs here.
 async function ensureIndexes(db) {
   const c = (name) => db.collection(name);
+  await dropIndex(c('trades'), 'mode_1_status_1'); // now a strict prefix of { mode, status, blockTime, id }
   await Promise.all([
     c('swaps').createIndex({ txHash: 1, logIndex: 1 }, { unique: true }),
     c('swaps').createIndex({ blockTime: 1 }),
@@ -30,10 +41,10 @@ async function ensureIndexes(db) {
     c('decisions').createIndex({ mode: 1, versionId: 1, at: -1 }), // stage 2 spec 12: one version's decisions (shadow trials)
     c('decisions').createIndex({ mode: 1, at: -1 }), // decisionCounts (the public performance count) matches { mode, at range }, which the index above cannot serve
     c('trades').createIndex({ id: 1 }, { unique: true }),
-    c('trades').createIndex({ mode: 1, status: 1 }), // hasPendingTrade, tradeStats, resolvePendingTrades
     c('trades').createIndex({ mode: 1, blockTime: -1 }), // tradeStats' windows and last trade
     // tradeStats' last-side lookups (lastOf), in their own sort: lastBuyAt and lastSellAt by side,
-    // lastTradeAt over every side. A shadow's versionId is a small residual filter.
+    // lastTradeAt over every side (its { mode, status } prefix also serves hasPendingTrade, tradeStats
+    // and resolvePendingTrades). A shadow's versionId is a small residual filter.
     c('trades').createIndex({ mode: 1, side: 1, status: 1, blockTime: -1, id: -1 }),
     c('trades').createIndex({ mode: 1, status: 1, blockTime: -1, id: -1 }),
     // unbookedTrades, hasUnbookedTrade: only a trade not yet booked onto its row carries booked false.
