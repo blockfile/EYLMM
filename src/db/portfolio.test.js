@@ -48,3 +48,10 @@ test('dailyPage is newest day first, by mode, with before as a day', async () =>
   assert.deepEqual((await dailyPage(db, { mode: 'paper', limit: 2 })).map((x) => x.day), ['2026-12-01', '2026-11-30']);
   assert.deepEqual((await dailyPage(db, { mode: 'paper', before: '2026-11-30' })).map((x) => x.day), ['2026-11-29']);
 });
+
+test('dailyPage needs a paper or live mode: none, or shadow, is refused', async () => {
+  await assert.rejects(() => dailyPage(db, {}), /dailyPage: mode must be paper or live/);
+  await assert.rejects(() => dailyPage(db, { mode: 'shadow' }), /dailyPage: mode must be paper or live/);
+  await assert.rejects(() => dailyPage(db), /dailyPage: mode must be paper or live/);
+  assert.deepEqual(await dailyPage(db, { mode: 'live' }), []);
+});

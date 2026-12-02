@@ -1,9 +1,8 @@
 'use strict';
 const { nextSeq } = require('./counters');
 const { plain, pageFilter, pageSize } = require('./decisions');
-const { toNum } = require('../market/price');
+const { big, toNum } = require('../market/price');
 
-const big = (x) => BigInt(x ?? 0);
 
 async function insertTrade(db, trade) {
   const saved = { ...plain(trade), id: await nextSeq(db, 'trades') };

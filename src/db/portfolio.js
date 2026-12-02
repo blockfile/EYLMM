@@ -16,7 +16,8 @@ async function upsertDaily(db, mode, row) {
   return db.collection('pnl_daily').findOne({ mode, day: row.day });
 }
 
-function dailyPage(db, { mode, limit = 50, before = null } = {}) {
+async function dailyPage(db, { mode, limit = 50, before = null } = {}) {
+  if (mode !== 'paper' && mode !== 'live') throw new Error('dailyPage: mode must be paper or live');
   const filter = { mode };
   if (before) filter.day = { $lt: String(before) };
   return db.collection('pnl_daily').find(filter).sort({ day: -1 }).limit(pageSize(limit)).toArray();

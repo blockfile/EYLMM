@@ -10,7 +10,7 @@
 const { insertCommand, pendingCommands } = require('../db/commands');
 const { getPortfolio } = require('../db/portfolio');
 const { utcDay } = require('../exec/portfolio');
-const { toNum } = require('../market/price');
+const { big, toNum } = require('../market/price');
 const { switchesSideOn } = require('../strategy/params');
 const { getVersion, versionsWithStatus, strategyStateOf, agentRanges, checkVersionParams, BASELINE_ID } = require('../strategy/versions');
 const { scoreOf } = require('./replay/run');
@@ -21,7 +21,6 @@ const HOUR_MS = 3_600_000;
 const TRIAL_TYPES = ['strategy_propose', 'strategy_reject', 'strategy_activate', 'strategy_probation_pass', 'strategy_rollback'];
 const NO_TRADES = 'no trades by either side: passed on the replay evidence alone';
 const UNJUDGED = 'unjudged: no marks in the window';
-const big = (x) => BigInt(x ?? 0);
 const fmt = (x) => (Number.isFinite(x) ? x.toFixed(2) : String(x));
 const timeOf = (d) => (d === null || d === undefined ? null : new Date(d).getTime());
 const finite = (x) => typeof x === 'number' && Number.isFinite(x);

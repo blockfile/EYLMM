@@ -3,7 +3,7 @@ const { updateRef } = require('../../engine/reference');
 const { decideSignal } = require('../../engine/signal');
 const { computeMetrics } = require('../../market/metrics');
 const { detectAnomalies } = require('../../market/anomalies');
-const { toNum, toRaw, impactBps } = require('../../market/price');
+const { big, toNum, toRaw, impactBps } = require('../../market/price');
 const { REFUSED_BPS } = require('../../market/depth');
 const { classifyByRules } = require('../../intel/rules');
 const { mergeStates } = require('../../intel/merge');
@@ -25,7 +25,6 @@ const NO_PAUSES = Object.freeze({ pauses: Object.freeze({ operator: null, daily_
 // segment's (or stress variant's) market under another's steps.
 const PREPARED_FROM = new WeakMap();
 
-const big = (x) => BigInt(x ?? 0);
 const present = (x) => x !== null && x !== undefined;
 const isPips = (x) => Number.isInteger(x) && x >= 0 && x < 1e6;
 const approx = (raw, decimals) => Number(raw) / 10 ** decimals; // the score's marks only, never a booked amount
