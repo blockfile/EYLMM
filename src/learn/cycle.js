@@ -26,14 +26,13 @@ const { modelError } = require('./replay/impact');
 const { replayVersion, prepareMarket } = require('./replay/run');
 const { applyStress } = require('./replay/stress');
 const { searchCandidates } = require('./search');
-const { STRESS_KINDS, splitSegments, evaluate, passes, pickWinner } = require('./gates');
+const { STRESS_KINDS, TOP_TRAINING, splitSegments, evaluate, passes, pickWinner } = require('./gates');
 const { templateExplanation } = require('./researcher');
 const { corruptLimitKeys } = require('../risk/limits');
 
 const DAY_SEC = 86_400;
 const HOUR_MS = 3_600_000;
 const MIN_MODEL_FILLS = 20; // spec 7.2: the model error refuses a cycle only on at least 20 fills
-const TOP_TRAINING = 3; // spec 8.2: the best 3 search candidates on training go on to validation
 const DEGRADE = new Set(['research', 'explain']); // spec 8.3: these steps fail without failing the cycle
 const lower = (a) => String(a).toLowerCase();
 
@@ -538,7 +537,8 @@ function createCycleRunner({
       }
       const baselineStrategy = strategyOf(active.params);
       const strategies = pending.map((c) => strategyOf(c.params));
-      await replayAll(mk, training, strategies, [null]);
+      // Claude's candidates get no training run (nothing used its score): only the search's pending ones.
+      await replayAll(mk, training, pending.filter((c) => c.source === 'search').map((c) => strategyOf(c.params)), [null]);
       await replayAll(mk, validation, [baselineStrategy, ...strategies], [null, ...STRESS_KINDS]);
       const out = await evaluate({
         candidates: pending.map(({ id, source, changes, params, dropped }) => ({ id, source, changes, params, applied: changes, dropped })),
@@ -564,8 +564,8 @@ function createCycleRunner({
           continue;
         }
         if (r.validation) validationRows[c.id] = r.validation.segments || [];
-        // Claude's candidates get their training score here, in the search's shape (already replayed).
-        const trained = c.training ?? (await scoreOn(mk, training, strategyOf(c.params)));
+        // Claude's candidates have no training score (null); the search's keep theirs.
+        const trained = c.training ?? null;
         candidates.push({ ...c, training: trained, validation: summaryOf(r.validation), stress: stressOf(r.stress), own: r.own ?? null, pass: r.pass, reasons: r.reasons });
       }
       return {

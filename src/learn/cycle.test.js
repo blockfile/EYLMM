@@ -111,7 +111,8 @@ test('a cycle that finds a better version persists every step in order, writes t
   // The cycle's candidates keep summaries only (the notebook sends them to Claude); the per-day
   // rows stay with the validate step and the winner's evidence.
   assert.doesNotMatch(JSON.stringify(cycle.candidates), /"segments"/);
-  assert.ok(cycle.candidates.every((c) => JSON.stringify(Object.keys(c.training)) === '["n","score","breached"]'), 'one training shape for every candidate');
+  assert.ok(cycle.candidates.filter((c) => c.source === 'search').every((c) => JSON.stringify(Object.keys(c.training)) === '["n","score","breached"]'), 'one training shape for every search candidate');
+  assert.ok(cycle.candidates.filter((c) => c.source === 'claude').every((c) => c.training === null), 'Claude candidates have no training score (cleanup 9.7)');
   assert.deepEqual(Object.keys(winner.validation), ['n', 'score', 'breached', 'winPct']);
   assert.equal(v.evidence.replay.validation.segments.length, 6);
   assert.equal(v.evidence.replay.baseline.segments.length, 6);
@@ -408,9 +409,9 @@ test('the search and validation replay each segment once per version: the evalua
   const cycle = await s.runner.runCycle({ trigger: 'schedule' });
   assert.equal(cycle.status, 'finished');
   // 14 training and 6 validation segments; 24 search candidates and the baseline on training, then
-  // the 3 kept, Claude's and the baseline on validation and its 3 stress scenarios, and Claude's on
-  // training (the evaluation reports every candidate's training score).
-  assert.equal(s.markets.calls.run, 14 * 25 + 6 * 4 * 5 + 14);
+  // the 3 kept, Claude's and the baseline on validation and its 3 stress scenarios. Claude's
+  // candidate gets no training run (cleanup 9.7).
+  assert.equal(s.markets.calls.run, 14 * 25 + 6 * 4 * 5);
 });
 
 // The lens's poolView, answering one pool's anti-snipe end; anything else is unknown.

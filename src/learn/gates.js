@@ -4,7 +4,7 @@ const { seededRandom } = require('./random');
 
 const STRESS_KINDS = Object.freeze(['thin', 'selloff', 'abnormal']);
 const EPS = 1e-9;
-const TOP_TRAINING = 3;
+const TOP_TRAINING = 3; // spec 8.2: the best 3 search candidates on training go on to validation
 
 // Spec 8.1, for one token's segments: the most recent validationPct % are validation, the rest training. With two or
 // more segments there is at least one of each; a lone segment is training only.
@@ -118,8 +118,13 @@ async function evaluate({ candidates, baselineStrategy, segmentsByToken, ownPool
   const ranked = [];
   for (const c of candidates) {
     const tiebreak = rand();
-    const rows = await runRows(runSegment, trainingItems, strategyOf(c.params), null);
-    const training = { n: rows.length, score: weightedMean(rows) };
+    // Only the search's candidates are ranked on training; Claude's go straight to validation, and a
+    // training score of theirs was never used.
+    let training = null;
+    if (c.source === 'search') {
+      const rows = await runRows(runSegment, trainingItems, strategyOf(c.params), null);
+      training = { n: rows.length, score: weightedMean(rows) };
+    }
     ranked.push({ c, training, tiebreak });
   }
   const keep = new Set(
@@ -149,4 +154,4 @@ async function evaluate({ candidates, baselineStrategy, segmentsByToken, ownPool
   return { baseline, ownGateOpen, results };
 }
 
-module.exports = { STRESS_KINDS, splitSegments, evaluate, passes, pickWinner };
+module.exports = { STRESS_KINDS, TOP_TRAINING, splitSegments, evaluate, passes, pickWinner };

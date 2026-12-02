@@ -373,3 +373,31 @@ test('evaluate: a token with no validation segments cannot produce a winner', as
   assert.deepEqual(out.results[0].reasons, ['no_validation']);
   assert.equal(pickWinner(out.results), null);
 });
+
+// Cleanup 9.7 (s2-56): Claude's candidates are not replayed on training (their score was never used).
+test('evaluate: a Claude candidate triggers no training-segment run and has training null; a search candidate still does', async () => {
+  const { runSegment, calls } = fakeRun(({ edgeBps }) => (edgeBps === 80 ? 1 : 0));
+  const out = await ev({ candidates: [cand('s1', 70), cand('claude-1', 80, 'claude')], runSegment });
+  const trainingDays = new Set([1, 2, 3, 4, 5, 6, 7].map((d) => `T:2026-11-${String(d).padStart(2, '0')}`));
+  const trainingRunsOf = (edgeBps) => calls.filter((c) => c.edgeBps === edgeBps && !c.stress && trainingDays.has(c.id)).length;
+  assert.equal(trainingRunsOf(80), 0, 'no training run for the Claude candidate');
+  assert.equal(trainingRunsOf(70), 7, 'the search candidate is still ranked on training');
+  const claude = out.results.find((r) => r.id === 'claude-1');
+  assert.equal(claude.training, null);
+  assert.equal(claude.pass, true, 'it still goes to validation and stress');
+  assert.equal(out.results.find((r) => r.id === 's1').training.n, 7);
+});
+
+// Cleanup 9.8 (s2-58)
+test('evaluate: with no candidates it returns the baseline, no results, and ownGateOpen from the own segments', async () => {
+  const { runSegment } = fakeRun(() => 0.5);
+  const segmentsByToken = { T: segs('T', 10), OWN: segs('OWN', 8) };
+  const open = await ev({ segmentsByToken, ownPoolId: 'OWN', runSegment });
+  assert.deepEqual(open.results, []);
+  assert.equal(open.baseline.id, 'baseline');
+  assert.equal(open.baseline.validation.score, 0.5);
+  assert.equal(open.ownGateOpen, true, '8 own days >= ownMinDays 7');
+  const closed = await ev({ segmentsByToken: { T: segs('T', 10), OWN: segs('OWN', 6) }, ownPoolId: 'OWN', runSegment });
+  assert.deepEqual(closed.results, []);
+  assert.equal(closed.ownGateOpen, false, '6 own days < 7');
+});
