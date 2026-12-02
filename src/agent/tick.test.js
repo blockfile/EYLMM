@@ -393,6 +393,55 @@ test('no funding cycle starts while a funding send may still land', async () => 
   assert.equal(a.world.sent.length, 1, 'nothing new was signed');
 });
 
+// s1b-39: step 2's recovery abandons every running cycle whose sends are settled, and an unsettled
+// send stops step 11 before it looks, so the guard is the last line: here a cycle is running when
+// step 11 reads (it appears once the due check reads the chain, after recovery).
+const CREATOR_CLAIMABLE = LENS.getFunction('creatorClaimable').selector;
+const isClaimableRead = (params) => Boolean(params[0] && typeof params[0].data === 'string' && params[0].data.startsWith(CREATOR_CLAIMABLE));
+
+test('s1b-39: a funding cycle still running when one is due: no other starts, nothing is sent, and it is logged', async () => {
+  let appeared = false;
+  const readRpc = (rpc) => overlayRpc(rpc, {
+    eth_call: async (params, next) => {
+      if (!appeared && isClaimableRead(params)) {
+        appeared = true;
+        await insertFunding(db, { id: 1, mode: 'splitter' });
+      }
+      return next();
+    },
+  });
+  const a = await agentFor({ env: FUND_ENV, world: FUND_WORLD, switches: { swaps: false, funding: true }, readRpc });
+  a.world.setHype(trading.address, 1000n * E18);
+  await nextSeq(db, 'funding'); // a second cycle would be #2
+  await lock(a);
+  await a.agent.tick();
+  assert.equal(appeared, true, 'the funding check ran');
+  assert.equal(await db.collection('funding').countDocuments(), 1);
+  assert.equal((await db.collection('funding').findOne({ id: 1 })).status, 'running');
+  assert.equal(a.world.sent.length, 0);
+  assert.ok(a.log.lines.some((l) => l.level === 'warn' && /funding is due, but a cycle is still running/.test(l.message)));
+});
+
+test('s1b-45: a failed read of the running funding cycles never fails the tick: no funding, and the tick still finishes', async () => {
+  // The first `find` on funding is step 2's recovery; the second, step 11's, fails.
+  let finds = 0;
+  const agentDb = dbOverriding('funding', 'find', (call, args) => {
+    finds += 1;
+    if (finds === 2) throw new Error('funding read down');
+    return call(...args);
+  });
+  const a = await agentFor({ env: FUND_ENV, world: FUND_WORLD, switches: { swaps: false, funding: true }, agentDb });
+  a.world.setHype(trading.address, 1000n * E18);
+  await lock(a);
+  await a.agent.tick();
+  assert.equal(finds, 2, 'step 11 read the running cycles');
+  assert.equal(await db.collection('snapshots').countDocuments(), 1);
+  assert.equal((await getState(db, a.config)).lastTickAt.getTime(), a.clock.now());
+  assert.equal(await db.collection('funding').countDocuments(), 0, 'no cycle on an unknown');
+  assert.equal(a.world.sent.length, 0);
+  assert.ok(a.log.lines.some((l) => l.level === 'warn' && /reading the running funding cycles failed: funding read down/.test(l.message)));
+});
+
 test('s1b-36: a funding collect that lands after its cycle stopped is booked by the next tick\'s recovery, once', async () => {
   const COLLECT = SPLITTER.getFunction('collect').selector;
   let held = null;

@@ -293,7 +293,17 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       } catch (err) {
         log.warn(`funding check failed: ${err.message}`);
       }
-      if (due && due.due && (await runningFunding(db)).length) log.warn('funding is due, but a cycle is still running: not starting another');
+      // Read only when a cycle is due. A read that fails counts as a cycle running: none starts on it.
+      let running = false;
+      if (due && due.due) {
+        try {
+          running = (await runningFunding(db)).length > 0;
+        } catch (err) {
+          running = true; // unknown is running: fail closed
+          log.warn(`reading the running funding cycles failed: ${err.message}; no funding this tick`);
+        }
+      }
+      if (due && due.due && running) log.warn('funding is due, but a cycle is still running (or could not be read): not starting another');
       else if (due && due.due) {
         await lockOrStop();
         if (stopping) return moved;
