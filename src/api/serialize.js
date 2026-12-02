@@ -3,7 +3,8 @@ const { formatUnits } = require('ethers');
 const { URL_RE } = require('../redact');
 const { shortHash } = require('../market/price');
 const { activePauses } = require('../db/state');
-const { modeOf, fundingLive, limitBounds, clampLimits } = require('../agent/commands');
+const { modeOf, fundingLive } = require('../agent/commands');
+const { limitBounds, clampLimits } = require('../risk/limits');
 const { intelView } = require('../db/intel');
 const { strategyStateOf, BASELINE_ID } = require('../strategy/versions');
 

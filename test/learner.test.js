@@ -1,4 +1,7 @@
 'use strict';
+const fs = require('fs');
+const path = require('path');
+const { spawnSync } = require('child_process');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createLearner, LEASE_MS, LOCK_ID } = require('../learner');
@@ -255,4 +258,28 @@ test('a database used for another token is refused at start, and the lock is let
   assert.equal(await db.collection('locks').findOne({ _id: 'learner' }), null);
   assert.equal(t.collect.calls.length, 0);
   assert.equal(await db.collection('learning_cycles').countDocuments(), 0);
+});
+
+// Final review item 8: the learner holds no key and never sends, so it loads no wallet, no sender,
+// no funding and no agent command or tick code. From src/agent/, src/exec/ and src/send/ it loads
+// exactly these, each pure (no send, no write): the agent's check context (its paper balances and
+// loss effects, which the replay runs as the agent does), the paper accounting and paper fills, and
+// the guard that refuses every send on its RPC. Anything else showing up there fails this test.
+const LEARNER_MAY_LOAD = ['src/agent/checkContext.js', 'src/exec/paper.js', 'src/exec/portfolio.js', 'src/send/dryrun.js'];
+
+test('the learner and every learn module load no wallet, sender, funding, or agent command or tick code', () => {
+  const root = path.join(__dirname, '..');
+  const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) return walk(p);
+    return e.name.endsWith('.js') && !e.name.endsWith('.test.js') ? [p] : [];
+  });
+  const modules = ['./learner.js', ...walk(path.join(root, 'src', 'learn')).map((p) => `./${path.relative(root, p).split(path.sep).join('/')}`)];
+  const script = `for (const m of ${JSON.stringify(modules)}) require(m); console.log(JSON.stringify(Object.keys(require.cache)))`;
+  const r = spawnSync(process.execPath, ['-e', script], { cwd: root, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const loaded = JSON.parse(r.stdout).map((p) => path.relative(root, p).split(path.sep).join('/'));
+  assert.ok(loaded.includes('src/learn/cycle.js') && loaded.includes('src/learn/trials.js'), 'the learn modules were loaded');
+  const outside = loaded.filter((p) => /^src\/(agent|exec|send|funding)\/|^src\/wallets\.js$/.test(p)).sort();
+  assert.deepEqual(outside, LEARNER_MAY_LOAD);
 });

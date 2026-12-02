@@ -15,7 +15,7 @@ const { switchesSideOn } = require('../strategy/params');
 const { getVersion, versionsWithStatus, strategyStateOf, agentRanges, checkVersionParams, BASELINE_ID } = require('../strategy/versions');
 const { scoreOf } = require('./replay/run');
 const { stateForLearner, noteVersionEvidence, trialFills, midPoints, lossLimitBlocked, liveInWindow } = require('../db/learning');
-const { corruptLimitKeys } = require('../agent/commands');
+const { corruptLimitKeys } = require('../risk/limits');
 
 const HOUR_MS = 3_600_000;
 const TRIAL_TYPES = ['strategy_propose', 'strategy_reject', 'strategy_activate', 'strategy_probation_pass', 'strategy_rollback'];

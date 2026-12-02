@@ -2,7 +2,8 @@
 const { inspect } = require('util');
 const { getState, patchState } = require('../db/state');
 const { noteCommand } = require('../db/commands');
-const { emitStatus, clampLimits, corruptLimitsPause } = require('./commands');
+const { clampLimits } = require('../risk/limits');
+const { emitStatus, corruptLimitsPause } = require('./commands');
 const { lossEffects, lossTrips } = require('./checkContext');
 const { strategyStateOf } = require('../strategy/versions');
 const { rollbackDueOf } = require('./strategyRuntime');

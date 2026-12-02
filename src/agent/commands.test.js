@@ -1,7 +1,8 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { applyCommands, validateCommand, planCommand, limitBounds, clampLimits, modeOf, fundingLive, applyRollback, emitLearning } = require('./commands');
+const { applyCommands, validateCommand, planCommand, modeOf, fundingLive, applyRollback, emitLearning } = require('./commands');
+const { limitBounds, clampLimits } = require('../risk/limits');
 const { insertCommand, listCommands, pendingCommands, finishCommand } = require('../db/commands');
 const { ensureBaseline } = require('../strategy/versions');
 const { baselineParams, withParam } = require('../strategy/params');

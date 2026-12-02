@@ -28,7 +28,7 @@ const { applyStress } = require('./replay/stress');
 const { searchCandidates } = require('./search');
 const { STRESS_KINDS, splitSegments, evaluate, passes, pickWinner } = require('./gates');
 const { templateExplanation } = require('./researcher');
-const { corruptLimitKeys } = require('../agent/commands');
+const { corruptLimitKeys } = require('../risk/limits');
 
 const DAY_SEC = 86_400;
 const HOUR_MS = 3_600_000;
