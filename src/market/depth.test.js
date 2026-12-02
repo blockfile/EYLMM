@@ -72,3 +72,15 @@ test('probeQuote and mid must be above 0', async () => {
   await assert.rejects(probeDepth(w.rpc, pool, { probeQuote: 10, mid: 0, totalFee: 0 }), /probeQuote > 0 and mid > 0/);
   assert.equal(w.rpc.calls.length, 0);
 });
+
+test('a buy probe is priced with the buy fee, a sell probe with the pool fee', async () => {
+  const quote = (zeroForOne, amountIn) => (amountIn * 98n) / 100n;
+  const { w, pool } = await setup(quote);
+  const plain = await probeDepth(w.rpc, pool, { probeQuote: 100, mid: 1, totalFee: 10_000 });
+  const sniped = await probeDepth(w.rpc, pool, { probeQuote: 100, mid: 1, totalFee: 10_000, buyFee: 200_000 });
+  for (let k = 0; k < plain.length; k += 1) {
+    assert.ok(sniped[k].buyImpactBps < plain[k].buyImpactBps, 'a higher buy fee leaves less impact beyond the fee');
+    near(sniped[k].buyImpactBps, 1e4 * (1 - 0.98 / 0.8));
+    near(sniped[k].sellImpactBps, plain[k].sellImpactBps);
+  }
+});

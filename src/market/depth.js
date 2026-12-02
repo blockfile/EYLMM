@@ -13,10 +13,11 @@ const REFUSED_BPS = 10_000;
 const isRevert = (err) => err instanceof RpcError && (err.code === 3 || decodeRevert(err.data) !== null);
 
 // Depth (spec 3 step 5): what a buy and a sell of P × [0.25, 1, 4] would deliver, as price impact
-// beyond the fee. P is `probeQuote` (quote units); a sell probe is P converted to tokens at mid.
+// beyond the fee: a buy probe is priced with `buyFee` (what a buy pays now, higher than the pool's
+// `totalFee` inside an anti-snipe window), a sell probe with `totalFee`. P is `probeQuote` (quote units); a sell probe is P converted to tokens at mid.
 // All six quotes go in one batch at one block. A reverted probe is REFUSED_BPS; any other failure
 // (transport, rate limit after retries) throws, and the caller stores no depth this time.
-async function probeDepth(rpc, poolInfo, { probeQuote, mid, totalFee, blockTag = 'latest' }) {
+async function probeDepth(rpc, poolInfo, { probeQuote, mid, totalFee, buyFee = totalFee, blockTag = 'latest' }) {
   if (!(probeQuote > 0) || !(mid > 0)) throw new Error(`probeDepth needs probeQuote > 0 and mid > 0, got ${probeQuote} and ${mid}`);
   const tag = tagOf(blockTag);
   const probes = [];
@@ -37,7 +38,7 @@ async function probeDepth(rpc, poolInfo, { probeQuote, mid, totalFee, blockTag =
       throw r.error;
     }
     const amountOutRaw = BigInt(ROUTER.decodeFunctionResult('quoteExactIn', r.result)[0]);
-    return impactBps({ side: p.side, amountInRaw: p.amountInRaw, amountOutRaw, mid, totalFee, poolInfo });
+    return impactBps({ side: p.side, amountInRaw: p.amountInRaw, amountOutRaw, mid, totalFee: p.side === 'buy' ? buyFee : totalFee, poolInfo });
   });
   return MULTS.map((mult, k) => ({ mult, buyImpactBps: impacts[2 * k], sellImpactBps: impacts[2 * k + 1] }));
 }

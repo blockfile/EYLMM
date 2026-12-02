@@ -137,7 +137,7 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
       if (limits.maxTradeQuote !== null && limits.maxTradeQuote !== undefined) probeQuote = Math.min(probeQuote, limits.maxTradeQuote);
       if (probeQuote > 0) {
         try {
-          probed = await probeDepth(readRpc, poolInfo, { probeQuote, mid: read.mid, totalFee: read.totalFee, blockTag: read.blockNumber });
+          probed = await probeDepth(readRpc, poolInfo, { probeQuote, mid: read.mid, totalFee: read.totalFee, buyFee: read.buyFee, blockTag: read.blockNumber });
           depth = probed;
         } catch (err) {
           log.warn(`depth probe failed: ${err.message}`);
