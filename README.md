@@ -212,7 +212,7 @@ Stage 1 trades by a fixed table: the same market gets the same response forever.
 | --- | --- |
 | `collect` | Reads new swaps for the corpus and fills any gap in the own token's history |
 | `measure` | Markouts at 1, 5 and 30 minutes, execution cost, adverse selection and P&L by state, for paper and live; and how Claude's earlier market reads turned out |
-| `search` | `LEARN_SEARCH_SIZE` numeric candidates around the active version, each moving 1 to 3 numbers by at most `LEARN_MAX_STEP_PCT`; the best 3 on training days go on |
+| `search` | `LEARN_SEARCH_SIZE` numeric candidates around the active version, each moving 1 to 3 numbers by at most `LEARN_MAX_STEP_PCT`; the best 3 on training days go on. It searches the overlap of this process's `LEARN_RANGE_*` and the agent's ranges (from its state), and can move a param that is 0 up; Claude's candidates are not replayed on training days |
 | `research` | Claude reads the measurements and its own notebook, diagnoses, and proposes up to 3 candidates; its numbers are clamped to the ranges and the step bound |
 | `validate` | Every candidate and the active version are replayed on days held back for validation, and under three stress scenarios (thin liquidity, a sell-off, abnormal activity) |
 | `explain` | Claude writes a plain-language explanation of the winner, at most 120 words |
