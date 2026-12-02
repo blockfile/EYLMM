@@ -44,6 +44,7 @@ The quote asset is named by `quoteSymbol`; it is `HYPE` when the pool trades aga
 **Free text is cleaned.** The error and detail fields hold text that came from an exception, and the market state's reasons hold Claude's free text, so the API cleans it before it leaves: `decision.error`, a check's `detail`, `funding.error`, `intel.error`, `trade.error`, an operator command's `body` and `result`, and every `reasons` list (the market's and a decision's `effective.reasons`, and an intel read's `reasons` and `risk_flags`). In those fields:
 - a URL becomes `[url]`;
 - a run of more than 64 hex characters (such as signed transaction bytes) becomes `[hex]`;
+- a host named by a connection error becomes `[host]`: after `ENOTFOUND` or `EAI_AGAIN`, after `ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `EHOSTUNREACH` or `ENETUNREACH` when it looks like `host:port` or a dotted name, in `hostname=…` and `host: …`, and in undici's `(attempted address: …)` and `(attempted addresses: …)`;
 - an address becomes a short hash (`t_` plus 10 hex characters);
 - the text is cut at 300 characters, with `...` added.
 
@@ -77,7 +78,7 @@ Some errors add fields. `above_ceiling` adds `limit` and `ceiling`, and `below_f
 | 409 | `already_settled` | A settle names a trade that is no longer pending. |
 | 409 | `swap_not_mined` | A settle names a trade whose swap is not mined in the send ledger (reverted, dropped, refused, still on its way, or never sent). |
 | 413 | `too_large` | A body over 16 kB. |
-| 415 | `bad_request` | The body uses a charset or a content encoding the server cannot read. Any other 4xx the body parser raises answers the same way, with the message `the request body could not be read`. |
+| 415 | `bad_request` | The body uses a charset or a content encoding the server cannot read. Any other 4xx the body parser raises (a body shorter or longer than its `content-length`, say) answers with the parser's own status, 400 for that one, and the same code and message, `the request body could not be read`. |
 | 422 | `above_ceiling` | A limit above its hard ceiling (`PUT /api/operator/limits`). |
 | 422 | `below_floor` | A gap limit below its floor (`PUT /api/operator/limits`). |
 | 422 | `invalid_amount` | A settle's `amountOutRaw` is under the trade's `minOutRaw`, or 10 times its `minOutRaw` or more; or the trade has no `minOutRaw` over 0 to check it against. |
@@ -830,7 +831,7 @@ Automatic funding cycles, newest first, paged by `id`. A cycle claims the token'
   - `distribute`, `collect` and `holders` in splitter mode;
   - `claim` and `to-trading` in recipient mode;
   - `to-owner` in either mode.
-- `steps[].status`: `"mined"`, `"held"` (it may still land), `"reverted"` (mined and reverted), `"dropped"` (it can never land: it moved nothing) or `"failed"`. When a cycle stops short, its steps are written as their sends settled: a step held when the cycle stopped, and settled later, reads `"mined"` or `"dropped"` once recovery abandons the cycle, and a step the record missed (a crash right after its send) is added from the send ledger. `hash` is `null` when nothing was sent (a refusal).
+- `steps[].status`: `"mined"`, `"held"` (it may still land), `"reverted"` (mined and reverted), `"dropped"` (it can never land: it moved nothing) or `"failed"`. When a cycle stops short, its steps are written as their sends settled: a step held when the cycle stopped, and settled later, reads `"mined"` or `"dropped"` once recovery abandons the cycle, and a step the record missed (a crash right after its send) is added from the send ledger. `hash` is the signed transaction's hash, a refused send's too (it never ran); it is `null` only when nothing was signed (a refusal before signing, such as the send allowlist's).
 - **What is booked.** What reaches the trading wallet (`collect`, `to-trading`) and what leaves it (`to-owner` in splitter mode) is booked on the live P&L row as `fundingQuote`, once per step. A step held when its cycle stopped, and mined later, is booked by a later tick when it settles the send: the cycle then shows `"failed"` (abandoned), and its step is booked all the same.
 
 ### `GET /api/limits`
@@ -1269,7 +1270,7 @@ The learner's cycles, newest first, paged by `seq`. A cycle collects history, me
           "dropped": [{"param": "edgeBps", "value": 900, "reason": "duplicate_param"}],
           "hypothesis": "Buys in thin books lose to adverse flow.",
           "expected": "a lower cost",
-          "training": {"n": 120, "score": 0.3, "breached": 0},
+          "training": null,
           "validation": {"n": 30, "score": 0.2, "breached": 0, "winPct": 40},
           "stress": {"thin": {"n": 30, "score": -0.3, "breached": 0}, "selloff": {"n": 30, "score": 0.14, "breached": 0}, "abnormal": {"n": 30, "score": 0.19, "breached": 0}},
           "own": null,
@@ -1325,7 +1326,7 @@ The learner's cycles, newest first, paged by `seq`. A cycle collects history, me
   - `source` is `"search"` (the numeric search) or `"claude"` (Claude's proposals; `hypothesis` and `expected` are Claude's words, `null` for the search's).
   - `changes`: the parameters it moves, as `{ param, from, to }`. A change Claude asked for beyond the step limit or the range carries `clamped: true` and `clampedFrom`.
   - `dropped`: changes Claude asked for that were refused, each with its reason.
-  - `training`, `validation` and `stress` are mean replay scores as in a version's `evidence` (`null` when not reached), and `own` is the score on this token's own days.
+  - `training`, `validation` and `stress` are mean replay scores as in a version's `evidence` (`null` when not reached; a Claude candidate's `training` is always `null`: only the search's candidates are ranked on the training days), and `own` is the score on this token's own days.
   - `pass` is `null` while undecided. `reasons` lists the rules a candidate failed: `training_rank` (not in the search's best 3), `min_gain`, `win_share`, `stress_<kind>_score`, `stress_<kind>_breaches`, `own_token`, `model_error`, `no_validation` or `no_validation_segments`.
 - `research`: Claude's diagnosis sentences, its proposals as made (`applied` are the changes that survived the clamp), a `note` it left for the next cycle, an `error` when the call failed, and its cost. `null` when there was no call.
 - `winner`: the candidate that won and the version it became (`versionId` is `null` when it was only recorded), or `null`.
@@ -1843,7 +1844,7 @@ Body `{}`, or `{ "confirm": "resume-after-kill" }`.
 
   Each confirmed resume after a kill therefore allows a further `maxDrawdownPct` of loss.
 
-  A row not valued within 24 hours of the resume keeps its old baseline: the request is dropped, with a warning in the agent's log. A second resume before the first is done joins the first's request, and both commands get `rebaselined`; the 24 hours count from the later resume. The agent sends the `status` event, and clears the request, only after it has stored the re-baselined row.
+  A row not valued within 24 hours of the resume keeps its old baseline: the request is dropped, with a warning in the agent's log. A second resume before the first is done joins the first's request only when it again clears the kill or the daily-loss pause (one that clears nothing asks for nothing); both commands are then noted, and the 24 hours count from the later resume. The agent sends the `status` event, and clears the request, only after it has stored the re-baselined row.
 
 The command's `result` lists what was cleared (`cleared`) and which baselines were asked for (`rebaseline`: `"drawdown"` and/or `"daily"`). When the agent has done it, it adds `rebaselined`, per mode, with the field's old and new value, and sends a `status` event with `reason` `"rebaseline"`. Here is the command as `GET /api/operator/commands` shows it:
 
@@ -1993,7 +1994,7 @@ Body `{ "amountOutRaw": "41936425014203082236311", "reason": "…" }`. It settle
 - The agent checks it all again when it applies the command, and also refuses `swap_not_mined` when the swap's receipt can be read and says it did not succeed. A trade that settled in between (its receipt read after all, or another settle) is rejected `already_settled`, and nothing is booked twice.
 - When no time can be read to book the trade at (neither its block, nor the latest block, nor its signed deadline or its own time with `DEADLINE_SEC`), the agent rejects the command `settle_failed` and books nothing: a trade with no time would count in no risk check. Send it again once the node answers.
 - If settling fails on the agent's side (a database or node error, say), the command is rejected `settle_failed` with the error, the agent logs it, and the commands queued after it still apply. Send it again once the cause is gone. If the trade reads `"filled"` by then, it was settled before the error, a new settle is `already_settled`, and the agent books it on a later tick.
-- If only booking the settled trade fails (the live portfolio, the decision, the events), the command is still applied: the trade is settled, the result's `note` ends with `"its booking failed (…) and step 2 books it on a later tick"`, and the agent books it onto the live portfolio once, on a later tick.
+- If only booking the settled trade fails (the live portfolio or the decision), the command is still applied: the trade is settled, the result's `note` ends with `"its booking failed (…) and step 2 books it on a later tick"`, and the agent books it onto the live portfolio once, on a later tick.
 - A database error a step earlier, while the agent reads the trade and its send-ledger row to check the command, is not caught that way: it fails that tick closed (nothing is read or traded after it). The command stays `pending`, and it and the commands queued after it are applied on a later tick. At start, the agent stops instead, and pm2 restarts it.
 
 ### `GET /api/operator/commands?limit=&before=`
