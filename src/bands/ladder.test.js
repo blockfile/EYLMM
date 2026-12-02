@@ -57,11 +57,11 @@ test('mirrored: the token as currency0 at a negative tick puts asks above and bi
   assert.ok(plan.bands.filter((b) => b.side === 'bid').every((b) => b.holds === 'currency1'));
 });
 
-test('no bid goes past the opening: cut to it, dropped when narrower than one spacing, its share split among the rest', () => {
+test('no bid goes past the opening: cut to it, dropped when narrower than one spacing, its share stays idle', () => {
   const plan = planLadder({ tick: 105004, poolInfo: hype, openingTick: 106000, settings, sides: both, budget });
   assert.deepEqual(ranges(plan, 'bid'), [[105600, 105800], [105800, 106000]]);
   assert.deepEqual(plan.dropped, [{ side: 'bid', index: 2, why: 'past_opening' }]);
-  assert.equal(first(plan, 'bid').amountRaw, 9999900000000000000n);
+  assert.equal(first(plan, 'bid').amountRaw, 6666600000000000000n);
   const mirrored = planLadder({ tick: -105004, poolInfo: tokenFirst, openingTick: -105800, settings, sides: both, budget });
   assert.deepEqual(ranges(mirrored, 'bid'), [[-105800, -105600]]);
 });
@@ -204,4 +204,46 @@ test('re-centre on a converted band, a book over 1.1 × the cap, or a side the s
   assert.deepEqual(decide({ effective: trendingDown }), { action: 'recentre', reason: 'sides' });
   assert.deepEqual(decide({ counted: [bidBand()] }), { action: 'recentre', reason: 'sides' }, 'asks are placeable but none is placed');
   assert.deepEqual(decide({ counted: [bidBand()], book: { ...fullBook, placeable: { asks: false, bids: true } } }), { action: 'none', reason: 'steady' });
+});
+
+test('the share of a dropped band stays idle (spec §A3.2): near the opening one band holds a third, and a range_limit drop does the same', () => {
+  const near = planLadder({ tick: 169004, poolInfo: hype, openingTick: 169800, settings, sides: both, budget });
+  assert.deepEqual(ranges(near, 'bid'), [[169600, 169800]]);
+  assert.equal(first(near, 'bid').amountRaw, 6666600000000000000n);
+  const edge = planLadder({ tick: 886400, poolInfo: tokenFirst, openingTick: null, settings, sides: both, budget });
+  assert.deepEqual(ranges(edge, 'ask'), [[887000, 887200]], 'the upper edge drops the bands that start past it');
+  assert.deepEqual(edge.dropped.filter((d) => d.side === 'ask'), [{ side: 'ask', index: 1, why: 'range_limit' }, { side: 'ask', index: 2, why: 'range_limit' }]);
+  const askRaw = first(edge, 'ask').amountRaw;
+  assert.ok(askRaw >= 242072n * E18 - 1n && askRaw <= 242072n * E18 + 1n, 'a third of the ask budget, not all of it');
+  const wide = planLadder({ tick: 886000, poolInfo: tokenFirst, openingTick: null, settings: { ...settings, widthSpacings: 2 }, sides: both, budget });
+  assert.deepEqual(ranges(wide, 'ask'), [[886600, 887000], [887000, 887200]], 'a partial clamp keeps the band');
+  assert.deepEqual(wide.dropped.filter((d) => d.side === 'ask'), [{ side: 'ask', index: 2, why: 'range_limit' }]);
+});
+
+test('only null means the opening is unknown; any other non-integer throws', () => {
+  for (const openingTick of [106000n, undefined, '106000', NaN]) {
+    assert.throws(() => planLadder({ tick: 105004, poolInfo: hype, openingTick, settings, sides: both, budget }), /openingTick/);
+  }
+  assert.equal(planLadder({ tick: 105004, poolInfo: hype, openingTick: null, settings, sides: both, budget }).bands.length, 6);
+});
+
+test('a band whose share builds no liquidity is dropped as below_min', () => {
+  const plan = planLadder({ tick: 105004, poolInfo: hype, openingTick: 169800, settings, sides: both, budget: { ...budget, askTokenRaw: 3n, minQuote: 0 } });
+  assert.deepEqual(plan.bands.filter((b) => b.side === 'ask'), []);
+  assert.deepEqual(plan.dropped.filter((d) => d.side === 'ask').map((d) => d.why), ['below_min', 'below_min', 'below_min']);
+});
+
+test('settings outside the ladder bounds throw', () => {
+  for (const bad of [{ count: 0 }, { count: 4 }, { count: 1.5 }, { gapSpacings: 1 }, { widthSpacings: 0 }, { widthSpacings: NaN }]) {
+    assert.throws(() => planLadder({ tick: 105004, poolInfo: hype, openingTick: null, settings: { ...settings, ...bad }, sides: both, budget }), /planLadder: /);
+  }
+});
+
+test('a corrupt token value share budgets nothing and moves nothing', () => {
+  for (const tokenValueShare of [NaN, undefined]) {
+    const b = budgetOf({ tokenValueShare });
+    assert.equal(b.budgetQuote, 0);
+    assert.deepEqual(b.movesIn, { quoteRaw: 0n, tokenRaw: 0n });
+    assert.equal(b.askTokenRaw + b.bidQuoteRaw, 0n);
+  }
 });

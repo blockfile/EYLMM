@@ -37,12 +37,17 @@ function rawRanges({ T0, n, G, W, where }) {
 // The ladder for this tick (spec §A3.2, §A3.3). Asks hold the token and sit where its price is
 // higher (below the price when up = -1); bids hold the quote and sit on the other side. Every edge
 // stays within ±887,200; no bid passes the opening; a band narrower than one spacing after a clamp
-// is dropped. A side's amount is split equally among the bands left (Plan ruling 9), and a side
+// is dropped. A side's amount is split equally among the count bands, a dropped band's share staying idle (spec §A3.2), and a side
 // whose bands are each worth under minQuote is dropped whole (its capital stays idle). Each band's
 // liquidity holds its share, and its held currency's maximum is mintOwed rounded up; the other
 // currency's maximum is 0, so a mint the price has reached reverts (facts §3.8).
 function planLadder({ tick, poolInfo, openingTick, settings, sides, budget }) {
   if (!Number.isInteger(tick)) throw new Error(`planLadder: tick is not an integer: ${tick}`);
+  if (openingTick !== null && !Number.isInteger(openingTick)) throw new Error(`planLadder: openingTick must be an integer or null: ${String(openingTick)}`);
+  const { count, gapSpacings, widthSpacings } = settings;
+  if (!Number.isInteger(count) || count < 1 || count > 3) throw new Error(`planLadder: count must be 1 to 3: ${count}`);
+  if (!Number.isInteger(gapSpacings) || gapSpacings < 2) throw new Error(`planLadder: gapSpacings must be at least 2: ${gapSpacings}`);
+  if (!Number.isInteger(widthSpacings) || widthSpacings < 1) throw new Error(`planLadder: widthSpacings must be at least 1: ${widthSpacings}`);
   const { up } = orientation(poolInfo);
   const T0 = floorTo(tick);
   const bands = [];
@@ -58,7 +63,7 @@ function planLadder({ tick, poolInfo, openingTick, settings, sides, budget }) {
     for (const r of rawRanges({ T0, n: settings.count, G: settings.gapSpacings, W: settings.widthSpacings, where })) {
       let { tickLower, tickUpper } = r;
       let why = null;
-      if (side === 'bid' && Number.isInteger(openingTick)) {
+      if (side === 'bid' && openingTick !== null) {
         if (up < 0 && tickUpper > openingTick) { tickUpper = floorTo(openingTick); why = 'past_opening'; }
         if (up > 0 && tickLower < openingTick) { tickLower = ceilTo(openingTick); why = 'past_opening'; }
       }
@@ -71,7 +76,7 @@ function planLadder({ tick, poolInfo, openingTick, settings, sides, budget }) {
       kept.push({ index: r.index, tickLower, tickUpper });
     }
     if (!kept.length) continue;
-    const per = amount / BigInt(kept.length);
+    const per = amount / BigInt(count);
     const worth = side === 'bid' ? toNum(per, poolInfo.quoteDecimals) : toNum(per, poolInfo.tokenDecimals) * budget.rho;
     if (!(worth >= budget.minQuote)) {
       for (const r of kept) dropped.push({ side, index: r.index, why: 'below_min' });
@@ -119,8 +124,9 @@ function bandSides({ settings, effective, v1Table }) {
 function bandBudget({ capitalQuote, tokenValueShare, bandsMaxPct, rho, available, trading, reserves, poolInfo }) {
   const pct = Number.isFinite(bandsMaxPct) && bandsMaxPct > 0 ? bandsMaxPct : 0;
   const C = Number.isFinite(capitalQuote) && capitalQuote > 0 ? capitalQuote : 0;
+  // A corrupt share budgets nothing, like a corrupt cap or capital.
   const s = Number.isFinite(tokenValueShare) ? Math.min(1, Math.max(0, tokenValueShare)) : 0;
-  const budgetQuote = (C * pct) / 100;
+  const budgetQuote = Number.isFinite(tokenValueShare) ? (C * pct) / 100 : 0;
   const askQuote = budgetQuote * s;
   const bidQuote = budgetQuote * (1 - s);
   const askTokenRaw = Number.isFinite(rho) && rho > 0 ? toRaw(askQuote / rho, poolInfo.tokenDecimals) : 0n;
