@@ -18,12 +18,11 @@ const { getPortfolio, savePortfolio } = require('../db/portfolio');
 const { insertCommand, listCommands } = require('../db/commands');
 const { insertFunding } = require('../db/funding');
 const { nextSeq } = require('../db/counters');
-const { ensureIndexes } = require('../db/index');
 const { liveSwap } = require('../exec/live');
 const { newPortfolio } = require('../exec/portfolio');
 const { overlayRpc } = require('../../test/helpers/fakeRpc');
 const { createAgent, LockLostError } = require('./tick');
-const { startMongo } = require('../../test/helpers/mongo');
+const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { fakeClock } = require('../../test/helpers/clock');
 const { fakeAnthropic, okReply, CALM_READ } = require('../../test/helpers/fakeAnthropic');
 const { W, TRADING_KEY, FEE_KEY, liveWorld, liveConfig, quietLog } = require('../../test/helpers/liveWorld');
@@ -36,8 +35,10 @@ const traderA = '0xa11ce00000000000000000000000000000000a11';
 const traderB = '0xb0b0000000000000000000000000000000000b0b';
 let mongo;
 let db;
+// startMongo builds every index once; each test starts from empty collections (clearDatabase,
+// which drops no tables: see test/helpers/mongo.js).
 test.before(async () => { mongo = await startMongo(); db = mongo.db; });
-test.beforeEach(async () => { await db.dropDatabase(); await ensureIndexes(db); });
+test.beforeEach(async () => { await clearDatabase(db); });
 test.after(async () => { await mongo.stop(); });
 
 // One agent on the fake chain, its contexts built as agent.js builds them: dry unless the
@@ -1005,8 +1006,7 @@ const eventsOf = async (type, id) => (await db.collection('events').find({ type 
 // the wallet as it was before the buy. With `settle`, the operator's trade_settle is queued with
 // what the buy really received. Then one tick, and what it booked.
 async function stuckBuyTicked({ settle }) {
-  await db.dropDatabase();
-  await ensureIndexes(db);
+  await clearDatabase(db);
   const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner }, switches: { swaps: true, funding: false } });
   a.world.setHype(trading.address, 1000n * E18);
   await savePortfolio(db, 'live', newPortfolio({ startQuoteRaw: 1000n * E18, day: '2026-12-01' }));

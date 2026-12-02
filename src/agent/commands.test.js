@@ -11,8 +11,7 @@ const { insertTrade } = require('../db/trades');
 const { createSendsRepo } = require('../db/sends');
 const { newPortfolio } = require('../exec/portfolio');
 const { eventsAfter } = require('../db/events');
-const { ensureIndexes } = require('../db/index');
-const { startMongo } = require('../../test/helpers/mongo');
+const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { liveConfig, quietLog } = require('../../test/helpers/liveWorld');
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
@@ -20,8 +19,10 @@ const DAY = 86_400_000;
 const seedRow = (mode) => savePortfolio(db, mode, newPortfolio({ startQuoteRaw: 0n, day: '2026-12-01' }));
 let mongo;
 let db;
+// startMongo builds every index once; each test starts from empty collections (clearDatabase,
+// which drops no tables: see test/helpers/mongo.js).
 test.before(async () => { mongo = await startMongo(); db = mongo.db; });
-test.beforeEach(async () => { await db.dropDatabase(); await ensureIndexes(db); });
+test.beforeEach(async () => { await clearDatabase(db); });
 test.after(async () => { await mongo.stop(); });
 
 async function run(config, ...commands) {

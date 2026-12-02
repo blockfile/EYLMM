@@ -22,4 +22,15 @@ async function startMongo({ indexes = true } = {}) {
   }
 }
 
-module.exports = { startMongo };
+// Empties every collection and keeps it, with its indexes: a reset between tests that creates and
+// drops no tables. dropDatabase + ensureIndexes before each test drops and recreates every
+// collection and index, and each is a WiredTiger table file that mongod deletes only after a
+// checkpoint. A file with many tests piles up thousands of them, and mongod's first checkpoint
+// (60 s after start) must work through them all; stopped during it, a mongod on Windows took 12 s
+// to exit, past mongodb-memory-server's 10 s SIGINT wait (it then warns and sends SIGKILL).
+async function clearDatabase(db) {
+  const collections = await db.listCollections({}, { nameOnly: true }).toArray();
+  await Promise.all(collections.filter((c) => !c.name.startsWith('system.')).map((c) => db.collection(c.name).deleteMany({})));
+}
+
+module.exports = { startMongo, clearDatabase };
