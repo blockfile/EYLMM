@@ -109,14 +109,22 @@ function planRollback(st, versions, body, by, at, ranges) {
   const reason = body.reason || null;
   const writes = [];
   const current = versions.get(st.activeId);
-  if (current) writes.push(move(current, 'rolled_back', at, reason ? { reason } : {}));
+  // Always a reason (null when none was given): setVersionStatus then overwrites a stale one.
+  if (current) writes.push(move(current, 'rolled_back', at, { reason }));
   const trial = !st.probation && st.shadowId ? versions.get(st.shadowId) : null;
-  if (trial && trial.status === 'shadow') writes.push(move(trial, 'rejected', at, { reason: 'the active version was rolled back during its shadow trial' }));
+  const rejected = [];
+  if (trial && trial.status === 'shadow') {
+    writes.push(move(trial, 'rejected', at, { reason: 'the active version was rolled back during its shadow trial' }));
+    rejected.push(trial._id);
+  }
   const proposed = [...versions.values()].filter((x) => x.status === 'proposed').sort((a, b) => a.seq - b.seq);
-  for (const p of proposed) writes.push(move(p, 'rejected', at, { reason: `superseded by rollback to ${toId}` }));
+  for (const p of proposed) {
+    writes.push(move(p, 'rejected', at, { reason: `superseded by rollback to ${toId}` }));
+    rejected.push(p._id);
+  }
   writes.push(move(target, 'active', at));
   return strategyPlan(st, writes, { activeId: toId, shadowId: null, shadowStartedAt: null, probation: null },
-    { reason: 'rolled_back', versionId: toId, detail: { fromId: st.activeId, reason, by: actor(by) } });
+    { reason: 'rolled_back', versionId: toId, detail: { fromId: st.activeId, reason, by: actor(by), rejected } });
 }
 
 // What a strategy command does (stage 2 spec 4.1, 4.3, 9), from the state and `versions`

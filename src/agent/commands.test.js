@@ -735,7 +735,7 @@ test('strategy_rollback during probation returns to the previous version and end
   assert.deepEqual(await strategyNow(config), NO_STRATEGY);
   assert.deepEqual([await statusOf('v1.0'), await statusOf('v1.1')], ['active', 'rolled_back']);
   assert.deepEqual([(await versionOf('v1.0')).activatedAt, (await versionOf('v1.1')).statusAt], [new Date(NOW), new Date(NOW)], 'the agent\'s clock');
-  assert.deepEqual(await learningEvents(), [{ reason: 'rolled_back', versionId: 'v1.0', cycleId: null, detail: { fromId: 'v1.1', reason: null, by: 'operator' } }]);
+  assert.deepEqual(await learningEvents(), [{ reason: 'rolled_back', versionId: 'v1.0', cycleId: null, detail: { fromId: 'v1.1', reason: null, by: 'operator', rejected: [] } }]);
 });
 
 test('strategy_rollback to toId returns to any version active before; without one or a probation, to the version retired last', async () => {
@@ -784,6 +784,32 @@ test('a rollback during a candidate\'s shadow trial ends the trial: the candidat
   ]);
   assert.deepEqual(await strategyNow(config), NO_STRATEGY);
   assert.match((await versionOf('v1.2')).reason, /rolled back during its shadow trial/);
+  assert.deepEqual((await learningEvents()).map((e) => e.detail.rejected), [['v1.2']], 'the rejected candidate is named in the event');
+});
+
+test('the rolled_back event names every version the rollback rejected: the candidate on trial, then each proposed one in order', async () => {
+  const config = await strategyWorld();
+  await retire('v1.0', NOW - DAY);
+  await putVersion(config, 'v1.1', { status: 'active', activatedAt: new Date(NOW - DAY) });
+  await putVersion(config, 'v1.2', { status: 'shadow', parentId: 'v1.1' });
+  await putVersion(config, 'v1.4', { status: 'proposed', parentId: 'v1.1' });
+  await putVersion(config, 'v1.3', { status: 'proposed', parentId: 'v1.1' });
+  await setStrategy({ activeId: 'v1.1', shadowId: 'v1.2', shadowStartedAt: new Date(NOW - HOUR) });
+  const [r] = await run(config, ['strategy_rollback', {}]);
+  assert.equal(r.status, 'applied');
+  assert.deepEqual((await learningEvents())[0].detail.rejected, ['v1.2', 'v1.3', 'v1.4']);
+});
+
+test('a rollback with no reason overwrites a stale reason on the version it rolls back', async () => {
+  const config = await strategyWorld();
+  await retire('v1.0', NOW - DAY);
+  await putVersion(config, 'v1.1', { status: 'active', activatedAt: new Date(NOW - DAY) });
+  // What a replayed plan can leave: the version active, still carrying a reason from an earlier rollback.
+  await db.collection('strategies').updateOne({ _id: 'v1.1' }, { $set: { reason: 'reconciled at start: a rollback to v1.0 was cut short' } });
+  await setStrategy({ activeId: 'v1.1' });
+  const [r] = await run(config, ['strategy_rollback', {}]);
+  assert.equal(r.status, 'applied');
+  assert.deepEqual([await statusOf('v1.1'), (await versionOf('v1.1')).reason], ['rolled_back', null]);
 });
 
 // Final-review item 1 (the review's probe): v1.1 active, its child v1.2 proposed, the operator
@@ -945,7 +971,7 @@ test('applyRollback: the agent\'s own rollback during probation, by the agent wi
   assert.deepEqual(await strategyNow(config), NO_STRATEGY);
   assert.deepEqual([await statusOf('v1.0'), await statusOf('v1.1')], ['active', 'rolled_back']);
   assert.equal((await versionOf('v1.1')).reason, 'loss_limit');
-  assert.deepEqual(await learningEvents(), [{ reason: 'rolled_back', versionId: 'v1.0', cycleId: null, detail: { fromId: 'v1.1', reason: 'loss_limit', by: 'agent' } }]);
+  assert.deepEqual(await learningEvents(), [{ reason: 'rolled_back', versionId: 'v1.0', cycleId: null, detail: { fromId: 'v1.1', reason: 'loss_limit', by: 'agent', rejected: [] } }]);
   assert.deepEqual((await eventsAfter(db, 0)).filter((e) => e.type === 'status').map((e) => e.data.reason), ['strategy_rollback']);
   assert.equal(await db.collection('commands').countDocuments(), 0, 'it queues nothing');
   // No probation now, and nothing retired: there is nothing to return to.
@@ -973,7 +999,7 @@ test('applyRollback takes a toId: the agent\'s own rollback to v1.0 when the pre
   assert.deepEqual(await strategyNow(config), NO_STRATEGY, 'the probation is over, and the marker is gone with it');
   assert.deepEqual([await statusOf('v1.0'), await statusOf('v1.1'), await statusOf('v1.2')], ['active', 'retired', 'rolled_back']);
   assert.equal((await versionOf('v1.2')).reason, DUE.reason);
-  assert.deepEqual(await learningEvents(), [{ reason: 'rolled_back', versionId: 'v1.0', cycleId: null, detail: { fromId: 'v1.2', reason: DUE.reason, by: 'agent' } }]);
+  assert.deepEqual(await learningEvents(), [{ reason: 'rolled_back', versionId: 'v1.0', cycleId: null, detail: { fromId: 'v1.2', reason: DUE.reason, by: 'agent', rejected: [] } }]);
   assert.equal(await db.collection('commands').countDocuments(), 0, 'it queues nothing');
 });
 

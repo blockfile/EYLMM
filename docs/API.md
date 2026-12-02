@@ -1500,7 +1500,7 @@ In a `learning` event, `reason` is one of:
 - `"proposed"`: a version passed its trial and waits for approval (`versionId`);
 - `"activated"`: a version became active and its probation began (`versionId`; `detail` is `{ previousId, probationUntil, by }`);
 - `"rejected"`: a version was rejected (`versionId`; `detail` is `{ reason }`);
-- `"rolled_back"`: an earlier version is active again (`versionId` is the one now active; `detail` is `{ fromId, reason, by }`). The agent's own rollback has a `reason` that names the trip, such as `"loss_limit: daily_loss on the paper row"`;
+- `"rolled_back"`: an earlier version is active again (`versionId` is the one now active; `detail` is `{ fromId, reason, by, rejected }`; `rejected` lists the versions the rollback rejected: the candidate in its shadow trial, if any, then every proposed version, oldest first, `[]` when none). The agent's own rollback has a `reason` that names the trip, such as `"loss_limit: daily_loss on the paper row"`;
 - `"probation_passed"`: a probation ended without a rollback (`versionId`; `detail` is `{ previousId }`, plus a `note` such as `"unjudged: no marks in the window"` when there was nothing to judge it on).
 
 `by` says who acted: `"operator"`, `"learner"`, `"agent"` (its own rollback) or `"unknown"`; never a key's fingerprint. `versionId`, `cycleId` and `detail` are `null` when they do not apply. Re-read `GET /api/strategy` when one arrives.
@@ -1958,7 +1958,7 @@ Body `{ "toId": "v1.1", "reason": "…" }`. Both fields are optional. It makes a
 - Without `toId`, the server resolves the target when it takes the command, from the state as `GET /api/strategy` shows it, and stores it as the command's `toId` (`GET /api/operator/commands` shows it). The agent then applies exactly that version, even if another one is retired before its next tick.
 - `409 no_rollback_target` when there is no target to resolve (no other version was active before); nothing is stored.
 - The target must have been active before. The agent rejects the command otherwise (`never_active`), when the target is already active (`already_active`), and when its parameters fail the agent's ranges (`invalid_params`): it would not run it.
-- The current version is marked `rolled_back`, with `reason`. Any probation ends, and so does a candidate's shadow trial: that candidate is rejected, because it was measured against the version rolled back.
+- The current version is marked `rolled_back`, with `reason` (`null` when the command gave none: an earlier reason does not linger). Any probation ends, and so does a candidate's shadow trial: that candidate is rejected, because it was measured against the version rolled back.
 - Every `proposed` version is rejected too, with the reason `"superseded by rollback to <toId>"`: it was measured against a version that is no longer active, and approving it later would undo the rollback. The command's `result.versions` lists each change.
 - `404 not_found` when `toId` names no version.
 - It is allowed in every mode, because it only returns to settings that were active before.
