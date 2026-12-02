@@ -8,7 +8,7 @@ const { runStep, LegError, ZERO_QUOTE } = require('../send/steps');
 const { getState, patchState } = require('../db/state');
 const { toRaw } = require('../market/price');
 const { nextSeq } = require('../db/counters');
-const { RpcError } = require('../rpc/client');
+const { isRevert } = require('../montra/errors');
 
 // Gas top-up (spec 6.2): with a quote that is not HYPE, when the trading wallet's HYPE falls under
 // GAS_RESERVE_HYPE, swap quote for GAS_TOPUP_HYPE through the Universal Router, at most once an hour.
@@ -16,10 +16,6 @@ const HOUR_MS = 3_600_000;
 const PERMIT_FOR_SEC = 30 * 24 * 3600; // a month
 const RENEW_UNDER_SEC = 24 * 3600;
 const PLAIN_POOL = { fee: 3000, tickSpacing: 60 }; // moontra's default for the last hop to HYPE
-
-// The node's own answer that a call reverted. The RPC client's HTTP failures (a 5xx, a 429) are
-// RpcErrors too, but no answer from the node, so they are told apart by the revert.
-const isRevert = (err) => err instanceof RpcError && (err.code === 3 || Boolean(err.revert) || /revert/i.test(String(err.message)));
 
 // The path from the quote to HYPE: GAS_ROUTE when set; else, for a quote that is itself a Montra
 // token (MONTRA), its own Montra pool to its quote (KNTQ), then a plain v4 pool to HYPE. null for a

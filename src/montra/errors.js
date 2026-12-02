@@ -1,5 +1,6 @@
 'use strict';
 const { ALL_ERRORS } = require('./abi');
+const { RpcError } = require('../rpc/client');
 
 // Montra RPC refusals (docs 2220-2239) → what the sender does next.
 // 'all-low-minute' is a scope of 'limit', not a code of its own (facts §5).
@@ -97,6 +98,14 @@ function decodeRevert(data) {
   return { name: parsed.name, args: parsed.args, selector: parsed.selector, message: MESSAGES[parsed.name] || `Reverted: ${parsed.name}` };
 }
 
+// The node's own answer that a call reverted: an RpcError with code 3, a revert callView decoded
+// (err.revert), or "execution reverted" in its message (a node that answers a revert without data
+// under -32000). The client's HTTP failures (a 5xx, a 429) are RpcErrors too, but no answer from the
+// node, so they are never a revert, and neither is anything that is not an RpcError.
+function isRevert(err) {
+  return err instanceof RpcError && (err.code === 3 || Boolean(err.revert) || /execution reverted/i.test(String(err.message)));
+}
+
 function explainRefusal(err) {
   try {
     return explainRefusalUnsafe(err);
@@ -176,4 +185,4 @@ function explainRefusalUnsafe(err) {
   return { action: 'unknown', code, message: (err && err.message) || 'Unknown RPC error' };
 }
 
-module.exports = { explainRefusal, decodeRevert, MESSAGES };
+module.exports = { explainRefusal, decodeRevert, isRevert, MESSAGES };

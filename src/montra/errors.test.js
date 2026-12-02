@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { explainRefusal, decodeRevert } = require('./errors');
+const { explainRefusal, decodeRevert, isRevert } = require('./errors');
 const { RpcError } = require('../rpc/client');
 const { ALL_ERRORS } = require('./abi');
 
@@ -183,4 +183,20 @@ test('a provider\'s rate limit on a send (Conduit\'s -32017, QuickNode\'s -32007
     assert.equal(r.code, 'provider-limit');
     assert.equal(r.retryAfterSec, 2);
   }
+});
+
+test('isRevert is the node\'s own revert answer (code 3, a decoded revert, "execution reverted"), and nothing else', () => {
+  assert.equal(isRevert(new RpcError({ code: 3, message: 'execution reverted', data: '0x' })), true);
+  const decoded = new RpcError({ code: -32000, message: 'reverted' });
+  decoded.revert = { name: 'PoolNotInitialized' };
+  assert.equal(isRevert(decoded), true, 'a revert callView decoded');
+  assert.equal(isRevert(new RpcError({ code: -32000, message: 'execution reverted' })), true, 'a revert with no data');
+  // No answer from the node, or not a revert: never "reverted".
+  assert.equal(isRevert(new RpcError({ code: 503, message: 'HTTP 503 from RPC' })), false);
+  assert.equal(isRevert(new RpcError({ code: 429, message: 'rate limited (HTTP 429)' })), false);
+  assert.equal(isRevert(new RpcError({ code: -32000, message: 'header not found' })), false);
+  assert.equal(isRevert(new RpcError({ code: -32000, message: 'reverted' })), false, 'a word in the message is not enough');
+  assert.equal(isRevert(Object.assign(new Error('execution reverted'), { code: 3 })), false, 'not an RPC answer');
+  assert.equal(isRevert(undefined), false);
+  assert.equal(isRevert(null), false);
 });

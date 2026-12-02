@@ -4,12 +4,12 @@ const { GAS, buildBuy, buildSell } = require('../montra/trade');
 const { big, toNum } = require('../market/price');
 const { quoteExactInAt } = require('../market/pool');
 const { RpcError } = require('../rpc/client');
+const { isRevert } = require('../montra/errors');
 
 // Spec 5.3 "Paper". The fill is priced at the landing block: the first block whose timestamp is
 // at least the decision block's time plus PAPER_LATENCY_SEC. Paper fills do not move the pool.
 const REVERT_GAS = 60000n;
 const PIPS = 1000000n;
-const isRevert = (err) => Boolean(err && (err.revert || err.code === 3));
 
 // A paper swap reverts when the swap itself would revert at the landing block (outRaw null: no
 // quote) or would deliver less than its minimum out.

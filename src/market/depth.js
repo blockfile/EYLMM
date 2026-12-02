@@ -1,8 +1,7 @@
 'use strict';
 const { ROUTER } = require('../montra/abi');
 const { txFor } = require('../montra/call');
-const { decodeRevert } = require('../montra/errors');
-const { RpcError } = require('../rpc/client');
+const { isRevert } = require('../montra/errors');
 const { keyTuple, buyDirection, sellDirection } = require('../montra/trade');
 const { toRaw, impactBps } = require('./price');
 const { tagOf } = require('./pool');
@@ -10,7 +9,6 @@ const { tagOf } = require('./pool');
 const MULTS = [0.25, 1, 4];
 // A probe the pool refuses (the quote reverts) cannot be filled at any price: full impact.
 const REFUSED_BPS = 10_000;
-const isRevert = (err) => err instanceof RpcError && (err.code === 3 || decodeRevert(err.data) !== null);
 
 // Depth (spec 3 step 5): what a buy and a sell of P × [0.25, 1, 4] would deliver, as price impact
 // beyond the fee: a buy probe is priced with `buyFee` (what a buy pays now, higher than the pool's

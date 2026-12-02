@@ -2,7 +2,7 @@
 const { ZeroAddress, getAddress } = require('ethers');
 const { ERC20, FACTORY, LENS, POOL_MANAGER } = require('../montra/abi');
 const { callMany } = require('../montra/call');
-const { RpcError } = require('../rpc/client');
+const { isRevert } = require('../montra/errors');
 const { loadAddresses } = require('../montra/registry');
 const { ingestSwaps, MAX_BLOCKS: INGEST_BLOCKS, SWAP_TOPIC } = require('../market/ingest');
 const { fillSwapLiquidity } = require('../db/swaps');
@@ -23,8 +23,6 @@ const CANDIDATES_PER_SLOT = 3; // at most 3 × LEARN_CORPUS_SIZE active pools ar
 const LOOKUPS_PER_INGEST = 500; // traders looked up per ingestSwaps call (ten batches of 50)
 const PRUNE_GRACE_DAYS = 7; // spec 5.2: corpus swaps are kept for the window plus 7 days
 const num = (hex) => Number(BigInt(hex));
-// The node's own answer that a call reverted (an HTTP failure, a 5xx or a 429, is an RpcError too but no answer).
-const isRevert = (err) => err instanceof RpcError && (err.code === 3 || Boolean(err.revert) || /execution reverted/i.test(String(err.message)));
 const lower = (a) => String(a).toLowerCase();
 
 function decodeLaunch(log) {
