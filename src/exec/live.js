@@ -5,6 +5,7 @@ const { GAS, buildApprove, buildBuy, buildSell } = require('../montra/trade');
 const { callView, latestBlock } = require('../montra/call');
 const { runStep, findLogs, refuseZeroQuote, LegError } = require('../send/steps');
 const { SendError } = require('../send/sender');
+const { tradeSendKey } = require('../db/sends');
 const { toNum } = require('../market/price');
 
 // Montra holds an account's sends for an hour after 3 drops of its own doing (docs 2224). The tick
@@ -16,8 +17,7 @@ class BarredError extends Error {
   }
 }
 
-const LEG = 'swap';
-const keyOf = (decisionId, step) => ({ cycleId: `trade:${decisionId}`, leg: LEG, step });
+const keyOf = tradeSendKey; // (decisionId, step): the trade's swap leg in the send ledger
 const abs = (x) => (x < 0n ? -x : x);
 const atOf = (fields, nowMs) => (fields.blockTime ? new Date(fields.blockTime * 1000) : new Date(nowMs));
 const gasWeiOf = (receipt) => BigInt(receipt.gasUsed || 0) * BigInt(receipt.effectiveGasPrice || 0);
@@ -59,9 +59,10 @@ function parseFill(receipt, { poolInfo, side }) {
 
 // The trades-document fields of a filled swap (Mongo shape: raw amounts as strings), from what it
 // paid and received by asset (`fill`: quoteRaw, tokenRaw, feeRaw, creatorPartRaw as bigints; a
-// fee not known is null). The block and the gas are the receipt's; with no receipt they are not
-// known (gas 0). A fill read from its receipt and one the operator settles both come through here.
-function fillFields({ poolInfo, side, fill, expectedOutRaw, minOutRaw, impactBps, hash, receipt, blockTime }) {
+// fee not known is null) and what its receipt gives (`blockNumber`, `blockTime`, `gasWei`; null,
+// null and 0n when not known). A fill read from its receipt and one the operator settles both come
+// through here.
+function fillFields({ poolInfo, side, fill, expectedOutRaw, minOutRaw, impactBps, hash, blockNumber, blockTime, gasWei }) {
   const amountInRaw = side === 'buy' ? fill.quoteRaw : fill.tokenRaw;
   const amountOutRaw = side === 'buy' ? fill.tokenRaw : fill.quoteRaw;
   const expected = BigInt(expectedOutRaw);
@@ -71,7 +72,7 @@ function fillFields({ poolInfo, side, fill, expectedOutRaw, minOutRaw, impactBps
   return {
     side,
     status: 'filled',
-    blockNumber: receipt ? Number(BigInt(receipt.blockNumber)) : null,
+    blockNumber,
     blockTime,
     amountInRaw: String(amountInRaw),
     amountOutRaw: String(amountOutRaw),
@@ -86,7 +87,7 @@ function fillFields({ poolInfo, side, fill, expectedOutRaw, minOutRaw, impactBps
     feeRaw: known(fill.feeRaw),
     // The creator's part of our own fee: the tick books our share of it as self-rebate (spec 5.3).
     creatorPartRaw: known(fill.creatorPartRaw),
-    gasWei: receipt ? String(gasWeiOf(receipt)) : '0',
+    gasWei: String(gasWei),
     txHash: hash,
   };
 }
@@ -95,7 +96,10 @@ function fillFields({ poolInfo, side, fill, expectedOutRaw, minOutRaw, impactBps
 // receipt or its block cannot be read as a fill.
 async function filledFields(ctx, { poolInfo, side, receipt, ...facts }) {
   const fill = parseFill(receipt, { poolInfo, side });
-  return fillFields({ poolInfo, side, fill, ...facts, receipt, blockTime: await blockTimeOf(ctx, receipt.blockNumber) });
+  return fillFields({
+    poolInfo, side, fill, ...facts,
+    blockNumber: Number(BigInt(receipt.blockNumber)), blockTime: await blockTimeOf(ctx, receipt.blockNumber), gasWei: gasWeiOf(receipt),
+  });
 }
 
 async function revertedFields(ctx, { side, amountInRaw, expectedOutRaw, minOutRaw, impactBps, hash, receipt }) {
@@ -268,21 +272,37 @@ async function resolvePendingTrades({ ctx, db, poolInfo, onError = null }) {
   return done;
 }
 
-// A swap's receipt and its block's time, for a settle: each null when it cannot be read now.
-async function receiptIfReadable(ctx, hash) {
-  if (!hash) return { receipt: null, blockTime: null };
+// The sender's own test of a receipt (src/send/sender.js): the swap succeeded.
+const succeeded = (receipt) => receipt.status === '0x1' || receipt.status === 1 || receipt.status === 1n;
+
+// What a settle reads from its swap's receipt. It never throws on what the node answers.
+// → null when the receipt cannot be read now, or its block number or gas do not parse;
+// { failed: true } when it says the swap did not succeed; else { blockNumber, blockTime, gasWei }
+// (blockTime null when its block cannot be read).
+async function receiptFacts(ctx, hash) {
   let receipt = null;
   try {
     receipt = await ctx.read.call('eth_getTransactionReceipt', [hash]);
   } catch {
-    receipt = null;
+    return null;
   }
-  if (!receipt) return { receipt: null, blockTime: null };
+  if (!receipt) return null;
+  if (!succeeded(receipt)) return { failed: true };
+  let blockNumber;
+  let gasWei;
   try {
-    return { receipt, blockTime: await blockTimeOf(ctx, receipt.blockNumber) };
+    blockNumber = Number(BigInt(receipt.blockNumber));
+    gasWei = gasWeiOf(receipt);
   } catch {
-    return { receipt, blockTime: null };
+    return null;
   }
+  let blockTime = null;
+  try {
+    blockTime = await blockTimeOf(ctx, receipt.blockNumber);
+  } catch {
+    blockTime = null;
+  }
+  return { blockNumber, blockTime, gasWei };
 }
 
 // trade_settle, the operator's command for a stuck live trade (its swap succeeded, but its fill
@@ -291,32 +311,39 @@ async function receiptIfReadable(ctx, hash) {
 // a fill's (fillFields). The fee is not known (null). The block and the gas are the receipt's when
 // it can be read; otherwise there is no block and gas is 0, and the note says so. The trade is
 // marked settledBy 'operator' with `reason` as settleReason, and is no longer stuck (its attempts
-// stay as history). Only from pending and stuck, as resolvePendingTrades books.
+// stay as history). Only from pending and stuck, as resolvePendingTrades books, and only a swap
+// that succeeded: its ledger row is mined (as settleRefusal checked it when the command was
+// planned; a mined row never changes), and its receipt, when it can be read, says so too.
 // → { trade, outcome: 'live_filled', note } for the tick to book as it books resolvePendingTrades'
-// trades, or null when the trade is no longer pending and stuck (it settled meanwhile).
+// trades, or { refused: { code, message } } with nothing written: already_settled when the trade
+// is no longer pending and stuck (it settled meanwhile), swap_not_mined.
 async function settleStuckTrade({ ctx, db, poolInfo, tradeId, amountOutRaw, reason }) {
   const col = db.collection('trades');
   const open = { id: tradeId, mode: 'live', status: 'pending', stuck: true };
+  const refused = (code, why) => ({ refused: { code, message: `trade #${tradeId} ${why}` } });
+  const settledMeanwhile = () => refused('already_settled', 'is no longer pending and stuck: it settled meanwhile, and nothing was booked');
   const t = await col.findOne(open);
-  if (!t) return null;
+  if (!t) return settledMeanwhile();
   const row = await ctx.repo.findSend(keyOf(t.decisionId, 'swap'));
-  const hash = (row && row.hash) || t.txHash || null;
-  const { receipt, blockTime } = await receiptIfReadable(ctx, hash);
+  if (!row || row.status !== 'mined') return refused('swap_not_mined', `has no mined swap in the send ledger (${row ? row.status : 'no row'}): only a swap that succeeded is settled`);
+  const read = await receiptFacts(ctx, row.hash);
+  if (read && read.failed) return refused('swap_not_mined', 'has a receipt that says its swap did not succeed: the agent books it reverted, and only a swap that succeeded is settled');
   const paid = BigInt(t.amountInRaw);
   const got = BigInt(amountOutRaw);
   const fill = t.side === 'buy'
     ? { quoteRaw: paid, tokenRaw: got, feeRaw: null, creatorPartRaw: null }
     : { quoteRaw: got, tokenRaw: paid, feeRaw: null, creatorPartRaw: null };
+  const chain = read || { blockNumber: null, blockTime: null, gasWei: 0n };
   const fields = {
-    ...fillFields({ poolInfo, side: t.side, fill, expectedOutRaw: t.expectedOutRaw, minOutRaw: t.minOutRaw, impactBps: t.impactBps, hash, receipt, blockTime }),
+    ...fillFields({ poolInfo, side: t.side, fill, expectedOutRaw: t.expectedOutRaw, minOutRaw: t.minOutRaw, impactBps: t.impactBps, hash: row.hash, ...chain }),
     settledBy: 'operator',
     settleReason: reason,
   };
   if (fields.blockTime) fields.at = atOf(fields, null);
   const r = await col.updateOne(open, { $set: fields, $unset: { stuck: '', error: '' } });
-  if (r.matchedCount !== 1) return null;
+  if (r.matchedCount !== 1) return settledMeanwhile();
   const { stuck: _stuck, error: _error, ...rest } = t;
-  const note = receipt ? 'settled by the operator; gas from its receipt' : 'settled by the operator; its receipt could not be read, so gas is booked as 0';
+  const note = read ? 'settled by the operator; gas from its receipt' : 'settled by the operator; its receipt could not be read, so gas is booked as 0';
   return { trade: { ...rest, ...fields }, outcome: 'live_filled', note };
 }
 

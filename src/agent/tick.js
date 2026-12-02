@@ -548,15 +548,15 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // trade_settle (applyCommands, hardening Task 3): a stuck live trade, filled with what the
   // operator read its wallet received (settleStuckTrade), and booked as a fill read from its receipt
   // is. It reads the chain through the trading context, as resolvePendingTrades does, so with no
-  // trading key there is no settleTrade and the command waits. → the command's result, or null when
-  // the trade settled meanwhile (nothing is booked).
+  // trading key there is no settleTrade and the command waits. → { result } (the command's), or
+  // { reject } with nothing booked: the trade settled meanwhile, or its swap was not mined.
   async function settleTrade({ tradeId, amountOutRaw, reason }) {
     const done = await settleStuckTrade({ ctx: ctxs.trading, db, poolInfo, tradeId, amountOutRaw, reason });
-    if (!done) return null;
+    if (done.refused) return { reject: done.refused };
     await bookFinished([done]);
     const { trade, note } = done;
     log.info(`live trade #${trade.id} (decision #${trade.decisionId}) ${note}`);
-    return { tradeId: trade.id, status: trade.status, amountOutRaw: trade.amountOutRaw, gasWei: trade.gasWei, note };
+    return { result: { tradeId: trade.id, status: trade.status, amountOutRaw: trade.amountOutRaw, gasWei: trade.gasWei, note } };
   }
   const settleHook = ctxs.trading ? settleTrade : null;
 
@@ -939,7 +939,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     await rollbackIfDue({ nowMs });
 
     // 1. Operator commands. A resume that cleared a kill has the fee recipient read now (M-2).
-    const applied = await applyCommands({ db, config, nowMs, settleTrade: settleHook });
+    const applied = await applyCommands({ db, config, nowMs, settleTrade: settleHook, log });
     if (applied.some(clearedKill)) recipientRecheck = true;
     const recipientKnown = await watchRecipient(nowMs);
     let state = await getState(db, config);
@@ -1078,7 +1078,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       // Commands queued while the agent was down (a kill, a switch turned off) are in force before
       // anything is settled. Then the same rule as step 2: re-send only under a switch fully on.
       // A resume among them needs no recipient read of its own: init has just read it.
-      await applyCommands({ db, config, nowMs: now(), settleTrade: settleHook });
+      await applyCommands({ db, config, nowMs: now(), settleTrade: settleHook, log });
       if (stopping) return stopped();
       const state = await getState(db, config);
       if (stopping) return stopped();

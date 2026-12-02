@@ -5,6 +5,7 @@ const { emitEvent } = require('../db/events');
 const { latestSnapshot } = require('../db/market');
 const { getPortfolio } = require('../db/portfolio');
 const { getTrade } = require('../db/trades');
+const { createSendsRepo, tradeSendKey } = require('../db/sends');
 const { getVersions, versionsWithStatus, setVersionStatus, strategyStateOf, rangesAround, checkVersionParams, BASELINE_ID } = require('../strategy/versions');
 const { switchesSideOn } = require('../strategy/params');
 
@@ -285,26 +286,41 @@ function validateCommand(type, body, config) {
 // A trade_settle against the trade it names, as stored (`trade` null when there is none): the
 // server checks it when it takes the command, and the agent again when it applies it. Only a live
 // trade still pending and marked stuck is settled. Its swap succeeded, so the router held it to
-// minOutRaw, and an amount over 10 × expectedOutRaw is taken for a typo. A trade whose amounts
-// cannot be read is refused. `body` is validateCommand's. → { status, code, message }, or null.
-function settleRefusal(trade, body) {
+// minOutRaw: the amount is at least that, and under 10 × minOutRaw, since a true fill is at least
+// minOutRaw and a digit appended to it always lands at 10 × minOutRaw or more (a dropped digit
+// falls under minOutRaw). A trade with no minOutRaw over 0, or no amountInRaw and expectedOutRaw to
+// book with, is refused. Last, its swap's row in the send ledger (`swapRow`, findSend of
+// tradeSendKey; null when there is none) must be mined: the sender marks it so only on a receipt
+// that says it succeeded. A reverted, dropped or refused swap, or one with no row, is booked
+// reverted by the agent itself, and one still signed or sent is settled by recovery first.
+// `body` is validateCommand's. → { status, code, message }, or null.
+function settleRefusal(trade, body, swapRow) {
   const id = body.tradeId;
   if (!trade) return { status: 404, code: 'unknown_trade', message: `there is no trade #${id}` };
   if (trade.mode !== 'live') return { status: 409, code: 'not_stuck', message: `trade #${id} is a ${trade.mode} trade: only a stuck live trade is settled` };
   if (trade.status !== 'pending') return { status: 409, code: 'already_settled', message: `trade #${id} is already ${trade.status}: there is nothing to settle` };
   if (!trade.stuck) return { status: 409, code: 'not_stuck', message: `trade #${id} is pending but not stuck: the agent is still reading its fill` };
-  const [paid, min, expected] = [rawOf(trade.amountInRaw), rawOf(trade.minOutRaw), rawOf(trade.expectedOutRaw)];
-  if (paid === null || min === null || expected === null) {
-    return { status: 422, code: 'invalid_amount', message: `trade #${id} has no amountInRaw, minOutRaw and expectedOutRaw to settle it with` };
+  const min = rawOf(trade.minOutRaw);
+  if (min === null || min === 0n) {
+    return { status: 422, code: 'invalid_amount', message: `trade #${id} has no minOutRaw over 0 to check the amount against` };
+  }
+  if (rawOf(trade.amountInRaw) === null || rawOf(trade.expectedOutRaw) === null) {
+    return { status: 422, code: 'invalid_amount', message: `trade #${id} has no amountInRaw and expectedOutRaw to settle it with` };
   }
   const out = BigInt(body.amountOutRaw);
   if (out < min) {
     return { status: 422, code: 'invalid_amount', message: `amountOutRaw ${out} is under the trade's minOutRaw ${min}: its swap succeeded, so the router held it to at least that` };
   }
-  if (out > 10n * expected) {
-    return { status: 422, code: 'invalid_amount', message: `amountOutRaw ${out} is over 10 times the trade's expectedOutRaw ${expected}: check it for a typo` };
+  if (out >= 10n * min) {
+    return { status: 422, code: 'invalid_amount', message: `amountOutRaw ${out} is 10 times the trade's minOutRaw ${min} or more: check it for an extra digit` };
   }
-  return null;
+  if (swapRow && swapRow.status === 'mined') return null;
+  let why;
+  if (!swapRow) why = 'has no ledger row: it never went out, and the agent books it reverted at no cost';
+  else if (swapRow.status === 'reverted') why = 'reverted: the agent books it reverted from its receipt';
+  else if (swapRow.status === 'dropped' || swapRow.status === 'refused') why = `was ${swapRow.status}: it never ran, and the agent books it reverted at no cost`;
+  else why = `is still ${swapRow.status}: the agent settles the send first`;
+  return { status: 409, code: 'swap_not_mined', message: `trade #${id}'s swap ${why}; only a swap that succeeded is settled` };
 }
 
 // A pause in force: set, and with no end or an end still ahead (the rule activePauses uses).
@@ -505,9 +521,10 @@ function planStrategy(type, body, { by, state, config, nowMs, versions }) {
 // What one command does to the state: { patch, result } or { reject: { code, message } }. A
 // strategy command needs `versions` (strategyContext), and its plan also has `writes` (version
 // status changes) and `learning` (its event). `portfolioModes` lists the portfolio rows there are
-// ('paper', 'live'): a resume re-baselines those. A trade_settle needs the `trade` it names, and its
-// plan has `settle` (the body) for applyCommands' settleTrade, which gives its result.
-function planCommand(cmd, { state, config, nowMs, portfolioModes = [], versions = null, trade = null }) {
+// ('paper', 'live'): a resume re-baselines those. A trade_settle needs the `trade` it names and its
+// `swapRow` (settleContext), and its plan has `settle` (the body) for applyCommands' settleTrade,
+// which gives its result.
+function planCommand(cmd, { state, config, nowMs, portfolioModes = [], versions = null, trade = null, swapRow = null }) {
   const v = validateCommand(cmd.type, cmd.body, config);
   if (!v.ok) return { reject: { code: v.code, message: v.message } };
   if (STRATEGY_TYPES.includes(cmd.type)) {
@@ -590,7 +607,7 @@ function planCommand(cmd, { state, config, nowMs, portfolioModes = [], versions 
     case 'learning_run':
       return { reject: { code: 'learner_only', message: 'learning_run is the learner\'s: the agent never applies it' } };
     case 'trade_settle': {
-      const why = settleRefusal(trade, v.body);
+      const why = settleRefusal(trade, v.body, swapRow);
       if (why) return refuse(why.code, why.message);
       return { patch: {}, settle: v.body, result: null };
     }
@@ -611,11 +628,30 @@ async function strategyContext(db, body, state) {
   return versions;
 }
 
-// The trade a trade_settle names, for planCommand. The stored body is not trusted as a query: it is
-// read only for a whole-number id (validateCommand refuses any other).
-function settleContext(db, body) {
+// The trade a trade_settle names and its swap's ledger row, for planCommand: { trade, swapRow },
+// each null when there is none. The stored body is not trusted as a query: the trade is read only
+// for a whole-number id (validateCommand refuses any other).
+async function settleContext(db, body) {
   const id = body && typeof body === 'object' ? body.tradeId : null;
-  return Number.isSafeInteger(id) ? getTrade(db, id) : null;
+  const trade = Number.isSafeInteger(id) ? await getTrade(db, id) : null;
+  const swapRow = trade ? await createSendsRepo(db).findSend(tradeSendKey(trade.decisionId, 'swap')) : null;
+  return { trade, swapRow };
+}
+
+// A trade_settle's plan once `settleTrade` has run: { result } becomes the command's result, and
+// { reject } its refusal (the trade settled meanwhile, its swap was not mined). A throw (the
+// database, the booking) never leaves applyCommands: it is logged and the command rejected
+// settle_failed, so the commands queued behind it (a kill) still apply. The operator sends it again
+// once the cause is gone; one that did settle before the throw is then already_settled.
+async function settleOutcome(settleTrade, out, log) {
+  try {
+    const settled = await settleTrade(out.settle);
+    return settled.reject ? { reject: settled.reject } : { ...out, result: settled.result };
+  } catch (err) {
+    const message = `settling trade #${out.settle.tradeId} failed: ${(err && err.message) || String(err)}`;
+    if (log) log.error(message);
+    return refuse('settle_failed', message);
+  }
 }
 
 // A plan's writes: the state first, since it decides what the agent trades; then the versions.
@@ -647,9 +683,8 @@ async function emitLearning(db, { reason, versionId = null, cycleId = null, deta
 // means the command is no longer pending: nothing is written.
 // A trade_settle that passes its checks is settled and booked by `settleTrade(body)` (the tick's:
 // it reads the chain and books the fill as a fill read from its receipt is booked), which answers
-// the command's result, or null when the trade settled meanwhile (rejected already_settled).
-// Without a settleTrade such a command stays pending.
-async function applyCommands({ db, config, nowMs, settleTrade = null }) {
+// { result } or { reject } (settleOutcome). Without a settleTrade such a command stays pending.
+async function applyCommands({ db, config, nowMs, settleTrade = null, log = null }) {
   const done = [];
   const pending = await pendingCommands(db, { excludeTypes: LEARNER_TYPES });
   if (!pending.length) return done;
@@ -660,14 +695,13 @@ async function applyCommands({ db, config, nowMs, settleTrade = null }) {
     let out = cmd.plan ? replayOf(cmd, cmd.plan, state) : null;
     if (!out) {
       const versions = STRATEGY_TYPES.includes(cmd.type) ? await strategyContext(db, cmd.body, state) : null;
-      const trade = cmd.type === 'trade_settle' ? await settleContext(db, cmd.body) : null;
-      out = planCommand(cmd, { state, config, nowMs, portfolioModes, versions, trade });
+      const settle = cmd.type === 'trade_settle' ? await settleContext(db, cmd.body) : {};
+      out = planCommand(cmd, { state, config, nowMs, portfolioModes, versions, ...settle });
       if (!out.reject && out.writes && !(await setCommandPlan(db, cmd.id, out))) continue;
     }
     if (!out.reject && out.settle) {
       if (!settleTrade) continue;
-      const result = await settleTrade(out.settle);
-      out = result ? { ...out, result } : refuse('already_settled', `trade #${out.settle.tradeId} settled meanwhile: nothing was booked`);
+      out = await settleOutcome(settleTrade, out, log);
     }
     let status = 'rejected';
     let result = out.reject;

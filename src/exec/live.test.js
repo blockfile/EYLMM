@@ -373,10 +373,80 @@ test('trade_settle: only a trade still pending and stuck is settled; one settled
   try {
     for (const id of [9022, 9023]) {
       const before = await db.collection('trades').findOne({ id });
-      assert.equal(await settleStuckTrade({ ctx, db, poolInfo, tradeId: id, amountOutRaw: String(995n * E18), reason: 'x' }), null, String(id));
+      const out = await settleStuckTrade({ ctx, db, poolInfo, tradeId: id, amountOutRaw: String(995n * E18), reason: 'x' });
+      assert.equal(out.refused.code, 'already_settled', String(id));
+      assert.match(out.refused.message, new RegExp(`trade #${id} is no longer pending and stuck`));
       assert.deepEqual(await db.collection('trades').findOne({ id }), before, String(id));
     }
   } finally {
     await db.collection('trades').deleteMany({ id: { $in: [9022, 9023] } });
+  }
+});
+
+// settleRefusal refuses these when the command is planned, with a message for each; this is the
+// guard at the write, should the row differ by then.
+test('trade_settle: only a swap whose ledger row is mined is settled; reverted, dropped, refused, still sent, or no row at all is refused swap_not_mined', async () => {
+  const { world, clock, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  const cases = ['reverted', 'dropped', 'refused', 'sent', null].map((status) => [status, new RegExp(`has no mined swap in the send ledger \\(${status || 'no row'}\\)`)]);
+  const ids = [];
+  try {
+    for (const [i, [status, why]] of cases.entries()) {
+      const id = 9030 + i;
+      ids.push(id);
+      const s = await stuckTrade({ ctx, clock, id });
+      if (status) await ctx.repo.recordSend({ ...swapKey(s.decisionId), status, hash: s.hash, nonce: 0, dryRun: false, from: trading.address });
+      else await db.collection('sends').deleteOne({ cycle_id: `trade:${s.decisionId}`, leg: 'swap', step: 'swap' });
+      const before = await db.collection('trades').findOne({ id });
+      const out = await settleStuckTrade({ ctx, db, poolInfo, tradeId: id, amountOutRaw: String(995n * E18), reason: 'x' });
+      assert.equal(out.refused.code, 'swap_not_mined', String(status));
+      assert.match(out.refused.message, why, String(status));
+      assert.deepEqual(await db.collection('trades').findOne({ id }), before, `${status}: left as it is`);
+    }
+  } finally {
+    await db.collection('trades').deleteMany({ id: { $in: ids } });
+  }
+});
+
+test('trade_settle: a readable receipt that says the swap did not succeed is refused swap_not_mined, even on a mined row', async () => {
+  const { world, clock, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  await stuckTrade({ ctx, clock, id: 9040 }); // its row is mined
+  const real = ctx.read.call.bind(ctx.read);
+  let status = '0x0';
+  ctx.read.call = async (m, a) => {
+    const r = await real(m, a);
+    return m === 'eth_getTransactionReceipt' && r ? { ...r, status } : r;
+  };
+  try {
+    for (status of ['0x0', 0, undefined]) {
+      const before = await db.collection('trades').findOne({ id: 9040 });
+      const out = await settleStuckTrade({ ctx, db, poolInfo, tradeId: 9040, amountOutRaw: String(995n * E18), reason: 'x' });
+      assert.equal(out.refused.code, 'swap_not_mined', String(status));
+      assert.match(out.refused.message, /has a receipt that says its swap did not succeed/);
+      assert.deepEqual(await db.collection('trades').findOne({ id: 9040 }), before);
+    }
+  } finally {
+    await db.collection('trades').deleteMany({ id: 9040 });
+  }
+});
+
+test('trade_settle: a receipt whose block number or gas does not parse never throws: gas is booked 0 and the note says so', async () => {
+  const { world, clock, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  const s = await stuckTrade({ ctx, clock, id: 9041 });
+  const real = ctx.read.call.bind(ctx.read);
+  ctx.read.call = async (m, a) => {
+    const r = await real(m, a);
+    return m === 'eth_getTransactionReceipt' && r ? { ...r, blockNumber: 'not a block' } : r;
+  };
+  try {
+    const done = await settleStuckTrade({ ctx, db, poolInfo, tradeId: 9041, amountOutRaw: String(995n * E18), reason: 'x' });
+    assert.equal(done.outcome, 'live_filled');
+    assert.match(done.note, /its receipt could not be read, so gas is booked as 0/);
+    assert.deepEqual([done.trade.gasWei, done.trade.blockNumber, done.trade.blockTime], ['0', null, null]);
+    assert.equal(done.trade.at.getTime(), s.at.getTime());
+  } finally {
+    await db.collection('trades').deleteMany({ id: 9041 });
   }
 });

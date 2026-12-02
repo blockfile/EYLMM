@@ -273,6 +273,9 @@ function tradeView(t, pool) {
     // blocked behind it until it is settled (final review item 3).
     stuck: Boolean(t.stuck),
     error: safeError(t.error ?? null),
+    // 'operator' on a stuck trade the operator settled (trade_settle; hardening Task 3), else null.
+    // The reason they gave stays in the trade and in the command, not here.
+    settledBy: t.settledBy === 'operator' ? 'operator' : null,
   };
 }
 

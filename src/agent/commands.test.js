@@ -8,11 +8,12 @@ const { baselineParams, withParam } = require('../strategy/params');
 const { getState, patchState } = require('../db/state');
 const { savePortfolio } = require('../db/portfolio');
 const { insertTrade } = require('../db/trades');
+const { createSendsRepo } = require('../db/sends');
 const { newPortfolio } = require('../exec/portfolio');
 const { eventsAfter } = require('../db/events');
 const { ensureIndexes } = require('../db/index');
 const { startMongo } = require('../../test/helpers/mongo');
-const { liveConfig } = require('../../test/helpers/liveWorld');
+const { liveConfig, quietLog } = require('../../test/helpers/liveWorld');
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 const DAY = 86_400_000;
@@ -966,17 +967,24 @@ test('an activation from any sender but the operator gets the learner\'s gates, 
 // A live buy paying 1000 for an expected 5000 (at least 4900), still pending; STUCK marks it stuck.
 const TRADE = { mode: 'live', side: 'buy', status: 'pending', amountInRaw: '1000', expectedOutRaw: '5000', minOutRaw: '4900', impactBps: 1, txHash: `0x${'ab'.repeat(32)}` };
 const STUCK = { stuck: true, error: 'its fill could not be read after 10 attempts: no Swap log', resolveAttempts: 10 };
-const putTrade = (over = {}) => insertTrade(db, { decisionId: null, at: new Date(NOW), ...TRADE, ...over });
+// Each trade has its own decision, and its swap's ledger row has the status `row` (null: no row).
+let nextDecisionId = 500;
+async function putTrade(over = {}, row = 'mined') {
+  const t = await insertTrade(db, { decisionId: (nextDecisionId += 1), at: new Date(NOW), ...TRADE, ...over });
+  if (row) await createSendsRepo(db).recordSend({ cycleId: `trade:${t.decisionId}`, leg: 'swap', step: 'swap', status: row, hash: TRADE.txHash, nonce: 1, dryRun: false, from: null });
+  return t;
+}
 const settleBody = (tradeId, amountOutRaw = '5000') => ({ tradeId, amountOutRaw, reason: 'read on the explorer' });
 
 // Each trade_settle in `bodies` from `by`, applied with a settleTrade that records what it is given
-// and answers `answer(body)`.
-async function settleAs(by, config, bodies, answer = (b) => ({ tradeId: b.tradeId, status: 'filled' })) {
+// and answers `answer(body)` ({ result } or { reject }). `log` is passed to applyCommands.
+async function settleAs(by, config, bodies, answer = (b) => ({ result: { tradeId: b.tradeId, status: 'filled' } }), { log = null, after = [] } = {}) {
   await getState(db, config);
   for (const body of bodies) await insertCommand(db, { type: 'trade_settle', body, by });
+  for (const [type, body] of after) await insertCommand(db, { type, body, by });
   const calls = [];
   const settleTrade = async (body) => { calls.push(body); return answer(body); };
-  return { done: await applyCommands({ db, config, nowMs: NOW, settleTrade }), calls };
+  return { done: await applyCommands({ db, config, nowMs: NOW, settleTrade, log }), calls };
 }
 
 test('validateCommand trade_settle: a trade id, the amount received as a decimal string over 0, and a reason', () => {
@@ -996,7 +1004,7 @@ test('validateCommand trade_settle: a trade id, the amount received as a decimal
   assert.equal(validateCommand('trade_settle', { ...ok, gasWei: '1' }, config).code, 'bad_request');
 });
 
-test('trade_settle is refused at the agent for an unknown trade, one not stuck, one already settled, and an amount past its bounds; nothing is settled', async () => {
+test('trade_settle is refused at the agent for an unknown trade, one not stuck, one already settled, and an amount under minOutRaw or 10 times it; nothing is settled', async () => {
   const config = liveConfig();
   const stuck = await putTrade(STUCK);
   const pendingOnly = await putTrade();
@@ -1009,19 +1017,44 @@ test('trade_settle is refused at the agent for an unknown trade, one not stuck, 
     settleBody(pendingOnly.id),
     settleBody(filled.id),
     settleBody(stuck.id, '4899'), // under minOutRaw: the router would have reverted it
-    settleBody(stuck.id, '50001'), // over 10 × expectedOutRaw: a typo
+    settleBody(stuck.id, '49500'), // 4950 with a digit appended: at least 10 × minOutRaw
+    settleBody(stuck.id, '49000'), // exactly 10 × minOutRaw
   ]);
   assert.deepEqual(codes(done), [
-    ['rejected', 'unknown_trade'], ['rejected', 'not_stuck'], ['rejected', 'not_stuck'],
-    ['rejected', 'already_settled'], ['rejected', 'invalid_amount'], ['rejected', 'invalid_amount'],
+    ['rejected', 'unknown_trade'], ['rejected', 'not_stuck'], ['rejected', 'not_stuck'], ['rejected', 'already_settled'],
+    ['rejected', 'invalid_amount'], ['rejected', 'invalid_amount'], ['rejected', 'invalid_amount'],
   ]);
-  assert.match(done[4].result.message, /minOutRaw 4900/);
-  assert.match(done[5].result.message, /10 times/);
+  assert.match(done[4].result.message, /under the trade's minOutRaw 4900/);
+  assert.match(done[5].result.message, /10 times the trade's minOutRaw 4900/);
   assert.deepEqual(calls, [], 'settleTrade was never asked');
   assert.deepEqual(await db.collection('trades').find().sort({ id: 1 }).toArray(), before);
-  // Both bounds are inclusive.
-  const edges = await settleAs('ab12cd34', config, [settleBody(stuck.id, '4900'), settleBody(stuck.id, '50000')]);
+  // minOutRaw itself is allowed, and anything under 10 times it (an expectedOutRaw far below makes no difference).
+  const edges = await settleAs('ab12cd34', config, [settleBody(stuck.id, '4900'), settleBody(stuck.id, '48999')]);
   assert.deepEqual(edges.done.map((c) => c.status), ['applied', 'applied']);
+});
+
+test('trade_settle fails closed on a stored minOutRaw that is missing, malformed or 0: invalid_amount', async () => {
+  const config = liveConfig();
+  const ids = [];
+  for (const minOutRaw of [undefined, null, '', 'abc', '-1', '0', 4900]) ids.push((await putTrade({ ...STUCK, minOutRaw })).id);
+  const { done, calls } = await settleAs('ab12cd34', config, ids.map((id) => settleBody(id)));
+  assert.deepEqual(codes(done), ids.map(() => ['rejected', 'invalid_amount']));
+  assert.match(done[0].result.message, /no minOutRaw over 0/);
+  assert.deepEqual(calls, []);
+});
+
+test('trade_settle is refused swap_not_mined unless its swap\'s ledger row is mined: reverted, dropped, refused, still sent, or no row', async () => {
+  const config = liveConfig();
+  const cases = [
+    ['reverted', /swap reverted: the agent books it reverted from its receipt/], ['dropped', /swap was dropped: it never ran/], ['refused', /swap was refused/],
+    ['sent', /swap is still sent: the agent settles the send first/], [null, /swap has no ledger row: it never went out/],
+  ];
+  const ids = [];
+  for (const [row] of cases) ids.push((await putTrade(STUCK, row)).id);
+  const { done, calls } = await settleAs('ab12cd34', config, ids.map((id) => settleBody(id)));
+  assert.deepEqual(codes(done), ids.map(() => ['rejected', 'swap_not_mined']));
+  cases.forEach(([row, why], i) => assert.match(done[i].result.message, why, String(row)));
+  assert.deepEqual(calls, [], 'settleTrade was never asked');
 });
 
 test('trade_settle is the operator\'s: the learner, the agent and an unknown sender are refused operator_only, and nothing is settled', async () => {
@@ -1035,21 +1068,37 @@ test('trade_settle is the operator\'s: the learner, the agent and an unknown sen
   assert.equal((await db.collection('trades').findOne({ id: t.id })).status, 'pending');
 });
 
-test('trade_settle hands the stuck trade to settleTrade and records its result; a trade settled meanwhile is already_settled', async () => {
+test('trade_settle hands the stuck trade to settleTrade and records its result; a refusal it answers (settled meanwhile, a swap not mined) rejects the command', async () => {
   const config = liveConfig();
   const t = await putTrade(STUCK);
   const before = await getState(db, config);
   const result = { tradeId: t.id, status: 'filled', amountOutRaw: '5000', gasWei: '0', note: 'settled by the operator' };
-  const first = await settleAs('ab12cd34', config, [settleBody(t.id)], () => result);
+  const first = await settleAs('ab12cd34', config, [settleBody(t.id)], () => ({ result }));
   assert.deepEqual(first.calls, [settleBody(t.id)]);
   assert.deepEqual(first.done, [{ id: 1, type: 'trade_settle', status: 'applied', result }]);
   const [status] = (await eventsAfter(db, 0)).filter((e) => e.type === 'status');
   assert.deepEqual(status.data.command, { id: 1, type: 'trade_settle', status: 'applied', result });
-  // Still pending and stuck when planned, but settled (by its receipt, or another command) before
-  // settleTrade wrote it: settleTrade finds nothing pending and answers null.
-  const second = await settleAs('ab12cd34', config, [settleBody(t.id)], () => null);
-  assert.deepEqual(codes(second.done), [['rejected', 'already_settled']]);
+  // Still pending and stuck when planned, but settleTrade refuses: it settled meanwhile (by its
+  // receipt, or another command), or its swap's ledger row is not mined.
+  for (const code of ['already_settled', 'swap_not_mined']) {
+    const reject = { code, message: `trade #${t.id}: ${code}` };
+    const again = await settleAs('ab12cd34', config, [settleBody(t.id)], () => ({ reject }));
+    assert.deepEqual(again.done.map((c) => [c.status, c.result]), [['rejected', reject]]);
+  }
   assert.deepEqual(await getState(db, config), before, 'trade_settle never writes the state');
+});
+
+test('a throw from settleTrade never leaves applyCommands: it is logged, the settle is rejected settle_failed, and a kill queued behind it applies', async () => {
+  const config = liveConfig();
+  const t = await putTrade(STUCK);
+  const log = quietLog();
+  const { done, calls } = await settleAs('ab12cd34', config, [settleBody(t.id)], () => { throw new Error('mongo down'); }, { log, after: [['kill', { reason: 'stop now' }]] });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(done.map((c) => [c.type, c.status, c.result.code ?? null]), [['trade_settle', 'rejected', 'settle_failed'], ['kill', 'applied', null]]);
+  assert.match(done[0].result.message, new RegExp(`settling trade #${t.id} failed: mongo down`));
+  assert.equal((await getState(db, config)).kill.reason, 'stop now');
+  assert.ok(log.lines.some((l) => l.level === 'error' && /settling trade #\d+ failed: mongo down/.test(l.message)));
+  assert.deepEqual(await pendingCommands(db), [], 'both finished');
 });
 
 test('without a settleTrade (no chain reads to settle with), a trade_settle the agent would apply stays pending, and the commands around it apply', async () => {

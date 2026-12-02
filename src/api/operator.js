@@ -4,6 +4,7 @@ const { insertCommand, listCommands } = require('../db/commands');
 const { validateCommand, rollbackTargetOf, settleRefusal } = require('../agent/commands');
 const { STATE_ID } = require('../db/state');
 const { getTrade } = require('../db/trades');
+const { createSendsRepo, tradeSendKey } = require('../db/sends');
 const { getVersion, versionsWithStatus, strategyStateOf } = require('../strategy/versions');
 const { requireOperator } = require('./auth');
 const { HttpError, pageArgs, page, wrap } = require('./public');
@@ -15,10 +16,11 @@ const { commandView } = require('./serialize');
 // A strategy route also checks that the version it names exists (404): whether it is in the right
 // status is the agent's to say, with the rest of its state, as for `resume`. A rollback that names
 // no target gets one here (final review item 7), from the state as the operator sees it. A settle
-// is checked against its trade here (settleRefusal), and again by the agent.
+// is checked against its trade and its swap's ledger row here, and again by the agent.
 function operatorRouter({ db, config }) {
   const r = express.Router();
   r.use(requireOperator(config));
+  const sends = createSendsRepo(db); // read only: a settle's swap row
 
   // `bodyOf(req)` is the command's body (the request's, unless the path adds to it);
   // `resolve(body)` completes a validated body from the stored data (it may answer 4xx);
@@ -61,10 +63,12 @@ function operatorRouter({ db, config }) {
     return { ...b, tradeId: id };
   }
 
-  // The trade must be a live one still pending and marked stuck, and the amount within its bounds
-  // (settleRefusal, as the agent checks it). Read only.
+  // The trade must be a live one still pending and marked stuck, the amount within its bounds, and
+  // its swap mined in the send ledger (settleRefusal, as the agent checks them). Read only.
   async function stuckTrade(body) {
-    const why = settleRefusal(await getTrade(db, body.tradeId), body);
+    const trade = await getTrade(db, body.tradeId);
+    const swapRow = trade ? await sends.findSend(tradeSendKey(trade.decisionId, 'swap')) : null;
+    const why = settleRefusal(trade, body, swapRow);
     if (why) throw new HttpError(why.status, why.code, why.message);
     return body;
   }

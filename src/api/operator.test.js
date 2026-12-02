@@ -6,9 +6,10 @@ const { fingerprint } = require('./auth');
 const { applyCommands } = require('../agent/commands');
 const { ensureIndexes } = require('../db/index');
 const { insertTrade } = require('../db/trades');
+const { createSendsRepo } = require('../db/sends');
 const { startMongo } = require('../../test/helpers/mongo');
 const { listen, request } = require('../../test/helpers/http');
-const { seedApi, NOW } = require('../../test/helpers/apiSeed');
+const { seedApi, NOW, TRADING } = require('../../test/helpers/apiSeed');
 const { liveConfig } = require('../../test/helpers/liveWorld');
 
 const KEY = 'operator-test-key-0123456789';
@@ -153,10 +154,16 @@ const STUCK_TRADE = {
   mode: 'live', decisionId: 77, side: 'sell', status: 'pending', amountInRaw: '1000', expectedOutRaw: '1000', minOutRaw: '990', impactBps: 1,
   txHash: `0x${'cd'.repeat(32)}`, at: new Date(NOW), stuck: true, error: 'its fill could not be read after 10 attempts: no Swap log', resolveAttempts: 10,
 };
+// A trade and its swap's ledger row (`status` null: no row), as the agent left them.
+async function putStuck(over = {}, status = 'mined') {
+  const t = await insertTrade(db, { ...STUCK_TRADE, ...over });
+  if (status) await createSendsRepo(db).recordSend({ cycleId: `trade:${t.decisionId}`, leg: 'swap', step: 'swap', status, hash: t.txHash, nonce: 1, dryRun: false, from: TRADING });
+  return t;
+}
 
 test('POST /trades/:id/settle queues trade_settle for a stuck live trade, with the trade the path names; nothing else is written', async () => {
   await withApp({}, async ({ op }) => {
-    const t = await insertTrade(db, STUCK_TRADE);
+    const t = await putStuck();
     const before = await everythingElse();
     const r = await op('POST', `/trades/${t.id}/settle`, { amountOutRaw: '0995', reason: ' read on the explorer ' });
     assert.equal(r.status, 202, r.text);
@@ -167,11 +174,14 @@ test('POST /trades/:id/settle queues trade_settle for a stuck live trade, with t
   });
 });
 
-test('POST /trades/:id/settle answers at once for a trade it cannot settle or an amount out of bounds: 404, 409, 422, 400; nothing is stored', async () => {
+test('POST /trades/:id/settle answers at once for a trade it cannot settle, a swap not mined, or an amount out of bounds: 404, 409, 422, 400; nothing is stored', async () => {
   await withApp({}, async ({ op }) => {
-    const stuck = await insertTrade(db, STUCK_TRADE);
-    const pendingOnly = await insertTrade(db, { ...STUCK_TRADE, decisionId: 78, stuck: false });
-    const filled = await insertTrade(db, { ...STUCK_TRADE, decisionId: 79, status: 'filled', stuck: false });
+    const stuck = await putStuck();
+    const pendingOnly = await putStuck({ decisionId: 78, stuck: false });
+    const filled = await putStuck({ decisionId: 79, status: 'filled', stuck: false });
+    const reverted = await putStuck({ decisionId: 80 }, 'reverted');
+    const noRow = await putStuck({ decisionId: 81 }, null);
+    const zeroMin = await putStuck({ decisionId: 82, minOutRaw: '0' });
     const paper = (await db.collection('trades').findOne({ mode: 'paper' })).id; // seedApi's
     const good = { amountOutRaw: '995', reason: 'read on the explorer' };
     const cases = [
@@ -181,8 +191,12 @@ test('POST /trades/:id/settle answers at once for a trade it cannot settle or an
       [paper, good, 409, 'not_stuck'],
       [pendingOnly.id, good, 409, 'not_stuck'],
       [filled.id, good, 409, 'already_settled'],
+      [reverted.id, good, 409, 'swap_not_mined'],
+      [noRow.id, good, 409, 'swap_not_mined'],
       [stuck.id, { ...good, amountOutRaw: '989' }, 422, 'invalid_amount'], // under minOutRaw
-      [stuck.id, { ...good, amountOutRaw: '10001' }, 422, 'invalid_amount'], // over 10 × expectedOutRaw
+      [stuck.id, { ...good, amountOutRaw: '9950' }, 422, 'invalid_amount'], // 995 with a digit appended
+      [stuck.id, { ...good, amountOutRaw: '9900' }, 422, 'invalid_amount'], // exactly 10 × minOutRaw
+      [zeroMin.id, good, 422, 'invalid_amount'], // a stored minOutRaw of 0 bounds nothing
       [stuck.id, { ...good, amountOutRaw: '0' }, 400, 'invalid_amount'],
       [stuck.id, { ...good, amountOutRaw: 995 }, 400, 'invalid_amount'],
       [stuck.id, { amountOutRaw: '995' }, 400, 'bad_request'], // reason is required, as for kill
@@ -195,8 +209,8 @@ test('POST /trades/:id/settle answers at once for a trade it cannot settle or an
       assert.deepEqual([r.status, r.body.error && r.body.error.code], [status, code], `${id} ${JSON.stringify(body)}: ${r.text}`);
     }
     assert.equal(await db.collection('commands').countDocuments(), 0, 'a refused command is never stored');
-    // Both bounds are inclusive.
+    // minOutRaw itself is allowed, and anything under 10 times it.
     assert.equal((await op('POST', `/trades/${stuck.id}/settle`, { ...good, amountOutRaw: '990' })).status, 202);
-    assert.equal((await op('POST', `/trades/${stuck.id}/settle`, { ...good, amountOutRaw: '10000' })).status, 202);
+    assert.equal((await op('POST', `/trades/${stuck.id}/settle`, { ...good, amountOutRaw: '9899' })).status, 202);
   });
 });

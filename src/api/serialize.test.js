@@ -69,6 +69,14 @@ test('tradeView shows a stuck pending trade and its error, scrubbed; a normal tr
   assert.deepEqual([n.stuck, n.error], [false, null]);
 });
 
+test('tradeView shows who settled a trade the operator settled (settledBy), never the reason they gave; any other trade has settledBy null', () => {
+  const base = { id: 3, mode: 'live', side: 'buy', status: 'filled', amountInRaw: '1', amountOutRaw: '2', at: new Date(NOW) };
+  const t = tradeView({ ...base, settledBy: 'operator', settleReason: 'read on the explorer' }, POOL);
+  assert.equal(t.settledBy, 'operator');
+  assert.equal('settleReason' in t, false);
+  assert.equal(tradeView(base, POOL).settledBy, null);
+});
+
 test('limitsView never publishes a stored limit past the environment: values are re-clamped for display, missing ones filled', () => {
   const config = liveConfig({ HARD_MAX_TRADE_PCT: '6', MAX_TRADE_QUOTE: '50' });
   const { maxDrawdownPct, ...stored } = config.limits;

@@ -1283,3 +1283,35 @@ test('M-3: a corrupt stored limit is never replaced by the environment: an error
   assert.equal(state.limits.maxImpactBps, 100);
   assert.equal(await db.collection('trades').countDocuments({ mode: 'paper', status: 'filled' }), 1);
 });
+
+test('trade_settle: a settle that throws (a database error) is rejected settle_failed and logged; a kill queued behind it still applies, and the tick goes on', async () => {
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner }, switches: { swaps: true, funding: false } });
+  a.world.setHype(trading.address, 1000n * E18);
+  const decision = await insertDecision(db, { at: new Date(a.clock.now()), mode: 'live', outcome: 'live_pending', proposal: null, checks: [], tradeId: null, error: null });
+  const r = await runStep(earlierContext(a), { cycleId: `trade:${decision.id}`, leg: 'swap', step: 'swap', kind: 'transfer', cap: 21000n, build: async () => buildHypeTransfer({ to: W.owner, amount: 1n }) });
+  const t = await insertTrade(db, {
+    mode: 'live', decisionId: decision.id, side: 'buy', status: 'pending', amountInRaw: String(E18), expectedOutRaw: String(1000n * E18), minOutRaw: String(990n * E18),
+    impactBps: 1, txHash: r.hash, at: new Date(a.clock.now()), stuck: true, error: 'its fill could not be read after 10 attempts: no Swap log', resolveAttempts: 10,
+  });
+  await insertCommand(db, { type: 'trade_settle', body: { tradeId: t.id, amountOutRaw: String(995n * E18), reason: SETTLE_REASON }, by: 'ab12cd34' });
+  await insertCommand(db, { type: 'kill', body: { reason: 'stop now' }, by: 'ab12cd34' });
+  // The settle's read of the send ledger fails once.
+  const findSend = a.ctx.repo.findSend;
+  let failures = 1;
+  a.ctx.repo.findSend = async (key) => {
+    if (failures > 0) {
+      failures -= 1;
+      throw new Error('mongo down');
+    }
+    return findSend(key);
+  };
+  await lock(a);
+  await a.agent.tick();
+  const cmds = (await listCommands(db, { limit: 10 })).reverse();
+  assert.deepEqual(cmds.map((c) => [c.type, c.status, c.status === 'rejected' ? c.result.code : null]), [['trade_settle', 'rejected', 'settle_failed'], ['kill', 'applied', null]]);
+  assert.equal((await getState(db, a.config)).kill.reason, 'stop now');
+  const row = await db.collection('trades').findOne({ id: t.id });
+  assert.deepEqual([row.status, row.stuck], ['pending', true], 'nothing was settled');
+  assert.ok(a.log.lines.some((l) => l.level === 'error' && new RegExp(`settling trade #${t.id} failed: mongo down`).test(l.message)));
+  assert.equal(await db.collection('snapshots').countDocuments(), 1, 'the tick went on to its snapshot');
+});

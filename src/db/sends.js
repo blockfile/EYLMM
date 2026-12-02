@@ -5,6 +5,10 @@
 // (src/send/steps.js) is the only writer. `at` is a Date (ELYMM keeps times as Dates).
 const NO_ID = { projection: { _id: 0 } };
 
+// The key of a trade's send: a live trade's approval and swap are steps of its decision's swap leg
+// (src/exec/live.js). The agent and the server (a settle's check) read a trade's swap row by it.
+const tradeSendKey = (decisionId, step) => ({ cycleId: `trade:${decisionId}`, leg: 'swap', step });
+
 function createSendsRepo(db) {
   const sends = () => db.collection('sends');
 
@@ -53,4 +57,4 @@ function createSendsRepo(db) {
   return { recordSend, findSend, getSends, markDropSuspect, getUnsettledSends, getOrphanedSends };
 }
 
-module.exports = { createSendsRepo };
+module.exports = { createSendsRepo, tradeSendKey };

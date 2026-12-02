@@ -165,7 +165,9 @@ All of this is in `docs/API.md`:
 - **A stuck live trade.** A live trade whose fill still cannot be read after 10 tries is marked `stuck` (`GET /api/trades` shows `stuck` and `error`), and a `status` event says so (`reason` `trade_stuck`). It stays pending, so trading stays blocked until it settles.
   - **Settle it.** Look up its `txHash` on the explorer. If the swap succeeded, read what the trading wallet received (the token for a buy, the quote for a sell) and send `POST /api/operator/trades/<id>/settle` with `{"amountOutRaw": "<that amount, in the smallest unit>", "reason": "..."}`.
   - The agent books it as filled on its next tick, as it books a fill read from a receipt: the trade's recorded amount in, your amount out, and the receipt's gas (0 when the receipt can't be read, and the decision says so). The fee isn't known, so it is left out.
-  - The server refuses a trade that isn't stuck (`not_stuck`), one already settled (`already_settled`), and an amount under the trade's `minOutRaw` or over 10 times its `expectedOutRaw` (`invalid_amount`).
+  - The server and the agent refuse a trade that isn't stuck (`not_stuck`), one already settled (`already_settled`), and one whose swap isn't mined in the send ledger (`swap_not_mined`): a reverted, dropped or unsent swap is booked reverted by the agent itself. They also refuse an amount under the trade's `minOutRaw`, or 10 times it or more, which catches an appended digit (`invalid_amount`).
+  - If the agent fails while settling (a database error, say), the command is rejected `settle_failed` and the commands behind it still apply. Send it again.
+  - `GET /api/trades` shows `settledBy: "operator"` on a trade you settled.
 
 ## Learning
 

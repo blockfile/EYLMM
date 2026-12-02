@@ -75,10 +75,11 @@ Some errors add fields. `above_ceiling` adds `limit` and `ceiling`, and `below_f
 | 409 | `no_rollback_target` | A rollback with no `toId` when no other version was active before. |
 | 409 | `not_stuck` | A settle names a trade that is not live, or is pending but not stuck. |
 | 409 | `already_settled` | A settle names a trade that is no longer pending. |
+| 409 | `swap_not_mined` | A settle names a trade whose swap is not mined in the send ledger (reverted, dropped, refused, still on its way, or never sent). |
 | 413 | `too_large` | A body over 16 kB. |
 | 422 | `above_ceiling` | A limit above its hard ceiling (`PUT /api/operator/limits`). |
 | 422 | `below_floor` | A gap limit below its floor (`PUT /api/operator/limits`). |
-| 422 | `invalid_amount` | A settle's `amountOutRaw` is under the trade's `minOutRaw`, or over 10 times its `expectedOutRaw`. |
+| 422 | `invalid_amount` | A settle's `amountOutRaw` is under the trade's `minOutRaw`, or 10 times its `minOutRaw` or more; or the trade has no `minOutRaw` over 0 to check it against. |
 | 429 | `rate_limited` | Too many public requests from one address in a minute. Wait for the `retry-after` header (seconds). |
 | 429 | `too_many_streams` | `GET /api/stream` only: this address already has `SSE_MAX_PER_IP` streams open (default 5), or the server has `SSE_MAX_STREAMS` (default 200). Close a stream, or wait for the `retry-after` header (seconds). |
 | 500 | `internal` | Something went wrong on the server. The message never says what. |
@@ -663,7 +664,8 @@ Fills and reverts, newest first, paged by `id`. `mode` (`paper`, `live` or `shad
       "gasWei": "30000000000000",
       "gasHype": "0.00003",
       "stuck": false,
-      "error": null
+      "error": null,
+      "settledBy": null
     }
   ],
   "next": null
@@ -672,6 +674,7 @@ Fills and reverts, newest first, paged by `id`. `mode` (`paper`, `live` or `shad
 
 - `status`: `"filled"`, `"reverted"`, or `"pending"` (live: sent, with no receipt seen yet).
 - `stuck` and `error`: a live trade still `"pending"` whose fill could not be read after 10 tries (for example a receipt without its `Swap` log) is marked `stuck: true`, and `error` says why. It stays pending, and no new trade is made until it settles. A `status` event with `reason` `"trade_stuck"` comes with it. Look up its `txHash` on the explorer: when the swap succeeded, settle the trade with what the wallet received ([`POST /api/operator/trades/:id/settle`](#post-apioperatortradesidsettle)), and it is `"filled"` after the agent's next tick. Every other trade has `stuck: false` and `error: null`.
+- `settledBy`: `"operator"` on a stuck trade the operator settled, `null` on every other trade. The reason the operator gave is in the command (`GET /api/operator/commands`), not here.
 - `amountIn` and `amountOut`: what was paid and received. `quote` and `token` are the same two amounts by asset.
 - `price`: quote per token, fee included.
 - `expectedOut` and `slippageBps`: what the decision expected, and how far short the fill fell (negative is better).
@@ -1695,7 +1698,8 @@ Examples of `data`, one per type:
   "gasWei": "30000000000000",
   "gasHype": "0.00003",
   "stuck": false,
-  "error": null
+  "error": null,
+  "settledBy": null
 }
 ```
 
@@ -1961,16 +1965,17 @@ Body `{ "amountOutRaw": "41936425014203082236311", "reason": "…" }`. It settle
   - the live portfolio, the decision (`outcome` `"live_filled"`), and a `decision` and a `trade` event;
   - the gas comes from the receipt when it can be read. When it can't, the gas is booked as 0 and the decision's `error` says so;
   - the fee is not known, so the trade's `fee` is `null` and the portfolio's `feesQuote` does not count it.
-- The command's `result` is `{ "tradeId", "status": "filled", "amountOutRaw", "gasWei", "note" }`, where `note` is what the decision's `error` says.
+- The command's `result` is `{ "tradeId", "status": "filled", "amountOutRaw", "gasWei", "note" }`, where `note` is what the decision's `error` says. The trade then shows `settledBy: "operator"`.
 - It answers at once, and stores nothing, when it can't settle:
   - `404 unknown_trade`: there is no such trade;
   - `409 not_stuck`: the trade is not live, or it is pending but not yet stuck (the agent is still reading its fill);
   - `409 already_settled`: the trade is no longer pending;
   - `400 invalid_amount`: `amountOutRaw` is not a whole number over 0 written as a decimal string;
-  - `422 invalid_amount`: `amountOutRaw` is under the trade's `minOut` (the swap succeeded, so the router held it to at least that), or over 10 times its `expectedOut` (a typo);
+  - `422 invalid_amount`: `amountOutRaw` is under the trade's `minOut` (the swap succeeded, so the router held it to at least that), or 10 times its `minOut` or more. A true fill is at least `minOut`, so a digit appended to it always lands there, and a dropped digit falls under `minOut`. A trade with no `minOut` over 0 is refused too;
+  - `409 swap_not_mined`: the trade's swap is not mined in the agent's send ledger. A reverted, dropped or refused swap, or one never sent, received nothing, and the agent books it as reverted by itself. One still on its way is settled first;
   - `400 bad_request`: no `reason`, another field, or a `tradeId` in the body (the path names the trade).
-- The agent checks it all again when it applies the command. A trade that settled in between (its receipt read after all, or another settle) is rejected `already_settled`, and nothing is booked twice.
-- Settle only a swap that succeeded. A reverted swap received nothing, and the agent books it as reverted from its receipt.
+- The agent checks it all again when it applies the command, and also refuses `swap_not_mined` when the swap's receipt can be read and says it did not succeed. A trade that settled in between (its receipt read after all, or another settle) is rejected `already_settled`, and nothing is booked twice.
+- If settling fails on the agent's side (a database error, say), the command is rejected `settle_failed` with the error, the agent logs it, and the commands queued after it still apply. Send it again once the cause is gone. If the trade reads `"filled"` by then, the failure came while booking it, and a new settle is `already_settled`.
 
 ### `GET /api/operator/commands?limit=&before=`
 
