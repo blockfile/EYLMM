@@ -156,4 +156,9 @@ async function tradeStats(db, { mode, versionId = null, blockTimeNow, quoteDecim
   };
 }
 
-module.exports = { insertTrade, insertTradeOnce, getTrade, hasPendingTrade, unbookedTrades, markBooked, hasUnbookedTrade, tradesPage, tradeStats };
+// A trade whose executed path crossed own bands (stage 3 spec §A5.8): { bandIds, at }.
+async function markSelfCross(db, id, selfCross) {
+  await db.collection('trades').updateOne({ id }, { $set: { selfCross } });
+}
+
+module.exports = { markSelfCross, insertTrade, insertTradeOnce, getTrade, hasPendingTrade, unbookedTrades, markBooked, hasUnbookedTrade, tradesPage, tradeStats };

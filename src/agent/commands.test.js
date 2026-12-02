@@ -213,7 +213,7 @@ test('a live switch the environment forbids is rejected; one it allows is applie
   const on = liveConfig({ LIVE_SWAPS_ALLOWED: 'true' });
   const [a] = await run(on, ['live', { swaps: true }]);
   assert.equal(a.status, 'applied');
-  assert.deepEqual(a.result, { switches: { swaps: true, funding: false, learning: false } });
+  assert.deepEqual(a.result, { switches: { swaps: true, funding: false, learning: false, bands: true } });
   assert.equal((await getState(db, on)).switches.swaps, true);
 });
 
@@ -439,7 +439,7 @@ test('live.learning: applied when LEARN_AUTO_ALLOWED is true, rejected at the ag
   const on = liveConfig({ LEARN_AUTO_ALLOWED: 'true' });
   const [applied] = await run(on, ['live', { learning: true }]);
   assert.equal(applied.status, 'applied');
-  assert.deepEqual(applied.result, { switches: { swaps: false, funding: false, learning: true } });
+  assert.deepEqual(applied.result, { switches: { swaps: false, funding: false, learning: true, bands: true } });
   assert.equal((await getState(db, on)).switches.learning, true);
   const [offAgain] = await run(off, ['live', { learning: false }]);
   assert.equal(offAgain.status, 'applied');

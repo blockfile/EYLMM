@@ -145,3 +145,20 @@ test('ensureIndexes drops the old trades {mode, status} index that an earlier ve
   await ensureIndexes(db);
   assert.ok(find(await indexes(db, 'trades'), { mode: 1, status: 1, blockTime: -1, id: -1 }));
 });
+
+test('the band collections have the indexes of stage 3 spec §A11', async () => {
+  const db = mongo.db;
+  await ensureIndexes(db);
+  assert.equal(find(await indexes(db, 'bands'), { id: -1 }).unique, true);
+  assert.ok(find(await indexes(db, 'bands'), { mode: 1, status: 1 }));
+  assert.ok(find(await indexes(db, 'bands'), { mode: 1, liveAt: 1 }));
+  const tokenId = find(await indexes(db, 'bands'), { tokenId: 1 });
+  assert.equal(tokenId.unique, true);
+  assert.deepEqual(tokenId.partialFilterExpression, { mode: 'live', tokenId: { $type: 'string' } });
+  assert.equal(find(await indexes(db, 'band_posts'), { id: -1 }).unique, true);
+  assert.ok(find(await indexes(db, 'band_posts'), { mode: 1, status: 1 }));
+  assert.ok(find(await indexes(db, 'band_fills'), { mode: 1, blockTime: -1 }));
+  assert.ok(find(await indexes(db, 'band_fills'), { bandId: 1 }));
+  assert.equal(find(await indexes(db, 'band_moves'), { id: -1 }).unique, true);
+  assert.ok(find(await indexes(db, 'band_moves'), { status: 1 }));
+});

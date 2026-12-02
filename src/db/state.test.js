@@ -20,8 +20,9 @@ test('the first getState creates the defaults; limits are a copy of config.limit
   assert.deepEqual(s, {
     _id: 'agent',
     ingestCursor: null, ref: null,
-    switches: { swaps: false, funding: false, learning: false },
+    switches: { swaps: false, funding: false, learning: false, bands: true },
     strategy: { activeId: 'v1.0', shadowId: null, shadowStartedAt: null, probation: null },
+    bands: { hold: null, removeDue: null, ladder: null, lastPostAt: null, removedAt: null, unvaluedSince: null, summary: null },
     limits: { ...config.limits },
     pauses: { operator: null, daily_loss: null, barred: null, claude: null, limits_corrupt: null },
     kill: null,

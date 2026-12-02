@@ -82,4 +82,19 @@ async function poolVolumeSince(db, sinceBlockTime) {
   return { poolVolQuote: row ? row.pool : 0, ourVolQuote: row ? row.ours : 0 };
 }
 
-module.exports = { insertSwaps, fillSwapLiquidity, swapsSince, swapsPage, poolVolumeSince };
+// The swaps after a position `pos` ({ blockNumber, logIndex }) up to `toBlock`, oldest first: the
+// band book's fee cursor walks them (stage 3 spec §A7.4).
+function swapsAfter(db, pos, toBlock) {
+  return db.collection('swaps').find({
+    $or: [{ blockNumber: { $gt: pos.blockNumber, $lte: toBlock } }, { blockNumber: pos.blockNumber, logIndex: { $gt: pos.logIndex } }],
+  }, NO_ID).sort({ blockNumber: 1, logIndex: 1 }).toArray();
+}
+
+// The last swap at or before a position, or null: a swap's predecessor, and a landing price.
+function swapAtOrBefore(db, pos) {
+  return db.collection('swaps').find({
+    $or: [{ blockNumber: { $lt: pos.blockNumber } }, { blockNumber: pos.blockNumber, logIndex: { $lte: pos.logIndex } }],
+  }, NO_ID).sort({ blockNumber: -1, logIndex: -1 }).limit(1).next();
+}
+
+module.exports = { swapsAfter, swapAtOrBefore, insertSwaps, fillSwapLiquidity, swapsSince, swapsPage, poolVolumeSince };

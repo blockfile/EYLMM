@@ -60,6 +60,17 @@ async function ensureIndexes(db) {
     c('commands').createIndex({ status: 1, id: 1 }),
     c('events').createIndex({ seq: 1 }, { unique: true }),
     c('events').createIndex({ at: 1 }, { expireAfterSeconds: DAY_SEC }),
+    // Stage 3 spec §A11: the band collections. tokenIds are decimal strings (Part B).
+    c('bands').createIndex({ id: -1 }, { unique: true }),
+    c('bands').createIndex({ mode: 1, status: 1 }),
+    c('bands').createIndex({ mode: 1, liveAt: 1 }),
+    c('bands').createIndex({ tokenId: 1 }, { unique: true, partialFilterExpression: { mode: 'live', tokenId: { $type: 'string' } } }),
+    c('band_posts').createIndex({ id: -1 }, { unique: true }),
+    c('band_posts').createIndex({ mode: 1, status: 1 }),
+    c('band_fills').createIndex({ mode: 1, blockTime: -1 }),
+    c('band_fills').createIndex({ bandId: 1 }),
+    c('band_moves').createIndex({ id: -1 }, { unique: true }),
+    c('band_moves').createIndex({ status: 1 }),
     c('strategies').createIndex({ seq: -1 }, { unique: true }),
     c('strategies').createIndex({ status: 1 }), // versionsWithStatus
     // The learner's cycles (stage 2 spec 12): pages and the notebook by seq, the day's learning spend

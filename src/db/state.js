@@ -1,6 +1,9 @@
 'use strict';
 
 const STATE_ID = 'agent';
+// The band state a stage 3 document starts with (spec §A2). Defined here, not in src/bands/, because
+// the learner loads this file and must load no band code; src/bands/state.js imports it.
+const BANDS_DEFAULT = Object.freeze({ hold: null, removeDue: null, ladder: null, lastPostAt: null, removedAt: null, unvaluedSince: null, summary: null });
 // limits_corrupt: a stored runtime limit that is not a valid number (the agent sets it at start;
 // only a `limits` command that leaves every limit valid clears it).
 const PAUSE_KEYS = ['operator', 'daily_loss', 'barred', 'claude', 'limits_corrupt'];
@@ -9,8 +12,9 @@ function defaultState(config) {
   return {
     ingestCursor: null,
     ref: null,
-    switches: { swaps: false, funding: false, learning: false },
+    switches: { swaps: false, funding: false, learning: false, bands: true },
     strategy: { activeId: 'v1.0', shadowId: null, shadowStartedAt: null, probation: null },
+    bands: { ...BANDS_DEFAULT },
     limits: { ...config.limits },
     pauses: { operator: null, daily_loss: null, barred: null, claude: null, limits_corrupt: null },
     kill: null,
@@ -59,4 +63,4 @@ function activePauses(state, nowMs) {
   return out;
 }
 
-module.exports = { getState, patchState, activePauses, defaultState, PAUSE_KEYS, STATE_ID };
+module.exports = { getState, patchState, activePauses, defaultState, BANDS_DEFAULT, PAUSE_KEYS, STATE_ID };
