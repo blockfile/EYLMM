@@ -1,6 +1,6 @@
 'use strict';
 const { nextSeq } = require('./counters');
-const { pageSize } = require('./decisions');
+const { pageSize, cursorOf } = require('./decisions');
 const { STATE_ID } = require('./state');
 
 // The learner's documents (stage 2 spec 10, 12). `learning_cycles` holds one document per cycle,
@@ -66,10 +66,8 @@ const latestFinishedCycle = (db, { projection = null } = {}) => db.collection(CY
 // Newest first; `before` is a cycle's seq. limit 1..200, default 50 (stage 1's paging).
 async function cyclesPage(db, { limit = 50, before = null, projection = null } = {}) {
   const filter = {};
-  if (before !== null && before !== undefined && before !== '') {
-    if (!Number.isInteger(Number(before))) throw new Error('before: not a cycle seq');
-    filter.seq = { $lt: Number(before) };
-  }
+  const cursor = cursorOf(before, 'cycle');
+  if (cursor !== null) filter.seq = { $lt: cursor };
   return db.collection(CYCLES).find(filter, withProjection(projection)).sort({ seq: -1 }).limit(pageSize(limit)).toArray();
 }
 

@@ -61,3 +61,9 @@ test('decisionsPage without a mode leaves shadow decisions out; mode shadow list
   assert.deepEqual((await decisionsPage(db, { before: l.id })).map((d) => d.id), [p.id]);
   assert.deepEqual((await decisionsPage(db, { mode: 'shadow' })).map((d) => d.id), [w.id, s.id]);
 });
+
+test('decisionsPage refuses a before that is empty, zero or not a whole id', async () => {
+  for (const before of ['', 0, '0', -1, 1.5, 'abc', '1e3', NaN]) {
+    await assert.rejects(decisionsPage(db, { before }), /before: not a decision cursor/, `before ${JSON.stringify(before)}`);
+  }
+});

@@ -66,7 +66,7 @@ test('the unfinished, latest and latest finished cycles, the notebook\'s last fi
   assert.deepEqual((await L.cyclesPage(db)).map((c) => c.seq), [5, 4, 3, 2, 1]);
   assert.deepEqual((await L.cyclesPage(db, { limit: 2 })).map((c) => c.seq), [5, 4]);
   assert.deepEqual((await L.cyclesPage(db, { limit: 2, before: 4 })).map((c) => c.seq), [3, 2]);
-  await assert.rejects(L.cyclesPage(db, { before: 'x' }), /before: not a cycle seq/);
+  await assert.rejects(L.cyclesPage(db, { before: 'x' }), /before: not a cycle cursor/);
   await L.patchCycle(db, 'c5', { status: 'finished' });
   assert.equal(await L.unfinishedCycle(db), null);
 });
@@ -165,4 +165,10 @@ test('the trial reads: a row\'s settled fills, the snapshots\' mids, loss blocks
   assert.equal(await L.liveInWindow(db, T0, T0 + 3 * HOUR), false);
   await db.collection('decisions').insertOne({ id: 3, at: new Date(T0 + 2 * HOUR), mode: 'live', outcome: 'wait' });
   assert.equal(await L.liveInWindow(db, T0, T0 + 3 * HOUR), true);
+});
+
+test('cyclesPage refuses a before that is empty, zero or not a whole seq', async () => {
+  for (const before of ['', 0, '0', -1, 1.5, 'abc']) {
+    await assert.rejects(L.cyclesPage(db, { before }), /before: not a cycle cursor/, `before ${JSON.stringify(before)}`);
+  }
 });

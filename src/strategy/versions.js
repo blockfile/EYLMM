@@ -1,6 +1,6 @@
 'use strict';
 const { nextSeq } = require('../db/counters');
-const { pageSize } = require('../db/decisions');
+const { pageSize, cursorOf } = require('../db/decisions');
 const { PARAMS, baselineParams, rangesFor, validateParams } = require('./params');
 
 // The `strategies` collection (stage 2 spec 3.2): one document per version, immutable except for
@@ -196,10 +196,8 @@ async function setVersionStatus(db, id, status, extra = {}) {
 // `projection` leaves out what a reader never uses (the API's list: the per-day replay rows).
 async function versionsPage(db, { limit, before = null, projection = null } = {}) {
   const filter = {};
-  if (before !== null && before !== undefined) {
-    if (!Number.isInteger(Number(before))) throw new Error('before: not a version seq');
-    filter.seq = { $lt: Number(before) };
-  }
+  const cursor = cursorOf(before, 'version');
+  if (cursor !== null) filter.seq = { $lt: cursor };
   return coll(db).find(filter, projection ? { projection } : {}).sort({ seq: -1 }).limit(pageSize(limit)).toArray();
 }
 

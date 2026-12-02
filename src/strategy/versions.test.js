@@ -211,7 +211,7 @@ test('versionsPage is newest first, limited 1..200, and pages with before (a seq
   assert.equal((await versionsPage(db, { limit: 0 })).length, 6, 'limit 0 is not a valid limit: the default applies');
   assert.equal((await versionsPage(db, { limit: 1000 })).length, 6);
   assert.deepEqual(await versionsPage(db), (await versionsPage(db, {})), 'called without options');
-  await assert.rejects(versionsPage(db, { before: 'abc' }), /before: not a version seq/);
+  await assert.rejects(versionsPage(db, { before: 'abc' }), /before: not a version cursor/);
 });
 
 test('versionsPage takes a projection: the API\'s list leaves the per-day replay rows in MongoDB', async () => {
@@ -428,4 +428,10 @@ test('latestRetired: the latest by retiredAt, then seq, leaving out excludeId; n
   assert.equal((await latestRetired(db, 'v1.0'))._id, c._id, 'same retiredAt: the higher seq');
   assert.equal((await latestRetired(db, c._id))._id, b._id);
   assert.equal((await latestRetired(db, null))._id, c._id);
+});
+
+test('versionsPage refuses a before that is empty, zero or not a whole seq', async () => {
+  for (const before of ['', 0, '0', -1, 1.5, 'abc']) {
+    await assert.rejects(versionsPage(db, { before }), /before: not a version cursor/, `before ${JSON.stringify(before)}`);
+  }
 });
