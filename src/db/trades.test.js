@@ -68,6 +68,43 @@ test('a pending sell counts as a sell now but never lowers net buying', async ()
   assert.equal(s.ourVol60mQuote, 19);
 });
 
+// Final review item 1: a filled trade booked with no block time (an operator settle that could not
+// read it, before the settle always gave one) dropped out of every window and gap: the recent query
+// never matches null, and the last-side sort puts null last. It counts by its own `at`, and as now
+// when that is not a time either. A reverted one moved nothing, and stays uncounted as before.
+test('a filled trade with no block time counts by its at: the last buy, in the hour, in net buying; unknown at too, as now', async () => {
+  const atSec = (sec) => new Date(sec * 1000);
+  await insertTrade(db, trade({ blockTime: NOW - 4000, quoteRaw: q(10) }));
+  await insertTrade(db, trade({ side: 'sell', blockTime: NOW - 2000, quoteRaw: q(4) }));
+  await insertTrade(db, trade({ blockTime: null, blockNumber: null, at: atSec(NOW - 100), quoteRaw: q(3), impactBps: 7 }));
+  await insertTrade(db, trade({ status: 'reverted', blockTime: null, at: atSec(NOW - 50), quoteRaw: '0', amountInRaw: q(5) }));
+  let s = await stats();
+  assert.deepEqual(s, {
+    lastBuyAt: atSec(NOW - 100),
+    lastSellAt: atSec(NOW - 2000),
+    lastTradeAt: atSec(NOW - 100),
+    tradesLastHour: 2,
+    ourImpact60mBps: 7,
+    ourVol60mQuote: 7,
+    netBuy24hQuote: 9,
+  });
+
+  // Any blockTime that is not a finite number is unknown: a sell with NaN counts by its at; one
+  // with no at that is a time counts as now.
+  await insertTrade(db, trade({ side: 'sell', blockTime: Number.NaN, at: atSec(NOW - 30), quoteRaw: q(2) }));
+  s = await stats();
+  assert.deepEqual([s.lastSellAt, s.lastTradeAt, s.tradesLastHour, s.netBuy24hQuote], [atSec(NOW - 30), atSec(NOW - 30), 3, 7]);
+  await insertTrade(db, trade({ side: 'sell', blockTime: 'soon', at: null, quoteRaw: q(1) }));
+  s = await stats();
+  assert.deepEqual([s.lastSellAt, s.lastTradeAt, s.tradesLastHour, s.netBuy24hQuote], [atSec(NOW), atSec(NOW), 4, 6]);
+
+  // One older than the day by its at is still the last sell, and in no window.
+  await db.collection('trades').deleteMany({});
+  await insertTrade(db, trade({ side: 'sell', blockTime: null, at: atSec(NOW - 90000), quoteRaw: q(8) }));
+  s = await stats();
+  assert.deepEqual([s.lastSellAt, s.lastTradeAt, s.tradesLastHour, s.netBuy24hQuote], [atSec(NOW - 90000), atSec(NOW - 90000), 0, 0]);
+});
+
 test('no trades yet gives nulls and zeros', async () => {
   assert.deepEqual(await stats(), { lastBuyAt: null, lastSellAt: null, lastTradeAt: null, tradesLastHour: 0, ourImpact60mBps: 0, ourVol60mQuote: 0, netBuy24hQuote: 0 });
 });

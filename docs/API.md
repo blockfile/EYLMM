@@ -680,10 +680,11 @@ Fills and reverts, newest first, paged by `id`. `mode` (`paper`, `live` or `shad
 - `price`: quote per token, fee included.
 - `expectedOut` and `slippageBps`: what the decision expected, and how far short the fill fell (negative is better).
 - `fee`: Montra's fee, in the quote. It is `null` on a trade the operator settled: the operator gives only what the wallet received.
-- `gasWei` and `gasHype`: the gas paid. A paper trade books what the same swap would cost. A trade the operator settled books its receipt's gas, or `"0"` when the receipt could not be read (its `blockNumber` and `blockTime` are then `null`).
+- `gasWei` and `gasHype`: the gas paid. A paper trade books what the same swap would cost. A trade the operator settled books its receipt's gas, or `"0"` when the receipt could not be read (its `blockNumber` is then `null`).
+- `blockTime` and `at`: when the fill landed, its block's time (`at` is the same time; a `"pending"` trade's `at` is when it was sent). A filled trade always has a `blockTime`. One the operator settled whose block's time could not be read is booked at the latest block's time, or else at its own time plus `DEADLINE_SEC`: the latest the swap can have been mined, so the risk checks count it as a recent trade. The decision's `error` says so.
 - `txHash`: the Elysium transaction of a live trade. It is `null` on paper.
 - `versionId`: the strategy version that made the decision. `null` on a trade from before versions existed.
-- `markouts`: how the pool's price moved after the fill, in bps, positive when good for us: `m1`, `m5` and `m30` are 1, 5 and 30 minutes later. The learner writes them in its next cycle (every `LEARN_EVERY_HOURS`, default 24) once all three are due; `null` until then. They stay `null` for good when they could not be computed by the time the trade is older than `LEARN_WINDOW_DAYS` plus a day (no swap recorded at or before one of the three times).
+- `markouts`: how the pool's price moved after the fill, in bps, positive when good for us: `m1`, `m5` and `m30` are 1, 5 and 30 minutes later. The learner writes them in its next cycle (every `LEARN_EVERY_HOURS`, default 24) once all three are due; `null` until then. They stay `null` for good when they could not be computed by the time the trade is older than `LEARN_WINDOW_DAYS` plus a day (no swap recorded at or before one of the three times), and on a settled trade booked at the latest time it can have been mined (see `blockTime`): its real time is not known.
 - `costBps`: what the fill cost against the pool's mid at the decision, in bps, fee and impact included (negative when it did better than the mid). Written by the learner's next cycle; `null` until then, and when it cannot be measured.
 
 ### `GET /api/pnl?mode=`
@@ -1969,6 +1970,7 @@ Body `{ "amountOutRaw": "41936425014203082236311", "reason": "…" }`. It settle
   - the trade pays its recorded `amountIn` and receives `amountOutRaw`;
   - the live portfolio, the decision (`outcome` `"live_filled"`), and a `decision` and a `trade` event;
   - the gas comes from the receipt when it can be read. When it can't, the gas is booked as 0 and the decision's `error` says so;
+  - the time is its block's. When that can't be read, the trade is booked at the latest block's time, or else at its own time plus `DEADLINE_SEC`: the latest the swap can have been mined, so the risk checks (the gaps, trades per hour, net buying) count it as a recent trade. The decision's `error` says so, and the learner takes no `markouts` from it;
   - the fee is not known, so the trade's `fee` is `null` and the portfolio's `feesQuote` does not count it.
 - The command's `result` is `{ "tradeId", "status": "filled", "amountOutRaw", "gasWei", "note" }`, where `note` is what the decision's `error` says. The trade then shows `settledBy: "operator"`.
 - It answers at once, and stores nothing, when it can't settle:
@@ -1980,6 +1982,7 @@ Body `{ "amountOutRaw": "41936425014203082236311", "reason": "…" }`. It settle
   - `409 swap_not_mined`: the trade's swap is not mined in the agent's send ledger. A reverted, dropped or refused swap, or one never sent, received nothing, and the agent books it as reverted by itself. One still on its way is settled first;
   - `400 bad_request`: no `reason`, another field, or a `tradeId` in the body (the path names the trade).
 - The agent checks it all again when it applies the command, and also refuses `swap_not_mined` when the swap's receipt can be read and says it did not succeed. A trade that settled in between (its receipt read after all, or another settle) is rejected `already_settled`, and nothing is booked twice.
+- When no time can be read to book the trade at (neither its block, nor the latest block, nor its own time with `DEADLINE_SEC`), the agent rejects the command `settle_failed` and books nothing: a trade with no time would count in no risk check. Send it again once the node answers.
 - If settling fails on the agent's side (a database error, say), the command is rejected `settle_failed` with the error, the agent logs it, and the commands queued after it still apply. Send it again once the cause is gone. If the trade reads `"filled"` by then, the failure came while booking it, and a new settle is `already_settled`.
 
 ### `GET /api/operator/commands?limit=&before=`

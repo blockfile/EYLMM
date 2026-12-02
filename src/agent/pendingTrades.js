@@ -78,9 +78,10 @@ function createPendingTrades({ db, config, log, now, ctxs }) {
   // operator read its wallet received (settleStuckTrade), and booked as a fill read from its receipt
   // is. It reads the chain through the trading context, as resolvePendingTrades does, so with no
   // trading key there is no settleTrade and the command waits. → { result } (the command's), or
-  // { reject } with nothing booked: the trade settled meanwhile, or its swap was not mined.
+  // { reject } with nothing booked: the trade settled meanwhile, its swap was not mined, or no time
+  // could be read to book it at (DEADLINE_SEC bounds the last fallback: final review item 1).
   async function settleTrade({ tradeId, amountOutRaw, reason }) {
-    const done = await settleStuckTrade({ ctx: ctxs.trading, db, poolInfo, tradeId, amountOutRaw, reason });
+    const done = await settleStuckTrade({ ctx: ctxs.trading, db, poolInfo, tradeId, amountOutRaw, reason, deadlineSec: config.engine.deadlineSec });
     if (done.refused) return { reject: done.refused };
     await bookFinished([done]);
     const { trade, note } = done;

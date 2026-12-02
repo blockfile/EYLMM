@@ -33,9 +33,12 @@ function midAt(swapsSorted, tSec, poolInfo) {
 }
 
 const sign = (side) => (side === 'buy' ? 1 : -1);
+// A trade the operator settled without its block's time is booked at the latest time it can have
+// been mined (blockTimeFrom 'settle'; final review item 1), not when it was: it gets no markouts.
+const timeEstimated = (t) => t.blockTimeFrom === 'settle';
 
 function markoutsFor(trade, swapsSorted, poolInfo) {
-  if (!trade || trade.status !== 'filled' || !(trade.price > 0) || !finite(trade.blockTime)) return null;
+  if (!trade || trade.status !== 'filled' || !(trade.price > 0) || !finite(trade.blockTime) || timeEstimated(trade)) return null;
   const out = {};
   for (const [key, secs] of HORIZONS) {
     const later = midAt(swapsSorted, trade.blockTime + secs, poolInfo);
@@ -67,11 +70,12 @@ const GIVE_UP_EXTRA_SEC = 86400; // markouts still missing a day past the window
 // horizons are due. Markouts still missing once the trade is older than the window plus a day
 // (no swap at or before a horizon, say) are set to null and never tried again (final review item
 // 11): the measurement reads only the window, and each try made the swap query reach back to the
-// oldest such trade, without bound. Returns the number of trades updated.
+// oldest such trade, without bound. A trade booked at a settle's time (timeEstimated) is given up
+// on at once. Returns the number of trades updated.
 async function writeTradeMeasures({ db, poolInfo, nowSec, windowDays }) {
   if (!(Number.isFinite(windowDays) && windowDays > 0)) throw new Error(`writeTradeMeasures: windowDays must be above 0, got ${windowDays}`);
   const giveUpBefore = nowSec - windowDays * 86400 - GIVE_UP_EXTRA_SEC;
-  const givenUp = (t) => finite(t.blockTime) && t.blockTime < giveUpBefore;
+  const givenUp = (t) => timeEstimated(t) || (finite(t.blockTime) && t.blockTime < giveUpBefore);
   const col = db.collection('trades');
   const trades = await col.find({ status: 'filled', $or: [{ markouts: { $exists: false } }, { costBps: { $exists: false } }] }).toArray();
   if (!trades.length) return 0;

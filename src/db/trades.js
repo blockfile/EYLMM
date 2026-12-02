@@ -50,33 +50,55 @@ async function tradesPage(db, { mode = null, limit = 50, before = null } = {}) {
   return db.collection('trades').find(pageFilter({ mode, before }, 'trade')).sort({ id: -1 }).limit(pageSize(limit)).toArray();
 }
 
+// A block time MongoDB can range over: a finite number (no null, NaN, ±Infinity, text or Date).
+const FINITE = { $gt: -Infinity, $lt: Infinity };
+
 // The inputs of the integrity checks, on the chain's clock (blockTimeNow). A pending trade may
 // land at any moment, so it counts as landing now. A reverted trade moved nothing: it counts only
 // as an attempt (tradesLastHour, lastTradeAt). nowMs is accepted for the skeleton's signature.
 // Only trades of `mode` count, so the paper and live checks never see a shadow trade (stage 2 spec
 // 4.2); the shadow passes its `versionId` as well, and counts only that version's trades.
+// A filled trade whose blockTime is not a finite number (one an operator settle booked before it
+// always gave one a time; final review item 1) counts by its own `at`, and as landing now when that
+// is not a time either: unknown means now, as for a pending trade. It would otherwise drop out of
+// every window (no range matches null) and of the last-side lookups (null sorts last).
 async function tradeStats(db, { mode, versionId = null, nowMs, blockTimeNow, quoteDecimals }) {
   const col = db.collection('trades');
   const scope = versionId === null || versionId === undefined ? { mode } : { mode, versionId };
   const at = (sec) => new Date(sec * 1000);
-  async function lastOf(filter, settled) {
-    if (await col.findOne({ ...scope, ...filter, status: 'pending' })) return at(blockTimeNow);
-    const t = await col.findOne({ ...scope, ...filter, status: { $in: settled } }, { sort: { blockTime: -1, id: -1 } });
-    return t ? at(t.blockTime) : null;
-  }
+  const timeOf = (t) => {
+    if (t.status === 'pending') return blockTimeNow;
+    if (Number.isFinite(t.blockTime)) return t.blockTime;
+    const ms = t.at instanceof Date ? t.at.getTime() : NaN;
+    return Number.isFinite(ms) ? ms / 1000 : blockTimeNow;
+  };
   const quoteOf = (t) => {
     const q = big(t.quoteRaw);
     if (q > 0n) return toNum(q, quoteDecimals);
     return toNum(t.side === 'buy' ? big(t.amountInRaw) : big(t.expectedOutRaw), quoteDecimals);
   };
 
-  const recent = await col.find({ ...scope, $or: [{ status: 'pending' }, { blockTime: { $gt: blockTimeNow - 86400 } }] }).toArray();
+  // Every untimed filled trade comes too, whatever its `at`: it may still be the last of its side.
+  const recent = await col.find({
+    ...scope,
+    $or: [{ status: 'pending' }, { blockTime: { $gt: blockTimeNow - 86400, $lt: Infinity } }, { status: 'filled', $nor: [{ blockTime: FINITE }] }],
+  }).toArray();
+  const untimed = recent.filter((t) => t.status === 'filled' && !Number.isFinite(t.blockTime));
+  async function lastOf(filter, settled) {
+    if (await col.findOne({ ...scope, ...filter, status: 'pending' })) return at(blockTimeNow);
+    const t = await col.findOne({ ...scope, ...filter, status: { $in: settled }, blockTime: FINITE }, { sort: { blockTime: -1, id: -1 } });
+    const times = untimed.filter((u) => filter.side === undefined || u.side === filter.side).map(timeOf);
+    if (t) times.push(t.blockTime);
+    return times.length ? at(Math.max(...times)) : null;
+  }
+
   let tradesLastHour = 0;
   let ourImpact60mBps = 0;
   let ourVol60mQuote = 0;
   let netBuy24hQuote = 0;
   for (const t of recent) {
-    const time = t.status === 'pending' || !Number.isFinite(t.blockTime) ? blockTimeNow : t.blockTime;
+    const time = timeOf(t);
+    if (!(time > blockTimeNow - 86400)) continue; // untimed, and older than the day by its `at`
     const inHour = time > blockTimeNow - 3600;
     if (inHour) tradesLastHour += 1;
     if (t.status === 'reverted') continue;

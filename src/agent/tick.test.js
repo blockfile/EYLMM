@@ -1099,6 +1099,35 @@ test('trade_settle books a stuck trade once, with live swaps switched off too: a
   assert.equal((await eventsOf('trade', t.id)).length, 1, 'one trade event: settled once');
 });
 
+// Final review item 1: a settle never books a trade without a time. With no block readable while it
+// settles, the agent books it at the trade's own time plus DEADLINE_SEC (the latest the router could
+// have mined it), so the integrity checks count it as recent.
+test('trade_settle: with no block readable while it settles, the agent books the trade at its own time plus DEADLINE_SEC, marked, and the decision says so', async () => {
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner, DEADLINE_SEC: '45' }, switches: { swaps: false, funding: false } });
+  a.world.setHype(trading.address, 1000n * E18);
+  await lock(a);
+  await a.agent.tick(); // init, with the chain readable
+  const decision = await insertDecision(db, { at: new Date(a.clock.now()), mode: 'live', outcome: 'live_pending', proposal: null, checks: [], tradeId: null, error: null });
+  const r = await runStep(earlierContext(a), { cycleId: `trade:${decision.id}`, leg: 'swap', step: 'swap', kind: 'transfer', cap: 21000n, build: async () => buildHypeTransfer({ to: W.owner, amount: 1n }) });
+  const at = new Date(a.clock.now());
+  const t = await insertTrade(db, {
+    mode: 'live', decisionId: decision.id, side: 'buy', status: 'pending', amountInRaw: String(E18), expectedOutRaw: String(1000n * E18), minOutRaw: String(990n * E18),
+    impactBps: 1, txHash: r.hash, at, stuck: true, error: 'its fill could not be read after 10 attempts: no Swap log', resolveAttempts: 10,
+  });
+  await insertCommand(db, { type: 'trade_settle', body: { tradeId: t.id, amountOutRaw: String(995n * E18), reason: SETTLE_REASON }, by: 'ab12cd34' });
+  const real = a.world.rpc.call.bind(a.world.rpc);
+  a.world.rpc.call = async (m, args) => (m === 'eth_getTransactionReceipt' || m === 'eth_getBlockByNumber' ? Promise.reject(new Error('rpc down')) : real(m, args));
+  a.clock.advance(5000);
+  await lock(a);
+  await a.agent.tick();
+  const [cmd] = await listCommands(db, { limit: 1 });
+  assert.deepEqual([cmd.type, cmd.status], ['trade_settle', 'applied']);
+  const row = await db.collection('trades').findOne({ id: t.id });
+  assert.deepEqual([row.status, row.blockNumber, row.blockTime, row.blockTimeFrom], ['filled', null, at.getTime() / 1000 + 45, 'settle']);
+  const { error } = await db.collection('decisions').findOne({ id: decision.id });
+  assert.equal(error, 'settled by the operator; its receipt could not be read, so gas is booked as 0, and it is booked at its own time plus DEADLINE_SEC, 45 s (the router mines it no later)');
+});
+
 // ---- stage 1 parked items M-1, M-2, M-3 (hardening Task 4) ----
 
 // The test's db, with `method` of `collection` replaced by `fn(call, args)`: `call(...args)` is the

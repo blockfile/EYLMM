@@ -93,12 +93,16 @@ function fillFields({ poolInfo, side, fill, expectedOutRaw, minOutRaw, impactBps
 }
 
 // The fields of a mined swap whose fill its receipt's logs give (parseFill). Throws when the
-// receipt or its block cannot be read as a fill.
+// receipt or its block cannot be read as a fill. A fill is never booked without its block's time
+// (final review item 1): the integrity checks count a trade by it, so a block the node does not
+// return (null) leaves the trade pending, to be read again.
 async function filledFields(ctx, { poolInfo, side, receipt, ...facts }) {
   const fill = parseFill(receipt, { poolInfo, side });
+  const blockTime = await blockTimeOf(ctx, receipt.blockNumber);
+  if (!Number.isFinite(blockTime)) throw new LegError(`the swap was mined, but its block ${Number(BigInt(receipt.blockNumber))} could not be read`);
   return fillFields({
     poolInfo, side, fill, ...facts,
-    blockNumber: Number(BigInt(receipt.blockNumber)), blockTime: await blockTimeOf(ctx, receipt.blockNumber), gasWei: gasWeiOf(receipt),
+    blockNumber: Number(BigInt(receipt.blockNumber)), blockTime, gasWei: gasWeiOf(receipt),
   });
 }
 
@@ -305,6 +309,26 @@ async function receiptFacts(ctx, hash) {
   return { blockNumber, blockTime, gasWei };
 }
 
+// The time a settle books its trade at when the swap's block time cannot be read (final review
+// item 1): the latest the swap can have been mined, so the integrity checks count the trade as
+// recent rather than not at all. The latest block's time (the swap was mined at or before that
+// block); when it cannot be read either, the trade's own time plus `deadlineSec`, the deadline its
+// swap was built with (DEADLINE_SEC past the block read just before it was sent: the router
+// refuses it after that). → { blockTime, how } (`how` for the note), or null when neither is known.
+async function settleTimeOf(ctx, trade, deadlineSec) {
+  try {
+    const { timestamp } = await latestBlock(ctx.read);
+    if (Number.isFinite(timestamp) && timestamp > 0) return { blockTime: timestamp, how: 'the latest block\'s time (it was mined no later)' };
+  } catch {
+    // the trade's own time, below
+  }
+  const atMs = trade.at instanceof Date ? trade.at.getTime() : NaN;
+  if (Number.isFinite(atMs) && atMs > 0 && Number.isSafeInteger(deadlineSec) && deadlineSec > 0) {
+    return { blockTime: Math.ceil(atMs / 1000) + deadlineSec, how: `its own time plus DEADLINE_SEC, ${deadlineSec} s (the router mines it no later)` };
+  }
+  return null;
+}
+
 // trade_settle, the operator's command for a stuck live trade (its swap succeeded, but its fill
 // cannot be read from the receipt). It is filled with what the wallet received, `amountOutRaw`,
 // which the operator read on the explorer, for the amount the trade recorded paying. Its fields are
@@ -314,10 +338,14 @@ async function receiptFacts(ctx, hash) {
 // stay as history). Only from pending and stuck, as resolvePendingTrades books, and only a swap
 // that succeeded: its ledger row is mined (as settleRefusal checked it when the command was
 // planned; a mined row never changes), and its receipt, when it can be read, says so too.
+// It is never booked without a time (final review item 1): with its block's time unknown, it is
+// booked at settleTimeOf's (`deadlineSec` is config.engine.deadlineSec), marked blockTimeFrom
+// 'settle' (the learner takes no markouts from it), and the note says so. With no time at all it
+// is refused settle_failed, and the operator sends it again.
 // → { trade, outcome: 'live_filled', note } for the tick to book as it books resolvePendingTrades'
 // trades, or { refused: { code, message } } with nothing written: already_settled when the trade
-// is no longer pending and stuck (it settled meanwhile), swap_not_mined.
-async function settleStuckTrade({ ctx, db, poolInfo, tradeId, amountOutRaw, reason }) {
+// is no longer pending and stuck (it settled meanwhile), swap_not_mined, settle_failed.
+async function settleStuckTrade({ ctx, db, poolInfo, tradeId, amountOutRaw, reason, deadlineSec }) {
   const col = db.collection('trades');
   const open = { id: tradeId, mode: 'live', status: 'pending', stuck: true };
   const refused = (code, why) => ({ refused: { code, message: `trade #${tradeId} ${why}` } });
@@ -334,16 +362,25 @@ async function settleStuckTrade({ ctx, db, poolInfo, tradeId, amountOutRaw, reas
     ? { quoteRaw: paid, tokenRaw: got, feeRaw: null, creatorPartRaw: null }
     : { quoteRaw: got, tokenRaw: paid, feeRaw: null, creatorPartRaw: null };
   const chain = read || { blockNumber: null, blockTime: null, gasWei: 0n };
+  const estimate = Number.isFinite(chain.blockTime) ? null : await settleTimeOf(ctx, t, deadlineSec);
+  if (!Number.isFinite(chain.blockTime) && !estimate) {
+    return refused('settle_failed', 'cannot be given a time: its block and the latest block could not be read, nor its own time with DEADLINE_SEC, and a trade with no time would count in no integrity check; nothing was booked; send the settle again once the node answers');
+  }
   const fields = {
-    ...fillFields({ poolInfo, side: t.side, fill, expectedOutRaw: t.expectedOutRaw, minOutRaw: t.minOutRaw, impactBps: t.impactBps, hash: row.hash, ...chain }),
+    ...fillFields({
+      poolInfo, side: t.side, fill, expectedOutRaw: t.expectedOutRaw, minOutRaw: t.minOutRaw, impactBps: t.impactBps, hash: row.hash,
+      ...chain, blockTime: estimate ? estimate.blockTime : chain.blockTime,
+    }),
+    ...(estimate ? { blockTimeFrom: 'settle' } : {}),
     settledBy: 'operator',
     settleReason: reason,
   };
-  if (fields.blockTime) fields.at = atOf(fields, null);
+  fields.at = atOf(fields, null);
   const r = await col.updateOne(open, { $set: fields, $unset: { stuck: '', error: '' } });
   if (r.matchedCount !== 1) return settledMeanwhile();
   const { stuck: _stuck, error: _error, ...rest } = t;
-  const note = read ? 'settled by the operator; gas from its receipt' : 'settled by the operator; its receipt could not be read, so gas is booked as 0';
+  let note = read ? 'settled by the operator; gas from its receipt' : 'settled by the operator; its receipt could not be read, so gas is booked as 0';
+  if (estimate) note += `, and ${read ? 'its block\'s time could not be read, so ' : ''}it is booked at ${estimate.how}`;
   return { trade: { ...rest, ...fields }, outcome: 'live_filled', note };
 }
 

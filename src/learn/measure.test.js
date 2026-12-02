@@ -163,6 +163,24 @@ test('writeTradeMeasures: a trade with no swap before it keeps no markouts; a mi
   assert.equal(await writeTradeMeasures({ db, poolInfo, nowSec: 100000, windowDays: 30 }), 0); // costBps null is not retried; markouts stay absent
 });
 
+// Final review item 1: a trade the operator settled without its block's time is booked at the latest
+// time it can have been mined (blockTimeFrom 'settle'), not when it was: markouts from that moment
+// would measure the wrong prices. It gets none, at once, and is never read for again.
+test('writeTradeMeasures: a trade booked at the settle\'s time (blockTimeFrom settle) gets markouts null at once, and still its cost', async () => {
+  await insertSwaps(db, [sw(990, 1), sw(1030, 1.25), sw(1250, 1.5), sw(2000, 0.75)]);
+  const t = await seedFill({ mode: 'live', price: 1, mid: 0.8, blockTime: 1000 });
+  await db.collection('trades').updateOne({ id: t.id }, { $set: { blockTimeFrom: 'settle', settledBy: 'operator' } });
+  const doc = await db.collection('trades').findOne({ id: t.id });
+  assert.equal(markoutsFor(doc, [sw(990, 1), sw(1030, 1.25), sw(1250, 1.5), sw(2000, 0.75)], poolInfo), null);
+  const spy = spyDb(db);
+  assert.equal(await writeTradeMeasures({ db: spy.db, poolInfo, nowSec: 1000 + 1800 + DUE_GRACE_SEC, windowDays: 30 }), 1);
+  const after = await db.collection('trades').findOne({ id: t.id });
+  assert.equal(after.markouts, null);
+  near(after.costBps, 2500);
+  assert.deepEqual(spy.readsOf('swaps'), [], 'no swap is read for it');
+  assert.equal(await writeTradeMeasures({ db, poolInfo, nowSec: 1000 + 1800 + DUE_GRACE_SEC, windowDays: 30 }), 0, 'done with it');
+});
+
 // Final-review item 11: a trade whose markouts can never be computed (no swap at or before its
 // horizons) stayed unmeasured, so every cycle's swap query reached back to it, without bound.
 test('writeTradeMeasures: markouts that can never be computed are stored as null once the trade is older than the window plus a day, and never read for again', async () => {

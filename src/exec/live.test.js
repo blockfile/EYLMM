@@ -9,9 +9,12 @@ const { settleSend, runStep } = require('../send/steps');
 const { buildHypeTransfer } = require('../montra/trade');
 const { buildAllowlist, NotAllowedError } = require('../send/allowlist');
 const { createSendsRepo } = require('../db/sends');
+const { tradeStats } = require('../db/trades');
+const { opposite_side_gap: oppositeSideGap } = require('../risk/checks');
 const { liveSwap, resolvePendingTrades, settleStuckTrade, BarredError, STUCK_AFTER } = require('./live');
 const { startMongo } = require('../../test/helpers/mongo');
 const { fakeClock } = require('../../test/helpers/clock');
+const { riskCtx } = require('../../test/helpers/riskCtx');
 const { W, TRADING_KEY, liveWorld, liveConfig } = require('../../test/helpers/liveWorld');
 
 const trading = new Wallet(TRADING_KEY);
@@ -242,6 +245,29 @@ test('a swap mined but unreadable afterwards is pending with its hash, and resol
   assert.equal(done.outcome, 'live_filled');
 });
 
+// Final review item 1: a fill is never booked without its block's time, from the swap's own
+// receipt either (a node may answer null for a block it does not have yet): it stays pending, and
+// is re-read.
+test('a swap whose block the node does not return is left pending, never filled without a time; resolvePendingTrades books it once the block is read', async () => {
+  const { world, config, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  const decisionId = (nextDecision += 1);
+  const real = ctx.read.call.bind(ctx.read);
+  let blind = true;
+  ctx.read.call = async (m, a) => (blind && m === 'eth_getBlockByNumber' && a[0] !== 'latest' ? null : real(m, a));
+  const trade = await liveSwap({ ctx, db, poolInfo, proposal: proposal(world, 'buy', E18), decisionId, config });
+  assert.equal(trade.status, 'pending');
+  await db.collection('trades').insertOne({ ...trade, id: 9004 });
+  assert.equal((await resolvePendingTrades({ ctx, db, poolInfo })).find((d) => d.trade.id === 9004), undefined);
+  const row = await db.collection('trades').findOne({ id: 9004 });
+  assert.deepEqual([row.status, row.resolveAttempts], ['pending', 1]);
+  assert.match(row.resolveError, /^the swap was mined, but its block \d+ could not be read$/);
+  blind = false;
+  const done = (await resolvePendingTrades({ ctx, db, poolInfo })).find((d) => d.trade.id === 9004);
+  assert.equal(done.trade.status, 'filled');
+  assert.ok(Number.isFinite(done.trade.blockTime) && done.trade.blockTime > 0);
+});
+
 test('item 3: a pending trade whose fill cannot be read stays pending, counted, and never stops the others; at 10 tries it is stuck', async () => {
   const { world, poolInfo, ctx } = setup();
   world.setHype(trading.address, 10n * E18);
@@ -328,6 +354,7 @@ test('trade_settle: a stuck trade is booked filled with the operator\'s amount o
     assert.deepEqual([t.expectedOutRaw, t.minOutRaw, t.impactBps], [String(1000n * E18), String(990n * E18), 1.5]);
     assert.equal(t.gasWei, String(60_000n * 500_000_000n));
     assert.deepEqual([t.blockNumber, t.blockTime], [block, world.timeOf(block)]);
+    assert.equal('blockTimeFrom' in t, false, 'its own block\'s time: not marked');
     assert.equal(t.at.getTime(), t.blockTime * 1000);
     assert.equal(t.txHash, s.hash);
     assert.deepEqual([t.feeRaw, t.creatorPartRaw], [null, null], 'the fee is not known: the operator reads only what the wallet received');
@@ -339,28 +366,143 @@ test('trade_settle: a stuck trade is booked filled with the operator\'s amount o
   }
 });
 
-test('trade_settle: a receipt that cannot be read books gas 0 and the note says so; the trade keeps its time and has no block', async () => {
+// Final review item 1: a settled trade is never booked without a time. One booked with a null
+// blockTime fell out of every integrity window and gap, so the agent could trade the other side at
+// once and buy past MAX_NET_BUY_PCT_24H. With its block's time unknown, it is booked at the latest
+// time it can have been mined: the latest block's.
+test('trade_settle: a receipt that cannot be read books gas 0 and no block, at the latest block\'s time (blockTimeFrom settle), and the note says so', async () => {
   const { world, clock, poolInfo, ctx } = setup();
   world.setHype(trading.address, 10n * E18);
   const s = await stuckTrade({ ctx, clock, id: 9021, side: 'sell', amountInRaw: String(1000n * E18), expectedOutRaw: String(E18), minOutRaw: String((99n * E18) / 100n) });
+  clock.advance(30_000); // the chain has moved on past the swap's block
   const real = ctx.read.call.bind(ctx.read);
   ctx.read.call = async (m, a) => {
     if (m === 'eth_getTransactionReceipt') throw new Error('rpc down');
     return real(m, a);
   };
   try {
-    const done = await settleStuckTrade({ ctx, db, poolInfo, tradeId: 9021, amountOutRaw: String(E18), reason: 'read on the explorer' });
+    const done = await settleStuckTrade({ ctx, db, poolInfo, tradeId: 9021, amountOutRaw: String(E18), reason: 'read on the explorer', deadlineSec: 60 });
     assert.equal(done.outcome, 'live_filled');
-    assert.match(done.note, /its receipt could not be read, so gas is booked as 0/);
+    assert.equal(done.note, 'settled by the operator; its receipt could not be read, so gas is booked as 0, and it is booked at the latest block\'s time (it was mined no later)');
     const t = done.trade;
-    assert.deepEqual([t.status, t.gasWei, t.blockNumber, t.blockTime], ['filled', '0', null, null]);
-    assert.equal(t.at.getTime(), s.at.getTime(), 'no block time to take');
+    const latest = world.timeOf(world.head());
+    assert.deepEqual([t.status, t.gasWei, t.blockNumber, t.blockTime, t.blockTimeFrom], ['filled', '0', null, latest, 'settle']);
+    assert.equal(t.at.getTime(), latest * 1000, 'its time is the one it is booked at');
     assert.deepEqual([t.quoteRaw, t.tokenRaw], [String(E18), String(1000n * E18)], 'a sell pays the token and receives the quote');
     assert.equal(t.slippageBps, 0);
     assert.equal(t.txHash, s.hash);
-    assert.equal((await db.collection('trades').findOne({ id: 9021 })).gasWei, '0');
+    assert.deepEqual(await db.collection('trades').findOne({ id: 9021 }), t, 'stored as returned');
   } finally {
     await db.collection('trades').deleteMany({ id: 9021 });
+  }
+});
+
+test('trade_settle: a receipt whose block cannot be read books its gas and block number, at the latest block\'s time', async () => {
+  const { world, clock, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  const s = await stuckTrade({ ctx, clock, id: 9042 });
+  const block = Number(BigInt((await world.rpc.call('eth_getTransactionReceipt', [s.hash])).blockNumber));
+  clock.advance(30_000);
+  const real = ctx.read.call.bind(ctx.read);
+  ctx.read.call = async (m, a) => {
+    if (m === 'eth_getBlockByNumber' && a[0] !== 'latest') throw new Error('rpc down');
+    return real(m, a);
+  };
+  try {
+    const done = await settleStuckTrade({ ctx, db, poolInfo, tradeId: 9042, amountOutRaw: String(995n * E18), reason: 'x', deadlineSec: 60 });
+    assert.equal(done.note, 'settled by the operator; gas from its receipt, and its block\'s time could not be read, so it is booked at the latest block\'s time (it was mined no later)');
+    const t = done.trade;
+    assert.deepEqual([t.blockNumber, t.gasWei], [block, String(60_000n * 500_000_000n)]);
+    assert.deepEqual([t.blockTime, t.blockTimeFrom], [world.timeOf(world.head()), 'settle']);
+    assert.ok(t.blockTime > world.timeOf(block), 'later than its block: the latest it can have been mined');
+  } finally {
+    await db.collection('trades').deleteMany({ id: 9042 });
+  }
+});
+
+test('trade_settle: with no block readable at all, the trade is booked at its own time plus DEADLINE_SEC, the latest the router could have mined it', async () => {
+  const { world, clock, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  const real = ctx.read.call.bind(ctx.read);
+  // The settle's reads only: no receipt, and every block read fails, or answers null (a node that
+  // does not have the block).
+  const blind = (answer) => ({
+    ...ctx,
+    read: {
+      ...ctx.read,
+      call: async (m, a) => {
+        if (m === 'eth_getTransactionReceipt') throw new Error('rpc down');
+        if (m === 'eth_getBlockByNumber') {
+          if (answer === 'throw') throw new Error('rpc down');
+          return null;
+        }
+        return real(m, a);
+      },
+    },
+  });
+  const ids = [9043, 9044];
+  try {
+    for (const [i, answer] of ['throw', 'null'].entries()) {
+      const s = await stuckTrade({ ctx, clock, id: ids[i] });
+      const done = await settleStuckTrade({ ctx: blind(answer), db, poolInfo, tradeId: ids[i], amountOutRaw: String(995n * E18), reason: 'x', deadlineSec: 60 });
+      assert.equal(done.note, 'settled by the operator; its receipt could not be read, so gas is booked as 0, and it is booked at its own time plus DEADLINE_SEC, 60 s (the router mines it no later)', answer);
+      const t = done.trade;
+      assert.deepEqual([t.status, t.blockNumber, t.blockTime, t.blockTimeFrom], ['filled', null, s.at.getTime() / 1000 + 60, 'settle'], answer);
+      assert.equal(t.at.getTime(), (s.at.getTime() / 1000 + 60) * 1000);
+    }
+  } finally {
+    await db.collection('trades').deleteMany({ id: { $in: ids } });
+  }
+});
+
+test('trade_settle: with no time to book it at (no block readable, and no own time or deadline), the settle is refused settle_failed and nothing is written', async () => {
+  const { world, clock, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  const real = ctx.read.call.bind(ctx.read);
+  const blind = { ...ctx, read: { ...ctx.read, call: async (m, a) => (m === 'eth_getTransactionReceipt' || m === 'eth_getBlockByNumber' ? Promise.reject(new Error('rpc down')) : real(m, a)) } };
+  const cases = [[9045, { at: null }, 60], [9046, {}, undefined]];
+  try {
+    for (const [id, over, deadlineSec] of cases) {
+      await stuckTrade({ ctx, clock, id, over });
+      const before = await db.collection('trades').findOne({ id });
+      const out = await settleStuckTrade({ ctx: blind, db, poolInfo, tradeId: id, amountOutRaw: String(995n * E18), reason: 'x', deadlineSec });
+      assert.equal(out.refused.code, 'settle_failed', String(id));
+      assert.match(out.refused.message, new RegExp(`^trade #${id} cannot be given a time: .*nothing was booked; send the settle again once the node answers$`));
+      assert.deepEqual(await db.collection('trades').findOne({ id }), before, `${id}: still pending and stuck`);
+    }
+  } finally {
+    await db.collection('trades').deleteMany({ id: { $in: cases.map((c) => c[0]) } });
+  }
+});
+
+test('trade_settle: a buy settled with its receipt unread is the last buy at once: it counts in net buying and in the hour, and a sell waits out the opposite-side gap', async () => {
+  const { world, clock, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  const versionId = 'v1.77'; // this test's trades only: other tests leave live trades behind
+  const nowSec = () => world.timeOf(world.head());
+  // A live buy of 2 filled from its receipt two hours ago, and the stuck buy of 1 (its `at` an hour ago).
+  await db.collection('trades').insertOne({
+    id: 9050, mode: 'live', versionId, decisionId: (nextDecision += 1), side: 'buy', status: 'filled', blockNumber: 1, blockTime: nowSec() - 7200,
+    amountInRaw: String(2n * E18), quoteRaw: String(2n * E18), tokenRaw: String(2000n * E18), impactBps: 1, at: new Date((nowSec() - 7200) * 1000),
+  });
+  await stuckTrade({ ctx, clock, id: 9051, over: { versionId } });
+  const real = ctx.read.call.bind(ctx.read);
+  ctx.read.call = async (m, a) => {
+    if (m === 'eth_getTransactionReceipt') throw new Error('rpc down');
+    return real(m, a);
+  };
+  try {
+    await settleStuckTrade({ ctx, db, poolInfo, tradeId: 9051, amountOutRaw: String(995n * E18), reason: 'x', deadlineSec: 60 });
+    const stats = await tradeStats(db, { mode: 'live', versionId, nowMs: clock.now(), blockTimeNow: nowSec(), quoteDecimals: 18 });
+    assert.deepEqual(stats.lastBuyAt, new Date(nowSec() * 1000), 'the settled buy, not the one two hours ago');
+    assert.deepEqual([stats.tradesLastHour, stats.ourVol60mQuote, stats.netBuy24hQuote], [1, 1, 3]);
+    const sell = (blockTime) => oppositeSideGap(riskCtx({ proposal: { action: 'sell' }, poolRead: { blockTime }, lastBuyAt: stats.lastBuyAt }));
+    const blocked = sell(nowSec());
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.detail, /^last buy 0 s ago < 600 s$/);
+    assert.equal(sell(nowSec() + 600).ok, true, 'ten minutes on, a sell may go');
+  } finally {
+    await db.collection('trades').deleteMany({ id: { $in: [9050, 9051] } });
   }
 });
 
@@ -431,21 +573,22 @@ test('trade_settle: a readable receipt that says the swap did not succeed is ref
   }
 });
 
-test('trade_settle: a receipt whose block number or gas does not parse never throws: gas is booked 0 and the note says so', async () => {
+test('trade_settle: a receipt whose block number or gas does not parse never throws: gas is booked 0 and the note says so, at the latest block\'s time', async () => {
   const { world, clock, poolInfo, ctx } = setup();
   world.setHype(trading.address, 10n * E18);
-  const s = await stuckTrade({ ctx, clock, id: 9041 });
+  await stuckTrade({ ctx, clock, id: 9041 });
   const real = ctx.read.call.bind(ctx.read);
   ctx.read.call = async (m, a) => {
     const r = await real(m, a);
     return m === 'eth_getTransactionReceipt' && r ? { ...r, blockNumber: 'not a block' } : r;
   };
   try {
-    const done = await settleStuckTrade({ ctx, db, poolInfo, tradeId: 9041, amountOutRaw: String(995n * E18), reason: 'x' });
+    const done = await settleStuckTrade({ ctx, db, poolInfo, tradeId: 9041, amountOutRaw: String(995n * E18), reason: 'x', deadlineSec: 60 });
     assert.equal(done.outcome, 'live_filled');
-    assert.match(done.note, /its receipt could not be read, so gas is booked as 0/);
-    assert.deepEqual([done.trade.gasWei, done.trade.blockNumber, done.trade.blockTime], ['0', null, null]);
-    assert.equal(done.trade.at.getTime(), s.at.getTime());
+    assert.match(done.note, /its receipt could not be read, so gas is booked as 0, and it is booked at the latest block's time/);
+    const latest = world.timeOf(world.head());
+    assert.deepEqual([done.trade.gasWei, done.trade.blockNumber, done.trade.blockTime, done.trade.blockTimeFrom], ['0', null, latest, 'settle']);
+    assert.equal(done.trade.at.getTime(), latest * 1000);
   } finally {
     await db.collection('trades').deleteMany({ id: 9041 });
   }
