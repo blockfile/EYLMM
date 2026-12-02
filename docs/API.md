@@ -734,7 +734,7 @@ One mode's portfolio, valued at the latest tick. `mode` (`paper` or `live`) defa
 - `peakCapitalQuote`: the highest capital, for the drawdown limit.
 - `dayStartCapitalQuote`: capital at 00:00 UTC, for the daily-loss limit.
 
-  Funding is added to both when it is booked, and a return is taken from both, so neither counts as profit or loss. A return larger than either leaves it `0` (unset), and the next valuation sets it to the capital then.
+  Funding is added to both when it is booked, and a return is taken from both, so neither counts as profit or loss. A return larger than either leaves it `0` (unset), and the next valuation sets it to the capital then. While a live funding send may still land, both stay as they are (the wallet may already show money that is not booked yet), and the loss limits wait for the tick that books it.
 - `today`: today's running totals.
 
 ### `GET /api/pnl/daily?mode=&limit=&before=`

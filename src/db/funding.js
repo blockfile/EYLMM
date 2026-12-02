@@ -1,6 +1,7 @@
 'use strict';
 
-// Funding cycles (spec 6.2): { id, mode, at, status, claimedRaw, toTradingRaw, toOwnerRaw, steps, error }.
+// Funding cycles (spec 6.2): { id, mode, at, status, claimedRaw, toTradingRaw, toOwnerRaw, steps, error },
+// and in splitter mode collectRaw: what the collect was built to take, recorded before it is sent.
 // status: 'running' while a cycle is under way (or a send of it may still land), then 'done',
 // 'empty' (nothing came in) or 'failed'.
 const NO_ID = { projection: { _id: 0 } };

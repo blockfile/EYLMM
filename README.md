@@ -154,6 +154,7 @@ Every live action needs two keys turned on: one in the environment and one at ru
 
 **What funding books.** What reaches the trading wallet, and what the splitter-mode sweep returns to `OWNER_ADDRESS`, is booked on the live P&L row (`fundingQuote`). It is added to (or taken from) the day's starting capital and the peak, so it never counts as profit or loss.
 - **Each step is booked once.** A send held when its cycle stopped and mined later is booked when a later tick settles it. `GET /api/funding` then shows that cycle as `failed` (abandoned), and its step is booked all the same.
+- **While a funding send may still land,** the live row's day start and peak stay as they are, and the loss limits wait for the tick that books it: the wallet may already hold (or lack) money that is not booked yet. Nothing trades or sends meanwhile.
 - **A send that is mined and reverts** fails its cycle at once. It moved nothing but its gas.
 - **Each cycle lists every send it tried** in `steps`, with its hash and a status: `mined`, `held` (it may still land), `reverted` or `failed`.
 - **In splitter mode, `toTrading` is the collect.** `toOwner` may be larger, since the sweep returns the wallet's whole excess over the cap.
