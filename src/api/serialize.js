@@ -351,14 +351,17 @@ function commandView(c) {
 // The runtime limits and how far each may go: published so anyone can see how the agent is bounded.
 // The stored values are re-clamped to this environment first (clampLimits, as the agent does at
 // start), so a value past a ceiling lowered by a redeploy is never published, even before the agent
-// has restarted and saved the clamped limits.
+// has restarted and saved the clamped limits. A corrupt stored one (stage 1 parked M-3) is shown as
+// `corrupt: true` with no value: neither what is stored nor the environment's value is in force.
 function limitsView({ config, state }) {
-  const { limits } = clampLimits(state && state.limits, config);
+  const { limits, corrupt } = clampLimits(state && state.limits, config);
+  const bad = new Set(corrupt.map((c) => c.key));
   const out = {};
   for (const [k, b] of Object.entries(limitBounds(config))) {
+    const value = bad.has(k) ? { value: null, corrupt: true } : { value: limits[k] ?? null };
     out[k] = b.moreCareful === 'lower'
-      ? { value: limits[k] ?? null, moreCareful: 'lower', ceiling: b.ceiling, ceilingEnv: b.env }
-      : { value: limits[k] ?? null, moreCareful: 'higher', floor: b.floor, floorEnv: b.env };
+      ? { ...value, moreCareful: 'lower', ceiling: b.ceiling, ceilingEnv: b.env }
+      : { ...value, moreCareful: 'higher', floor: b.floor, floorEnv: b.env };
   }
   return { limits: out };
 }

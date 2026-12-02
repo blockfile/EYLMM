@@ -1,6 +1,7 @@
 'use strict';
 const os = require('os');
 const crypto = require('crypto');
+const { inspect } = require('util');
 const { getAddress } = require('ethers');
 const { HOOK } = require('../montra/abi');
 const { latestBlock, callView } = require('../montra/call');
@@ -37,7 +38,7 @@ const { insertTradeOnce, hasPendingTrade } = require('../db/trades');
 const { noteCommand } = require('../db/commands');
 const { insertDecision, updateDecision, decisionsPage } = require('../db/decisions');
 const { getPortfolio, savePortfolio, upsertDaily } = require('../db/portfolio');
-const { applyCommands, modeOf, fundingLive, emitStatus, clampLimits, applyRollback } = require('./commands');
+const { applyCommands, modeOf, fundingLive, emitStatus, clampLimits, corruptLimitsPause, applyRollback } = require('./commands');
 const { recover } = require('./recover');
 const { runShadow, strategyForVersion } = require('./shadow');
 const { REPEAT_MS, paperBalances, checkProposal, lossEffects, lossTrips, decisionSig } = require('./checkContext');
@@ -73,6 +74,8 @@ const strip = (doc) => {
 const rollbackDueOf = (state) => (state && state.strategy && state.strategy.rollbackDue) || null;
 const sameAddress = (a, b) => Boolean(a && b) && getAddress(a) === getAddress(b);
 const isBarred = (err) => err instanceof BarredError || (err instanceof SendError && err.code === 'barred');
+// An applied resume that cleared a kill (applyCommands' list of what it finished).
+const clearedKill = (c) => c.type === 'resume' && c.status === 'applied' && Boolean(c.result) && Array.isArray(c.result.cleared) && c.result.cleared.includes('kill');
 const publicPool = (p) => ({
   token: p.token, poolId: p.poolId, hook: p.hook, quote: p.quote, quoteIsNative: p.quoteIsNative, quoteIsCurrency0: p.quoteIsCurrency0,
   quoteSymbol: p.quoteSymbol, tokenSymbol: p.tokenSymbol, quoteDecimals: p.quoteDecimals, tokenDecimals: p.tokenDecimals,
@@ -127,6 +130,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // Spec 5.2: with a trading key and live swaps allowed, the fee recipient must never be the trading wallet.
   const guardRecipient = Boolean(tradingAddress) && config.live.swapsAllowed;
   let lastRecipientCheck = -Infinity;
+  let recipientRecheck = false; // a resume cleared a kill: the recipient is read before anything is sent
+  let starting = null; // start()'s way in (startUp), while it runs: stop() waits for it
   let lastWritten = { sig: null, at: 0 };
   let stopping = false;
   let lockLost = false;
@@ -238,24 +243,30 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
 
   // The fee recipient can be changed on chain at any time, so it is read again at least every
   // RECIPIENT_CHECK_MS. Once it is the trading wallet, the agent kills itself (by: 'agent'); a read
-  // that fails is retried on the next tick.
+  // that fails is retried on the next tick. After a resume that cleared a kill (recipientRecheck,
+  // stage 1 parked M-2) it is read on that tick, before any send, rather than up to 10 min later:
+  // still the trading wallet, the agent kills itself again. Until that read succeeds the last one
+  // stands, so nothing is sent (fail closed). → false while nothing may be sent for that reason.
   async function watchRecipient(nowMs) {
-    if (!guardRecipient || nowMs - lastRecipientCheck < RECIPIENT_CHECK_MS) return;
+    if (!guardRecipient) return true;
+    if (!recipientRecheck && nowMs - lastRecipientCheck < RECIPIENT_CHECK_MS) return true;
     let isTrading;
     try {
       isTrading = await recipientIsTrading(poolInfo);
     } catch (err) {
-      log.warn(`reading the pool's fee recipient failed: ${err.message}; tried again next tick`);
-      return;
+      log.warn(`reading the pool's fee recipient failed: ${err.message}; tried again next tick${recipientRecheck ? ' (after a resume: nothing is sent until it is read)' : ''}`);
+      return !recipientRecheck;
     }
     lastRecipientCheck = nowMs;
-    if (!isTrading) return;
+    recipientRecheck = false;
+    if (!isTrading) return true;
     const s = await getState(db, config);
-    if (s.kill) return;
+    if (s.kill) return true;
     const reason = 'the pool\'s fee recipient is now the trading wallet: ELYMM never lets the fee-recipient wallet trade (spec 5.2)';
     await patchState(db, { kill: { reason, at: new Date(nowMs), by: 'agent' } });
     await emitStatus(db, config, { reason: 'recipient_is_trading' });
     log.error(`killed: ${reason}`);
+    return true; // the kill itself stops every send
   }
 
   // A strategy write is the state first, then each version (no transaction), and the agent's own
@@ -292,13 +303,24 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
 
   // The environment only seeds the runtime limits on the first start. On every start the stored
   // ones are re-clamped to this environment's ceilings and floors, and a missing one is filled, so a
-  // redeploy that lowers a HARD_ ceiling takes effect at once (final review item 1).
+  // redeploy that lowers a HARD_ ceiling takes effect at once (final review item 1). A corrupt one
+  // (not a finite number of its kind) is never replaced by the environment's value, which may be
+  // less careful than the operator's (stage 1 parked M-3): it is left as it is, with an error log,
+  // the limits_corrupt pause (kept from an earlier start if one is in force) and a status event. The
+  // pause holds until a limits command leaves every limit valid.
   async function clampStoredLimits(state) {
-    const { limits, changes } = clampLimits(state.limits, config);
-    if (!changes.length) return;
-    await patchState(db, { limits });
-    log.warn(`runtime limits re-clamped to the environment: ${changes.map((c) => `${c.key} ${c.from} -> ${c.to} (${c.why})`).join('; ')}`);
-    await emitStatus(db, config, { reason: 'limits_clamped' });
+    const { limits, changes, corrupt } = clampLimits(state.limits, config);
+    if (changes.length) {
+      await patchState(db, { limits });
+      log.warn(`runtime limits re-clamped to the environment: ${changes.map((c) => `${c.key} ${c.from} -> ${c.to} (${c.why})`).join('; ')}`);
+      await emitStatus(db, config, { reason: 'limits_clamped' });
+    }
+    if (!corrupt.length) return;
+    const held = state.pauses && state.pauses.limits_corrupt;
+    await patchState(db, { 'pauses.limits_corrupt': corruptLimitsPause(corrupt.map((c) => c.key), held ? held.at : new Date(now())) });
+    const shown = corrupt.map((c) => `${c.key} ${inspect(c.value, { depth: 0, breakLength: Infinity, maxStringLength: 40 })} (${c.why})`);
+    log.error(`stored runtime limits are corrupt: ${shown.join('; ')}; none is replaced by the environment's value, and trading is paused until a limits command sets them`);
+    await emitStatus(db, config, { reason: 'limits_corrupt' });
   }
 
   // Each tick, after commands and before the reference price (stage 2 spec 3.2): the version named
@@ -916,9 +938,10 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // Stage 2 spec 4.3: a rollback still due from an earlier tick comes before any command.
     await rollbackIfDue({ nowMs });
 
-    // 1. Operator commands.
-    await applyCommands({ db, config, nowMs, settleTrade: settleHook });
-    await watchRecipient(nowMs);
+    // 1. Operator commands. A resume that cleared a kill has the fee recipient read now (M-2).
+    const applied = await applyCommands({ db, config, nowMs, settleTrade: settleHook });
+    if (applied.some(clearedKill)) recipientRecheck = true;
+    const recipientKnown = await watchRecipient(nowMs);
     let state = await getState(db, config);
     const mode = modeOf({ config, state, tradingAddress });
     // The active strategy version (stage 2 spec 3.2): after commands, before the reference price.
@@ -927,11 +950,12 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // 2. Live: settle anything that may still be on its way; no new trade until it is. Held bytes
     // are re-sent only under their own switch (mayResendFor); the rest are only observed.
     // A failure while booking settled trades never stops the tick (the market is still read and
-    // the snapshot written), but this tick does not trade.
+    // the snapshot written), but this tick does not trade. While the recipient a resume asked to
+    // read is not known (M-2), held bytes are only observed, and nothing new is sent either.
     let sendsBlocked = false;
     let settleFailed = false;
     if (mode === 'live' || fundingLive({ config, state })) {
-      const r = await recover({ db, ctxs, log, mayResend: mayResendFor(state) });
+      const r = await recover({ db, ctxs, log, mayResend: recipientKnown ? mayResendFor(state) : () => false });
       sendsBlocked = r.unsettled > 0;
       if (!sendsBlocked && ctxs.trading) {
         try {
@@ -942,6 +966,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
         }
       }
     }
+    if (!recipientKnown) sendsBlocked = true;
 
     // 3-10.
     const m = await market({ state, mode, nowMs, strategy });
@@ -996,20 +1021,29 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // The lock at start (final review item 5). After a hard crash the dead agent's lease is still
   // stored, and pm2 restarts at once: rather than exit (and use up pm2's restarts), wait for that
   // lease to end plus LOCK_GRACE_MS, looking again every LOCK_POLL_MS (a lock released meanwhile is
-  // taken at once). Gives up after two leases: an agent that keeps renewing is alive. → true once
-  // the lock is ours; false when stop() came while waiting (nothing else runs then).
+  // taken at once). Gives up after two leases: an agent that keeps renewing is alive. A stop() is
+  // looked for after each await (stage 1 parked M-1): one that came while the lock was being taken
+  // gives it straight back. → true once the lock is ours; false when stop() came first (nothing
+  // else runs then).
   async function takeLock() {
     const giveUpAt = now() + 2 * LEASE_MS;
     let waitingFor = null;
+    const stopped = () => {
+      if (waitingFor) log.info('stopped while waiting for the agent lock');
+      return false;
+    };
     for (;;) {
-      if (stopping) {
-        if (waitingFor) log.info('stopped while waiting for the agent lock');
-        return false;
-      }
+      if (stopping) return stopped();
       const held = await db.collection('locks').findOne({ _id: LOCK_ID });
+      if (stopping) return stopped();
       const readyAt = held && held.expiresAt ? new Date(held.expiresAt).getTime() + LOCK_GRACE_MS : -Infinity;
       if (!held || held.owner === owner || now() >= readyAt) {
-        if (await acquireLock(db, owner, LEASE_MS, { nowMs: now() })) {
+        const taken = await acquireLock(db, owner, LEASE_MS, { nowMs: now() });
+        if (stopping) {
+          if (taken) await releaseLock(db, owner).catch(() => {});
+          return stopped();
+        }
+        if (taken) {
           if (waitingFor) log.info(`took the agent lock after waiting for ${waitingFor}`);
           return true;
         }
@@ -1024,34 +1058,64 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     }
   }
 
-  // Takes the lock (waiting out a crashed agent's lease), recovers (spec 10), then ticks until
-  // stop(). Resolves when stopped; rejects with LockLostError when the lease is lost, or when
-  // another agent keeps the lock for two leases.
-  async function start() {
-    if (loop) return loop;
-    if (!(await takeLock())) return undefined;
+  // start()'s way in: the lock (waiting out a crashed agent's lease), init, then recovery (spec 10).
+  // A stop() is looked for after each await (stage 1 parked M-1): one that came during a step lets
+  // that step finish, and nothing after it runs; the lock is given back. A failure gives it back
+  // too, and throws. → true when the tick loop may start.
+  async function startUp() {
+    if (!(await takeLock())) return false;
+    const stopped = async () => {
+      await releaseLock(db, owner).catch(() => {});
+      log.info('stopped while starting: the lock is given back, and nothing more runs');
+      return false;
+    };
     try {
       await init();
+      if (stopping) return stopped();
       // A rollback left due by a crash (stage 2 spec 4.3) comes before the commands queued meanwhile.
       await rollbackIfDue({ nowMs: now() });
+      if (stopping) return stopped();
       // Commands queued while the agent was down (a kill, a switch turned off) are in force before
       // anything is settled. Then the same rule as step 2: re-send only under a switch fully on.
+      // A resume among them needs no recipient read of its own: init has just read it.
       await applyCommands({ db, config, nowMs: now(), settleTrade: settleHook });
-      await recover({ db, ctxs, log, mayResend: mayResendFor(await getState(db, config)) });
+      if (stopping) return stopped();
+      const state = await getState(db, config);
+      if (stopping) return stopped();
+      await recover({ db, ctxs, log, mayResend: mayResendFor(state) });
+      if (stopping) return stopped();
       await patchState(db, { startedAt: new Date(now()) });
       await emitStatus(db, config, { reason: 'started' });
     } catch (err) {
       await releaseLock(db, owner).catch(() => {});
       throw err;
     }
-    loop = run();
+    return true;
+  }
+
+  // Takes the lock, recovers (startUp), then ticks until stop(). Resolves when stopped; rejects
+  // with LockLostError when the lease is lost, or when another agent keeps the lock for two leases.
+  async function start() {
+    if (loop) return loop;
+    starting = startUp();
+    let ok;
+    try {
+      ok = await starting;
+    } finally {
+      starting = null;
+    }
+    if (!ok) return undefined;
+    loop = run(); // a stop() that came meanwhile ends it before its first tick, and it releases the lock
     return loop;
   }
 
-  // Finishes the current tick (no new send starts once stopping), then releases the lock.
+  // Finishes the current tick (no new send starts once stopping), then releases the lock. While
+  // start() is on its way in, it waits for that to come to rest (M-1): start() gives the lock back
+  // itself, so it is never released under a step still running.
   async function stop() {
     stopping = true;
     if (wake) wake();
+    if (starting) await starting.catch(() => {});
     if (loop) {
       try { await loop; } catch { /* a lost lock is reported by start() */ }
     } else if (!lockLost) {

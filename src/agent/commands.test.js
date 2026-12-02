@@ -85,22 +85,23 @@ test('validateCommand: limits move freely toward careful and up to the ceiling t
   assert.deepEqual(Object.keys(limitBounds(config)).sort(), Object.keys(config.limits).sort());
 });
 
-test('clampLimits re-clamps stored limits to the environment: ceilings, floors, missing and malformed keys', () => {
+test('clampLimits re-clamps stored limits to the environment: ceilings, floors, missing keys; a corrupt one is left as it is', () => {
   const config = liveConfig({ HARD_MAX_TRADE_PCT: '6', OPPOSITE_SIDE_GAP_SEC: '900', MAX_TRADE_QUOTE: '50' });
   const stored = { ...config.limits, maxTradePct: 9, oppositeSideGapSec: 600, minTradeGapSec: 120, maxTradeQuote: null, maxImpactBps: 'lots', legacy: 1 };
   delete stored.maxDrawdownPct;
-  const { limits, changes } = clampLimits(stored, config);
+  const { limits, changes, corrupt } = clampLimits(stored, config);
   assert.equal(limits.maxTradePct, 6, 'above the lowered HARD_MAX_TRADE_PCT: its ceiling');
   assert.equal(limits.oppositeSideGapSec, 900, 'below its raised floor: the floor');
   assert.equal(limits.minTradeGapSec, 120, 'more careful than the floor: kept');
   assert.equal(limits.maxTradeQuote, 50, 'no cap is above MAX_TRADE_QUOTE: the cap');
-  assert.equal(limits.maxImpactBps, 100, 'not a number: the environment value');
+  assert.equal(limits.maxImpactBps, 'lots', 'not a number: left as it is, never replaced by the environment value');
   assert.equal(limits.maxDrawdownPct, 15, 'missing: filled from the environment');
   assert.equal(limits.legacy, 1, 'an unknown key is left as it is');
-  assert.deepEqual(changes.map((c) => c.key).sort(), ['maxDrawdownPct', 'maxImpactBps', 'maxTradePct', 'maxTradeQuote', 'oppositeSideGapSec']);
+  assert.deepEqual(changes.map((c) => c.key).sort(), ['maxDrawdownPct', 'maxTradePct', 'maxTradeQuote', 'oppositeSideGapSec']);
   assert.deepEqual(changes.find((c) => c.key === 'maxTradePct'), { key: 'maxTradePct', from: 9, to: 6, why: 'above its ceiling HARD_MAX_TRADE_PCT=6' });
+  assert.deepEqual(corrupt, [{ key: 'maxImpactBps', value: 'lots', why: 'a number, 0 or more, is required' }]);
   // Within every bound: nothing changes. No MAX_TRADE_QUOTE: a stored null (no cap) stands, a missing one is null.
-  assert.deepEqual(clampLimits(limits, config).changes, []);
+  assert.deepEqual(clampLimits({ ...limits, maxImpactBps: 100 }, config), { limits: { ...limits, maxImpactBps: 100 }, changes: [], corrupt: [] });
   const open = liveConfig();
   assert.deepEqual(clampLimits({ ...open.limits, maxTradeQuote: null }, open).changes, []);
   const { maxTradeQuote, ...noCap } = open.limits;
@@ -108,6 +109,37 @@ test('clampLimits re-clamps stored limits to the environment: ceilings, floors, 
   assert.equal(filled.limits.maxTradeQuote, null);
   assert.deepEqual(filled.changes.map((c) => c.key), ['maxTradeQuote']);
   assert.deepEqual(clampLimits(undefined, open).limits, { ...open.limits });
+});
+
+test('clampLimits: a stored limit not a finite number of its kind is corrupt, and kept; stored limits that are not an object are corrupt whole', () => {
+  const config = liveConfig({ MAX_TRADE_QUOTE: '50' });
+  const stored = {
+    ...config.limits, maxTradePct: null, maxImpactBps: '100', maxWindowMoveBps: -1, maxVolumeSharePct: Infinity, maxNetBuyPct24h: NaN,
+    maxTradesPerHour: 2.5, minTradeGapSec: { $numberInt: '60' }, maxDailyLossPct: true,
+  };
+  const { limits, changes, corrupt } = clampLimits(stored, config);
+  assert.deepEqual(changes, [], 'nothing corrupt is filled or clamped');
+  assert.deepEqual(corrupt.map((c) => [c.key, c.why]), [
+    ['maxTradePct', 'a number is required'],
+    ['maxImpactBps', 'a number, 0 or more, is required'],
+    ['maxWindowMoveBps', 'a number, 0 or more, is required'],
+    ['maxVolumeSharePct', 'a number, 0 or more, is required'],
+    ['maxNetBuyPct24h', 'a number, 0 or more, is required'],
+    ['minTradeGapSec', 'a number, 0 or more, is required'],
+    ['maxTradesPerHour', 'a whole number is required'],
+    ['maxDailyLossPct', 'a number, 0 or more, is required'],
+  ]);
+  for (const { key } of corrupt) assert.equal(limits[key], stored[key], `${key} is kept as stored`);
+  assert.deepEqual(corrupt[0], { key: 'maxTradePct', value: null, why: 'a number is required' });
+  // 0 is a number of every kind; null is maxTradeQuote's "no cap" (here clamped to its MAX_TRADE_QUOTE).
+  const zeros = Object.fromEntries(Object.keys(config.limits).map((k) => [k, 0]));
+  assert.deepEqual(clampLimits({ ...zeros, maxTradeQuote: null }, config).corrupt, []);
+  // Stored limits that are not an object: every limit is corrupt, none is filled, nothing to save.
+  for (const whole of ['5', 5, [5], true]) {
+    const out = clampLimits(whole, config);
+    assert.deepEqual([out.changes, out.corrupt.map((c) => c.key)], [[], Object.keys(config.limits)], String(whole));
+    assert.ok(out.corrupt.every((c) => c.why === 'the stored limits are not an object'));
+  }
 });
 
 test('modeOf is live only with the env switch, the runtime switch and a trading key; fundingLive likewise', () => {
@@ -194,6 +226,46 @@ test('limits: more careful is applied, less careful up to the ceiling is applied
   assert.equal(limits.maxTradePct, 10);
   assert.equal(limits.oppositeSideGapSec, 1200);
   assert.equal(limits.maxDrawdownPct, 15);
+});
+
+test('M-3: the limits_corrupt pause holds until a limits command leaves every limit valid; a resume never clears it', async () => {
+  const config = liveConfig();
+  await getState(db, config);
+  const at = new Date(NOW - DAY);
+  const pause = { reason: 'stored runtime limits not valid: maxImpactBps, maxDrawdownPct; trading is paused until a limits command sets them', at, until: null };
+  await patchState(db, { 'limits.maxImpactBps': 'lots', 'limits.maxDrawdownPct': null, 'pauses.limits_corrupt': pause });
+  const [resume, part] = await run(config, ['resume', {}], ['limits', { maxImpactBps: 80 }]);
+  assert.deepEqual([resume.status, resume.result], ['applied', { cleared: [] }]);
+  assert.equal(part.status, 'applied');
+  assert.deepEqual(part.result, { limits: { ...config.limits, maxImpactBps: 80, maxDrawdownPct: null }, corrupt: ['maxDrawdownPct'] });
+  let state = await getState(db, config);
+  assert.deepEqual([state.pauses.limits_corrupt.at, state.pauses.limits_corrupt.until], [at, null], 'still in force, from when it was set');
+  assert.match(state.pauses.limits_corrupt.reason, /not valid: maxDrawdownPct;/, 'it names what is left');
+  const [done] = await run(config, ['limits', { maxDrawdownPct: 12 }]);
+  assert.deepEqual(done.result, { limits: { ...config.limits, maxImpactBps: 80, maxDrawdownPct: 12 }, cleared: ['limits_corrupt'] });
+  state = await getState(db, config);
+  assert.equal(state.pauses.limits_corrupt, null);
+  assert.deepEqual(state.limits, { ...config.limits, maxImpactBps: 80, maxDrawdownPct: 12 });
+  // With no such pause, a limits command answers as before.
+  const [plain] = await run(config, ['limits', { maxTradePct: 2 }]);
+  assert.deepEqual(plain.result, { limits: { ...config.limits, maxImpactBps: 80, maxDrawdownPct: 12, maxTradePct: 2 } });
+});
+
+test('M-3: a limits command replaces stored limits that are not an object, and the pause holds until every limit is set', async () => {
+  const config = liveConfig();
+  await getState(db, config);
+  await patchState(db, { limits: 'garbage', 'pauses.limits_corrupt': { reason: 'stored runtime limits not valid', at: new Date(NOW), until: null } });
+  const [first] = await run(config, ['limits', { maxTradePct: 2 }]);
+  assert.equal(first.status, 'applied', 'never a dotted write into a string, which MongoDB refuses');
+  assert.deepEqual(first.result, { limits: { maxTradePct: 2 }, corrupt: Object.keys(config.limits).filter((k) => k !== 'maxTradePct') });
+  let state = await getState(db, config);
+  assert.deepEqual(state.limits, { maxTradePct: 2 });
+  assert.ok(state.pauses.limits_corrupt, 'the others are not set yet');
+  const [rest] = await run(config, ['limits', { ...config.limits, maxTradePct: 2 }]);
+  assert.deepEqual(rest.result, { limits: { ...config.limits, maxTradePct: 2 }, cleared: ['limits_corrupt'] });
+  state = await getState(db, config);
+  assert.deepEqual(state.limits, { ...config.limits, maxTradePct: 2 });
+  assert.equal(state.pauses.limits_corrupt, null);
 });
 
 test('intel_run and funding_run set their request flags; funding_run needs the runtime switch', async () => {

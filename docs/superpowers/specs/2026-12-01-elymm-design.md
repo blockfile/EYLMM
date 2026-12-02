@@ -313,7 +313,7 @@ Each one has a test that tries to break it.
 - with a trading key and `LIVE_SWAPS_ALLOWED=true`, `LaunchHook.recipientOf(poolId)` is the trading wallet (section 5.2: never let the fee-recipient wallet trade);
 - with a trading key and `LIVE_SWAPS_ALLOWED=true` on a quote that is not HYPE, `GAS_TOPUP_MAX_QUOTE` is blank. Left blank, a gas top-up may spend only 1% of the wallet's quote (section 6.2), which a small wallet's 1% may not cover, and the wallet would run out of gas.
 
-While it runs, the agent reads `recipientOf(poolId)` again at least every 10 minutes. If it becomes the trading wallet, the agent sets **kill** itself (`by: "agent"`), with that reason, and emits a `status` event.
+While it runs, the agent reads `recipientOf(poolId)` again at least every 10 minutes. If it becomes the trading wallet, the agent sets **kill** itself (`by: "agent"`), with that reason, and emits a `status` event. A confirmed resume that clears a kill has it read again on that same tick, before any send (the 10-minute wait would leave a gap): still the trading wallet, the agent kills itself again. Until that read succeeds, nothing is sent (fail closed).
 
 ### 6.2 Funding modes (`FUNDING_MODE`)
 
@@ -368,13 +368,14 @@ No `updateRecipient`, fee lowering, `rotate`, or any other contract or call is e
 - a value above its ceiling is rejected with 422, and the response names the ceiling;
 - `OPPOSITE_SIDE_GAP_SEC` may only be raised, never lowered below 600;
 - **the environment only seeds them,** on the first start with a new database. After that the stored limits are the ones in force;
-- **the stored limits are re-clamped on every start.** Each is brought to the bound this environment gives it: down to its `HARD_*` ceiling (or the environment's own value where there is no ceiling), or up to its floor for the two gaps. A missing or malformed one is filled from the environment. The agent saves the result, logs each change and emits a `status` event (`reason: "limits_clamped"`); `GET /api/limits` shows the clamped values even before the agent restarts. So a redeploy that lowers a ceiling takes effect at once.
+- **the stored limits are re-clamped on every start.** Each is brought to the bound this environment gives it: down to its `HARD_*` ceiling (or the environment's own value where there is no ceiling), or up to its floor for the two gaps. A missing one is filled from the environment. The agent saves the result, logs each change and emits a `status` event (`reason: "limits_clamped"`); `GET /api/limits` shows the clamped values even before the agent restarts. So a redeploy that lowers a ceiling takes effect at once;
+- **a corrupt stored limit fails closed.** One that is not a finite number of its kind (0 or more, whole where the limit is whole, `null` only for `maxTradeQuote`) is never replaced by the environment's value, which may be less careful than the operator's. At start the agent leaves it as it is, logs an error, emits a `status` event (`reason: "limits_corrupt"`) and sets the `limits_corrupt` pause, which names the limits. A resume does not clear it; a `PUT /api/operator/limits` that leaves every limit valid does. `GET /api/limits` shows such a limit as `corrupt: true` with no value.
 
 **Pause and kill:**
 - **Pause** stops trading and funding until resumed.
 - **Kill** stops them, and only `POST /api/operator/resume {"confirm":"resume-after-kill"}` clears it. Kill is set automatically by the drawdown check, and by the fee-recipient check (section 6.1).
 - **Resume re-baselines.** A resume that clears a kill, or a daily-loss pause still in force, re-baselines that limit so it does not trip again at once on the same numbers. Each portfolio row's drawdown peak (after a kill) or day start (after a daily-loss pause) becomes its capital at its own next valuation. The command's result records each change (`rebaselined`, per mode, old and new value), and a `status` event follows (`reason: "rebaseline"`). Each confirmed resume after a kill therefore allows a further `MAX_DRAWDOWN_PCT`.
-- **Shutdown.** On SIGINT/SIGTERM the agent finishes the current tick, stops before starting a send, releases its lock and exits.
+- **Shutdown.** On SIGINT/SIGTERM the agent finishes the current tick, stops before starting a send, releases its lock and exits. A stop while it starts lets the step in hand finish (taking the lock, init, the queued commands, recovery) and runs nothing after it: the lock is given back, and is never released under a step still running.
 
 ## 8. API (`server.js`, `src/api/`)
 

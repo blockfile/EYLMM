@@ -45,7 +45,8 @@ test.after(async () => { await mongo.stop(); });
 // allowlist that the agent's init() sets. Each guarded sender is wrapped in a spy, so `sends`
 // (trading) and `feeSends` hold every send handed to the sender, and `resends` every re-send of
 // held bytes from either (a refused one too: it never reaches signing).
-async function agentFor({ env = {}, world: worldOpts = {}, switches = null, anthropicClient = null, readRpc = null, sleep = null, withFee = false } = {}) {
+// `agentDb` is the database the agent itself is given (the test's own reads and writes use `db`).
+async function agentFor({ env = {}, world: worldOpts = {}, switches = null, anthropicClient = null, readRpc = null, sleep = null, withFee = false, agentDb = null } = {}) {
   const clock = fakeClock(Date.parse('2026-12-01T12:00:00Z'));
   const world = liveWorld({ now: clock.now, ...worldOpts });
   const config = liveConfig(env);
@@ -64,7 +65,7 @@ async function agentFor({ env = {}, world: worldOpts = {}, switches = null, anth
   const ctx = spied(trading, sends);
   const feeCtx = withFee ? spied(fee, feeSends) : null;
   const agent = createAgent({
-    config, db, readRpc: readRpc ? readRpc(world.rpc) : world.rpc, sendCtxs: { trading: ctx, fee: feeCtx }, wallets: { trading, fee: withFee ? fee : null },
+    config, db: agentDb || db, readRpc: readRpc ? readRpc(world.rpc) : world.rpc, sendCtxs: { trading: ctx, fee: feeCtx }, wallets: { trading, fee: withFee ? fee : null },
     anthropicClient, now: clock.now, sleep: sleep || clock.sleep, log, owner: OWNER,
   });
   await getState(db, config);
@@ -1096,4 +1097,189 @@ test('trade_settle books a stuck trade once, with live swaps switched off too: a
   assert.deepEqual((await codesNow()).slice(2), [['rejected', 'already_settled']]);
   assert.equal((await getPortfolio(db, 'live')).today.trades, 1);
   assert.equal((await eventsOf('trade', t.id)).length, 1, 'one trade event: settled once');
+});
+
+// ---- stage 1 parked items M-1, M-2, M-3 (hardening Task 4) ----
+
+// The test's db, with the first `op` on the `locks` collection held open: the operation itself runs
+// (a lock it takes is in the database), and only its answer waits for release(). `reached`
+// resolves once it is held. Every other call goes straight through.
+function heldLocksDb(op) {
+  let release = null;
+  let reachedNow = null;
+  const gate = new Promise((r) => { release = r; });
+  const reached = new Promise((r) => { reachedNow = r; });
+  let first = true;
+  const locks = (coll) => new Proxy(coll, {
+    get(target, prop) {
+      const v = Reflect.get(target, prop, target);
+      if (typeof v !== 'function') return v;
+      if (prop !== op) return v.bind(target);
+      return async (...args) => {
+        const out = await v.apply(target, args);
+        if (first) { first = false; reachedNow(); await gate; }
+        return out;
+      };
+    },
+  });
+  const proxy = new Proxy(db, {
+    get(target, prop) {
+      if (prop === 'collection') return (name, ...rest) => (name === 'locks' ? locks(target.collection(name, ...rest)) : target.collection(name, ...rest));
+      const v = Reflect.get(target, prop, target);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+  return { db: proxy, reached, release: () => release() };
+}
+
+// What start() must not have done after init: no command applied, no recovery, no start.
+async function assertNothingStarted(a, { cycleId, op }) {
+  assert.equal((await listCommands(db, { limit: 1 }))[0].status, 'pending', `${op}: the queued command is not applied`);
+  assert.equal(a.resends.length, 0, `${op}: nothing re-sent`);
+  assert.equal((await swapRow(cycleId)).status, 'sent', `${op}: the held send is not settled`);
+  const s = await getState(db, a.config);
+  assert.equal(s.startedAt, null, `${op}: not started`);
+  assert.equal(await db.collection('events').countDocuments({ type: 'status' }), 0, `${op}: no status event`);
+}
+
+for (const op of ['findOne', 'findOneAndUpdate']) {
+  test(`M-1: stop() while start()'s lock ${op} is in flight: no init, command or recovery runs, and no lock is left`, async () => {
+    const held = heldLocksDb(op);
+    const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner }, switches: { swaps: true, funding: false }, agentDb: held.db });
+    a.world.setHype(trading.address, 1000n * E18);
+    await unbroadcast('trade:12'); // recovery would re-send it
+    await insertCommand(db, { type: 'pause', body: { reason: 'queued while it was down' }, by: 'ab12cd34' });
+    const started = a.agent.start();
+    await held.reached; // findOneAndUpdate: the lock is already ours in the database
+    const stopped = a.agent.stop();
+    held.release();
+    assert.equal(await started, undefined, 'start() returns without starting');
+    await stopped;
+    assert.equal(await db.collection('locks').countDocuments(), 0, 'no lock is left');
+    assert.equal(a.world.rpc.calls.length, 0, 'no init: the pool was never read');
+    assert.equal((await getState(db, a.config)).info, undefined, 'init wrote nothing');
+    await assertNothingStarted(a, { cycleId: 'trade:12', op });
+  });
+}
+
+test('M-1: stop() while start() runs init: the lock stays held until start() comes to rest, and no command or recovery runs', async () => {
+  let release = null;
+  let reachedNow = null;
+  const gate = new Promise((r) => { release = r; });
+  const reached = new Promise((r) => { reachedNow = r; });
+  let first = true;
+  // init's first chain read is held open.
+  const a = await agentFor({
+    env: { LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner }, switches: { swaps: true, funding: false },
+    readRpc: (rpc) => overlayRpc(rpc, { eth_call: async (p, next) => { if (first) { first = false; reachedNow(); await gate; } return next(); } }),
+  });
+  a.world.setHype(trading.address, 1000n * E18);
+  await unbroadcast('trade:13');
+  await insertCommand(db, { type: 'pause', body: { reason: 'queued while it was down' }, by: 'ab12cd34' });
+  const started = a.agent.start();
+  await reached;
+  let stopDone = false;
+  const stopped = a.agent.stop().then(() => { stopDone = true; });
+  await waitFor(() => stopDone);
+  assert.equal(stopDone, false, 'stop() waits for start() to come to rest');
+  assert.equal((await db.collection('locks').findOne({ _id: 'agent' })).owner, OWNER, 'the lock is not released under init');
+  release();
+  assert.equal(await started, undefined, 'start() returns without starting');
+  await stopped;
+  assert.equal(await db.collection('locks').countDocuments(), 0, 'then the lock is given back');
+  assert.ok(a.log.lines.some((l) => /stopped while starting/.test(l.message)));
+  await assertNothingStarted(a, { cycleId: 'trade:13', op: 'init' });
+  assert.equal(a.world.attempts.length, 0, 'nothing broadcast');
+});
+
+// The recipient read (LaunchHook.recipientOf) among the agent's eth_calls.
+const RECIPIENT_OF = HOOK.getFunction('recipientOf').selector;
+const isRecipientRead = (params) => Boolean(params[0] && typeof params[0].data === 'string' && params[0].data.startsWith(RECIPIENT_OF));
+const statusCount = async (reason) => (await db.collection('events').find({ type: 'status' }).toArray()).filter((e) => e.data.reason === reason).length;
+
+test('M-2: a confirmed resume after a fee-recipient kill reads the recipient again on that tick: still the trading wallet, it kills again before any send', async () => {
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true' }, world: { recipient: W.stranger }, switches: { swaps: true, funding: false } });
+  a.world.setHype(trading.address, 1000n * E18);
+  await lock(a);
+  await a.agent.tick();
+  a.world.state.recipient = trading.address;
+  a.clock.advance(10 * 60_000);
+  await lock(a);
+  await a.agent.tick();
+  assert.equal((await getState(db, a.config)).kill.by, 'agent', 'the recipient check killed it');
+  assert.equal(await statusCount('recipient_is_trading'), 1);
+  // While it is killed the price dips under the reference: a buy, once it may trade again.
+  await dipAndTick(a);
+  await insertCommand(db, { type: 'resume', body: { confirm: 'resume-after-kill' }, by: 'ab12cd34' });
+  await a.agent.tick();
+  assert.deepEqual((await listCommands(db, { limit: 1 }))[0].result.cleared, ['kill'], 'the resume cleared the kill');
+  const { kill } = await getState(db, a.config);
+  assert.equal(kill && kill.by, 'agent', 'killed again on that tick, not up to 10 minutes later');
+  assert.match(kill.reason, /fee recipient .*trading wallet/);
+  assert.equal(await statusCount('recipient_is_trading'), 2);
+  assert.equal(a.sends.length, 0, 'nothing was sent');
+  assert.equal(await db.collection('trades').countDocuments(), 0);
+  // Fixed on chain: the next confirmed resume reads it at once, and the agent trades.
+  a.world.state.recipient = W.stranger;
+  await insertCommand(db, { type: 'resume', body: { confirm: 'resume-after-kill' }, by: 'ab12cd34' });
+  a.clock.advance(5000);
+  await lock(a);
+  await a.agent.tick();
+  assert.equal((await getState(db, a.config)).kill, null);
+  assert.equal(await db.collection('trades').countDocuments({ mode: 'live', status: 'filled' }), 1);
+});
+
+test('M-2: while the recipient read a resume asked for fails, nothing is sent; the next tick that reads it trades', async () => {
+  let failRead = false;
+  const a = await agentFor({
+    env: { LIVE_SWAPS_ALLOWED: 'true' }, world: { recipient: W.stranger }, switches: { swaps: true, funding: false },
+    readRpc: (rpc) => overlayRpc(rpc, { eth_call: async (p, next) => { if (failRead && isRecipientRead(p)) throw new Error('read timed out'); return next(); } }),
+  });
+  a.world.setHype(trading.address, 1000n * E18);
+  await patchState(db, { kill: { reason: 'the pool\'s fee recipient is now the trading wallet', at: new Date(a.clock.now()), by: 'agent' } });
+  await dipAndTick(a);
+  await insertCommand(db, { type: 'resume', body: { confirm: 'resume-after-kill' }, by: 'ab12cd34' });
+  failRead = true;
+  await a.agent.tick();
+  assert.equal((await getState(db, a.config)).kill, null, 'the resume was applied');
+  assert.equal(a.sends.length, 0, 'the recipient is not known: nothing is sent');
+  assert.equal(await db.collection('trades').countDocuments(), 0);
+  assert.ok(a.log.lines.some((l) => l.level === 'warn' && /fee recipient failed: read timed out.*nothing is sent until it is read/.test(l.message)));
+  failRead = false;
+  a.clock.advance(5000);
+  await lock(a);
+  await a.agent.tick();
+  assert.equal(await db.collection('trades').countDocuments({ mode: 'live', status: 'filled' }), 1, 'read, and not the trading wallet: it trades');
+  assert.equal((await getState(db, a.config)).kill, null);
+});
+
+test('M-3: a corrupt stored limit is never replaced by the environment: an error, a limits_corrupt status and pause until a limits command sets it; a valid one above its ceiling is still clamped', async () => {
+  const a = await agentFor({ env: { HARD_MAX_TRADE_PCT: '6' } });
+  await db.collection('state').updateOne({ _id: 'agent' }, { $set: { 'limits.maxTradePct': 9, 'limits.maxImpactBps': 'lots' } });
+  await dipAndTick(a); // the first tick's init re-clamps the stored limits
+  let state = await getState(db, a.config);
+  assert.equal(state.limits.maxTradePct, 6, 'valid, above the lowered ceiling: clamped as before');
+  assert.equal(state.limits.maxImpactBps, 'lots', 'corrupt: left as it is, not replaced by MAX_IMPACT_BPS');
+  assert.deepEqual([state.pauses.limits_corrupt.until, state.pauses.limits_corrupt.at], [null, new Date(Date.parse('2026-12-01T12:00:00Z'))]);
+  assert.match(state.pauses.limits_corrupt.reason, /not valid: maxImpactBps;/);
+  assert.equal(await statusCount('limits_clamped'), 1);
+  assert.equal(await statusCount('limits_corrupt'), 1);
+  const [corrupt] = (await db.collection('events').find({ type: 'status' }).toArray()).filter((e) => e.data.reason === 'limits_corrupt');
+  assert.equal(corrupt.data.state.pauses.limits_corrupt.reason, state.pauses.limits_corrupt.reason);
+  assert.ok(a.log.lines.some((l) => l.level === 'error' && /maxImpactBps 'lots'/.test(l.message)));
+  assert.ok(a.log.lines.some((l) => l.level === 'warn' && /maxTradePct 9 -> 6/.test(l.message)));
+  assert.ok(!a.log.lines.some((l) => /maxImpactBps 'lots' -> /.test(l.message)), 'never logged as a clamp');
+  // The price has dipped: a buy, but the pause holds, and a resume does not clear it.
+  await insertCommand(db, { type: 'resume', body: {}, by: 'ab12cd34' });
+  await a.agent.tick();
+  assert.equal(await db.collection('trades').countDocuments(), 0);
+  assert.ok((await getState(db, a.config)).pauses.limits_corrupt);
+  // The operator sets it: the pause is cleared, and the agent trades.
+  await insertCommand(db, { type: 'limits', body: { maxImpactBps: 100 }, by: 'ab12cd34' });
+  a.clock.advance(5000);
+  await a.agent.tick();
+  state = await getState(db, a.config);
+  assert.equal(state.pauses.limits_corrupt, null);
+  assert.equal(state.limits.maxImpactBps, 100);
+  assert.equal(await db.collection('trades').countDocuments({ mode: 'paper', status: 'filled' }), 1);
 });

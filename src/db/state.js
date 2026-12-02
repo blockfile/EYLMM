@@ -1,7 +1,9 @@
 'use strict';
 
 const STATE_ID = 'agent';
-const PAUSE_KEYS = ['operator', 'daily_loss', 'barred', 'claude'];
+// limits_corrupt: a stored runtime limit that is not a valid number (the agent sets it at start;
+// only a `limits` command that leaves every limit valid clears it).
+const PAUSE_KEYS = ['operator', 'daily_loss', 'barred', 'claude', 'limits_corrupt'];
 
 function defaultState(config) {
   return {
@@ -10,7 +12,7 @@ function defaultState(config) {
     switches: { swaps: false, funding: false, learning: false },
     strategy: { activeId: 'v1.0', shadowId: null, shadowStartedAt: null, probation: null },
     limits: { ...config.limits },
-    pauses: { operator: null, daily_loss: null, barred: null, claude: null },
+    pauses: { operator: null, daily_loss: null, barred: null, claude: null, limits_corrupt: null },
     kill: null,
     lastIntelAt: null,
     intelRequested: false,

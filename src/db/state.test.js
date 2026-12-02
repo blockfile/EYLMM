@@ -23,7 +23,7 @@ test('the first getState creates the defaults; limits are a copy of config.limit
     switches: { swaps: false, funding: false, learning: false },
     strategy: { activeId: 'v1.0', shadowId: null, shadowStartedAt: null, probation: null },
     limits: { ...config.limits },
-    pauses: { operator: null, daily_loss: null, barred: null, claude: null },
+    pauses: { operator: null, daily_loss: null, barred: null, claude: null, limits_corrupt: null },
     kill: null,
     lastIntelAt: null, intelRequested: false, fundingRequested: false, lastFundingAt: null, lastGasTopupAt: null,
     lastTickAt: null, lastGoodReadAt: null, startedAt: null,
@@ -68,6 +68,10 @@ test('activePauses lists kill first, then every pause in force; an expired pause
     { by: 'daily_loss', reason: 'loss', until: new Date(now + 60_000) },
   ]);
   assert.deepEqual(activePauses({ kill: null, pauses: { operator: null, daily_loss: null, barred: null, claude: null } }, now), []);
+  // A corrupt stored limit's pause (hardening Task 4, M-3): no end until a limits command clears it.
+  assert.deepEqual(activePauses({ kill: null, pauses: { limits_corrupt: { reason: 'stored runtime limits not valid: maxTradePct', at: new Date(now), until: null } } }, now), [
+    { by: 'limits_corrupt', reason: 'stored runtime limits not valid: maxTradePct', until: null },
+  ]);
   assert.deepEqual(activePauses({ kill: null, pauses: { claude: { reason: 'thin', until: new Date(now) } } }, now), [], 'until == now is over');
 });
 

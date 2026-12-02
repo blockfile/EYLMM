@@ -77,6 +77,18 @@ test('limitsView never publishes a stored limit past the environment: values are
   assert.equal(limits.maxTradeQuote.value, 50);
   assert.equal(limits.oppositeSideGapSec.value, 600);
   assert.equal(limits.maxDrawdownPct.value, 15);
+  assert.equal(limits.maxTradePct.corrupt, undefined, 'only a corrupt one says so');
+});
+
+test('limitsView shows a corrupt stored limit as corrupt, with no value: never the stored garbage, never the environment value', () => {
+  const config = liveConfig();
+  const { limits } = limitsView({ config, state: { limits: { ...config.limits, maxImpactBps: 'lots', minTradeGapSec: { $gt: 1 } } } });
+  assert.deepEqual(limits.maxImpactBps, { value: null, corrupt: true, moreCareful: 'lower', ceiling: 200, ceilingEnv: 'HARD_MAX_IMPACT_BPS' });
+  assert.deepEqual(limits.minTradeGapSec, { value: null, corrupt: true, moreCareful: 'higher', floor: 60, floorEnv: 'MIN_TRADE_GAP_SEC' });
+  assert.equal(limits.maxTradePct.value, 5);
+  // Stored limits that are not an object: every one is corrupt.
+  const whole = limitsView({ config, state: { limits: 'garbage' } }).limits;
+  assert.ok(Object.values(whole).every((l) => l.value === null && l.corrupt === true));
 });
 
 test('anomalyView is live until it expires; eventView renders each type with its REST view', () => {
