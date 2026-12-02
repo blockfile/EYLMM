@@ -211,7 +211,7 @@ test('checkFundingSetup refuses a recipient that is not the fee wallet, and a sp
   const args = { rpc: r.world.rpc, poolInfo: r.poolInfo, config: r.config, tradingAddress: trading.address, feeAddress: fee.address };
   await assert.rejects(checkFundingSetup(args), /not the fee wallet/);
   r.world.state.recipient = fee.address;
-  assert.deepEqual(await checkFundingSetup(args), { warnings: [RECIPIENT_RISK], tradingShareBps: 10000 });
+  assert.deepEqual(await checkFundingSetup(args), { warnings: [RECIPIENT_RISK], tradingShareBps: null });
 
   const sp = setup({ env: SPLIT_ENV, world: { recipient: W.splitter, split: { recipients: [HOLDERS, W.owner], shares: [8000, 2000] } } });
   const sargs = { rpc: sp.world.rpc, poolInfo: sp.poolInfo, config: sp.config, tradingAddress: trading.address, feeAddress: null };
@@ -405,4 +405,20 @@ test('s1b-29: a claim that may still land records its step as held, with its has
   const doc = await runFunding({ ctxTrading: s.ctxTrading, ctxFee: s.ctxFee, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
   assert.equal(doc.status, 'running');
   assert.deepEqual(doc.steps.at(-1), { name: 'claim', hash: s.world.sent[0].hash, status: 'held' });
+});
+
+test('s1b-25: recipient mode with nothing claimable is empty: nothing booked, no transfer', async () => {
+  const s = setup({ quote: 'erc20', env: RECIPIENT_ENV, world: { recipient: fee.address, claimable: 0n } });
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, ctxFee: s.ctxFee, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+  assert.equal(doc.status, 'empty');
+  assert.deepEqual(sentNames(s.world), ['hook.claim'], 'a claim of nothing, and no transfer');
+  assert.equal(await getPortfolio(db, 'live'), null);
+});
+
+test('s1b-25: splitter mode with nothing owed is empty: nothing booked, nothing sent', async () => {
+  const s = setup({ env: SPLIT_ENV, world: { ...splitWorld, claimable: 0n } });
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+  assert.equal(doc.status, 'empty');
+  assert.deepEqual(s.world.sent, []);
+  assert.equal(await getPortfolio(db, 'live'), null);
 });

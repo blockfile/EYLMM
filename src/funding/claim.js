@@ -29,7 +29,8 @@ const rawOfNumber = (x, decimals) => toRaw(Math.max(0, x).toFixed(decimals), dec
 const RECIPIENT_RISK = 'FUNDING_MODE=recipient: the fee wallet key on this server can redirect the fee stream (updateRecipient) and lower and lock the fee. ELYMM never sends those calls (the send allowlist), but a stolen key is not bound by it. FUNDING_MODE=splitter removes this risk.';
 
 // Startup checks (spec 6.1). Throws when the agent must refuse to start; returns warnings to log and
-// the trading wallet's share of the splitter in basis points.
+// the trading wallet's share of the splitter in basis points (null outside splitter mode: recipient
+// mode's share is FUNDING_AI_PCT).
 async function checkFundingSetup({ rpc, poolInfo, config, tradingAddress, feeAddress }) {
   const mode = config.funding.mode;
   if (mode === 'off') return { warnings: [], tradingShareBps: null };
@@ -37,7 +38,7 @@ async function checkFundingSetup({ rpc, poolInfo, config, tradingAddress, feeAdd
   if (mode === 'recipient') {
     if (!feeAddress) throw new Error('FUNDING_MODE=recipient needs the fee wallet (FEE_KEYSTORE or FEE_PRIVATE_KEY)');
     if (!same(recipient, feeAddress)) throw new Error(`FUNDING_MODE=recipient: the pool's fee recipient is ${recipient}, not the fee wallet ${feeAddress}`);
-    return { warnings: [RECIPIENT_RISK], tradingShareBps: 10000 };
+    return { warnings: [RECIPIENT_RISK], tradingShareBps: null };
   }
   const splitter = config.funding.splitter;
   const [[recipients], [shares]] = await Promise.all([

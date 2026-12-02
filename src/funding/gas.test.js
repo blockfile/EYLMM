@@ -127,3 +127,15 @@ test('topUpGas under GAS_TOPUP_MAX_QUOTE sends; with it unset the ceiling is 1% 
   big.world.setBalance(W.quote, trading.address, 5000n * E18);
   assert.ok(await topUpGas({ ctxTrading: big.ctx, poolInfo: big.poolInfo, config: big.config, db, balances: { quoteRaw: 5000n * E18, tokenRaw: 0n, hypeRaw: 0n } }));
 });
+
+// ---- cleanup Task 4 ----
+
+test('s1b-31: both permit steps are paced in the approval lane, the swap in the trade lane', async () => {
+  const s = await setup();
+  s.world.setBalance(W.quote, trading.address, 100n * E18);
+  const kinds = [];
+  const inner = s.ctx.sender;
+  s.ctx.sender = { send: (a) => { kinds.push(a.kind); return inner.send(a); }, resend: (a) => inner.resend(a) };
+  assert.ok(await topUpGas({ ctxTrading: s.ctx, poolInfo: s.poolInfo, config: s.config, db, balances: { quoteRaw: 100n * E18, tokenRaw: 0n, hypeRaw: 0n } }));
+  assert.deepEqual(kinds, ['approval', 'approval', 'trade']);
+});

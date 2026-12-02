@@ -73,7 +73,7 @@ async function topUpGas({ ctxTrading: ctx, poolInfo, config, db, balances }) {
     },
   });
   await runStep(ctx, {
-    cycleId, leg: 'gas', step: 'permit2-allow', kind: 'transfer', cap: 100_000n,
+    cycleId, leg: 'gas', step: 'permit2-allow', kind: 'approval', cap: 100_000n,
     build: async () => {
       const [amt, exp] = await callView(ctx.read, { to: permit2, iface: PERMIT2, fn: 'allowance', args: [me, quote, universalRouter] });
       if (BigInt(amt) >= amountIn && Number(exp) > timestamp + RENEW_UNDER_SEC) return null;
