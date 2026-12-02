@@ -2,6 +2,9 @@
 const { toRaw, midFromSqrt, impactBps } = require('../../market/price');
 const { MULTS, REFUSED_BPS } = require('../../market/depth');
 const { buyDirection, sellDirection } = require('../../montra/trade');
+const {
+  MIN_SQRT_PRICE, MAX_SQRT_PRICE, amount0Delta, amount1Delta, nextSqrtFromAmount0, nextSqrtFromAmount1,
+} = require('../../market/v4math');
 const { poolMetaOf, sqrtOfSwap, liquidityOf, feePipsOf, lpFeePipsOf } = require('./market');
 
 // Pricing a hypothetical trade (spec 7.2) with Uniswap v4's own integer math on one liquidity
@@ -16,34 +19,7 @@ const { poolMetaOf, sqrtOfSwap, liquidityOf, feePipsOf, lpFeePipsOf } = require(
 // the pool charges its LP fee on the rest and swaps what is left. An exact-input sell pays the LP
 // fee on the token in before the pool swaps it, and the hook takes fee = quoteOut × h / 1e6 from the
 // quote the pool pays out (docs 923). Every fee is floored.
-const Q96 = 1n << 96n;
-const U256 = 1n << 256n;
 const PIPS = 1_000_000n;
-const MIN_SQRT_PRICE = 4295128739n; // TickMath.MIN_SQRT_PRICE
-const MAX_SQRT_PRICE = 1461446703485210103287273052203988822378723970342n; // TickMath.MAX_SQRT_PRICE
-
-const divUp = (a, b) => a / b + (a % b === 0n ? 0n : 1n);
-
-// SqrtPriceMath.getNextSqrtPriceFromAmount0RoundingUp(sqrtP, liquidity, amount, add = true).
-function nextFromAmount0(sqrtP, liquidity, amount) {
-  if (amount === 0n) return sqrtP;
-  const numerator1 = liquidity << 96n;
-  const product = amount * sqrtP;
-  if (product < U256 && numerator1 + product < U256) return divUp(numerator1 * sqrtP, numerator1 + product);
-  return divUp(numerator1, numerator1 / sqrtP + amount);
-}
-
-// SqrtPriceMath.getNextSqrtPriceFromAmount1RoundingDown(sqrtP, liquidity, amount, add = true).
-const nextFromAmount1 = (sqrtP, liquidity, amount) => sqrtP + (amount * Q96) / liquidity;
-
-// SqrtPriceMath.getAmount0Delta / getAmount1Delta, rounded down (an exact-input step's output).
-function amount0Delta(a, b, liquidity) {
-  const [lo, hi] = a < b ? [a, b] : [b, a];
-  return ((liquidity << 96n) * (hi - lo)) / hi / lo;
-}
-function amount1Delta(a, b, liquidity) {
-  return (liquidity * (a < b ? b - a : a - b)) / Q96;
-}
 
 function refused(message) {
   const err = new Error(message);
@@ -55,7 +31,7 @@ function refused(message) {
 // (pips) taken from it first, as SwapMath.computeSwapStep does.
 function swapExactIn(sqrtP, liquidity, amountIn, zeroForOne, lpFee) {
   const lessFee = (amountIn * (PIPS - lpFee)) / PIPS; // amountRemainingLessFee
-  const next = zeroForOne ? nextFromAmount0(sqrtP, liquidity, lessFee) : nextFromAmount1(sqrtP, liquidity, lessFee);
+  const next = zeroForOne ? nextSqrtFromAmount0(sqrtP, liquidity, lessFee) : nextSqrtFromAmount1(sqrtP, liquidity, lessFee);
   if (zeroForOne ? next <= MIN_SQRT_PRICE : next >= MAX_SQRT_PRICE) throw refused('quoteOut: the trade would run the price past v4\'s limit');
   const amountOut = zeroForOne ? amount1Delta(next, sqrtP, liquidity) : amount0Delta(sqrtP, next, liquidity);
   return { amountOut, next };
