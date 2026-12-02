@@ -20,6 +20,7 @@ function createLiveStub() {
 // A guard band (Shared shapes): the fields bandCross reads, as stored. A tick that is not a whole
 // number is passed on as it is, and bandCross reads that band as unknown (fail closed).
 const pick = (b) => ({ id: b.id, mode: b.mode, status: b.status, tickLower: b.tickLower, tickUpper: b.tickUpper });
+const SWAP_MODES = Object.freeze(['paper', 'live']);
 
 function createBandRuntime({ config, db, readRpc, now, log, live = createLiveStub() }) {
   let poolInfo = null;
@@ -29,9 +30,9 @@ function createBandRuntime({ config, db, readRpc, now, log, live = createLiveStu
 
   // Step 0 (spec §A6): the band state can be read, then Part B's checks. The guard stays unknown
   // until this has run (spec §A5.2).
-  async function init(info, { v1Table: table }) {
+  async function init(info, { v1Table: table = null } = {}) {
     if (!info) throw new Error('bands.init needs the pool');
-    await repo.countedBands(db, { modes: ['paper', 'live'] });
+    await repo.countedBands(db, { modes: [...SWAP_MODES] });
     await live.init(info);
     poolInfo = info;
     v1Table = table;
@@ -41,9 +42,11 @@ function createBandRuntime({ config, db, readRpc, now, log, live = createLiveStu
 
   // The guard for a swap in `swapMode` (spec §A5.2): every counted band of that row and every
   // live-mode band, read on every call (never cached across step 12a). Unknown when the runtime has
-  // not loaded, the collection cannot be read, or a counted band is unknown.
+  // not loaded, the swap mode is neither paper nor live (it would name no row, and count no band of
+  // any), the collection cannot be read, or a counted band is unknown.
   async function guardFor(swapMode) {
     if (!loaded) return { known: false, why: 'the band runtime has not loaded its state yet', bands: [] };
+    if (!SWAP_MODES.includes(swapMode)) return { known: false, why: `unknown swap mode ${String(swapMode)}`, bands: [] };
     let rows;
     try {
       rows = await repo.countedBands(db, { modes: [...new Set([swapMode, 'live'])] });

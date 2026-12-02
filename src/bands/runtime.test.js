@@ -86,3 +86,21 @@ test('the guard\'s band list is what bandCross checks: a pending band with whole
   const inside = bandCross({ proposal, read, poolInfo, guard: await rt.guardFor('paper'), settings: config.bands });
   assert.deepEqual([inside.known, inside.inside, inside.bandId], [true, true, 3], 'read fresh: the band decided since the last call is there');
 });
+
+test('a guard for a swap mode other than paper or live is unknown: it would count no band of any row (review Important 1)', async () => {
+  const rt = make();
+  await rt.init(poolInfoFixture(), { v1Table: STATE_TABLE });
+  await insertBands(db, [band(1, { tickLower: 104800, tickUpper: 105200 })]);
+  for (const m of [undefined, null, '', 'shadow', 'off', 'PAPER']) {
+    assert.deepEqual(await rt.guardFor(m), { known: false, why: `unknown swap mode ${String(m)}`, bands: [] }, String(m));
+  }
+  assert.deepEqual((await rt.guardFor('paper')).bands.map((b) => b.id), [1]);
+  assert.deepEqual(await rt.guardFor('live'), { known: true, why: null, bands: [] }, 'a live swap counts live-mode bands only');
+});
+
+test('init takes its options as optional (review Minor 8)', async () => {
+  const rt = make();
+  await rt.init(poolInfoFixture());
+  assert.equal(rt.loaded(), true);
+  assert.equal(rt.v1Table(), null);
+});

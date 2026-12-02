@@ -6,6 +6,7 @@ const { swapsAfter, swapAtOrBefore } = require('../db/swaps');
 const repo = require('../db/bands');
 const { emitStatus } = require('../agent/commands');
 const { bandsOf } = require('../exec/portfolio');
+const { MIN_SQRT_PRICE, MAX_SQRT_PRICE } = require('../market/v4math');
 const { EMPTY_BOOK, holdings, markBand, accrueFee, bookValue, bookedOf } = require('./book');
 const { landPaperPost, landingPrice, swapFees } = require('./paper');
 const { isConverted } = require('./ladder');
@@ -18,23 +19,36 @@ const { bandsStateOf, COUNTED, IN_POOL, UNVALUED_ALERT_MS, UNVALUED_REMOVE_MS, U
 // the documents, the state and the events (Plan ruling 5). The trading baselines are not touched
 // here: band gas waits in `bands.tradingGasPendingQuote` for the caller's rollTrading, which runs
 // after this and before the loss limits (spec §A8.5).
+//
+// A book that cannot be valued (spec §A8.6) is answered here, never thrown: the band collections
+// unreadable, an unknown band, or a walk that fails all start the same 60 s alert and 600 s rule, and
+// after 600 s the book values degraded. The one throw is a read with no usable price, stage 1's
+// unvalued row, which no 600 s rule covers (nothing can be valued without a price).
 
 const END_OF_BLOCK = Number.MAX_SAFE_INTEGER;
+const DIGITS = /^\d+$/;
 const posOf = (s) => ({ blockNumber: s.blockNumber, logIndex: s.logIndex });
 const secOf = (d) => (d ? Math.floor(new Date(d).getTime() / 1000) : null);
 const brief = (b, status = b.status) => ({ id: b.id, side: b.side, index: b.index, tickLower: b.tickLower, tickUpper: b.tickUpper, status });
 const emptyBook = (b) => BigInt(b.quoteRaw) === 0n && BigInt(b.tokenRaw) === 0n && Object.keys(b.marks).length === 0;
 const raw = (x) => BigInt(x ?? 0).toString();
+// A √P v4 can hold (a bigint, or its decimal string).
+function usablePrice(x) {
+  if (typeof x !== 'bigint' && !DIGITS.test(String(x ?? ''))) return false;
+  const v = BigInt(x);
+  return v >= MIN_SQRT_PRICE && v < MAX_SQRT_PRICE;
+}
 
 // Why a post due cannot land on this read, or null (Plan ruling 8, Task 10 amendment). It needs a
 // base fee that is a positive bigint (gas is never booked as 0), and every swap up to its landing
-// time recorded, since the landing price is the last of them: step 4's cursor (`ingestCursor`, the
-// last block whose swaps are all recorded) has reached the read's block, or a recorded swap after
-// the landing time shows step 4 has passed it (it records whole blocks, in order).
+// time recorded, since the landing price is the last of them. Step 4's cursor (`ingestCursor`, the
+// last block whose swaps are all recorded) is the only proof: it has reached the read's block, or one
+// of `swaps` (the walk's, which stop at that cursor) is after the landing time (ingest records whole
+// blocks, in order, up to its cursor). Without a cursor nothing is proven.
 function landingWait({ post, read, ingestCursor, swaps }) {
   const fee = read.baseFeePerGas;
   if (typeof fee !== 'bigint' || fee <= 0n) return `the read has no usable base fee (${String(fee)})`;
-  const caughtUp = (Number.isInteger(ingestCursor) && ingestCursor >= read.blockNumber) || swaps.some((x) => x.blockTime > post.landsAt);
+  const caughtUp = Number.isInteger(ingestCursor) && (ingestCursor >= read.blockNumber || swaps.some((x) => x.blockTime > post.landsAt));
   if (!caughtUp) return `step 4 has not recorded every swap up to its landing time (swaps recorded to block ${String(ingestCursor)}, the read is at ${read.blockNumber})`;
   return null;
 }
@@ -52,11 +66,12 @@ function returnedOf(p, burning, landing, poolInfo) {
   });
 }
 
-// The returns ride on the post's booked entry: a post booked before a crash has no marks left for
-// its burns, and its documents are written again with these same figures.
-function withReturned(p, postId, returned) {
+// What a booking charged and returned rides on the post's booked entry (`gasWei`, and `returned` for
+// a landed post's burns): a post booked before a crash is written again with these same figures,
+// since its burns have no marks left by then.
+function withBooked(p, postId, extra) {
   const b = bandsOf(p);
-  return { ...p, bands: { ...b, booked: b.booked.map((x) => (x.id === postId ? { ...x, returned } : x)) } };
+  return { ...p, bands: { ...b, booked: b.booked.map((x) => (x.id === postId ? { ...x, ...extra } : x)) } };
 }
 
 function returnedFor(outcome, band) {
@@ -66,16 +81,36 @@ function returnedFor(outcome, band) {
 
 function createBookValuer({ config, db, now, log, live }) {
   let poolInfo = null;
-  let lastAlertMs = null;
+  let lastAlertMs = null; // this episode's last alert; cleared when the book values normally
   const setPool = (info) => { poolInfo = info; };
 
   // Spec §A8.6: an error log and a status event (band_book_unvalued) after 60 s, then every 10 min.
+  // An alert that cannot be sent is logged and tried again on the next read.
   async function alertUnvalued({ why, sinceMs, nowMs }) {
     if (nowMs - sinceMs < UNVALUED_ALERT_MS) return;
     if (lastAlertMs !== null && nowMs - lastAlertMs < UNVALUED_REPEAT_MS) return;
-    lastAlertMs = nowMs;
     log.error(`the band book cannot be valued since ${new Date(sinceMs).toISOString()}: ${why}`);
-    await emitStatus(db, config, { reason: 'band_book_unvalued' });
+    try {
+      await emitStatus(db, config, { reason: 'band_book_unvalued' });
+      lastAlertMs = nowMs;
+    } catch (err) {
+      log.error(`the band_book_unvalued alert could not be sent, and goes again on the next read: ${err.message}`);
+    }
+  }
+
+  // The unvalued rule (spec §A8.6): unvaluedSince set at the first failure, the alert, and for the
+  // first 600 s no valuation ({ ok: false }). null after 600 s: the book values degraded.
+  async function unvalued({ why, bs, nowMs }) {
+    const sinceMs = bs.unvaluedSince ? new Date(bs.unvaluedSince).getTime() : nowMs;
+    if (!bs.unvaluedSince) await patchState(db, { 'bands.unvaluedSince': new Date(nowMs) });
+    await alertUnvalued({ why, sinceMs, nowMs });
+    return nowMs - sinceMs < UNVALUED_REMOVE_MS ? { ok: false, why, since: new Date(sinceMs) } : null;
+  }
+
+  // The book values normally: the episode is over.
+  async function settled(bs) {
+    lastAlertMs = null;
+    if (bs.unvaluedSince) await patchState(db, { 'bands.unvaluedSince': null });
   }
 
   async function cursorAt(blockNumber) {
@@ -83,8 +118,25 @@ function createBookValuer({ config, db, now, log, live }) {
     return s ? posOf(s) : { blockNumber, logIndex: END_OF_BLOCK };
   }
 
-  // `ingestCursor` is step 4's cursor this tick (the last block whose swaps are all recorded): a
-  // post due lands only once the swaps up to its landing time are recorded (landingWait).
+  // The degraded book past 600 s when the band documents or posts cannot be read, or the walk failed
+  // (Plan ruling 2): nothing is walked, landed or marked, so the row is as it was and the fee cursor
+  // waits. Principal comes from each counted band's liquidity at the read's price where the row marks
+  // it (a post booked before a crash included), an unknown band's fees count 0, and what cannot be
+  // computed (the bands unreadable, or a band whose range cannot be) counts 0.
+  function staticBook({ portfolio, counted, unknown, read }) {
+    const at = { portfolio, sqrtPriceX96: read.sqrtPriceX96, poolInfo };
+    let book;
+    try {
+      book = bookValue({ ...at, bands: counted || [], zeroFees: new Set(unknown.map((b) => b.id)) });
+    } catch (err) {
+      log.error(`the band book's positions cannot be valued, so they count 0: ${err.message}`);
+      book = bookValue({ ...at, bands: [] });
+    }
+    return { ok: true, portfolio, book, hasBook: true, degraded: true, commit: async () => {} };
+  }
+
+  // `ingestCursor` is step 4's cursor this tick (the last block whose swaps are all recorded): the
+  // walk stops there, and a post due lands only once the swaps up to its landing time are recorded.
   async function valueBook({ mode, read, portfolio, state, nowMs, ingestCursor = null }) {
     const none = { ok: true, portfolio, book: EMPTY_BOOK, hasBook: false, degraded: false, commit: async () => {} };
     if (mode !== 'paper') {
@@ -93,43 +145,61 @@ function createBookValuer({ config, db, now, log, live }) {
     }
     const bs = bandsStateOf(state);
     let counted = null;
+    let pending = null;
+    let postsRead = false;
     let why = null;
     try {
       counted = await repo.bandsOfMode(db, 'paper', COUNTED);
     } catch (err) {
       why = `own bands could not be read: ${err.message}`;
     }
+    try {
+      pending = await repo.pendingPost(db, 'paper');
+      postsRead = true;
+    } catch (err) {
+      why = why || `own band posts could not be read: ${err.message}`;
+    }
     const unknown = (counted || []).filter((b) => b.status === 'unknown');
     if (!why && unknown.length) why = `own band #${unknown.map((b) => b.id).join(', #')} unknown`;
-    const pending = counted ? await repo.pendingPost(db, 'paper') : null;
-    const b0 = bandsOf(portfolio);
-    if (!why && !counted.length && !pending && emptyBook(b0)) {
-      if (bs.unvaluedSince) await patchState(db, { 'bands.unvaluedSince': null });
+    if (!why && !counted.length && !pending && emptyBook(bandsOf(portfolio))) {
+      await settled(bs);
       return none;
     }
+    if (!usablePrice(read && read.sqrtPriceX96)) throw new Error(`valueBook: the read has no usable price (${String(read && read.sqrtPriceX96)})`);
+    if (!poolInfo) throw new Error('valueBook: the band runtime has not loaded the pool');
     let degraded = false;
     if (why) {
-      const sinceMs = bs.unvaluedSince ? new Date(bs.unvaluedSince).getTime() : nowMs;
-      if (!bs.unvaluedSince) await patchState(db, { 'bands.unvaluedSince': new Date(nowMs) });
-      await alertUnvalued({ why, sinceMs, nowMs });
-      if (nowMs - sinceMs < UNVALUED_REMOVE_MS) return { ok: false, why, since: new Date(sinceMs) };
+      const stop = await unvalued({ why, bs, nowMs });
+      if (stop) return stop;
       degraded = true; // Plan ruling 2: from here on, what cannot be read counts at 0
     }
-    if (!poolInfo) throw new Error('valueBook: the band runtime has not loaded the pool');
+    if (counted === null || !postsRead) return staticBook({ portfolio, counted, unknown, read });
+    try {
+      return await walkBook({ read, portfolio, nowMs, ingestCursor, bs, counted, pending, unknown, degraded });
+    } catch (err) {
+      const stop = await unvalued({ why: `the band book could not be valued: ${err.message}`, bs, nowMs });
+      if (stop) return stop;
+      return staticBook({ portfolio, counted, unknown, read });
+    }
+  }
 
+  // The walk, the landing, the marks and the value, on documents that could be read.
+  async function walkBook({ read, portfolio, nowMs, ingestCursor, bs, counted, pending, unknown, degraded }) {
     let p = portfolio;
-    // With the bands unreadable (Plan ruling 2) no swap is walked: the fee cursor waits, or the fees
-    // of the swaps walked past would be lost to the bands for good.
-    const walk = counted !== null;
-    const cursor = !walk ? b0.feeCursor : b0.feeCursor || (await cursorAt(pending && Number.isInteger(pending.decidedBlock) ? pending.decidedBlock : read.blockNumber));
-    let swaps = walk ? await swapsAfter(db, cursor, read.blockNumber) : [];
-    let prev = walk ? await swapAtOrBefore(db, cursor) : null;
+    const b0 = bandsOf(portfolio);
+    const cursor = b0.feeCursor || (await cursorAt(pending && Number.isInteger(pending.decidedBlock) ? pending.decidedBlock : read.blockNumber));
+    // Swaps past step 4's cursor are not walked: the ones before them may not all be recorded yet.
+    const toBlock = Number.isInteger(ingestCursor) && ingestCursor < read.blockNumber ? ingestCursor : read.blockNumber;
+    let swaps = await swapsAfter(db, cursor, toBlock);
+    let prev = await swapAtOrBefore(db, cursor);
 
     // The post due. One booked before a crash has its documents written now, whatever this read
     // (Plan ruling 5): the row already holds its outcome. Otherwise it lands at landsAt once landingWait
     // allows; until then the fee walk stops at its landing time, so it lands later in time order, at
-    // the last swap at or before that time.
+    // the last swap at or before that time, and its burns keep their marks (they are not marked at a
+    // price past their landing time, and back again when it lands).
     let due = null;
+    let waiting = null;
     if (pending && bookedOf(portfolio, pending.id)) {
       due = pending;
     } else if (pending && pending.landsAt <= read.blockTime) {
@@ -137,14 +207,15 @@ function createBookValuer({ config, db, now, log, live }) {
       if (wait) {
         log.warn(`band post #${pending.id} is due, but ${wait}: it lands on a later tick (Plan ruling 8)`);
         swaps = swaps.filter((x) => x.blockTime <= pending.landsAt);
+        waiting = new Set(pending.bandsOut);
       } else {
         due = pending;
       }
     }
     const oursMoved = swaps.some((x) => x.ours);
     const meta = () => ({ blockNumber: read.blockNumber, blockTime: read.blockTime, oursMoved, lpStage: Number.isInteger(read.stage) ? read.stage : null });
-    const byId = new Map((counted || []).map((b) => [b.id, b]));
-    const inPool = new Map((counted || []).filter((b) => IN_POOL.includes(b.status)).map((b) => [b.id, { ...b, liveSec: secOf(b.liveAt) }]));
+    const byId = new Map(counted.map((b) => [b.id, b]));
+    const inPool = new Map(counted.filter((b) => IN_POOL.includes(b.status)).map((b) => [b.id, { ...b, liveSec: secOf(b.liveAt) }]));
 
     // Swaps and the landing in time order; a swap at the landing second comes first.
     const steps = swaps.map((x) => ({ t: x.blockTime, swap: x }));
@@ -160,20 +231,21 @@ function createBookValuer({ config, db, now, log, live }) {
         continue;
       }
       const post = st.post;
-      const minting = post.bandsIn.map((id) => byId.get(id)).filter(Boolean);
+      // An unknown band is never minted: it is unproven (Plan ruling 23), and it is valued as unknown.
+      const minting = post.bandsIn.map((id) => byId.get(id)).filter((b) => b && b.status !== 'unknown');
       const burning = post.bandsOut.map((id) => inPool.get(id)).filter(Boolean);
       const booked = bookedOf(p, post.id);
       let outcome;
       if (booked) {
-        outcome = { status: booked.status, revert: booked.revert, gasWei: null, returned: booked.returned || [] };
+        outcome = { status: booked.status, revert: booked.revert, gasWei: booked.gasWei ?? null, returned: booked.returned || [] };
       } else {
         const landing = landingPrice({ lastSwap: prev, post, read });
         const returned = returnedOf(p, burning, landing, poolInfo); // the marks before the landing
         const r = landPaperPost(p, { post, minting, burning, landing, baseFeePerGas: read.baseFeePerGas, poolInfo, meta: meta() });
         const keep = r.status === 'landed' && burning.length > 0;
-        p = keep ? withReturned(r.portfolio, post.id, returned) : r.portfolio;
+        p = withBooked(r.portfolio, post.id, { gasWei: r.gasWei.toString(), ...(keep ? { returned } : {}) });
         fills.push(...r.fills);
-        outcome = { status: r.status, revert: r.revert, gasWei: r.gasWei, returned: keep ? returned : [] };
+        outcome = { status: r.status, revert: r.revert, gasWei: r.gasWei.toString(), returned: keep ? returned : [] };
       }
       if (outcome.status === 'landed') {
         for (const band of burning) inPool.delete(band.id);
@@ -182,15 +254,15 @@ function createBookValuer({ config, db, now, log, live }) {
       landed = { post, outcome, minting, burning };
     }
 
-    // Each band's conversion to the read's price (spec §A7.3).
-    for (const band of inPool.values()) {
+    // Each band's conversion to the read's price (spec §A7.3), but a waiting burn's.
+    const marked = [...inPool.values()].filter((b) => !(waiting && waiting.has(b.id)));
+    for (const band of marked) {
       const r = markBand(p, { band, sqrtPriceX96: read.sqrtPriceX96, poolInfo, meta: meta() });
       p = r.portfolio;
       if (r.fill) fills.push(r.fill);
     }
-    const converted = [...inPool.values()].filter((b) => !b.convertedAt && isConverted(b, read.sqrtPriceX96));
-    const feeCursor = !walk ? b0.feeCursor : swaps.length ? posOf(swaps[swaps.length - 1]) : cursor;
-    p = { ...p, bands: { ...bandsOf(p), feeCursor } };
+    const converted = marked.filter((b) => !b.convertedAt && isConverted(b, read.sqrtPriceX96));
+    p = { ...p, bands: { ...bandsOf(p), feeCursor: swaps.length ? posOf(swaps[swaps.length - 1]) : cursor } };
 
     // The value: positions from liquidity at the price (an unknown band's too), fees from the marks
     // (0 for an unknown band's, which cannot be read), and idle (spec §A8.1, Plan ruling 2).
@@ -213,7 +285,7 @@ function createBookValuer({ config, db, now, log, live }) {
         await repo.updateBand(db, band.id, { convertedAt: new Date(nowMs) });
         await emitEvent(db, 'band_converted', { mode: 'paper', band: brief(band, 'live') });
       }
-      if (!degraded && bs.unvaluedSince) await patchState(db, { 'bands.unvaluedSince': null });
+      if (!degraded) await settled(bs);
     };
     return { ok: true, portfolio: p, book, hasBook: true, degraded, commit };
   }
@@ -224,7 +296,7 @@ function createBookValuer({ config, db, now, log, live }) {
   async function commitLanding({ post, outcome, minting, burning }, bs, nowMs) {
     const at = new Date(post.landsAt * 1000);
     const set = { status: outcome.status, revert: outcome.revert, resolvedAt: new Date(nowMs) };
-    if (outcome.gasWei !== null) set.gasWei = outcome.gasWei.toString();
+    if (outcome.gasWei !== null) set.gasWei = String(outcome.gasWei);
     if (outcome.status === 'landed') {
       for (const band of minting) await repo.setBandStatus(db, band.id, { from: ['pending_mint'], to: 'live', set: { liveAt: at } });
       for (const band of burning) {
