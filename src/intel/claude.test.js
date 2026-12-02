@@ -3,6 +3,7 @@ const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { startMongo } = require('../../test/helpers/mongo');
 const { fakeAnthropic, okReply, hang, CALM_READ, USAGE } = require('../../test/helpers/fakeAnthropic');
+const { dbOverriding } = require('../../test/helpers/dbProxy');
 const { fakeClock } = require('../../test/helpers/clock');
 const { createIntel, buildRequest, SYSTEM_PROMPT } = require('./claude');
 const { buildSummary } = require('./summary');
@@ -161,25 +162,7 @@ test('a refusal and an HTTP error book what they did before', async () => {
 
 test('the spend is booked even when the intel insert throws', async () => {
   let failInsert = true;
-  const flaky = new Proxy(db, {
-    get(target, prop) {
-      if (prop === 'collection') {
-        return (name) => {
-          const c = target.collection(name);
-          if (name !== 'intel') return c;
-          return new Proxy(c, {
-            get(t, p) {
-              if (p === 'insertOne' && failInsert) return async () => { throw new Error('db down'); };
-              const v = Reflect.get(t, p, t);
-              return typeof v === 'function' ? v.bind(t) : v;
-            },
-          });
-        };
-      }
-      const v = Reflect.get(target, prop, target);
-      return typeof v === 'function' ? v.bind(target) : v;
-    },
-  });
+  const flaky = dbOverriding(db, 'intel', 'insertOne', (call, args) => (failInsert ? Promise.reject(new Error('db down')) : call(...args)));
   const client = fakeAnthropic([hang, okReply()]);
   const intel = createIntel({ client, db: flaky, config: config({ timeoutMs: 30, dailyBudgetUsd: 0.2 }), now: fakeClock(T0).now, log: silent });
   assert.equal(await intel.maybeRead(args({ trigger: 'operator' })), null, 'the failed record resolves null');
@@ -374,25 +357,7 @@ test('a max_tokens reply stores the cut-off output, no parse, and books the cost
 
 test('an events insert that throws after the intel row is stored still counts the spend and frees the next read', async () => {
   const logged = [];
-  const flaky = new Proxy(db, {
-    get(target, prop) {
-      if (prop === 'collection') {
-        return (name) => {
-          const c = target.collection(name);
-          if (name !== 'events') return c;
-          return new Proxy(c, {
-            get(t, p) {
-              if (p === 'insertOne') return async () => { throw new Error('events down'); };
-              const v = Reflect.get(t, p, t);
-              return typeof v === 'function' ? v.bind(t) : v;
-            },
-          });
-        };
-      }
-      const v = Reflect.get(target, prop, target);
-      return typeof v === 'function' ? v.bind(target) : v;
-    },
-  });
+  const flaky = dbOverriding(db, 'events', 'insertOne', () => Promise.reject(new Error('events down')));
   const client = fakeAnthropic([okReply(), okReply()]);
   const log = { ...silent, error: (m) => logged.push(m) };
   const intel = createIntel({ client, db: flaky, config: config(), now: fakeClock(T0).now, log });

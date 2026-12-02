@@ -21,6 +21,7 @@ const { ethCallHandler } = require('../../test/helpers/ethCall');
 const { poolViewOf } = require('../../test/helpers/pool');
 const { poolInfoFixture } = require('../../test/helpers/poolFixture');
 const { spyDb, fakeCollect, fakeMarkets, fakeResearcher, LEARNER_COLLECTIONS } = require('../../test/helpers/learnFakes');
+const { dbWithMethods } = require('../../test/helpers/dbProxy');
 
 const ADDRESS = /0x[0-9a-fA-F]{40}/;
 const HOUR_MS = 3_600_000;
@@ -528,24 +529,7 @@ test('loadReplayMarkets: whole days after the anti-snipe window, a day it cannot
     ...daySwaps(D + 3 * DAY_SEC).map((w) => ({ ...w, poolId: P3 })),
   ]);
   let reads = 0;
-  const counted = new Proxy(db, {
-    get(target, prop) {
-      if (prop !== 'collection') {
-        const v = Reflect.get(target, prop, target);
-        return typeof v === 'function' ? v.bind(target) : v;
-      }
-      return (name) => {
-        const coll = target.collection(name);
-        return new Proxy(coll, {
-          get(c, p) {
-            const v = Reflect.get(c, p, c);
-            if (typeof v !== 'function') return v;
-            return (...args) => { if (['find', 'findOne'].includes(p) && ['swaps', 'corpus_swaps'].includes(name)) reads += 1; return v.apply(c, args); };
-          },
-        });
-      };
-    },
-  });
+  const counted = dbWithMethods(db, ['swaps', 'corpus_swaps'], (p, call) => (p === 'find' || p === 'findOne' ? (...args) => { reads += 1; return call(...args); } : null));
   const nowSec = D + 4 * DAY_SEC + 21_600;
   const window = { nowSec, fromSec: nowSec - 30 * DAY_SEC, antiSnipe: { [own.poolId]: D + 43_200, [P2]: 0 } };
   await assert.rejects(loadReplayMarkets({ db: counted, config, poolInfo: own, window, limits: config.limits }), /startTokenPct/, 'the baseline\'s split is required');

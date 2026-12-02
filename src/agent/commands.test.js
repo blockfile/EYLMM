@@ -13,7 +13,7 @@ const { createSendsRepo } = require('../db/sends');
 const { newPortfolio } = require('../exec/portfolio');
 const { eventsAfter } = require('../db/events');
 const { strategyContext } = require('./strategyCommands');
-const { spyDb } = require('../../test/helpers/dbProxy');
+const { spyDb, dbWithMethods, dbOverriding } = require('../../test/helpers/dbProxy');
 const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { liveConfig, quietLog } = require('../../test/helpers/liveWorld');
 
@@ -494,26 +494,9 @@ async function onProbation(config) {
 // picks, given the method and its arguments) throws: the process dies there.
 function failingWrites(realDb, name, when = () => true) {
   const WRITE = /^(insert|update|replace|delete|bulkWrite|findOneAnd)/;
-  return new Proxy(realDb, {
-    get(target, prop) {
-      if (prop !== 'collection') {
-        const v = Reflect.get(target, prop);
-        return typeof v === 'function' ? v.bind(target) : v;
-      }
-      return (n, ...rest) => {
-        const coll = target.collection(n, ...rest);
-        if (n !== name) return coll;
-        return new Proxy(coll, {
-          get(c, p) {
-            const v = Reflect.get(c, p);
-            if (typeof v !== 'function') return v;
-            if (!WRITE.test(String(p))) return v.bind(c);
-            return (...args) => (when(String(p), args) ? Promise.reject(new Error('the process died here')) : v.apply(c, args));
-          },
-        });
-      };
-    },
-  });
+  return dbWithMethods(realDb, name, (p, call) => (WRITE.test(p)
+    ? (...args) => (when(p, args) ? Promise.reject(new Error('the process died here')) : call(...args))
+    : null));
 }
 
 test('a candidate is shadowed, proposed, approved by the operator and passes probation: statuses, state.strategy and one learning event each', async () => {
@@ -1038,25 +1021,9 @@ test('a strategy command finished by someone else before its plan is saved is le
   await putVersion(config, 'v1.1');
   await insertCommand(db, { type: 'strategy_shadow', body: { versionId: 'v1.1' }, by: 'learner' });
   // `db` as the agent sees it, except that the command is finished elsewhere just before its plan is saved.
-  const racing = new Proxy(db, {
-    get(target, prop) {
-      const v = Reflect.get(target, prop);
-      if (prop !== 'collection') return typeof v === 'function' ? v.bind(target) : v;
-      return (n, ...rest) => {
-        const coll = target.collection(n, ...rest);
-        if (n !== 'commands') return coll;
-        return new Proxy(coll, {
-          get(c, p) {
-            const f = Reflect.get(c, p);
-            if (p !== 'updateOne') return typeof f === 'function' ? f.bind(c) : f;
-            return async (filter, ...args) => {
-              await finishCommand(db, filter.id, { status: 'rejected', result: { code: 'elsewhere' } });
-              return f.call(c, filter, ...args);
-            };
-          },
-        });
-      };
-    },
+  const racing = dbOverriding(db, 'commands', 'updateOne', async (call, [filter, ...args]) => {
+    await finishCommand(db, filter.id, { status: 'rejected', result: { code: 'elsewhere' } });
+    return call(filter, ...args);
   });
   assert.deepEqual(await applyCommands({ db: racing, config, nowMs: NOW }), []);
   assert.equal(await statusOf('v1.1'), 'candidate');

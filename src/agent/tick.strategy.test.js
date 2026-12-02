@@ -1,11 +1,6 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Wallet } = require('ethers');
-const { deferredAllowlist } = require('../send/allowlist');
-const { createSendContext } = require('../send/context');
-const { createSendsRepo } = require('../db/sends');
-const { acquireLock } = require('../db/lock');
 const { getState, patchState } = require('../db/state');
 const { insertCommand } = require('../db/commands');
 const { updateRef } = require('../engine/reference');
@@ -14,54 +9,15 @@ const {
   ensureBaseline, getVersion, insertCandidate, setVersionStatus, versionsWithStatus, strategyStateOf, baselineRanges, agentRanges, learnRangesOf,
 } = require('../strategy/versions');
 const { rollbackTargetOf } = require('./commands');
-const { createAgent } = require('./tick');
-const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
-const { waitForIntel } = require('../../test/helpers/agentHarness');
-const { fakeClock } = require('../../test/helpers/clock');
+const { agentFor, dipAndTick, lock, setupDb, waitForIntel } = require('../../test/helpers/agentHarness');
 const { fakeAnthropic, okReply } = require('../../test/helpers/fakeAnthropic');
-const { TRADING_KEY, liveWorld, liveConfig, quietLog } = require('../../test/helpers/liveWorld');
+const { liveConfig } = require('../../test/helpers/liveWorld');
 
-const trading = new Wallet(TRADING_KEY);
-const OWNER = 'test-agent';
-const traderA = '0xa11ce00000000000000000000000000000000a11';
-const traderB = '0xb0b0000000000000000000000000000000000b0b';
-let mongo;
+// The shared harness (test/helpers/agentHarness.js, final review M14): one paper agent on the fake
+// chain, its trading context dry and guarded by a deferred allowlist, as agent.js builds it with the
+// live switches off; and the dip that makes stage 1 buy.
 let db;
-test.before(async () => { mongo = await startMongo(); db = mongo.db; });
-test.beforeEach(async () => { await clearDatabase(db); });
-test.after(async () => { await mongo.stop(); });
-
-// From tick.test.js: one paper agent on the fake chain, its trading context dry and guarded by a
-// deferred allowlist, as agent.js builds it with the live switches off.
-async function agentFor({ env = {}, anthropicClient = null } = {}) {
-  const clock = fakeClock(Date.parse('2026-12-01T12:00:00Z'));
-  const world = liveWorld({ now: clock.now });
-  const config = liveConfig(env);
-  const log = quietLog();
-  const ctx = createSendContext({ config, wallet: trading, repo: createSendsRepo(db), dryRun: true, allowlist: deferredAllowlist(), read: world.rpc, sendRpc: world.rpc, now: clock.now, sleep: clock.sleep });
-  const agent = createAgent({
-    config, db, readRpc: world.rpc, sendCtxs: { trading: ctx, fee: null }, wallets: { trading, fee: null },
-    anthropicClient, now: clock.now, sleep: clock.sleep, log, owner: OWNER,
-  });
-  await getState(db, config);
-  return { clock, world, config, log, agent };
-}
-
-const lock = (a) => acquireLock(db, OWNER, 60_000, { nowMs: a.clock.now() });
-// From tick.test.js: three quiet ticks with two other traders' swaps (pool volume for the
-// volume-share check), then the price dips 1.5% under the reference: a buy for stage 1.
-async function dipAndTick(a) {
-  await lock(a);
-  await a.agent.tick();
-  a.clock.advance(5000);
-  a.world.externalSwap({ trader: traderA, side: 'buy', quote: 150 });
-  a.world.externalSwap({ trader: traderB, side: 'sell', quote: 150 });
-  await a.agent.tick();
-  a.clock.advance(5000);
-  await a.agent.tick();
-  a.clock.advance(5000);
-  a.world.setMid(0.000985);
-}
+setupDb((d) => { db = d; });
 
 // dipAndTick, then: the dip buys; a 2% rise 5 s later proposes a sell that the gaps block; 11
 // minutes on, the reference has followed the price and it waits.
