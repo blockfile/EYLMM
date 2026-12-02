@@ -73,7 +73,8 @@ test('stale_data is live at every step of a 7 s tick across 3 buckets of one out
   for (let nowMs = lastGood + 30000; nowMs <= endMs; nowMs += 7000) {
     const found = detectAnomalies({ newSwaps: [], recentSwaps: [], prevSnapshot: null, snapshot: null, lastGoodReadAt: new Date(lastGood), nowMs });
     await M.insertAnomalies(db, found);
-    const live = await M.liveAnomalies(db, new Date(nowMs));
-    assert.ok(live.some((a) => a.type === 'stale_data'), `no live stale_data at ${nowMs}`);
+    // The instant before the next 7 s tick: the row must outlive the whole gap, not only the detection instant.
+    const live = await M.liveAnomalies(db, new Date(nowMs + 6999));
+    assert.ok(live.some((a) => a.type === 'stale_data'), `no live stale_data at ${nowMs + 6999}`);
   }
 });

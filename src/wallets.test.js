@@ -16,9 +16,12 @@ const cfg = (over) => loadConfig({ ...BASE, ...over });
 const RECIPIENT_LIVE = { LIVE_FUNDING_ALLOWED: 'true', FUNDING_MODE: 'recipient', AI_MAX_CAPITAL_QUOTE: '100', OWNER_ADDRESS: OWNER };
 
 // A keystore with a cheap scrypt, so the test is fast.
+const tempDirs = [];
+test.after(() => { for (const dir of tempDirs) fs.rmSync(dir, { recursive: true, force: true }); });
 function keystoreFile(key, pass) {
   const w = new Wallet(key);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'elymm-ks-'));
+  tempDirs.push(dir);
   const file = path.join(dir, 'k.json');
   fs.writeFileSync(file, encryptKeystoreJsonSync({ address: w.address, privateKey: w.privateKey }, pass, { scrypt: { N: 1 << 10 } }));
   return file;
@@ -66,6 +69,13 @@ test('a malformed raw key is refused without echoing it', () => {
     () => loadWallets(cfg({ LIVE_SWAPS_ALLOWED: 'true', TRADING_PRIVATE_KEY: '0x1234deadbeef' })),
     (e) => e.message === 'TRADING_PRIVATE_KEY: not a valid private key' && !e.message.includes('1234deadbeef'),
   );
+});
+
+test('recipient mode loads the fee wallet from FEE_KEYSTORE, and the keystore wins over FEE_PRIVATE_KEY', () => {
+  const file = keystoreFile(KEY_B, 'pw');
+  const { trading, fee } = loadWallets(cfg({ ...RECIPIENT_LIVE, TRADING_PRIVATE_KEY: KEY_A, FEE_KEYSTORE: file, FEE_PRIVATE_KEY: KEY_A, KEYSTORE_PASSPHRASE: 'pw' }));
+  assert.equal(trading.address, new Wallet(KEY_A).address);
+  assert.equal(fee.address, new Wallet(KEY_B).address);
 });
 
 test('live recipient funding loads both keys, and refuses the same wallet twice', () => {

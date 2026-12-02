@@ -16,8 +16,21 @@ const example = Object.fromEntries(lines.map((l) => { const i = l.indexOf('='); 
 test('.env.example lists every variable the config, the entries and the check read', () => {
   const sources = ['src/config.js', 'agent.js', 'server.js', 'learner.js', 'scripts/check.js'].map((f) => fs.readFileSync(path.join(root, f), 'utf8')).join('\n');
   const read = new Set([...sources.matchAll(/(?:env\.|r\.\w+\(\s*)['"]?([A-Z][A-Z0-9_]{2,})['"]?/g)].map((m) => m[1]));
+  // Every quoted name passed to a reader in config.js (r.num('X'), r.str("X"), ...), whatever the call.
+  const config = fs.readFileSync(path.join(root, 'src/config.js'), 'utf8');
+  for (const m of config.matchAll(/\br\.\w+\(\s*'([A-Z][A-Z0-9_]+)'/g)) read.add(m[1]);
   for (const name of read) assert.ok(Object.hasOwn(example, name), `${name} is missing from .env.example`);
   assert.ok(read.has('MONGODB_URI') && read.has('HARD_MAX_TRADE_PCT') && read.has('LOG_LEVEL'), 'the scan found the variables');
+});
+
+test('config.js reads variables only through env[name] with a plain identifier, or a literal the scan found', () => {
+  const config = fs.readFileSync(path.join(root, 'src/config.js'), 'utf8');
+  const literals = new Set([...config.matchAll(/\br\.\w+\(\s*'([A-Z][A-Z0-9_]+)'/g)].map((m) => m[1]));
+  for (const m of config.matchAll(/\benv\[([^\]]*)\]/g)) {
+    const arg = m[1].trim();
+    const literal = arg.match(/^['"]([A-Z][A-Z0-9_]+)['"]$/);
+    assert.ok(/^[A-Za-z_$][\w$]*$/.test(arg) || (literal && literals.has(literal[1])), `env[${arg}] reads a variable the scan cannot name`);
+  }
 });
 
 test('.env.example, with its blanks filled, is a valid configuration that matches the defaults', () => {

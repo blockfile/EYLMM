@@ -196,6 +196,7 @@ test('GAS_ROUTE is a JSON array of path keys', () => {
     { intermediateCurrency: hop.intermediateCurrency.toLowerCase(), fee: 8388608, tickSpacing: 200, hooks: hop.hooks.toLowerCase(), hookData: '0x' },
     { intermediateCurrency: '0x0000000000000000000000000000000000000000', fee: 3000, tickSpacing: 60, hooks: '0x0000000000000000000000000000000000000000', hookData: '0x' },
   ]);
+  assert.ok(Object.isFrozen(c.gas.route[0]) && Object.isFrozen(c.gas.route[1]), 'each hop is frozen');
   throwsFor({ GAS_ROUTE: 'MONTRA>KNTQ>HYPE' }, /^ConfigError: GAS_ROUTE: not valid JSON$/);
   throwsFor({ GAS_ROUTE: '[]' }, /^ConfigError: GAS_ROUTE: must be a non-empty JSON array of hops$/);
   throwsFor({ GAS_ROUTE: JSON.stringify([{ ...hop, fee: 2 ** 24 }]) }, /^ConfigError: GAS_ROUTE: hop 0.fee must be a uint24$/);
