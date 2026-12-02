@@ -1,5 +1,5 @@
 'use strict';
-const { MaxUint256, Transaction } = require('ethers');
+const { MaxUint256, Transaction, toQuantity } = require('ethers');
 const { ERC20, HOOK, POOL_MANAGER, ROUTER } = require('../montra/abi');
 const { GAS, buildApprove, buildBuy, buildSell } = require('../montra/trade');
 const { callView, latestBlock } = require('../montra/call');
@@ -268,8 +268,10 @@ async function resolvePendingTrades({ ctx, db, poolInfo, onError = null }) {
       }
       if (fields.blockTime) fields.at = atOf(fields, null);
       // Written with its final fields, not yet booked: the caller books it onto the live row once
-      // (src/agent/pendingTrades.js), and step 2 books it later should that fail part way.
+      // (src/agent/pendingTrades.js), and step 2 books it later should that fail part way, with the
+      // note its decision is to carry (bookNote: final review L15).
       fields.booked = false;
+      fields.bookNote = note;
       // Only from pending: a trade another pass already finished is never booked again. A trade
       // that was stuck and settles after all is no longer stuck (its attempts stay as history).
       const r = await col.updateOne({ id: t.id, status: 'pending' }, { $set: fields, $unset: { stuck: '', error: '' } });
@@ -297,6 +299,16 @@ async function resolvePendingTrades({ ctx, db, poolInfo, onError = null }) {
     }
   }
   return done;
+}
+
+// Whether a held swap the node returns in a block, with no receipt (final review M2: the send row's
+// `included`), succeeded: the pool manager's Swap log for this pool from that very transaction, in
+// that block, proves it (a reverted transaction leaves no log). → true when the log is there; false
+// when it is not, which proves nothing (the node may lack the logs as it lacks the receipt).
+async function swapLogged(ctx, poolInfo, row) {
+  const n = toQuantity(row.included.blockNumber);
+  const logs = await ctx.read.call('eth_getLogs', [{ address: poolInfo.addresses.poolManager, topics: [POOL_MANAGER.getEvent('Swap').topicHash, poolInfo.poolId], fromBlock: n, toBlock: n }]);
+  return (logs || []).some((l) => String(l.transactionHash).toLowerCase() === String(row.hash).toLowerCase());
 }
 
 // The sender's own test of a receipt (src/send/sender.js): the swap succeeded.
@@ -409,6 +421,8 @@ async function settleStuckTrade({ ctx, db, poolInfo, tradeId, amountOutRaw, reas
   if (!knownTime(chain.blockTime) && !estimate) {
     return refused('settle_failed', 'cannot be given a time: its block and the latest block could not be read, nor its signed deadline or its own time with DEADLINE_SEC, and a trade with no time would count in no integrity check; nothing was booked; send the settle again once the node answers');
   }
+  let note = read ? 'settled by the operator; gas from its receipt' : 'settled by the operator; its receipt could not be read, so gas is booked as 0';
+  if (estimate) note += `, and ${read ? 'its block\'s time could not be read, so ' : ''}it is booked at ${estimate.how}`;
   const fields = {
     ...fillFields({
       poolInfo, side: t.side, fill, expectedOutRaw: t.expectedOutRaw, minOutRaw: t.minOutRaw, impactBps: t.impactBps, hash: row.hash,
@@ -417,15 +431,14 @@ async function settleStuckTrade({ ctx, db, poolInfo, tradeId, amountOutRaw, reas
     ...(estimate ? { blockTimeFrom: 'settle' } : {}),
     settledBy: 'operator',
     settleReason: reason,
-    booked: false, // as resolvePendingTrades writes it: the caller books it once
+    booked: false, // as resolvePendingTrades writes it: the caller books it once, with this note
+    bookNote: note,
   };
   fields.at = atOf(fields, null);
   const r = await col.updateOne(open, { $set: fields, $unset: { stuck: '', error: '' } });
   if (r.matchedCount !== 1) return settledMeanwhile();
   const { stuck: _stuck, error: _error, ...rest } = t;
-  let note = read ? 'settled by the operator; gas from its receipt' : 'settled by the operator; its receipt could not be read, so gas is booked as 0';
-  if (estimate) note += `, and ${read ? 'its block\'s time could not be read, so ' : ''}it is booked at ${estimate.how}`;
   return { trade: { ...rest, ...fields }, outcome: 'live_filled', note };
 }
 
-module.exports = { liveSwap, resolvePendingTrades, settleStuckTrade, parseFill, BarredError, STUCK_AFTER };
+module.exports = { liveSwap, resolvePendingTrades, settleStuckTrade, swapLogged, parseFill, BarredError, STUCK_AFTER };

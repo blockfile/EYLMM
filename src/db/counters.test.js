@@ -2,10 +2,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { nextSeq } = require('./counters');
-const { startMongo } = require('../../test/helpers/mongo');
+const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 
 let mongo;
 test.before(async () => { mongo = await startMongo(); });
+test.beforeEach(async () => { await clearDatabase(mongo.db); }); // each test from empty collections (M14)
 test.after(async () => { if (mongo) await mongo.stop(); });
 
 test('each name counts 1, 2, 3 on its own', async () => {

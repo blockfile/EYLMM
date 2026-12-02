@@ -7,7 +7,7 @@ const { sseHandler } = require('./sse');
 const { emitEvent } = require('../db/events');
 const { patchState } = require('../db/state');
 const { insertDecision } = require('../db/decisions');
-const { startMongo } = require('../../test/helpers/mongo');
+const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { spyDb } = require('../../test/helpers/dbProxy');
 const { listen, request, readSse } = require('../../test/helpers/http');
 const { seedApi, NOW, STRANGER } = require('../../test/helpers/apiSeed');
@@ -28,9 +28,13 @@ const get = (path) => request(server.base, path);
 test.before(async () => {
   mongo = await startMongo();
   db = mongo.db;
+  server = await listen(createApp({ db, config, now: () => NOW }));
+});
+// Each test from the same seed (M14): no test sees what an earlier one wrote.
+test.beforeEach(async () => {
+  await clearDatabase(db);
   await seedApi(db, config);
   await seedLearning(db, config);
-  server = await listen(createApp({ db, config, now: () => NOW }));
 });
 test.after(async () => { await server.close(); await mongo.stop(); });
 

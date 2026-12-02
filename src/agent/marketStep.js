@@ -2,10 +2,10 @@
 const { readPool, readBalances, quoteExactInAt } = require('../market/pool');
 const { probeDepth } = require('../market/depth');
 const { ingestSwaps } = require('../market/ingest');
-const { computeMetrics } = require('../market/metrics');
+const { computeMetrics, keepSince } = require('../market/metrics');
 const { detectAnomalies } = require('../market/anomalies');
 const { toRaw } = require('../market/price');
-const { classifyByRules } = require('../intel/rules');
+const { classifyByRules, depthMaxAgeSec } = require('../intel/rules');
 const { mergeStates } = require('../intel/merge');
 const { createIntel } = require('../intel/claude');
 const { buildSummary } = require('../intel/summary');
@@ -41,8 +41,10 @@ const engineFor = (engine, view) => ({ ...engine, refHalflifeMin: view.refHalfli
 function createMarketStep({ config, db, readRpc, anthropicClient, now, log, tradingAddress, rebaseline, lossLimits }) {
   const intel = createIntel({ client: anthropicClient, db, config, now, log });
   let poolInfo = null;
+  let reread = new Set(); // the swaps (txHash:logIndex) of the block the cursor stopped short of (M12)
   let depth = null; // the latest depth probe
-  let points = []; // { at, blockTime, mid } of the last 24 h, for computeMetrics
+  let depthAt = null; // when it was made (ms): one too old reads as unknown (final review M5)
+  let points = []; // { at, blockTime, mid } of the last 24 h (and the one before), for computeMetrics
   let prevSnapshot = null;
   let lastCapital = null;
   let lastView = null; // inventory and P&L of the last valuation, for Claude's input (numbers only)
@@ -52,9 +54,12 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
   }
 
   // init(): the last snapshot, and the mids of the last 24 h for computeMetrics.
+  // The last snapshot is kept as a point even when older than a day: a restart after a longer gap
+  // then still counts the gap (final review M5), rather than read as a fresh start.
   async function seedHistory() {
     prevSnapshot = await latestSnapshot(db);
     points = await snapshotsSince(db, new Date(now() - DAY_MS), { projection: { _id: 0, at: 1, blockTime: 1, mid: 1 } });
+    if (!points.length && prevSnapshot) points = [{ at: prevSnapshot.at, blockTime: prevSnapshot.blockTime, mid: prevSnapshot.mid }];
   }
 
   // Whether a funding send is signed or sent but not settled (step 2 left it so).
@@ -109,15 +114,21 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     }
 
     // 4. The pool's swaps since the cursor. A first start begins at the current block. The cursor
-    // stored is only ever the one ingestSwaps returns.
+    // stored is the one ingestSwaps returns, but never past the block before the pool read's (final
+    // review M12): reads come from nodes a block apart (docs 2026-12-03 2505), and a node that
+    // clamps a log range past its own head with no error would let the cursor pass a block it never
+    // read. So the head block is read again on the next tick; its swaps already seen are not new
+    // again (`reread`), and a swap stored twice is stored once (insertSwaps).
     let newSwaps = [];
     let cursor = state.ingestCursor;
     const fromBlock = cursor === null || cursor === undefined ? read.blockNumber : cursor + 1;
     if (fromBlock <= read.blockNumber) {
       try {
         const ing = await ingestSwaps({ rpc: readRpc, db, poolInfo, ourAddress: tradingAddress, fromBlock, toBlock: read.blockNumber });
-        newSwaps = ing.swaps;
-        cursor = ing.cursor;
+        const keyOf = (s) => `${s.txHash}:${s.logIndex}`;
+        newSwaps = ing.swaps.filter((s) => !reread.has(keyOf(s)));
+        cursor = Math.min(ing.cursor, read.blockNumber - 1);
+        reread = new Set(ing.swaps.filter((s) => s.blockNumber > cursor).map(keyOf));
         // Short of fromBlock: block fromBlock has swaps whose trader the node did not return.
         if (ing.cursor < fromBlock) log.warn(`swap ingest: the cursor is stuck at block ${ing.cursor}: block ${fromBlock} has swaps whose trader could not be looked up: ${ing.stuck ? ing.stuck.reason : 'unknown'}`);
       } catch (err) {
@@ -135,6 +146,7 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
         try {
           probed = await probeDepth(readRpc, poolInfo, { probeQuote, mid: read.mid, totalFee: read.totalFee, buyFee: read.buyFee, blockTag: read.blockNumber });
           depth = probed;
+          depthAt = nowMs;
         } catch (err) {
           log.warn(`depth probe failed: ${err.message}`);
         }
@@ -156,7 +168,8 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     // 8. The rules' state (the active version's thresholds), Claude's read (never awaited: at most
     // one in flight), the merge.
     const anomalies = await liveAnomalies(db, new Date(nowMs));
-    const rules = classifyByRules({ metrics, anomalies, depth, intelConfig: { ...config.intel, ...strategy.view.classifier } });
+    const depthStale = depth !== null && (nowMs - depthAt) / 1000 > depthMaxAgeSec(config.depthEveryTicks, config.tickMs / 1000);
+    const rules = classifyByRules({ metrics, anomalies, depth, depthStale, intelConfig: { ...config.intel, ...strategy.view.classifier } });
     if (intel.enabled && !intel.inFlight()) {
       const trigger = state.intelRequested ? 'operator' : inserted.some((a) => a.severity !== 'info') ? 'anomaly' : 'schedule';
       // Claude sees buildSummary's output only: traders as short hashes, no full address. None of
@@ -254,7 +267,7 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     await insertSnapshot(db, snapshot);
     await emitEvent(db, 'tick', snapshot);
     prevSnapshot = snapshot;
-    points = points.filter((p) => p.blockTime >= nowSec - 86400);
+    points = keepSince(points, nowSec - 86400);
     points.push({ at: snapshot.at, blockTime: snapshot.blockTime, mid: snapshot.mid });
     await patchState(db, { ref, ingestCursor: cursor, lastGoodReadAt: new Date(readAt) });
     return { read, readAt, balances, portfolio, val, effective, ref, snapshot };

@@ -8,11 +8,12 @@ const { createSendsRepo } = require('./sends');
 const { runStep } = require('../send/steps');
 const { TOKEN } = require('../montra/abi');
 const { A, TEST_KEY, montraWorld, testContext } = require('../../test/helpers/montra');
-const { startMongo } = require('../../test/helpers/mongo');
+const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 
 let mongo;
 let repo;
 test.before(async () => { mongo = await startMongo(); repo = createSendsRepo(mongo.db); });
+test.beforeEach(async () => { await clearDatabase(mongo.db); }); // each test from empty collections (M14)
 test.after(async () => { if (mongo) await mongo.stop(); });
 
 const H = (c) => '0x' + c.repeat(64);

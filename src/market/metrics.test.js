@@ -87,3 +87,34 @@ test('a swap with a side that is neither buy nor sell is a trade, in neither vol
   assert.equal(m.w5m.buyVolQuote, 3);
   assert.equal(m.w5m.sellVolQuote, 2);
 });
+
+// M5 (final review): how much history each window holds, for the rules.
+test('M5: points and gapSec: a gap counts from the last price before the window; a fresh start counts none before its first price', () => {
+  const { keepSince } = require('./metrics');
+  const now = 1_000_000;
+  const at = (ago) => ({ blockTime: now - ago, mid: 1 });
+  // A restart 10 min after a 2 h gap: prices every 5 s since, and one 2 h 10 min ago.
+  const since = Array.from({ length: 120 }, (_, i) => at(i * 5));
+  const restart = computeMetrics({ snapshots: [at(7800), ...since], nowSec: now });
+  assert.deepEqual([restart.w1h.points, restart.w1h.gapSec], [120, 3600 - 595]);
+  assert.deepEqual([restart.w15m.points, restart.w15m.gapSec], [120, 900 - 595]);
+  // A fresh start: the same prices, nothing before them.
+  const fresh = computeMetrics({ snapshots: since, nowSec: now });
+  assert.deepEqual([fresh.w1h.points, fresh.w1h.gapSec], [120, 5]);
+  // No price in the window, one before it: the whole window is a gap.
+  assert.deepEqual([computeMetrics({ snapshots: [at(7200)], nowSec: now }).w1h.gapSec], [3600]);
+  assert.deepEqual(keepSince([at(10), at(7200), at(9000), at(5)], now - 3600).map((p) => now - p.blockTime), [7200, 10, 5]);
+  assert.deepEqual(keepSince([at(9000), at(7200)], now - 3600).map((p) => now - p.blockTime), [7200]);
+});
+
+// N3 (final re-review): each window counts its adjacent one-minute returns, what volatility is
+// measured on.
+test('N3: returns counts the adjacent one-minute returns in a window; a gap between minutes is none', () => {
+  const now = 1_000_050; // 50 s into a minute
+  const at = (ago) => ({ blockTime: now - ago, mid: 1 });
+  // 3 prices 10 s apart, all in one minute: no return.
+  assert.equal(computeMetrics({ snapshots: [at(20), at(10), at(0)], nowSec: now }).w15m.returns, 0);
+  // Minutes -2, -1 and 0: 2 returns. Minutes -4 and -2 (no -3) add none between them.
+  assert.equal(computeMetrics({ snapshots: [at(140), at(80), at(20)], nowSec: now }).w15m.returns, 2);
+  assert.equal(computeMetrics({ snapshots: [at(260), at(140), at(80), at(20)], nowSec: now }).w15m.returns, 2);
+});

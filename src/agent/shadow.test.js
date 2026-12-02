@@ -231,3 +231,44 @@ test('while the agent itself is paused the shadow writes no decision, but it is 
   assert.equal(row.trial.ms, 60_000);
   assert.equal(row.ref.blockTime, read.blockTime);
 });
+
+// Final-fix follow-up (C1's shadow twin): a crash after the shadow row was saved with the fill and
+// before the trade was marked booked. The next step only marks it: the row holds it once.
+test('a shadow fill whose mark-booked write fails is in the row already: the next step marks it booked and books nothing twice', async () => {
+  const { dbFailing } = require('../../test/helpers/dbProxy');
+  const h = harness();
+  const strategy = strategyWith(h.config);
+  await h.step(strategy);
+  // Pool volume for the volume-share check, then a 1.5 % dip: the shadow buys.
+  h.world.externalSwap({ trader: '0xa11ce00000000000000000000000000000000a11', side: 'buy', quote: 150 });
+  h.world.externalSwap({ trader: '0xb0b0000000000000000000000000000000000b0b', side: 'sell', quote: 150 });
+  const { ingestSwaps } = require('../market/ingest');
+  await ingestSwaps({ rpc: h.world.rpc, db, poolInfo: h.poolInfo, fromBlock: 0, toBlock: h.world.head() });
+  h.clock.advance(60_000);
+  h.world.setMid(0.000985);
+  await assert.rejects(h.step(strategy, { db: dbFailing(db, 'trades', 'updateOne', 1, 'crash before the mark') }), /crash before the mark/);
+  const t = await db.collection('trades').findOne({ mode: SHADOW });
+  assert.deepEqual([t.status, t.booked], ['filled', false]);
+  const saved = await getPortfolio(db, SHADOW);
+  assert.deepEqual([saved.today.trades, saved.bookedTradeIds], [1, [t.id]], 'saved with the fill before the mark');
+
+  h.clock.advance(5000);
+  const next = await h.step(strategy);
+  assert.equal((await db.collection('trades').findOne({ id: t.id })).booked, true);
+  assert.deepEqual([next.row.quoteRaw, next.row.tokenRaw, next.row.today.trades, next.row.bookedTradeIds], [saved.quoteRaw, saved.tokenRaw, 1, [t.id]], 'booked once');
+});
+
+test('an unbooked shadow trade of an earlier trial is never booked onto a new trial\'s row', async () => {
+  const h = harness();
+  const strategy = strategyWith(h.config);
+  const fill = {
+    mode: SHADOW, versionId: 'v1.1', trialStartedAt: new Date(START - 3_600_000), decisionId: 1, side: 'buy', status: 'filled', blockNumber: 1, blockTime: Math.floor(START / 1000) - 600,
+    at: new Date(START - 600_000), amountInRaw: String(E18), amountOutRaw: String(1000n * E18), quoteRaw: String(E18), tokenRaw: String(1000n * E18), price: 0.001,
+    expectedOutRaw: String(1000n * E18), minOutRaw: '0', slippageBps: 0, impactBps: 0, feeRaw: '0', gasWei: '0', txHash: null, booked: false, bookNote: null,
+  };
+  await db.collection('trades').insertOne({ ...fill, id: 1 });
+  await db.collection('trades').insertOne({ ...fill, id: 2, decisionId: 2, versionId: 'v1.2', trialStartedAt: new Date(START) });
+  const { row } = await h.step(strategy); // the trial of v1.1 started at START
+  assert.deepEqual([row.tokenRaw, row.today.trades, row.bookedTradeIds], ['0', 0, undefined]);
+  assert.deepEqual((await db.collection('trades').find({}, { projection: { _id: 0, id: 1, booked: 1 } }).sort({ id: 1 }).toArray()), [{ id: 1, booked: false }, { id: 2, booked: false }]);
+});

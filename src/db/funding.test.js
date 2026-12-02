@@ -2,11 +2,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { insertFunding, updateFunding, fundingPage, runningFunding } = require('./funding');
-const { startMongo } = require('../../test/helpers/mongo');
+const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 
 let mongo;
 let db;
 test.before(async () => { mongo = await startMongo(); db = mongo.db; });
+test.beforeEach(async () => { await clearDatabase(db); }); // each test from empty collections (M14)
 test.after(async () => { await mongo.stop(); });
 
 test('insertFunding starts a running cycle; updateFunding returns the updated document', async () => {
@@ -21,6 +22,8 @@ test('insertFunding starts a running cycle; updateFunding returns the updated do
 });
 
 test('fundingPage pages newest first by id; runningFunding lists running cycles oldest first', async () => {
+  await insertFunding(db, { id: 1, mode: 'splitter' });
+  await updateFunding(db, 1, { status: 'done' });
   for (const id of [2, 3, 4]) await insertFunding(db, { id, mode: 'recipient' });
   await updateFunding(db, 3, { status: 'failed', error: 'refused' });
   assert.deepEqual((await fundingPage(db, { limit: 2 })).map((f) => f.id), [4, 3]);

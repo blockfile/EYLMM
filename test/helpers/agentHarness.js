@@ -38,6 +38,22 @@ const waitForIntel = async (db, n = 1) => {
   throw new Error(`Claude's read ${n} was not recorded`);
 };
 
+// The three minutes before the test's start, as snapshots of the pool as it stands (`seeded: true`),
+// so the agent starts with history, as a running deployment does: the rules read a fresh start as
+// unknown until its 15 min window holds 2 one-minute returns (final re-review N3), and a test's
+// ticks 5 s apart never get there. Counts of the agent's own snapshots leave these out (ownSnapshots).
+async function warmHistory(db, world, clock) {
+  const s = world.state;
+  const head = world.head();
+  const docs = [3, 2, 1].map((k) => ({
+    at: new Date(clock.now() - k * 60_000), blockNumber: head - 60 * k, blockTime: world.timeOf(head) - 60 * k, mid: s.mid,
+    tick: s.tick, activeLiquidity: String(s.activeLiquidity), seeded: true,
+  }));
+  await db.collection('snapshots').insertMany(docs);
+}
+const NOT_SEEDED = { seeded: { $ne: true } };
+const ownSnapshots = (db) => db.collection('snapshots').find(NOT_SEEDED);
+
 const trading = new Wallet(TRADING_KEY);
 const fee = new Wallet(FEE_KEY);
 const E18 = 10n ** 18n;
@@ -51,7 +67,8 @@ const traderB = '0xb0b0000000000000000000000000000000000b0b';
 // (trading) and `feeSends` hold every send handed to the sender, and `resends` every re-send of
 // held bytes from either (a refused one too: it never reaches signing).
 // `agentDb` is the database the agent itself is given (the test's own reads and writes use `db`).
-async function agentFor({ env = {}, world: worldOpts = {}, switches = null, anthropicClient = null, readRpc = null, sleep = null, withFee = false, agentDb = null } = {}) {
+// `history: false` starts it cold, with no snapshot before the test's (warmHistory).
+async function agentFor({ env = {}, world: worldOpts = {}, switches = null, anthropicClient = null, readRpc = null, sleep = null, withFee = false, agentDb = null, history = true } = {}) {
   const clock = fakeClock(Date.parse('2026-12-01T12:00:00Z'));
   const world = liveWorld({ now: clock.now, ...worldOpts });
   const config = liveConfig(env);
@@ -75,6 +92,7 @@ async function agentFor({ env = {}, world: worldOpts = {}, switches = null, anth
   });
   await getState(db, config);
   if (switches) await patchState(db, { switches });
+  if (history) await warmHistory(db, world, clock);
   return { clock, world, config, log, ctx, feeCtx, sends, feeSends, resends, agent };
 }
 
@@ -128,4 +146,4 @@ async function startOnce(opts) {
 
 const statusCount = async (reason) => (await db.collection('events').find({ type: 'status' }).toArray()).filter((e) => e.data.reason === reason).length;
 
-module.exports = { trading, fee, E18, OWNER, traderA, traderB, agentFor, dipAndTick, sendCalls, earlierContext, lock, waitFor, ADDRESS, FUND_ENV, FUND_WORLD, seedPaper, unbroadcast, swapRow, startOnce, statusCount, setupDb, waitForIntel };
+module.exports = { warmHistory, ownSnapshots, NOT_SEEDED, trading, fee, E18, OWNER, traderA, traderB, agentFor, dipAndTick, sendCalls, earlierContext, lock, waitFor, ADDRESS, FUND_ENV, FUND_WORLD, seedPaper, unbroadcast, swapRow, startOnce, statusCount, setupDb, waitForIntel };

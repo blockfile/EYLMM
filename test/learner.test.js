@@ -285,3 +285,18 @@ test('the learner and every learn module load no wallet, sender, funding, or age
   const outside = loaded.filter((p) => /^src\/(agent|exec|send|funding)\/|^src\/wallets\.js$/.test(p)).sort();
   assert.deepEqual(outside, LEARNER_MAY_LOAD);
 });
+
+// M8 (final review): the shared .env puts the wallet keys in the learner's environment too. The
+// learner drops them before it loads its config, so its process holds no key material.
+test('M8: the learner\'s config has no keys, and the key variables are gone from its environment', () => {
+  const { learnerConfig } = require('../learner');
+  const { TEST_ENV } = require('./helpers/montra');
+  const env = {
+    ...TEST_ENV, TRADING_PRIVATE_KEY: `0x${'11'.repeat(32)}`, FEE_PRIVATE_KEY: `0x${'22'.repeat(32)}`,
+    TRADING_KEYSTORE: './trading.json', FEE_KEYSTORE: './fee.json', KEYSTORE_PASSPHRASE: 'hunter2 ',
+  };
+  const config = learnerConfig(env);
+  assert.deepEqual({ ...config.keys }, { tradingKeystore: null, tradingPrivateKey: null, feeKeystore: null, feePrivateKey: null, keystorePassphrase: null });
+  for (const k of ['TRADING_PRIVATE_KEY', 'FEE_PRIVATE_KEY', 'TRADING_KEYSTORE', 'FEE_KEYSTORE', 'KEYSTORE_PASSPHRASE']) assert.equal(env[k], undefined, k);
+  assert.ok(config.token && config.learn, 'the rest of the config loads');
+});

@@ -1,11 +1,11 @@
 'use strict';
 const { updateRef } = require('../../engine/reference');
 const { decideSignal } = require('../../engine/signal');
-const { computeMetrics } = require('../../market/metrics');
+const { computeMetrics, keepSince } = require('../../market/metrics');
 const { detectAnomalies } = require('../../market/anomalies');
 const { big, toNum, toRaw, impactBps } = require('../../market/price');
 const { REFUSED_BPS } = require('../../market/depth');
-const { classifyByRules } = require('../../intel/rules');
+const { classifyByRules, depthMaxAgeSec } = require('../../intel/rules');
 const { mergeStates } = require('../../intel/merge');
 const { waitProposal, orderSize, tradeProposal } = require('../../engine/propose');
 const { runChecks } = require('../../risk');
@@ -50,7 +50,7 @@ function usable(s) {
 // read leaves its swaps to the next one, as the agent's ingest cursor does), the last hour's as
 // recent, one point per earlier step, the previous step as the previous snapshot. A stored anomaly
 // lives until it expires, and a key seen before is a no-op, as insertAnomalies. Only the last hour
-// is fed: the rules read w15m.volatility and w1h.priceChangePct, which it covers exactly. A replay
+// is fed: the rules read w15m.volatility and w1h.priceChangePct, and each window's points and gapSec (M5), which it covers exactly (the last price before the hour is kept, so a gap in the steps counts as the agent's would). A replay
 // has no stale read (lastGoodReadAt null).
 // → [{ t, usable, mid, sqrtPriceX96, liquidity, feePips, lpFeePips, metrics, anomalies, poolVol60mQuote }]
 function prepareMarket({ steps }) {
@@ -100,13 +100,16 @@ function prepareMarket({ steps }) {
       liquidity: step.liquidity,
       feePips: step.feePips,
       lpFeePips: step.lpFeePips,
-      metrics: { w15m: { volatility: metrics.w15m.volatility }, w1h: { priceChangePct: metrics.w1h.priceChangePct } },
+      metrics: {
+        w15m: { volatility: metrics.w15m.volatility, points: metrics.w15m.points, gapSec: metrics.w15m.gapSec, returns: metrics.w15m.returns },
+        w1h: { priceChangePct: metrics.w1h.priceChangePct, points: metrics.w1h.points, gapSec: metrics.w1h.gapSec },
+      },
       anomalies: live.length ? live.slice() : NONE,
       poolVol60mQuote: recent.reduce((sum, s) => sum + (Number(s.quote) || 0), 0),
     });
     fresh = [];
     prev = snapshot;
-    points = points.filter((p) => p.blockTime >= t - HOUR);
+    points = keepSince(points, t - HOUR);
     points.push({ blockTime: t, mid: step.mid });
   }
   PREPARED_FROM.set(out, steps);
@@ -205,6 +208,7 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
   const traced = trace ? [] : null;
   let ref = null;
   let depth = null;
+  let depthT = null; // the step time of the last probe: one too old reads as unknown, as the agent's (M5)
   let lastCapital = null;
   let portfolio = null;
   let pending = null; // { landSec, proposal, entry }: a paper fill on its way
@@ -336,14 +340,18 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
     if (i % depthEvery === 0) {
       let probeQuote = ((lastCapital ?? startQuote) * limits.maxTradePct) / 100;
       if (present(limits.maxTradeQuote)) probeQuote = Math.min(probeQuote, Number(limits.maxTradeQuote));
-      if (probeQuote > 0) depth = probe(step, probeQuote);
+      if (probeQuote > 0) {
+        depth = probe(step, probeQuote);
+        depthT = t;
+      }
     }
     // 7. The reference price, with the version's half-life; kept only once the step is valued (the
     // agent stores it with the snapshot, after step 9).
     const nextRef = updateRef(ref, step.mid, t, strategy.refHalflifeMin);
     // 8. The rules with the version's thresholds. A replay has no Claude: the effective state is
     // the rules' state (spec, "Decisions"), merged by the agent's own function.
-    const rules = classifyByRules({ metrics: step.metrics, anomalies: step.anomalies, depth, intelConfig });
+    const depthStale = depth !== null && t - depthT > depthMaxAgeSec(depthEvery, Number(config.learn.stepSec) || 0);
+    const rules = classifyByRules({ metrics: step.metrics, anomalies: step.anomalies, depth, depthStale, intelConfig });
     const effective = mergeStates({ rules, intel: null, nowMs, intelConfig: config.intel });
     const entry = traced ? { t, mid: step.mid, ref: nextRef ? nextRef.value : null, rulesState: rules.state, state: effective.state, outcome: null } : null;
     if (traced) traced.push(entry);

@@ -9,7 +9,6 @@ const { buildAllowlist, guardAllowlist } = require('../send/allowlist');
 const { resolvePool } = require('../market/pool');
 const { decideSignal } = require('../engine/signal');
 const { buildProposal } = require('../engine/propose');
-const { applyFill } = require('../exec/portfolio');
 const { paperFill } = require('../exec/paper');
 const { liveSwap, BarredError } = require('../exec/live');
 const { runFunding, fundingDue, checkFundingSetup } = require('../funding/claim');
@@ -19,9 +18,7 @@ const { acquireLock, renewLock, releaseLock, LOCK_ID } = require('../db/lock');
 const { getState, patchState, activePauses } = require('../db/state');
 const { emitEvent } = require('../db/events');
 const { runningFunding } = require('../db/funding');
-const { insertTradeOnce } = require('../db/trades');
-const { insertDecision, updateDecision } = require('../db/decisions');
-const { savePortfolio } = require('../db/portfolio');
+const { insertDecision } = require('../db/decisions');
 const { runtimeLimitsOf } = require('../risk/limits');
 const { applyCommands, modeOf, fundingLive, emitStatus } = require('./commands');
 const { recover } = require('./recover');
@@ -89,7 +86,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // the self-rebate share, for booking).
   const { setBaseline, reconcileVersions, loadStrategy, strategyView, loadShadow, rollbackIfDue } = createStrategyRuntime({ db, config, log, now });
   const { clampStoredLimits, applyEffects, lossLimits, rebaseline } = createLimitEffects({ db, config, log, now });
-  const { setPool: setBookingPool, bookLive, finishPendingTrades, settleHook } = createPendingTrades({ db, config, log, now, ctxs });
+  const { setPool: setBookingPool, finishPendingTrades, finishUnbooked, recordStep12, settleHook } = createPendingTrades({ db, config, log, now, ctxs });
   const { setPool: setMarketPool, seedHistory, market } = createMarketStep({
     config, db, readRpc, anthropicClient, now, log, tradingAddress, rebaseline, lossLimits,
   });
@@ -329,11 +326,10 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     return moved;
   }
 
-  // Step 12: propose, check, execute. Returns the portfolio to save. Every decision and trade it
-  // writes carries the strategy version it ran (stage 2 spec 3.2).
+  // Step 12: propose, check, execute. A fill is booked and saved as it is recorded (recordStep12).
+  // Every decision and trade it writes carries the strategy version it ran (stage 2 spec 3.2).
   async function trade({ state, mode, nowMs, m, strategy }) {
-    let portfolio = m.portfolio;
-    const { read, balances, val, effective, ref } = m;
+    const { read, balances, val, effective, ref, portfolio } = m;
     const base = { mode, versionId: strategy.id, blockNumber: read.blockNumber, mid: read.mid, ref: ref ? ref.value : null, effective };
     let proposal;
     try {
@@ -341,11 +337,11 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       proposal = await buildProposal({ rpc: readRpc, poolInfo, poolRead: read, signal, balances, engine: config.engine });
     } catch (err) {
       await writeDecision({ ...base, proposal: null, outcome: 'error', error: err.message }, nowMs);
-      return portfolio;
+      return;
     }
     if (proposal.action === 'wait') {
       await writeDecision({ ...base, proposal, outcome: 'wait' }, nowMs);
-      return portfolio;
+      return;
     }
     // Every check (spec 5.2) on this mode's whole history (every version's trades), the agent's
     // pauses, this row, and the active version's state table.
@@ -358,13 +354,13 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     await applyEffects(checks.effects || [], { mode, nowMs });
     if (!checks.ok) {
       await writeDecision({ ...base, proposal, checks: checks.results, outcome: 'blocked' }, nowMs);
-      return portfolio;
+      return;
     }
 
     // Execute. The lock is checked first: a process that lost it never trades. A live decision is
     // written before the swap, whose ledger key is trade:<decisionId>; a paper one once it is known.
     await lockOrStop();
-    if (stopping) return portfolio;
+    if (stopping) return;
     const fields = { ...base, at: new Date(nowMs), proposal, checks: checks.results, tradeId: null, error: null };
     let decision = mode === 'live' ? strip(await insertDecision(db, { ...fields, outcome: 'live_pending' })) : null;
     let fill = null;
@@ -380,19 +376,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     }
     const outcome = fill ? `${mode}_${fill.status}` : 'error';
     if (!decision) decision = strip(await insertDecision(db, { ...fields, outcome, error }));
-    let saved = null;
-    if (fill) {
-      // One trade per decision, booked only when this insert stored it (or completed a pending one).
-      const once = await insertTradeOnce(db, { ...fill, mode, versionId: strategy.id, decisionId: decision.id });
-      saved = strip(once.trade);
-      if (once.changed && saved.status !== 'pending') portfolio = mode === 'live' ? bookLive(portfolio, fill) : applyFill(portfolio, fill, { poolInfo });
-    }
-    decision = strip(await updateDecision(db, decision.id, { outcome, tradeId: saved ? saved.id : null, error }));
     lastWritten = { sig: null, at: nowMs };
-    await emitEvent(db, 'decision', decision);
-    if (saved) await emitEvent(db, 'trade', saved);
+    await recordStep12({ mode, decision, fill, outcome, error, versionId: strategy.id });
     log.info(`decision #${decision.id}: ${proposal.action} ${outcome}`);
-    return portfolio;
   }
 
   // Stage 2 spec 4.2: the shadow's decision on this tick's market read and effective state, on
@@ -451,7 +437,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     let sendsBlocked = false;
     let settleFailed = false;
     if (mode === 'live' || fundingLive({ config, state })) {
-      const r = await recover({ db, ctxs, log, mayResend: recipientKnown ? mayResendFor(state) : () => false, poolInfo, now });
+      const r = await recover({ db, ctxs, log, mayResend: recipientKnown ? mayResendFor(state) : () => false, poolInfo, now, config });
       sendsBlocked = r.unsettled > 0;
       if (!sendsBlocked && ctxs.trading) {
         try {
@@ -463,6 +449,14 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       }
     }
     if (!recipientKnown) sendsBlocked = true;
+    // Step 12's paper fills a crash or a throw left unbooked (C1), whatever the mode: before step 9
+    // values the paper row. A failure here also means no trade this tick.
+    try {
+      await finishUnbooked('paper');
+    } catch (err) {
+      settleFailed = true;
+      log.error(`booking paper trades failed: ${err.message}; no trade this tick`);
+    }
 
     // 3-10.
     const m = await market({ state, mode, nowMs, strategy, ticks });
@@ -474,16 +468,13 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     const moved = await funding({ state, mode, nowMs, m, sendsBlocked });
 
     // 12. Not while paused, killed, stopping or behind an unsettled send. Nor live on a tick whose
-    // funding or top-up moved money: step 3's balances are stale, and the stored live row holds what
-    // runFunding booked, which saving step 9's copy would undo. Step 9 already saved the portfolio.
+    // funding or top-up moved money: step 3's balances are stale. Step 9 already saved the portfolio;
+    // a fill is booked onto the row as stored (recordStep12).
     // Nor while a rollback is due (final review item 2): the version it replaces breached a loss
     // limit, and must not trade again (once its daily-loss pause ends, say) before it is rolled back.
     const paused = activePauses(state, nowMs).length > 0 || (m && m.effective.suggest.pause_minutes > 0);
     const canTrade = m && !sendsBlocked && !settleFailed && !paused && !rollbackDueOf(state) && !stopping && !(moved && mode === 'live') && (mode === 'paper' || ctxs.trading);
-    if (canTrade) {
-      const portfolio = await trade({ state, mode, nowMs, m, strategy });
-      if (portfolio !== m.portfolio) await savePortfolio(db, mode, portfolio);
-    }
+    if (canTrade) await trade({ state, mode, nowMs, m, strategy });
 
     // A loss limit that step 12's checks set rolls back as well, before the shadow decides; then the
     // shadow (stage 2 spec 4.2), on paper, on this tick's read and effective state.
@@ -578,7 +569,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       if (stopping) return stopped();
       const state = await getState(db, config);
       if (stopping) return stopped();
-      await recover({ db, ctxs, log, mayResend: mayResendFor(state), poolInfo, now });
+      await recover({ db, ctxs, log, mayResend: mayResendFor(state), poolInfo, now, config });
       if (stopping) return stopped();
       await patchState(db, { startedAt: new Date(now()) });
       await emitStatus(db, config, { reason: 'started' });

@@ -8,10 +8,11 @@ const { getState } = require('../db/state');
 const { getPortfolio } = require('../db/portfolio');
 const { insertCommand, listCommands } = require('../db/commands');
 const { overlayRpc } = require('../../test/helpers/fakeRpc');
-const { LockLostError } = require('./tick');
+const { dbFailing, dbOverriding } = require('../../test/helpers/dbProxy');
+const { LockLostError, createAgent } = require('./tick');
 const { fakeAnthropic, okReply, CALM_READ } = require('../../test/helpers/fakeAnthropic');
-const { W } = require('../../test/helpers/liveWorld');
-const { trading, fee, E18, OWNER, traderA, agentFor, dipAndTick, sendCalls, lock, ADDRESS, FUND_ENV, FUND_WORLD, unbroadcast, setupDb, waitForIntel } = require('../../test/helpers/agentHarness');
+const { W, quietLog } = require('../../test/helpers/liveWorld');
+const { NOT_SEEDED, trading, fee, E18, OWNER, traderA, agentFor, dipAndTick, sendCalls, lock, ADDRESS, FUND_ENV, FUND_WORLD, unbroadcast, setupDb, waitForIntel } = require('../../test/helpers/agentHarness');
 
 let db;
 setupDb((d) => { db = d; });
@@ -23,7 +24,7 @@ test('ticks on the fake chain reach a paper fill, and with the live switches off
 
   const swaps = await db.collection('swaps').find().toArray();
   assert.equal(swaps.length, 2, 'the other traders\' swaps were ingested');
-  assert.ok(await db.collection('snapshots').countDocuments() >= 4);
+  assert.ok(await db.collection('snapshots').countDocuments(NOT_SEEDED) >= 4);
   const trades = await db.collection('trades').find().toArray();
   assert.equal(trades.length, 1);
   assert.equal(trades[0].mode, 'paper');
@@ -65,7 +66,10 @@ test('Claude\'s read never blocks the tick, and once it lands the next tick merg
   await a.agent.tick(); // resolves while Claude has not answered
   assert.equal(client.calls.length, 1);
   assert.equal(await db.collection('intel').countDocuments(), 0);
-  assert.equal((await db.collection('snapshots').findOne()).effective.source, 'rules');
+  assert.equal((await db.collection('snapshots').findOne(NOT_SEEDED)).effective.source, 'rules');
+  // M5: the rules need 3 prices before they read calm (an unknown state Claude cannot loosen).
+  a.clock.advance(5000);
+  await a.agent.tick();
 
   release();
   await waitForIntel(db, 1);
@@ -109,7 +113,7 @@ test('a failed read writes no snapshot, and 30 s without a good read is a stale_
   failing = true;
   a.clock.advance(35_000);
   await a.agent.tick();
-  assert.equal(await db.collection('snapshots').countDocuments(), 1);
+  assert.equal(await db.collection('snapshots').countDocuments(NOT_SEEDED), 1);
   const stale = await db.collection('anomalies').findOne({ type: 'stale_data' });
   assert.ok(stale);
   assert.ok((await db.collection('events').find({ type: 'anomaly' }).toArray()).length >= 1);
@@ -141,7 +145,8 @@ test('the ingest cursor moves only with what ingestSwaps returns, and a cursor s
   const stuck = () => a.log.lines.filter((l) => l.level === 'warn' && /cursor/.test(l.message)).length;
   await lock(a);
   await a.agent.tick();
-  assert.equal(await cursor(), a.world.head());
+  // A block short of the pool read's: the head block is read again next tick (M12).
+  assert.equal(await cursor(), a.world.head() - 1);
   a.clock.advance(5000);
   a.world.externalSwap({ trader: traderA, side: 'buy', quote: 150 });
   const swapBlock = a.world.head();
@@ -158,7 +163,7 @@ test('the ingest cursor moves only with what ingestSwaps returns, and a cursor s
   a.clock.advance(5000);
   await a.agent.tick();
   assert.equal(await db.collection('swaps').countDocuments(), 1);
-  assert.equal(await cursor(), a.world.head());
+  assert.equal(await cursor(), a.world.head() - 1);
 });
 
 test('Claude\'s input carries inventory and P&L from the last valuation: numbers only', async () => {
@@ -168,7 +173,7 @@ test('Claude\'s input carries inventory and P&L from the last valuation: numbers
   await a.agent.tick();
   await waitForIntel(db, 1);
   assert.equal((await db.collection('intel').findOne({ id: 1 })).input.summary.inventory, null, 'nothing valued before the first tick');
-  const { valuation: v } = await db.collection('snapshots').findOne();
+  const { valuation: v } = await db.collection('snapshots').findOne(NOT_SEEDED);
   await insertCommand(db, { type: 'intel_run', body: {}, by: 'ab12cd34' });
   a.clock.advance(5000);
   await a.agent.tick();
@@ -276,4 +281,124 @@ test('Claude\'s input carries the latest finished cycle\'s track record: numbers
   const second = (await db.collection('intel').findOne({ id: 2 })).input.summary;
   assert.equal('trackRecord' in second, false, 'no learning cycle: the stage 1 input');
   assert.equal(client.calls[1].messages[0].content.includes('trackRecord'), false);
+});
+
+// C1 (final review): step 12's own fill is booked exactly once, as step 2 books: written `booked:
+// false`, booked onto its row and saved at once, then marked booked. A throw between the trade's
+// insert and the booking (here the decision's update, or the trade's event) never loses it: the next
+// tick books it.
+test('C1: a paper fill whose decision update fails is booked once by the next tick, with its decision finished', async () => {
+  const a = await agentFor({ agentDb: dbFailing(db, 'decisions', 'updateOne', 1, 'transient db error') });
+  await dipAndTick(a);
+  const before = await getPortfolio(db, 'paper');
+  await assert.rejects(a.agent.tick(), /transient db error/);
+  const [t] = await db.collection('trades').find().toArray();
+  assert.deepEqual([t.mode, t.status], ['paper', 'filled']);
+  a.clock.advance(5000);
+  await a.agent.tick();
+  a.clock.advance(5000);
+  await a.agent.tick();
+  assert.equal(await db.collection('trades').countDocuments(), 1, 'no second trade');
+  const after = await getPortfolio(db, 'paper');
+  assert.equal(BigInt(after.tokenRaw) - BigInt(before.tokenRaw), BigInt(t.tokenRaw));
+  assert.deepEqual([after.today.trades, after.bookedTradeIds], [1, [t.id]]);
+  assert.equal((await db.collection('trades').findOne({ id: t.id })).booked, true);
+  const decision = await db.collection('decisions').findOne({ id: t.decisionId });
+  assert.deepEqual([decision.outcome, decision.tradeId, decision.error], ['paper_filled', t.id, null]);
+});
+
+test('C1: a paper fill whose trade event fails is booked in the same tick, once', async () => {
+  const a = await agentFor({ agentDb: dbOverriding(db, 'events', 'insertOne', (call, [doc, ...rest]) => (
+    doc.type === 'trade' ? Promise.reject(new Error('events down')) : call(doc, ...rest))) });
+  await dipAndTick(a);
+  const before = await getPortfolio(db, 'paper');
+  await a.agent.tick();
+  const [t] = await db.collection('trades').find().toArray();
+  assert.deepEqual([t.status, t.booked], ['filled', true]);
+  a.clock.advance(5000);
+  await a.agent.tick();
+  const after = await getPortfolio(db, 'paper');
+  assert.equal(BigInt(after.tokenRaw) - BigInt(before.tokenRaw), BigInt(t.tokenRaw));
+  assert.deepEqual([after.today.trades, after.bookedTradeIds], [1, [t.id]]);
+  assert.ok(a.log.lines.some((l) => l.level === 'warn' && /paper trade #\d+ .*is booked, but its events were not sent: events down/.test(l.message)));
+});
+
+// M5 (final review): missing or thin market history is unknown, never calm.
+const isProbe = (reqs) => reqs.length > 0 && reqs.every((r) => r.method === 'eth_call' && String(r.params[0].to).toLowerCase() === W.router.toLowerCase());
+
+test('M5: a depth probe that fails every tick leaves the state unknown, and nothing trades on the dip', async () => {
+  const a = await agentFor({ readRpc: (rpc) => ({ ...rpc, call: (m, p) => rpc.call(m, p), batch: (reqs) => (isProbe(reqs) ? Promise.reject(new Error('probe down')) : rpc.batch(reqs)) }) });
+  await dipAndTick(a);
+  await a.agent.tick();
+  assert.equal(await db.collection('trades').countDocuments(), 0);
+  const latest = await db.collection('snapshots').find().sort({ at: -1 }).limit(1).next();
+  assert.equal(latest.rulesState, 'unknown');
+  assert.ok(latest.effective.reasons.some((r) => /no 1x depth probe/.test(r)), latest.effective.reasons.join('; '));
+  const d = await db.collection('decisions').find().sort({ id: -1 }).limit(1).next();
+  assert.deepEqual([d.outcome, d.proposal.reason], ['wait', 'state_unknown']);
+});
+
+test('M5: a restart after a 2 h gap, at a price that moved meanwhile, is unknown: the hour is not read as calm', async () => {
+  const a = await agentFor();
+  await dipAndTick(a);
+  a.world.setMid(0.001);
+  for (let i = 0; i < 3; i += 1) {
+    a.clock.advance(5000);
+    await a.agent.tick();
+  }
+  assert.equal((await db.collection('snapshots').find().sort({ at: -1 }).limit(1).next()).rulesState, 'calm');
+  // Down for 2 h; the price fell 1.5 % meanwhile (a buy, were the hour read as calm). A new agent.
+  a.clock.advance(2 * 3_600_000);
+  a.world.setMid(0.000985);
+  const b = createAgent({ config: a.config, db, readRpc: a.world.rpc, wallets: { trading }, now: a.clock.now, sleep: a.clock.sleep, log: quietLog(), owner: OWNER });
+  await lock(a);
+  for (let i = 0; i < 3; i += 1) {
+    a.clock.advance(5000);
+    await b.tick();
+  }
+  const latest = await db.collection('snapshots').find().sort({ at: -1 }).limit(1).next();
+  assert.equal(latest.rulesState, 'unknown');
+  assert.ok(latest.effective.reasons.some((r) => /without a price, over half of it/.test(r)), latest.effective.reasons.join('; '));
+  assert.equal(await db.collection('trades').countDocuments(), 0, 'no buy on the unread hour');
+});
+
+// M12 (final review): reads come from nodes a block apart (docs 2026-12-03 2505), and a node that
+// clamps a log range past its own head (older geth stops at a missing header with no error) would
+// let the ingest cursor pass a block it never read. Ingest stops a block short of the pool read.
+test('M12: a log node a block behind the pool read never lets the ingest cursor pass a swap it did not return', async () => {
+  let world = null;
+  const a = await agentFor({ readRpc: (rpc) => overlayRpc(rpc, { eth_getLogs: async (p, next) => (await next()).filter((l) => Number(BigInt(l.blockNumber)) < world.head()) }) });
+  world = a.world;
+  await lock(a);
+  await a.agent.tick();
+  a.clock.advance(5000);
+  const hash = a.world.externalSwap({ trader: traderA, side: 'buy', quote: 50 }); // in the head block
+  await a.agent.tick();
+  const { ingestCursor } = await getState(db, a.config);
+  assert.ok(ingestCursor < a.world.head(), `the cursor ${ingestCursor} stays short of the head ${a.world.head()}`);
+  a.clock.advance(5000);
+  await a.agent.tick();
+  assert.equal((await db.collection('swaps').find({ txHash: hash }).toArray()).length, 1, 'ingested once the node has the block');
+});
+
+// N3 (final re-review): 3 prices made the windows readable, but volatility (the spread of returns
+// between adjacent minutes) read 0 on them: a fresh database read calm for its first 2-3 minutes.
+test('N3: a fresh database with 3 prices in under 2 minutes reads unknown, not calm; 3 minutes on it reads calm', async () => {
+  const a = await agentFor({ history: false });
+  await lock(a);
+  for (let i = 0; i < 3; i += 1) {
+    if (i) a.clock.advance(5000);
+    await a.agent.tick();
+  }
+  let latest = await db.collection('snapshots').find().sort({ at: -1 }).limit(1).next();
+  assert.equal(latest.rulesState, 'unknown');
+  assert.ok(latest.effective.reasons.some((r) => /15 min window has 0 one-minute returns, under 2: its volatility is not measurable/.test(r)), latest.effective.reasons.join('; '));
+  // A tick a minute, three minutes in a row: 2 returns, and the market reads calm.
+  for (let i = 0; i < 3; i += 1) {
+    a.clock.advance(55_000);
+    await lock(a);
+    await a.agent.tick();
+  }
+  latest = await db.collection('snapshots').find().sort({ at: -1 }).limit(1).next();
+  assert.equal(latest.rulesState, 'calm', latest.effective.reasons.join('; '));
 });

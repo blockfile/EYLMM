@@ -177,11 +177,12 @@ function createSender({ rpc, feeRpc = rpc, scheduler, receipts, nonces, chainId 
             if (found) return finish({ address, persist, ...found });
             throw unconfirmed(address, { hash, nonce }, 'An earlier send may have landed and no receipt appeared in time; not signing a second transaction.');
           }
-          if (r.action === 'use-next' && r.next > nonce) {
+          if ((r.action === 'use-next' || r.action === 'resign-next') && r.next > nonce) {
             // A higher next nonce can mean these very bytes were taken: an RPC that passed them on
             // again after a timeout (a provider failing over) gets "nonce too low" for our own
             // nonce. So look for a receipt first, with a short wait, and sign at the higher nonce
-            // only when none shows.
+            // only when none shows. The same for the legacy `nonce-blocked` (resign-next: final
+            // review M3), which an RPC still sending `data.montra` codes may answer.
             const found = (await landed()) || (await confirmWait(nonceCheckWaitMs));
             if (found) return finish({ address, persist, ...found });
           }

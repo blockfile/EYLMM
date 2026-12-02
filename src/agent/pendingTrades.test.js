@@ -147,3 +147,66 @@ test('a trade that becomes stuck while its events fail never stops the other pen
   assert.equal(warns.length, 1);
   assert.match(warns[0].message, /pending live trade #1 \(decision #1\) is stuck, but its events were not sent: events\.insertOne failed/);
 });
+
+// C1: step 12's paper fills go through the same booking. A paper trade a crash left `booked:
+// false` (after its insert, before its row was saved) is booked once onto the paper row, never the
+// live one; with no paper row yet it waits for step 9 to start one.
+test('C1: a paper trade left unbooked is booked once onto the paper row, and waits while there is no paper row', async () => {
+  await db.collection('decisions').insertOne({ id: 1, at: new Date(NOW_MS), mode: 'paper', outcome: 'paper_filled', proposal: null, checks: [], tradeId: null, error: null });
+  await db.collection('trades').insertOne({
+    id: 1, mode: 'paper', decisionId: 1, side: 'buy', status: 'filled', blockNumber: 7, blockTime: Math.floor(NOW_MS / 1000) - 60, at: new Date(NOW_MS - 60_000),
+    amountInRaw: String(E18), amountOutRaw: String(1000n * E18), quoteRaw: String(E18), tokenRaw: String(1000n * E18), expectedOutRaw: String(1000n * E18), minOutRaw: String(990n * E18),
+    impactBps: 1, feeRaw: '0', creatorPartRaw: '0', gasWei: '0', txHash: null, booked: false, bookNote: null,
+  });
+  const p = pendingTradesFor();
+  await p.finishUnbooked('paper');
+  assert.equal(await getPortfolio(db, 'paper'), null, 'no paper row is started here');
+  assert.equal((await tradeOf(1)).booked, false);
+
+  await savePortfolio(db, 'paper', newPortfolio({ startQuoteRaw: 100n * E18, day: '2026-12-01' }));
+  await p.finishUnbooked('paper');
+  await p.finishUnbooked('paper');
+  const paper = await getPortfolio(db, 'paper');
+  assert.deepEqual([paper.quoteRaw, paper.tokenRaw, paper.bookedTradeIds, paper.today.trades], [String(99n * E18), String(1000n * E18), [1], 1]);
+  assert.equal(await getPortfolio(db, 'live'), null, 'the live row is never touched');
+  assert.equal((await tradeOf(1)).booked, true);
+  const decision = await db.collection('decisions').findOne({ id: 1 });
+  assert.deepEqual([decision.outcome, decision.tradeId, decision.error], ['paper_filled', 1, null]);
+});
+
+// L15: the note a booking gives its decision is stored on the trade with `booked: false`
+// (bookNote), so a booking a later tick finishes writes it too, not only the outcome.
+test('L15: a pending trade booked on a later tick still gives its decision the note', async () => {
+  await decision(1);
+  await db.collection('trades').insertOne({
+    id: 1, mode: 'live', decisionId: 1, side: 'buy', status: 'pending', amountInRaw: String(E18), expectedOutRaw: String(1000n * E18), minOutRaw: String(990n * E18),
+    impactBps: 1, txHash: HASH, at: new Date(NOW_MS),
+  });
+  // No ledger row: the swap never went out, and it is booked reverted with a note saying so. The
+  // decision's update fails on the first pass, before anything is booked.
+  const p = pendingTradesFor({ agentDb: failingOnce(db, 'decisions', 'updateOne') });
+  await assert.rejects(p.finishPendingTrades(), /decisions\.updateOne failed/);
+  const t = await tradeOf(1);
+  assert.deepEqual([t.status, t.booked, t.bookNote], ['reverted', false, 'no ledger row for the swap: it never went out']);
+  await p.finishPendingTrades();
+  assert.equal((await tradeOf(1)).booked, true);
+  const d = await db.collection('decisions').findOne({ id: 1 });
+  assert.deepEqual([d.outcome, d.error], ['live_reverted', 'no ledger row for the swap: it never went out']);
+});
+
+test('L15: a settle whose booking fails before its decision is written gives the decision its note on the later booking', async () => {
+  await decision(1);
+  await db.collection('trades').insertOne({
+    id: 1, mode: 'live', decisionId: 1, side: 'buy', status: 'pending', amountInRaw: String(E18), expectedOutRaw: String(1000n * E18), minOutRaw: String(990n * E18),
+    impactBps: 1, txHash: HASH, at: new Date(NOW_MS - 3_600_000), stuck: true, error: 'its fill could not be read after 10 attempts: no Swap log', resolveAttempts: 10,
+  });
+  const p = pendingTradesFor({ agentDb: failingOnce(db, 'decisions', 'updateOne'), rows: { 'trade:1': { status: 'mined', hash: HASH } } });
+  const out = await p.settleHook({ tradeId: 1, amountOutRaw: String(995n * E18), reason: 'read on the explorer' });
+  assert.match(out.result.note, /its booking failed/);
+  assert.equal((await tradeOf(1)).booked, false);
+  await p.finishPendingTrades();
+  const d = await db.collection('decisions').findOne({ id: 1 });
+  assert.equal(d.outcome, 'live_filled');
+  assert.match(d.error, /^settled by the operator; its receipt could not be read, so gas is booked as 0/);
+  assert.equal((await tradeOf(1)).bookNote, d.error);
+});

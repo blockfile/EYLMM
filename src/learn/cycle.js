@@ -68,17 +68,23 @@ function scrubIds(v) {
 
 const plainChanges = (changes) => (Array.isArray(changes) ? changes.map(({ param, from, to }) => ({ param, from, to })) : []);
 
-// The learner's read client with the heartbeat in front of every read: a collect step runs for as
-// long as its reads take (the first one for hours), and the lease must outlive it.
+// The learner's read client with the heartbeat before and after every read: a collect step runs
+// for as long as its reads take (the first one for hours), and the lease must outlive it. One read
+// can itself last minutes (429 retries), so the beat after it stops the collect before it writes
+// what that read returned once the lease was lost meanwhile (final review M4).
 const withHeartbeat = (rpc, heartbeat) => ({
   url: rpc.url,
   async call(method, params) {
     await heartbeat();
-    return rpc.call(method, params);
+    const out = await rpc.call(method, params);
+    await heartbeat();
+    return out;
   },
   async batch(requests) {
     await heartbeat();
-    return rpc.batch(requests);
+    const out = await rpc.batch(requests);
+    await heartbeat();
+    return out;
   },
 });
 
@@ -693,8 +699,10 @@ function createCycleRunner({
         return finish(cycle._id, 'failed', 'failed');
       }
       // A learner that lost its lease while the step ran must not write over the new owner's cycle:
-      // the heartbeat throws LeaseLostError and the result is discarded. The window left is one round
-      // trip; only a transaction across locks and learning_cycles could close it.
+      // the heartbeat throws LeaseLostError and the result is discarded. The window left is the
+      // heartbeat's own renewal and this write (two database round trips, no chain read: the
+      // collect's reads are fenced on both sides); only a transaction across locks and
+      // learning_cycles could close it.
       await heartbeat();
       cycle = await setCycleStep(db, cycle._id, name, { status: out.status, result: out.result ?? null, error: out.error ?? null, at: new Date(now()) }, out.patch || {});
       log.info(`cycle ${cycle._id}: ${name} ${out.status}${out.error ? ` (${out.error})` : ''}`);

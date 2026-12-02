@@ -1,11 +1,6 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Wallet } = require('ethers');
-const { deferredAllowlist } = require('../send/allowlist');
-const { createSendContext } = require('../send/context');
-const { createSendsRepo } = require('../db/sends');
-const { acquireLock } = require('../db/lock');
 const { getState, patchState } = require('../db/state');
 const { insertCommand } = require('../db/commands');
 const { updateRef } = require('../engine/reference');
@@ -14,54 +9,15 @@ const {
   ensureBaseline, getVersion, insertCandidate, setVersionStatus, versionsWithStatus, strategyStateOf, baselineRanges, agentRanges, learnRangesOf,
 } = require('../strategy/versions');
 const { rollbackTargetOf } = require('./commands');
-const { createAgent } = require('./tick');
-const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
-const { waitForIntel } = require('../../test/helpers/agentHarness');
-const { fakeClock } = require('../../test/helpers/clock');
+const { NOT_SEEDED, agentFor, dipAndTick, lock, setupDb, waitForIntel } = require('../../test/helpers/agentHarness');
 const { fakeAnthropic, okReply } = require('../../test/helpers/fakeAnthropic');
-const { TRADING_KEY, liveWorld, liveConfig, quietLog } = require('../../test/helpers/liveWorld');
+const { liveConfig } = require('../../test/helpers/liveWorld');
 
-const trading = new Wallet(TRADING_KEY);
-const OWNER = 'test-agent';
-const traderA = '0xa11ce00000000000000000000000000000000a11';
-const traderB = '0xb0b0000000000000000000000000000000000b0b';
-let mongo;
+// The shared harness (test/helpers/agentHarness.js, final review M14): one paper agent on the fake
+// chain, its trading context dry and guarded by a deferred allowlist, as agent.js builds it with the
+// live switches off; and the dip that makes stage 1 buy.
 let db;
-test.before(async () => { mongo = await startMongo(); db = mongo.db; });
-test.beforeEach(async () => { await clearDatabase(db); });
-test.after(async () => { await mongo.stop(); });
-
-// From tick.test.js: one paper agent on the fake chain, its trading context dry and guarded by a
-// deferred allowlist, as agent.js builds it with the live switches off.
-async function agentFor({ env = {}, anthropicClient = null } = {}) {
-  const clock = fakeClock(Date.parse('2026-12-01T12:00:00Z'));
-  const world = liveWorld({ now: clock.now });
-  const config = liveConfig(env);
-  const log = quietLog();
-  const ctx = createSendContext({ config, wallet: trading, repo: createSendsRepo(db), dryRun: true, allowlist: deferredAllowlist(), read: world.rpc, sendRpc: world.rpc, now: clock.now, sleep: clock.sleep });
-  const agent = createAgent({
-    config, db, readRpc: world.rpc, sendCtxs: { trading: ctx, fee: null }, wallets: { trading, fee: null },
-    anthropicClient, now: clock.now, sleep: clock.sleep, log, owner: OWNER,
-  });
-  await getState(db, config);
-  return { clock, world, config, log, agent };
-}
-
-const lock = (a) => acquireLock(db, OWNER, 60_000, { nowMs: a.clock.now() });
-// From tick.test.js: three quiet ticks with two other traders' swaps (pool volume for the
-// volume-share check), then the price dips 1.5% under the reference: a buy for stage 1.
-async function dipAndTick(a) {
-  await lock(a);
-  await a.agent.tick();
-  a.clock.advance(5000);
-  a.world.externalSwap({ trader: traderA, side: 'buy', quote: 150 });
-  a.world.externalSwap({ trader: traderB, side: 'sell', quote: 150 });
-  await a.agent.tick();
-  a.clock.advance(5000);
-  await a.agent.tick();
-  a.clock.advance(5000);
-  a.world.setMid(0.000985);
-}
+setupDb((d) => { db = d; });
 
 // dipAndTick, then: the dip buys; a 2% rise 5 s later proposes a sell that the gaps block; 11
 // minutes on, the reference has followed the price and it waits.
@@ -83,6 +39,12 @@ const STAGE1_DECISIONS = [
   { outcome: 'blocked', ref: 0.0010000327536798385, mid: 0.00102, state: 'calm', action: 'sell', reason: 'd 2.00% beyond t 0.90%, skew -0.46', d: 0.019966592340788614, t: 0.009000000000000001, amountInRaw: '42134839503614000000000', expectedOutRaw: '42889737846000000000', minOutRaw: '42675289156770000000', blocked: ['opposite_side_gap', 'min_trade_gap', 'volume_share'] },
   { outcome: 'wait', ref: 0.0010045139552311189, mid: 0.00102, state: 'calm', action: 'wait', reason: 'inside_band', d: 0.015416455578576967, t: 0.009000000000000001, amountInRaw: '0', expectedOutRaw: '0', minOutRaw: '0', blocked: [] },
 ];
+// M5 (final review): thin or gapped history is unknown, never calm. The agent starts with three
+// minutes of history (the harness's warmHistory, N3), so v1.0 decides as stage 1 did, except after
+// buyBlockWait's 11 min jump (a gap over half the 15 min window): that wait is unknown, not calm.
+const unknownWait = (d) => ({ ...d, state: 'unknown', reason: 'state_unknown' });
+const V1_DECISIONS = [...STAGE1_DECISIONS.slice(0, 3), unknownWait(STAGE1_DECISIONS[3])];
+const V1_RULES_STATES = ['calm', 'calm', 'calm', 'calm', 'calm', 'unknown'];
 const STAGE1_TRADE = { side: 'buy', status: 'filled', amountInRaw: '41587718427161654000', tokenRaw: '42134839503614000000000', quoteRaw: '41587718427161654000' };
 const STAGE1_REFS = [0.001, 0.001, 0.001, 0.0009999711466536344, 0.0010000327536798385, 0.0010045139552311189];
 
@@ -127,12 +89,12 @@ test('the baseline v1.0 reproduces stage 1\'s decisions exactly, and every decis
   await buyBlockWait(a);
 
   const decisions = await db.collection('decisions').find().sort({ id: 1 }).toArray();
-  assert.deepEqual(decisions.map(decisionView), STAGE1_DECISIONS);
+  assert.deepEqual(decisions.map(decisionView), V1_DECISIONS);
   const trades = await db.collection('trades').find().sort({ id: 1 }).toArray();
   assert.deepEqual(trades.map(tradeView), [STAGE1_TRADE]);
-  const snapshots = await db.collection('snapshots').find().sort({ at: 1 }).toArray();
+  const snapshots = await db.collection('snapshots').find(NOT_SEEDED).sort({ at: 1 }).toArray();
   assert.deepEqual(snapshots.map((s) => s.ref), STAGE1_REFS);
-  assert.deepEqual(snapshots.map((s) => s.rulesState), ['calm', 'calm', 'calm', 'calm', 'calm', 'calm']);
+  assert.deepEqual(snapshots.map((s) => s.rulesState), V1_RULES_STATES);
 
   for (const d of decisions) assert.equal(d.versionId, 'v1.0', `decision #${d.id}`);
   assert.equal(trades[0].versionId, 'v1.0');
@@ -190,7 +152,7 @@ test('the reference half-life and the classifier thresholds come from the active
   a.world.setMid(0.00096); // 4% under the start: past a 3% trend, inside stage 1's 10%
   await a.agent.tick();
 
-  const snapshots = await db.collection('snapshots').find().sort({ at: 1 }).toArray();
+  const snapshots = await db.collection('snapshots').find(NOT_SEEDED).sort({ at: 1 }).toArray();
   let ref = null;
   for (const s of snapshots) {
     ref = updateRef(ref, s.mid, s.blockTime, 5);
@@ -396,7 +358,7 @@ test('a stage 1 env value changed after v1.0 was seeded: v1.0\'s value stays in 
   await buyBlockWait(a);
 
   const decisions = await db.collection('decisions').find().sort({ id: 1 }).toArray();
-  assert.deepEqual(decisions.map(decisionView), STAGE1_DECISIONS, 'stage 1\'s decisions at v1.0\'s 50 bps, not the environment\'s 80');
+  assert.deepEqual(decisions.map(decisionView), V1_DECISIONS, 'stage 1\'s decisions (with M5\'s unknown waits) at v1.0\'s 50 bps, not the environment\'s 80');
   for (const d of decisions) assert.equal(d.versionId, 'v1.0', `decision #${d.id}`);
   assert.deepEqual(baselineWarnings(a), [
     'EDGE_BPS is 80, but the stored baseline v1.0 has edgeBps 50: v1.0\'s value is in force (the environment seeds v1.0 once, at the first start)',
@@ -508,5 +470,5 @@ test('a stored v1.0 that fails validation refuses the start: there is no good ve
   await lock(a);
   await assert.rejects(a.agent.tick(), /the stored baseline v1\.0 is invalid: edgeBps: must be a finite number/);
   assert.equal(await db.collection('decisions').countDocuments(), 0);
-  assert.equal(await db.collection('snapshots').countDocuments(), 0);
+  assert.equal(await db.collection('snapshots').countDocuments(NOT_SEEDED), 0);
 });

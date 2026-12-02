@@ -10,7 +10,7 @@ const { createSendsRepo } = require('../db/sends');
 const { getPortfolio, savePortfolio } = require('../db/portfolio');
 const { newPortfolio } = require('../exec/portfolio');
 const { eventsAfter } = require('../db/events');
-const { runFunding, fundingDue, checkFundingSetup, collectedAmount, bookFunding, RECIPIENT_RISK } = require('./claim');
+const { runFunding, fundingDue, checkFundingSetup, collectedAmount, bookFunding, landedPatch, RECIPIENT_RISK } = require('./claim');
 const { recover } = require('../agent/recover');
 const { BarredError } = require('../exec/live');
 const { startMongo } = require('../../test/helpers/mongo');
@@ -467,4 +467,51 @@ test('M1: when that booking fails too, the cycle stays running, and recovery boo
   const r = await recover({ db, ctxs: { trading: s.ctxTrading, fee: s.ctxFee }, log: quietLog(), poolInfo: s.poolInfo, now: s.clock.now });
   assert.deepEqual(r.abandoned, [fundingId]);
   assert.equal((await getPortfolio(db, 'live')).fundingQuote, 7);
+});
+
+// ---- final review I1 + L35: the record of a cycle that stops short says what each step moved ----
+
+test('I1: recipient mode: a to-trading refused after the claim mined fails the cycle; claimed is set, the step reads failed, and toTrading and toOwner say nothing moved', async () => {
+  const s = setup({ quote: 'erc20', env: { ...RECIPIENT_ENV, FUNDING_AI_PCT: '70' }, world: { recipient: fee.address, claimable: 10n * E18 } });
+  // The trading wallet is off this list: the fee wallet's transfer to it is refused before signing.
+  const strict = buildAllowlist({ poolInfo: s.poolInfo, tradingAddress: W.stranger, feeAddress: fee.address, ownerAddress: W.owner });
+  s.ctxFee.sender = guardAllowlist(s.ctxFee.sender, strict);
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, ctxFee: s.ctxFee, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+  assert.equal(doc.status, 'failed');
+  assert.equal(doc.claimedRaw, String(10n * E18));
+  assert.deepEqual(doc.steps.map((x) => [x.name, x.status]), [['claim', 'mined'], ['to-trading', 'failed']]);
+  assert.deepEqual([doc.toTradingRaw, doc.toOwnerRaw], ['0', '0'], 'claimed − toTrading − toOwner is what stayed in the fee wallet');
+  assert.equal(s.world.balanceOf(W.quote, fee.address), 10n * E18);
+  assert.equal(await getPortfolio(db, 'live'), null, 'nothing reached the trading wallet');
+});
+
+test('L35: recovery writes the steps of the cycle it abandons as they settled: a to-trading held and landed later reads mined, and toTrading is what it booked', async () => {
+  const s = setup({ quote: 'erc20', env: { ...RECIPIENT_ENV, FUNDING_AI_PCT: '70' }, world: { recipient: fee.address, claimable: 10n * E18, onSend: holdSend(2) } });
+  const fundingId = (nextId += 1);
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, ctxFee: s.ctxFee, db, poolInfo: s.poolInfo, config: s.config, fundingId });
+  assert.deepEqual(doc.steps.map((x) => [x.name, x.status]), [['claim', 'mined'], ['to-trading', 'held']]);
+  s.world.land(s.world.sent[1].hash);
+  await recover({ db, ctxs: { trading: s.ctxTrading, fee: s.ctxFee }, log: quietLog(), poolInfo: s.poolInfo, now: s.clock.now });
+  const f = await db.collection('funding').findOne({ id: fundingId });
+  assert.equal(f.status, 'failed');
+  assert.deepEqual(f.steps.map((x) => [x.name, x.hash, x.status]), [['claim', s.world.sent[0].hash, 'mined'], ['to-trading', s.world.sent[1].hash, 'mined']]);
+  assert.deepEqual([f.claimedRaw, f.toTradingRaw, f.toOwnerRaw], [String(10n * E18), String(7n * E18), '0'], 'the 3 meant for the owner never left the fee wallet');
+  assert.equal((await getPortfolio(db, 'live')).fundingQuote, 7);
+});
+
+test('L35: landedPatch: each step as its ledger row settled it, steps the record missed added, and the amounts of the transfers that landed', () => {
+  const row = (step, status, hash = `0x${step.length}`) => ({ step, status, hash, at: new Date(0) });
+  const recipient = { mode: 'recipient', claimedRaw: '10', toTradingRaw: '7', toOwnerRaw: '3', steps: [{ name: 'claim', hash: '0xc', status: 'mined' }, { name: 'to-trading', hash: '0xt', status: 'held' }] };
+  assert.deepEqual(landedPatch(recipient, [row('claim', 'mined', '0xc'), row('to-trading', 'dropped', '0xt')]), {
+    steps: [{ name: 'claim', hash: '0xc', status: 'mined' }, { name: 'to-trading', hash: '0xt', status: 'dropped' }], toTradingRaw: '0', toOwnerRaw: '0',
+  });
+  // A crash after the to-owner send, before the record was written: the ledger has the step.
+  assert.deepEqual(landedPatch(recipient, [row('claim', 'mined', '0xc'), row('to-trading', 'mined', '0xt'), row('to-owner', 'refused', null)]), {
+    steps: [{ name: 'claim', hash: '0xc', status: 'mined' }, { name: 'to-trading', hash: '0xt', status: 'mined' }, { name: 'to-owner', hash: null, status: 'failed' }], toTradingRaw: '7', toOwnerRaw: '0',
+  });
+  // Splitter: a collect held and landed after its cycle stopped is its claim and its toTrading (collectRaw).
+  const splitter = { mode: 'splitter', collectRaw: '2', claimedRaw: null, toTradingRaw: null, toOwnerRaw: null, steps: [{ name: 'distribute', hash: '0xd', status: 'mined' }, { name: 'collect', hash: '0xk', status: 'held' }] };
+  assert.deepEqual(landedPatch(splitter, [row('distribute', 'mined', '0xd'), row('collect', 'mined', '0xk')]), {
+    steps: [{ name: 'distribute', hash: '0xd', status: 'mined' }, { name: 'collect', hash: '0xk', status: 'mined' }], claimedRaw: '2', toTradingRaw: '2', toOwnerRaw: '0',
+  });
 });

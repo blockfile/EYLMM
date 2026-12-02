@@ -12,7 +12,7 @@ const { newPortfolio } = require('../exec/portfolio');
 const { overlayRpc } = require('../../test/helpers/fakeRpc');
 const { W } = require('../../test/helpers/liveWorld');
 const { dbOverriding } = require('../../test/helpers/dbProxy');
-const { trading, fee, E18, OWNER, traderA, traderB, agentFor, dipAndTick, lock, waitFor, seedPaper, unbroadcast, swapRow, startOnce, statusCount, setupDb } = require('../../test/helpers/agentHarness');
+const { NOT_SEEDED, trading, fee, E18, OWNER, traderA, traderB, agentFor, dipAndTick, lock, waitFor, seedPaper, unbroadcast, swapRow, startOnce, statusCount, setupDb } = require('../../test/helpers/agentHarness');
 
 let db;
 setupDb((d) => { db = d; });
@@ -343,7 +343,7 @@ test('item 8: a TOKEN other than the one this database was used for refuses to s
   const a = await startOnce();
   await patchState(db, { info: { version: '0.1.0', tradingAddress: null, pool: { token: '0x1111111111111111111111111111111111111111', poolId: '0x01' } } });
   await assert.rejects(a.agent.start(), /TOKEN .*MONGODB_DB/);
-  assert.equal(await db.collection('snapshots').countDocuments(), 0);
+  assert.equal(await db.collection('snapshots').countDocuments(NOT_SEEDED), 0);
   assert.equal((await getState(db, a.config)).info.pool.token, '0x1111111111111111111111111111111111111111', 'the stored pool is not overwritten');
   // The same token, in another case: it starts.
   await patchState(db, { 'info.pool.token': W.token.toUpperCase().replace('0X', '0x') });
@@ -490,7 +490,7 @@ test('M-3: stored limits of null never fail a tick: each writes its snapshot, ti
   assert.equal(state.limits, null, 'left as it is');
   assert.match(state.pauses.limits_corrupt.reason, /^stored runtime limits not valid: maxTradePct, /);
   assert.equal(state.lastTickAt.getTime(), a.clock.now());
-  assert.equal(await db.collection('snapshots').countDocuments(), 3);
+  assert.equal(await db.collection('snapshots').countDocuments(NOT_SEEDED), 3);
   assert.equal(await db.collection('events').countDocuments({ type: 'tick' }), 3);
   assert.equal(await db.collection('decisions').countDocuments(), 0, 'paused: nothing is proposed');
   assert.ok(!a.log.lines.some((l) => l.level === 'warn' && /shadow|depth probe failed/.test(l.message)));

@@ -2,6 +2,7 @@
 const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { startMongo } = require('../../test/helpers/mongo');
+const { dbOverriding } = require('../../test/helpers/dbProxy');
 const { insertTrade, insertTradeOnce, hasPendingTrade, tradesPage, tradeStats } = require('./trades');
 
 let mongo;
@@ -174,15 +175,7 @@ test('insertTradeOnce keeps one trade per decision: a pending one is completed, 
 // on decisionId rejects the insert. insertTradeOnce must still keep one trade per decision.
 function racingDb() {
   let hide = 1;
-  const col = db.collection('trades');
-  const trades = new Proxy(col, {
-    get(target, key) {
-      if (key === 'findOne') return (...args) => (hide-- > 0 ? Promise.resolve(null) : target.findOne(...args));
-      const v = target[key];
-      return typeof v === 'function' ? v.bind(target) : v;
-    },
-  });
-  return { collection: (name) => (name === 'trades' ? trades : db.collection(name)) };
+  return dbOverriding(db, 'trades', 'findOne', (call, args) => (hide-- > 0 ? Promise.resolve(null) : call(...args)));
 }
 
 test('insertTradeOnce stays one trade per decision when the unique index rejects a racing insert', async () => {

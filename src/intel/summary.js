@@ -14,10 +14,15 @@ const ADDRESS = /0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g;
 const PADDED_TOPIC = /0x0{24}(?!0{20})([0-9a-fA-F]{40})(?![0-9a-fA-F])/g;
 const BARE_ADDRESS = /(?<![0-9a-fA-Fx])[0-9a-fA-F]{40}(?![0-9a-fA-F])/g;
 
+// A hex run longer than a 64-hex word (calldata, revert data), as safeError's LONG_HEX: an address
+// inside it has no hex boundary on either side, so it is cut whole first (final review M6).
+const LONG_HEX = /(?:0x)?[0-9a-fA-F]{65,}/g;
+
 // An address in any form becomes its short hash: a left-padded topic, a 0x address, a bare 40-hex.
-// A 64-hex hash has no 40-hex run with both boundaries, so it stays.
+// A 64-hex hash has no 40-hex run with both boundaries, so it stays. A longer hex run is '[hex]'.
 function hideAddresses(s) {
   return s
+    .replace(LONG_HEX, '[hex]')
     .replace(PADDED_TOPIC, (_, a) => shortHash(`0x${a}`))
     .replace(ADDRESS, (a) => shortHash(a))
     .replace(BARE_ADDRESS, (a) => shortHash(`0x${a}`));

@@ -3,6 +3,7 @@ const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { startMongo } = require('../../test/helpers/mongo');
 const { fakeAnthropic, okReply, hang, CALM_READ, USAGE } = require('../../test/helpers/fakeAnthropic');
+const { dbOverriding } = require('../../test/helpers/dbProxy');
 const { fakeClock } = require('../../test/helpers/clock');
 const { createIntel, buildRequest, SYSTEM_PROMPT } = require('./claude');
 const { buildSummary } = require('./summary');
@@ -161,25 +162,7 @@ test('a refusal and an HTTP error book what they did before', async () => {
 
 test('the spend is booked even when the intel insert throws', async () => {
   let failInsert = true;
-  const flaky = new Proxy(db, {
-    get(target, prop) {
-      if (prop === 'collection') {
-        return (name) => {
-          const c = target.collection(name);
-          if (name !== 'intel') return c;
-          return new Proxy(c, {
-            get(t, p) {
-              if (p === 'insertOne' && failInsert) return async () => { throw new Error('db down'); };
-              const v = Reflect.get(t, p, t);
-              return typeof v === 'function' ? v.bind(t) : v;
-            },
-          });
-        };
-      }
-      const v = Reflect.get(target, prop, target);
-      return typeof v === 'function' ? v.bind(target) : v;
-    },
-  });
+  const flaky = dbOverriding(db, 'intel', 'insertOne', (call, args) => (failInsert ? Promise.reject(new Error('db down')) : call(...args)));
   const client = fakeAnthropic([hang, okReply()]);
   const intel = createIntel({ client, db: flaky, config: config({ timeoutMs: 30, dailyBudgetUsd: 0.2 }), now: fakeClock(T0).now, log: silent });
   assert.equal(await intel.maybeRead(args({ trigger: 'operator' })), null, 'the failed record resolves null');
@@ -283,19 +266,24 @@ test('every call passes an abort signal, the timeout and no SDK retries', async 
 });
 
 test('on a timeout the request is aborted, and one read stays in flight until it settles', async () => {
+  // M14: the aborted call settles when the test settles it, inside the grace the read gives it
+  // (min(2 s, timeout) after the abort: 200 ms here, and the test does nothing slow in between), so
+  // "still in flight" is shown while the call is unsettled, not by a race with a 30 ms grace.
   let signal;
   let settle;
+  let abortSeen;
+  const aborted = new Promise((r) => { abortSeen = r; });
   const { intel, client } = setup([(req, opts) => new Promise((_, reject) => {
     signal = opts.signal;
     settle = () => reject(new Error('aborted'));
-    // The aborted call settles well after the abort, so the in-flight check below never races it.
-    opts.signal.addEventListener('abort', () => setTimeout(settle, 200));
-  })], { timeoutMs: 30 });
+    opts.signal.addEventListener('abort', () => abortSeen());
+  })], { timeoutMs: 200 });
   const p = mustRead(intel, args());
-  for (let i = 0; i < 200 && !(signal && signal.aborted); i += 1) await new Promise((r) => setTimeout(r, 5));
+  await aborted;
   assert.equal(signal.aborted, true);
   assert.equal(intel.inFlight(), true, 'still in flight until the aborted call settles');
   assert.equal(intel.maybeRead(args({ trigger: 'operator' })), null);
+  settle();
   const doc = await p;
   assert.equal(doc.error, 'timeout');
   assert.equal(intel.inFlight(), false);
@@ -369,25 +357,7 @@ test('a max_tokens reply stores the cut-off output, no parse, and books the cost
 
 test('an events insert that throws after the intel row is stored still counts the spend and frees the next read', async () => {
   const logged = [];
-  const flaky = new Proxy(db, {
-    get(target, prop) {
-      if (prop === 'collection') {
-        return (name) => {
-          const c = target.collection(name);
-          if (name !== 'events') return c;
-          return new Proxy(c, {
-            get(t, p) {
-              if (p === 'insertOne') return async () => { throw new Error('events down'); };
-              const v = Reflect.get(t, p, t);
-              return typeof v === 'function' ? v.bind(t) : v;
-            },
-          });
-        };
-      }
-      const v = Reflect.get(target, prop, target);
-      return typeof v === 'function' ? v.bind(target) : v;
-    },
-  });
+  const flaky = dbOverriding(db, 'events', 'insertOne', () => Promise.reject(new Error('events down')));
   const client = fakeAnthropic([okReply(), okReply()]);
   const log = { ...silent, error: (m) => logged.push(m) };
   const intel = createIntel({ client, db: flaky, config: config(), now: fakeClock(T0).now, log });

@@ -7,7 +7,7 @@ const { emitEvent } = require('../db/events');
 const { getState, patchState } = require('../db/state');
 const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { listen, readSse } = require('../../test/helpers/http');
-const { spyDb } = require('../../test/helpers/dbProxy');
+const { spyDb, dbOverriding } = require('../../test/helpers/dbProxy');
 const { POOL, PROPOSAL, EFFECTIVE, snapshot, NOW } = require('../../test/helpers/apiSeed');
 const { liveConfig } = require('../../test/helpers/liveWorld');
 
@@ -17,6 +17,10 @@ let server;
 const config = liveConfig();
 const named = (frames) => frames.filter((f) => f.event);
 const GAP_MS = 300;
+// /stream-gap's gap clock: the hold of a missing seq ends only when a test moves it (M14: no race
+// between a real 300 ms hold and the test's own steps).
+let gapNow = 0;
+const opened = () => { let open; const p = new Promise((r) => { open = r; }); return { p, open }; };
 
 test.before(async () => {
   mongo = await startMongo();
@@ -26,7 +30,7 @@ test.before(async () => {
   await patchState(db, { info: { version: '0.1.0', tradingAddress: null, pool: POOL } });
   const app = express();
   app.get('/stream', sseHandler({ db, config, now: () => NOW, pollMs: 20, keepAliveMs: 60 }));
-  app.get('/stream-gap', sseHandler({ db, config, now: () => NOW, pollMs: 20, keepAliveMs: 5000, gapMs: GAP_MS }));
+  app.get('/stream-gap', sseHandler({ db, config, now: () => NOW, pollMs: 20, keepAliveMs: 5000, gapMs: GAP_MS, gapClock: () => gapNow }));
   server = await listen(app);
 });
 test.after(async () => { await server.close(); await mongo.stop(); });
@@ -41,8 +45,9 @@ test('parseSeq accepts only a whole number', () => {
 });
 
 test('a new client gets the events after it connects, framed id / event / data, data as the REST view', async () => {
-  const reading = readSse(`${server.base}/stream`, { until: (frames) => named(frames).length >= 2 });
-  await new Promise((r) => setTimeout(r, 100));
+  const o = opened();
+  const reading = readSse(`${server.base}/stream`, { until: (frames) => named(frames).length >= 2, onOpen: o.open });
+  await o.p; // the stream has read where it starts: what is emitted now is after it
   const s1 = await emitEvent(db, 'decision', decision);
   const s2 = await emitEvent(db, 'status', { state: { switches: { swaps: false, funding: false }, pauses: {}, kill: null, info: { pool: POOL } }, effectiveState: 'calm', command: { id: 3, type: 'pause', status: 'applied', result: { paused: true } }, reason: null });
   const { status, headers, frames, raw } = await reading;
@@ -86,8 +91,9 @@ test('a late seq is not skipped: 1, 3 inserted, then 2, arrive as 1, 2, 3 in ord
   const base = 1000;
   await rawEvent(base + 1);
   await rawEvent(base + 3);
-  const reading = readSse(`${server.base}/stream-gap`, { headers: { 'last-event-id': String(base) }, until: (f) => named(f).length >= 3 });
-  await new Promise((r) => setTimeout(r, 100)); // well inside the hold, so 3 must be held back
+  const o = opened();
+  const reading = readSse(`${server.base}/stream-gap`, { headers: { 'last-event-id': String(base) }, until: (f) => named(f).length >= 3, onOpen: o.open });
+  await o.p; // the gap clock stands still: 3 is held back however long this takes
   await rawEvent(base + 2);
   const { frames } = await reading;
   assert.deepEqual(named(frames).map((f) => f.id), [String(base + 1), String(base + 2), String(base + 3)]);
@@ -97,14 +103,20 @@ test('a permanent gap is held for the timeout, then skipped', async () => {
   const base = 2000;
   await rawEvent(base + 1);
   await rawEvent(base + 3);
-  const t0 = Date.now();
+  const t0 = gapNow;
   let at3 = null;
+  // Once 1 is out (and 3 held behind the gap), the gap clock moves past the hold: only then may 3 come.
   const { frames } = await readSse(`${server.base}/stream-gap`, {
     headers: { 'last-event-id': String(base) },
-    until: (f) => { if (named(f).some((x) => x.id === String(base + 3))) { at3 = Date.now() - t0; return true; } return false; },
+    until: (f) => {
+      const ids = named(f).map((x) => x.id);
+      if (ids.includes(String(base + 3))) { at3 = gapNow - t0; return true; }
+      if (ids.includes(String(base + 1)) && gapNow === t0) gapNow = t0 + GAP_MS;
+      return false;
+    },
   });
   assert.deepEqual(named(frames).map((f) => f.id), [String(base + 1), String(base + 3)]);
-  assert.ok(at3 >= GAP_MS - 20, `seq ${base + 3} came after ${at3} ms, before the ${GAP_MS} ms hold`);
+  assert.equal(at3, GAP_MS, `seq ${base + 3} came only once the ${GAP_MS} ms hold had passed on the gap clock`);
 });
 
 // Fix round 1: timers, a poison event, a failing database read.
@@ -118,22 +130,27 @@ test('a client that leaves during set-up leaves no timer running; a normal one c
   const timers = countingTimers();
   let release;
   const slow = new Promise((r) => { release = r; });
+  // Each step waits for what it needs (M14): the handler in its set-up read, the server seeing the
+  // client leave, the handler done; no sleep guesses how long those take.
+  const hooks = { entered: opened(), closed: { slow: opened(), ok: opened() }, done: null };
+  const slowHandler = sseHandler({ db, config, now: () => NOW, pollMs: 20, keepAliveMs: 50, timers, latestWindow: () => { hooks.entered.open(); return slow; } });
+  const okHandler = sseHandler({ db, config, now: () => NOW, pollMs: 20, keepAliveMs: 50, timers });
   const app = express();
-  app.get('/slow', sseHandler({ db, config, now: () => NOW, pollMs: 20, keepAliveMs: 50, timers, latestWindow: () => slow }));
-  app.get('/ok', sseHandler({ db, config, now: () => NOW, pollMs: 20, keepAliveMs: 50, timers }));
+  app.get('/slow', (req, res, next) => { res.on('close', hooks.closed.slow.open); hooks.done = slowHandler(req, res, next); });
+  app.get('/ok', (req, res, next) => { res.on('close', hooks.closed.ok.open); okHandler(req, res, next); });
   const srv = await listen(app);
   try {
     const ac = new AbortController();
     const pending = fetch(`${srv.base}/slow`, { signal: ac.signal }).catch(() => null);
-    await sleep(60);
+    await hooks.entered.p; // the handler waits on its set-up read
     ac.abort();
     await pending;
-    await sleep(60);
+    await hooks.closed.slow.p; // the server has seen the client leave
     release([]);
-    await sleep(120);
+    await hooks.done; // the set-up finished, after the client left
     assert.equal(timers.active, 0, 'no interval started or left over after an abort during set-up');
     await readSse(`${srv.base}/ok`, { until: (f, raw) => raw.length > 0 });
-    await sleep(100);
+    await hooks.closed.ok.p; // the stream closed on the server
     assert.equal(timers.active, 0, 'both intervals cleared when the stream closes');
   } finally { await srv.close(); }
 });
@@ -164,10 +181,11 @@ test('a failing database read retries without advancing the cursor, and is logge
   app.get('/s', sseHandler({ db: flaky, config, now: () => NOW, pollMs: 20, keepAliveMs: 5000, log: { error: (m) => logged.push(m) } }));
   const srv = await listen(app);
   try {
-    const reading = readSse(`${srv.base}/s`, { headers: { 'last-event-id': String(base) }, until: (f) => named(f).length >= 1 });
-    await sleep(120);
-    failing = false;
-    const { frames, raw } = await reading;
+    // The reads come back once the stream has said a poll failed (no sleep to guess when).
+    const { frames, raw } = await readSse(`${srv.base}/s`, {
+      headers: { 'last-event-id': String(base) },
+      until: (f, text) => { if (text.includes(': events unavailable')) failing = false; return named(f).length >= 1; },
+    });
     assert.match(raw, /: events unavailable, retrying/);
     assert.deepEqual(named(frames).map((f) => f.id), [String(base + 1)]);
     assert.equal(logged.length, 1, 'logged once, rate-limited');
@@ -380,11 +398,22 @@ test('a new client set-up reads events once, for its start and its late-watch wi
 test('the late-window read runs once per poll, not once per batch', async () => {
   const base = 300000;
   await rawEvent(base);
-  const spy = spyDb(db);
+  // The first poll (nothing to send) ends with its late-window read: once that read has come back,
+  // the poll is done (the rest of it runs on at once, with no other wait). M14: no sleep for it.
+  let lateDone = 0;
+  const tracked = dbOverriding(db, 'events', 'find', (call, args) => {
+    const cursor = call(...args);
+    if (!(args[0] && args[0].seq && args[0].seq.$lte !== undefined)) return cursor;
+    const toArray = cursor.toArray.bind(cursor);
+    cursor.toArray = async () => { const out = await toArray(); lateDone += 1; return out; };
+    return cursor;
+  });
+  const spy = spyDb(tracked);
   const timers = manualTimers();
   const res = fakeRes();
   await sseHandler({ db: spy.db, config, now: () => NOW, pollMs: 10, keepAliveMs: 10, timers, gapMs: 60_000, lateMs: 60_000 })(fakeReq(), res, () => {});
-  await sleep(50); // the first poll (nothing to send) is done
+  await until(() => lateDone >= 1);
+  assert.equal(lateDone, 1, 'the first poll read the late window once');
   const mark = spy.readsOf('events').length;
   await db.collection('events').insertMany(Array.from({ length: 250 }, (_, i) => ({ seq: base + 1 + i, type: 'tick', data: snapshot(1000), at: new Date() })));
   timers.tick(); // one poll reads all three batches

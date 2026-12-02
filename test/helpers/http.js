@@ -47,7 +47,9 @@ function parseFrames(raw) {
 }
 
 // Reads a stream until until(frames, raw) is true, or timeoutMs passes; then closes it.
-async function readSse(url, { headers = {}, until = () => false, timeoutMs = 3000 } = {}) {
+// `onOpen()` is called once the stream's `retry:` line arrives: the server has read where it starts
+// from, so an event written after that is one the stream must send (no sleep to guess it).
+async function readSse(url, { headers = {}, until = () => false, timeoutMs = 3000, onOpen = null } = {}) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   const res = await fetch(url, { headers, signal: ac.signal });
@@ -59,6 +61,7 @@ async function readSse(url, { headers = {}, until = () => false, timeoutMs = 300
       const { value, done } = await reader.read();
       if (done) break;
       raw += decoder.decode(value, { stream: true });
+      if (onOpen && raw.includes('retry:')) { onOpen(); onOpen = null; }
       const complete = raw.slice(0, raw.lastIndexOf('\n\n') + 2);
       if (until(parseFrames(complete), raw)) break;
     }

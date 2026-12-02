@@ -8,9 +8,9 @@ function isOurs(swap, ourAddress) {
   return Boolean(ourAddress && swap.trader && swap.trader.toLowerCase() === ourAddress.toLowerCase());
 }
 
-// Sample standard deviation of 1-minute log returns. Each minute keeps its last mid, and a
-// return is taken only between adjacent minutes, so a gap in the data is not one big return.
-function volatilityOf(points) {
+// The 1-minute log returns of `points`: each minute keeps its last mid, and a return is taken only
+// between adjacent minutes, so a gap in the data is not one big return.
+function minuteReturns(points) {
   const lastByMinute = new Map();
   for (const p of [...points].sort((a, b) => a.blockTime - b.blockTime)) lastByMinute.set(Math.floor(p.blockTime / 60), p.mid);
   const minutes = [...lastByMinute.keys()].sort((a, b) => a - b);
@@ -19,10 +19,34 @@ function volatilityOf(points) {
     if (minutes[i] !== minutes[i - 1] + 1) continue;
     returns.push(Math.log(lastByMinute.get(minutes[i]) / lastByMinute.get(minutes[i - 1])));
   }
+  return returns;
+}
+
+// Sample standard deviation of 1-minute log returns (minuteReturns). Under 2 returns it is 0: the
+// rules then read the window as unknown (`returns`, final re-review N3), never as calm.
+function volatilityOf(points) {
+  const returns = minuteReturns(points);
   if (returns.length < 2) return 0;
   const mean = returns.reduce((s, r) => s + r, 0) / returns.length;
   const variance = returns.reduce((s, r) => s + (r - mean) ** 2, 0) / (returns.length - 1);
   return Math.sqrt(variance);
+}
+
+// The longest stretch of the window [fromSec, nowSec] with no price, from `points` (all of them,
+// sorted) and the window's own. A stretch counts from the last price before the window when there
+// is one (clipped at the window's start), and runs to nowSec after the last price. With no price
+// before it (a fresh start), the time before the window's first price is not counted: nothing is
+// known to be missing there.
+function longestGap(points, inWindow, fromSec, nowSec) {
+  const before = points.some((p) => p.blockTime < fromSec);
+  let prev = before ? fromSec : null;
+  let gap = 0;
+  for (const p of inWindow) {
+    if (prev !== null) gap = Math.max(gap, p.blockTime - prev);
+    prev = p.blockTime;
+  }
+  if (prev !== null) gap = Math.max(gap, nowSec - prev);
+  return gap;
 }
 
 function windowMetrics(swaps, points, fromSec, nowSec, ourAddress) {
@@ -49,6 +73,12 @@ function windowMetrics(swaps, points, fromSec, nowSec, ourAddress) {
   const first = inWindow[0];
   const last = inWindow[inWindow.length - 1];
   return {
+    // How much price history the window holds (final review M5; src/intel/rules.js reads a thin
+    // window as unknown): its prices, and its longest stretch without one.
+    points: inWindow.length,
+    gapSec: longestGap(points, inWindow, fromSec, nowSec),
+    // How many adjacent one-minute returns its volatility is measured on (final re-review N3).
+    returns: minuteReturns(inWindow).length,
     priceChangePct: inWindow.length >= 2 ? (last.mid / first.mid - 1) * 100 : 0,
     volatility: volatilityOf(inWindow),
     trades,
@@ -72,4 +102,13 @@ function computeMetrics({ swaps = [], snapshots = [], nowSec, ourAddress = null 
   return out;
 }
 
-module.exports = { computeMetrics, volatilityOf, WINDOWS };
+// The points from `cutoffSec` on, sorted, plus the last one before it: the price a window's gap is
+// counted from (longestGap). Used to trim the history a caller keeps.
+function keepSince(points, cutoffSec) {
+  const sorted = [...points].sort((a, b) => a.blockTime - b.blockTime);
+  const i = sorted.findIndex((p) => p.blockTime >= cutoffSec);
+  if (i === -1) return sorted.slice(-1);
+  return sorted.slice(Math.max(0, i - 1));
+}
+
+module.exports = { computeMetrics, volatilityOf, keepSince, WINDOWS };

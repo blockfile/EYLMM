@@ -4,12 +4,12 @@ const { quoteExactInAt } = require('../market/pool');
 const { updateRef } = require('../engine/reference');
 const { decideSignal } = require('../engine/signal');
 const { buildProposal } = require('../engine/propose');
-const { newPortfolio, applyFill, valuation, rollDay, utcDay } = require('../exec/portfolio');
+const { newPortfolio, applyFill, valuation, rollDay, utcDay, bookTradeOnce } = require('../exec/portfolio');
 const { paperFill } = require('../exec/paper');
 const { activePauses } = require('../db/state');
 const { getPortfolio, savePortfolio } = require('../db/portfolio');
 const { insertDecision, updateDecision } = require('../db/decisions');
-const { insertTradeOnce } = require('../db/trades');
+const { insertTradeOnce, unbookedTrades, markBooked } = require('../db/trades');
 const { validateParams, strategyOf } = require('../strategy/params');
 const { REPEAT_MS, paperBalances, checkProposal, lossEffects, lossTrips, decisionSig } = require('./checkContext');
 
@@ -111,6 +111,32 @@ function keepEffects(row, effects, nowMs) {
   return out;
 }
 
+// A shadow trade booked onto the shadow row once, as step 12 books a paper fill (final review C1,
+// the shadow's twin): its decision names it (idempotent), the fill goes on the row with its id in
+// the row's bookedTradeIds, the row is saved at once, then the trade is marked booked. A throw or a
+// crash before the save leaves the trade `booked: false` for the next tick (finishShadowTrades); one
+// after it leaves the id in the row, so the trade is only marked then, never booked twice. Only the
+// shadow row is read or written here. → { row, decision }.
+async function bookShadowTrade(db, row, trade, poolInfo) {
+  const decision = strip(await updateDecision(db, trade.decisionId, { tradeId: trade.id }));
+  const booked = bookTradeOnce(row, trade, (p) => applyFill(p, trade, { poolInfo }));
+  if (booked !== row) await savePortfolio(db, SHADOW, booked);
+  await markBooked(db, trade.id);
+  return { row: booked, decision };
+}
+
+// The shadow trades a throw or a crash left `booked: false`, booked onto this trial's row, oldest
+// first. A shadow trade names its trial (`versionId` and `trialStartedAt`); one of an earlier trial,
+// whose row a new trial replaced, is left as it is. → the row.
+async function finishShadowTrades(db, row, poolInfo) {
+  let out = row;
+  for (const t of await unbookedTrades(db, SHADOW)) {
+    if (t.versionId !== row.versionId || timeOf(t.trialStartedAt) !== timeOf(row.startedAt)) continue;
+    ({ row: out } = await bookShadowTrade(db, out, t, poolInfo));
+  }
+  return out;
+}
+
 // A wait, block or error is written when it differs from the trial's last one, or every
 // REPEAT_MS: the tick's rule, with the last one kept on the shadow's row. → { row, decision }.
 async function writeOnce(db, row, fields, nowMs) {
@@ -159,9 +185,10 @@ async function decide({ db, config, poolInfo, read, readAt, effective, strategy,
   let decision = strip(await insertDecision(db, { ...base, at: new Date(nowMs), proposal, checks: checks.results, outcome, tradeId: null, error }));
   let out = { ...checked, lastWritten: { sig: null, atMs: nowMs } };
   if (fill) {
-    const once = await insertTradeOnce(db, { ...fill, mode: SHADOW, versionId, decisionId: decision.id });
-    if (once.changed) out = applyFill(out, fill, { poolInfo });
-    decision = strip(await updateDecision(db, decision.id, { tradeId: once.trade.id }));
+    // A paper fill has settled (filled or reverted): written `booked: false`, then booked once.
+    const once = await insertTradeOnce(db, { ...fill, mode: SHADOW, versionId, trialStartedAt: out.startedAt, decisionId: decision.id, booked: false, bookNote: null });
+    if (once.changed) ({ row: out, decision } = await bookShadowTrade(db, out, strip(once.trade), poolInfo));
+    else decision = strip(await updateDecision(db, decision.id, { tradeId: once.trade.id }));
   }
   return { row: out, decision };
 }
@@ -185,6 +212,8 @@ async function runShadow({
     const seed = seedBalances ? { quoteRaw: seedBalances.quoteRaw, tokenRaw: seedBalances.tokenRaw } : {};
     row = await seedShadow({ db, config, poolInfo, versionId, startedAt, mid: read.mid, nowMs, ...seed });
   }
+  // A fill of this trial that a throw or a crash left unbooked, before the row is valued.
+  row = await finishShadowTrades(db, row, poolInfo);
 
   // Its own reference price: an EMA with the shadow version's half-life, seeded from the first mid it sees.
   const ref = updateRef(row.ref || null, read.mid, read.blockTime, shadowStrategy.refHalflifeMin);

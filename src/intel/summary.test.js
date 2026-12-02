@@ -106,3 +106,15 @@ test('a 64-hex value with 44 leading zeros is not an address and stays; a padded
   assert.equal(sanitize({ topic: padded }).topic, shortHash(`0x${padded.slice(26)}`));
   assert.ok(!JSON.stringify(sanitize({ topic: padded })).includes(padded.slice(26)));
 });
+
+// M6 (final review): an address inside a longer hex run (calldata, revert data) has no hex boundary
+// on either side, so hideAddresses passed it. Long hex runs are cut first, as safeError does.
+test('M6: a decision error carrying calldata with the trading address leaves no address hex in Claude\'s input', () => {
+  const calldata = `0xa9059cbb${'0'.repeat(24)}${US.slice(2)}${'0'.repeat(48)}de0b6b3a7640000`;
+  const s = build({ decisions: [{ ...decisions[0], outcome: 'error', error: `execution reverted, data ${calldata}` }] });
+  const text = JSON.stringify(s).toLowerCase();
+  assert.ok(!text.includes(US.slice(2).toLowerCase()), text);
+  assert.match(s.decisions[0].error, /data \[hex\]/);
+  // A 64-hex hash is no long run, and stays.
+  assert.equal(sanitize({ tx: swaps[0].txHash }).tx, swaps[0].txHash);
+});

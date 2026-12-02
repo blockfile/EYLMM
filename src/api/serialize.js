@@ -55,8 +55,10 @@ const LONG_HEX = /(?:0x)?[0-9a-fA-F]{65,}/g;
 // Node's DNS and socket errors name the host they could not reach, which may be a private RPC node.
 // ENOTFOUND and EAI_AGAIN are followed by a host; the others only when the token looks like host:port or a dotted name.
 const HOST_RE = /\b(ENOTFOUND|EAI_AGAIN|(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH)(?=\s+[^\s]*[.:]))\s+[^\s"'`<>,;()]+/g;
-// undici: "connect ECONNREFUSED (attempted address: node.example:443)"; and "hostname=..." / "host: ...".
-const ATTEMPTED_RE = /\(attempted address: [^)\s]+\)/g;
+// undici's Connect Timeout Error: "(attempted address: node.example:443, timeout: 10000ms)", or with
+// autoSelectFamily "(attempted addresses: a:443, b:443, timeout: 10000ms)" (final review L39, M1);
+// and "hostname=..." / "host: ...".
+const ATTEMPTED_RE = /\(attempted address(?:es)?: [^)]*\)/g;
 const HOST_FIELD_RE = /\b(host(?:name)?)\s*[=:]\s*[^\s"'`<>,;()]+/gi;
 const MAX_ERROR = 300;
 // `max` is the cap: stage 1's 300 unless a caller allows more (Claude's prose, stage 2).

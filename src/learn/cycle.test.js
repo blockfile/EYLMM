@@ -21,6 +21,7 @@ const { ethCallHandler } = require('../../test/helpers/ethCall');
 const { poolViewOf } = require('../../test/helpers/pool');
 const { poolInfoFixture } = require('../../test/helpers/poolFixture');
 const { spyDb, fakeCollect, fakeMarkets, fakeResearcher, LEARNER_COLLECTIONS } = require('../../test/helpers/learnFakes');
+const { dbWithMethods } = require('../../test/helpers/dbProxy');
 
 const ADDRESS = /0x[0-9a-fA-F]{40}/;
 const HOUR_MS = 3_600_000;
@@ -350,25 +351,39 @@ test('a failed research call degrades: the step is marked failed, the search can
 test('the heartbeat keeps beating while a Claude call is out, and a lease lost meanwhile stops the cycle once the call returns', async () => {
   let calling = false;
   let during = 0;
+  // A research call that lasts until the heartbeat has beaten `want` times during it (M14: not a
+  // fixed 60 ms against 5 ms beats). Claude's calls take up to LEARN_TIMEOUT_MS, longer than the
+  // lease. A heartbeat that never beats fails the call after 10 s instead of hanging the suite.
+  let want = 0;
+  let beats = 0;
+  let wake = null;
+  const beat = () => { beats += 1; if (wake && beats >= want) { wake(); wake = null; } };
   const researcher = fakeResearcher();
   const research = researcher.research;
-  // A research call that takes 60 ms (Claude's take up to LEARN_TIMEOUT_MS, longer than the lease).
   researcher.research = async (input) => {
     calling = true;
+    beats = 0;
+    let timer;
     try {
-      await new Promise((r) => { setTimeout(r, 60); });
+      await Promise.race([
+        new Promise((r) => { wake = r; }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${beats} of ${want} heartbeats during the call`)), 10_000); }),
+      ]);
       return await research(input);
     } finally {
+      clearTimeout(timer);
       calling = false;
     }
   };
-  const s = await setup({ researcher, runnerOpts: { beatMs: 5, heartbeat: async () => { if (calling) during += 1; } } });
+  want = 3;
+  const s = await setup({ researcher, runnerOpts: { beatMs: 5, heartbeat: async () => { if (calling) { during += 1; beat(); } } } });
   const cycle = await s.runner.runCycle({ trigger: 'schedule' });
   assert.equal(cycle.status, 'finished');
   assert.ok(during >= 3, `${during} heartbeats while the research call was out`);
 
   // A lease lost during the call: the cycle stops at research, left for the next learner.
-  const lost = s.make({ beatMs: 5, heartbeat: async () => { if (calling) throw new LeaseLostError('learner-1'); } });
+  want = 1;
+  const lost = s.make({ beatMs: 5, heartbeat: async () => { if (calling) { beat(); throw new LeaseLostError('learner-1'); } } });
   await assert.rejects(lost.runCycle({ trigger: 'schedule' }), LeaseLostError);
   assert.deepEqual(Object.keys((await unfinishedCycle(db)).steps), ['collect', 'measure', 'search']);
 
@@ -377,10 +392,12 @@ test('the heartbeat keeps beating while a Claude call is out, and a lease lost m
   await db.collection('learning_cycles').deleteMany({});
   let beatsAfterBlip = 0;
   let blipped = false;
+  want = 2;
   const blip = s.make({
     beatMs: 5,
     heartbeat: async () => {
       if (!calling) return;
+      beat();
       if (!blipped) { blipped = true; throw new Error('connection reset'); }
       beatsAfterBlip += 1;
     },
@@ -512,24 +529,7 @@ test('loadReplayMarkets: whole days after the anti-snipe window, a day it cannot
     ...daySwaps(D + 3 * DAY_SEC).map((w) => ({ ...w, poolId: P3 })),
   ]);
   let reads = 0;
-  const counted = new Proxy(db, {
-    get(target, prop) {
-      if (prop !== 'collection') {
-        const v = Reflect.get(target, prop, target);
-        return typeof v === 'function' ? v.bind(target) : v;
-      }
-      return (name) => {
-        const coll = target.collection(name);
-        return new Proxy(coll, {
-          get(c, p) {
-            const v = Reflect.get(c, p, c);
-            if (typeof v !== 'function') return v;
-            return (...args) => { if (['find', 'findOne'].includes(p) && ['swaps', 'corpus_swaps'].includes(name)) reads += 1; return v.apply(c, args); };
-          },
-        });
-      };
-    },
-  });
+  const counted = dbWithMethods(db, ['swaps', 'corpus_swaps'], (p, call) => (p === 'find' || p === 'findOne' ? (...args) => { reads += 1; return call(...args); } : null));
   const nowSec = D + 4 * DAY_SEC + 21_600;
   const window = { nowSec, fromSec: nowSec - 30 * DAY_SEC, antiSnipe: { [own.poolId]: D + 43_200, [P2]: 0 } };
   await assert.rejects(loadReplayMarkets({ db: counted, config, poolInfo: own, window, limits: config.limits }), /startTokenPct/, 'the baseline\'s split is required');
@@ -684,4 +684,19 @@ test('a resumed cycle whose recorded step failed limits_corrupt finishes with ou
   const done = await s.runner.resume();
   assert.deepEqual([done.status, done.outcome], ['failed', 'limits_corrupt']);
   assert.equal(s.collect.calls.length, 0);
+});
+
+// M4 (final review): the collect's heartbeat beats after each read as well as before it. One read
+// can last minutes (429 retries), and a lease lost meanwhile must stop the collect before it writes
+// what that read returned.
+test('M4: a lease lost during a read stops the collect before it writes what the read returned: no launch, no cursor', async () => {
+  const { launchWorld, tokenAt } = require('../../test/helpers/launches');
+  const w = launchWorld({ latest: 1_000, launches: [{ token: tokenAt(1), block: 500 }] });
+  let lost = false;
+  // The lease is lost while the factory's log scan is out.
+  const rpc = overlayRpc(w.rpc, { eth_getLogs: async (params, next) => { const out = await next(); lost = true; return out; } });
+  const heartbeat = async () => { if (lost) throw new LeaseLostError('learner-1'); };
+  await assert.rejects(collectHistory({ db, rpc, config: testConfig(), poolInfo: poolInfoFixture(), log: quietLog(), heartbeat }), LeaseLostError);
+  // corpus_launches holds the launches and the scan's cursor (src/db/corpus.js).
+  assert.deepEqual(await db.collection('corpus_launches').find().toArray(), [], 'no launch and no cursor written');
 });

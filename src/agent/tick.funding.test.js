@@ -12,7 +12,7 @@ const { nextSeq } = require('../db/counters');
 const { overlayRpc } = require('../../test/helpers/fakeRpc');
 const { W } = require('../../test/helpers/liveWorld');
 const { dbOverriding } = require('../../test/helpers/dbProxy');
-const { trading, fee, E18, agentFor, dipAndTick, earlierContext, lock, FUND_ENV, FUND_WORLD, seedPaper, unbroadcast, swapRow, startOnce, statusCount, setupDb } = require('../../test/helpers/agentHarness');
+const { NOT_SEEDED, trading, fee, E18, agentFor, dipAndTick, earlierContext, lock, FUND_ENV, FUND_WORLD, seedPaper, unbroadcast, swapRow, startOnce, statusCount, setupDb } = require('../../test/helpers/agentHarness');
 
 let db;
 setupDb((d) => { db = d; });
@@ -114,7 +114,7 @@ test('s1b-45: a failed read of the running funding cycles never fails the tick: 
   await lock(a);
   await a.agent.tick();
   assert.equal(finds, 2, 'step 11 read the running cycles');
-  assert.equal(await db.collection('snapshots').countDocuments(), 1);
+  assert.equal(await db.collection('snapshots').countDocuments(NOT_SEEDED), 1);
   assert.equal((await getState(db, a.config)).lastTickAt.getTime(), a.clock.now());
   assert.equal(await db.collection('funding').countDocuments(), 0, 'no cycle on an unknown');
   assert.equal(a.world.sent.length, 0);
@@ -254,7 +254,7 @@ test('I-1: live swaps on a quote that is not HYPE refuse to start while GAS_TOPU
   const a = await startOnce({ env: { LIVE_SWAPS_ALLOWED: 'true' }, world: { quote: 'erc20' } });
   await assert.rejects(a.agent.start(), /GAS_TOPUP_MAX_QUOTE is required with LIVE_SWAPS_ALLOWED=true/);
   assert.equal(await db.collection('locks').countDocuments(), 0, 'the lock is released');
-  assert.equal(await db.collection('snapshots').countDocuments(), 0, 'no tick ran');
+  assert.equal(await db.collection('snapshots').countDocuments(NOT_SEEDED), 0, 'no tick ran');
   assert.equal(a.world.attempts.length, 0);
   // With it set, it starts.
   const s = await startOnce({ env: { LIVE_SWAPS_ALLOWED: 'true', GAS_TOPUP_MAX_QUOTE: '5' }, world: { quote: 'erc20' } });
@@ -280,9 +280,13 @@ test('M-2: a confirmed resume after a fee-recipient kill reads the recipient aga
   await lock(a);
   await a.agent.tick();
   a.world.state.recipient = trading.address;
-  a.clock.advance(10 * 60_000);
-  await lock(a);
-  await a.agent.tick();
+  // 10 minutes to the next recipient check, ticking every 200 s: a gap over half the 15 min window
+  // would read unknown for minutes after (M5), and the agent would not trade below.
+  for (let i = 0; i < 3; i += 1) {
+    a.clock.advance(200_000);
+    await lock(a);
+    await a.agent.tick();
+  }
   assert.equal((await getState(db, a.config)).kill.by, 'agent', 'the recipient check killed it');
   assert.equal(await statusCount('recipient_is_trading'), 1);
   // While it is killed the price dips under the reference: a buy, once it may trade again.

@@ -6,7 +6,7 @@ const { insertDecision } = require('../db/decisions');
 const { insertTrade } = require('../db/trades');
 const { insertSwaps } = require('../db/swaps');
 const { midAt, markoutsFor, costBpsFor, writeTradeMeasures, measureMode, measureAll, DUE_GRACE_SEC } = require('./measure');
-const { spyDb } = require('../../test/helpers/dbProxy');
+const { spyDb, dbOverriding } = require('../../test/helpers/dbProxy');
 
 let mongo;
 let db;
@@ -148,26 +148,17 @@ test('writeTradeMeasures: a trade that gains markouts or a cost between the read
   const theirs = { m1: 1, m5: 2, m30: 3 };
   const trades = db.collection('trades');
   // another writer lands its values just after this one has read the trades
-  const racing = {
-    collection: (name) => (name !== 'trades' ? db.collection(name) : new Proxy(trades, {
-      get(target, prop) {
-        const v = Reflect.get(target, prop, target);
-        if (typeof v !== 'function') return v;
-        if (prop !== 'find') return v.bind(target);
-        return (...args) => {
-          const cursor = target.find(...args);
-          return {
-            toArray: async () => {
-              const rows = await cursor.toArray();
-              await target.updateOne({ id: a.id }, { $set: { markouts: theirs } });
-              await target.updateOne({ id: b.id }, { $set: { costBps: 7 } });
-              return rows;
-            },
-          };
-        };
+  const racing = dbOverriding(db, 'trades', 'find', (call, args) => {
+    const cursor = call(...args);
+    return {
+      toArray: async () => {
+        const rows = await cursor.toArray();
+        await trades.updateOne({ id: a.id }, { $set: { markouts: theirs } });
+        await trades.updateOne({ id: b.id }, { $set: { costBps: 7 } });
+        return rows;
       },
-    })),
-  };
+    };
+  });
   await writeTradeMeasures({ db: racing, poolInfo, nowSec: 100000, windowDays: 30 });
   const ra = await trades.findOne({ id: a.id });
   assert.deepEqual(ra.markouts, theirs, 'the markouts it already had');

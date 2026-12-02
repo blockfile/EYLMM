@@ -1,5 +1,6 @@
 'use strict';
-// ELYMM's learner (stage 2 spec 1, 10): no keys, no wallet, no send context, a read-only RPC.
+// ELYMM's learner (stage 2 spec 1, 10): no keys (their variables are dropped at start), no wallet,
+// no send context, a read-only RPC.
 // config → db → the `learner` lock → a pass every 60 s: renew the lease → take the operator's
 // learning_run requests → check due trials → resume or start a learning cycle. Inside a long cycle
 // its heartbeat renews the lease and checks the trials once a minute. It writes its own
@@ -189,16 +190,25 @@ function createLearner({
   return { owner, start, stop, pass };
 }
 
+// The wallet variables the shared .env also gives the learner (final review M8). It never uses
+// them: they are dropped from its environment before its config is loaded, so the process holds no
+// key material and config.keys is empty.
+const KEY_VARS = Object.freeze(['TRADING_KEYSTORE', 'TRADING_PRIVATE_KEY', 'FEE_KEYSTORE', 'FEE_PRIVATE_KEY', 'KEYSTORE_PASSPHRASE']);
+function learnerConfig(env) {
+  for (const k of KEY_VARS) delete env[k];
+  const { loadConfig } = require('./src/config');
+  return loadConfig(env);
+}
+
 async function main() {
   require('dotenv').config();
   const Anthropic = require('@anthropic-ai/sdk');
-  const { loadConfig } = require('./src/config');
   const { createLog } = require('./src/log');
   const { connect, ensureIndexes } = require('./src/db');
   const { createLearnerRpc } = require('./src/learn/rpc');
   const { createResearcher } = require('./src/learn/researcher');
 
-  const config = loadConfig(process.env);
+  const config = learnerConfig(process.env);
   const log = createLog({ name: 'learner', level: process.env.LOG_LEVEL || 'info' });
   const { client, db } = await connect(config.mongoUri, config.mongoDb);
   try {
@@ -230,4 +240,4 @@ if (require.main === module) {
   main().then(() => process.exit(0), exitOnFailure('learner')); // pm2 restarts it on a failure
 }
 
-module.exports = { createLearner, LEASE_MS, LOOP_MS, RENEW_MS, TRIALS_MS, LOCK_ID };
+module.exports = { createLearner, learnerConfig, LEASE_MS, LOOP_MS, RENEW_MS, TRIALS_MS, LOCK_ID };
