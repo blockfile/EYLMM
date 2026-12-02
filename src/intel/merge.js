@@ -23,9 +23,10 @@ function clampSuggest(suggest) {
 function claudeCounts(intel, nowMs, intelConfig) {
   if (!intel || !intel.parsed) return false;
   const { confidence } = intel.parsed;
-  if (!(typeof confidence === 'number' && confidence >= intelConfig.minConfidence)) return false;
+  if (!(typeof confidence === 'number' && confidence >= intelConfig.minConfidence && confidence <= 1)) return false;
   const at = new Date(intel.at).getTime();
-  return Number.isFinite(at) && nowMs - at <= 2 * intelConfig.everyMin * 60000;
+  // One minute of clock skew into the future, no more.
+  return Number.isFinite(at) && at <= nowMs + 60_000 && nowMs - at <= 2 * intelConfig.everyMin * 60000;
 }
 
 function mergeStates({ rules, intel = null, nowMs, intelConfig }) {
@@ -36,7 +37,8 @@ function mergeStates({ rules, intel = null, nowMs, intelConfig }) {
   }
   const claudeState = norm(intel.parsed.state);
   const claudeWins = rank(claudeState) < rank(rulesState);
-  for (const r of intel.parsed.reasons || []) reasons.push(`claude: ${r}`);
+  const claudeReasons = Array.isArray(intel.parsed.reasons) ? intel.parsed.reasons.filter((r) => typeof r === 'string') : [];
+  for (const r of claudeReasons) reasons.push(`claude: ${r}`);
   return {
     state: claudeWins ? claudeState : rulesState,
     source: claudeWins ? 'claude' : 'rules',

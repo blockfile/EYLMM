@@ -71,3 +71,56 @@ test('an unrecognised state from either side is treated as unknown', () => {
   assert.equal(mergeStates({ rules: rules('sideways'), intel: null, nowMs: NOW, intelConfig: IC }).state, 'unknown');
   assert.equal(mergeStates({ rules: rules('calm'), intel: read(claude({ state: 'sideways' })), nowMs: NOW, intelConfig: IC }).state, 'unknown');
 });
+
+test('a confidence above 1 or Infinity is ignored: the rules decide', () => {
+  for (const confidence of [1.5, Infinity]) {
+    const e = mergeStates({ rules: rules('calm'), intel: read(claude({ state: 'thin', confidence })), nowMs: NOW, intelConfig: IC });
+    assert.equal(e.state, 'calm');
+    assert.equal(e.source, 'rules');
+  }
+  assert.equal(mergeStates({ rules: rules('calm'), intel: read(claude({ state: 'thin', confidence: 1 })), nowMs: NOW, intelConfig: IC }).source, 'claude');
+});
+
+test('a NaN or string confidence is ignored', () => {
+  for (const confidence of [NaN, '0.9']) {
+    const e = mergeStates({ rules: rules('calm'), intel: read(claude({ state: 'thin', confidence })), nowMs: NOW, intelConfig: IC });
+    assert.equal(e.source, 'rules');
+  }
+});
+
+test('reasons that are not an array of strings add nothing and never throw', () => {
+  const e = mergeStates({ rules: rules('calm'), intel: read(claude({ state: 'thin', reasons: 'abc' })), nowMs: NOW, intelConfig: IC });
+  assert.deepEqual(e.reasons, ['rules say calm']);
+  const e5 = mergeStates({ rules: rules('calm'), intel: read(claude({ state: 'thin', reasons: 5 })), nowMs: NOW, intelConfig: IC });
+  assert.deepEqual(e5.reasons, ['rules say calm']);
+  const mixed = mergeStates({ rules: rules('calm'), intel: read(claude({ state: 'thin', reasons: ['ok', 3, null] })), nowMs: NOW, intelConfig: IC });
+  assert.deepEqual(mixed.reasons, ['rules say calm', 'claude: ok']);
+});
+
+test('a read dated more than a minute ahead does not count; 30 s ahead does', () => {
+  const ahead = (ms) => ({ id: 1, at: new Date(NOW + ms), parsed: claude({ state: 'thin' }) });
+  assert.equal(mergeStates({ rules: rules('calm'), intel: ahead(24 * 3600000), nowMs: NOW, intelConfig: IC }).source, 'rules');
+  assert.equal(mergeStates({ rules: rules('calm'), intel: ahead(30000), nowMs: NOW, intelConfig: IC }).source, 'claude');
+});
+
+test('an unparsable read date is ignored', () => {
+  const e = mergeStates({ rules: rules('calm'), intel: { id: 1, at: 'not a date', parsed: claude({ state: 'thin' }) }, nowMs: NOW, intelConfig: IC });
+  assert.equal(e.source, 'rules');
+});
+
+test('a suggest with extra fields keeps only the five', () => {
+  const e = mergeStates({ rules: rules('calm'), intel: read(claude({ state: 'thin', suggest: { ...NEUTRAL_SUGGEST, size_mult: 0.5, extra: 1, wallet: '0x1' } })), nowMs: NOW, intelConfig: IC });
+  assert.deepEqual(Object.keys(e.suggest).sort(), ['allow_buys', 'allow_sells', 'pause_minutes', 'size_mult', 'threshold_mult']);
+  assert.equal(e.suggest.size_mult, 0.5);
+});
+
+test('state __proto__ normalises to unknown', () => {
+  assert.equal(mergeStates({ rules: rules('__proto__'), intel: null, nowMs: NOW, intelConfig: IC }).state, 'unknown');
+  assert.equal(mergeStates({ rules: rules('calm'), intel: read(claude({ state: '__proto__' })), nowMs: NOW, intelConfig: IC }).state, 'unknown');
+});
+
+test('rules with no reasons give an empty list plus Claude\'s', () => {
+  assert.deepEqual(mergeStates({ rules: { state: 'calm' }, intel: null, nowMs: NOW, intelConfig: IC }).reasons, []);
+  const e = mergeStates({ rules: { state: 'calm' }, intel: read(claude({ state: 'thin' })), nowMs: NOW, intelConfig: IC });
+  assert.deepEqual(e.reasons, ['claude: flow is two-way']);
+});
