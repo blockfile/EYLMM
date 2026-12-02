@@ -8,7 +8,7 @@ const { lossEffects, lossTrips } = require('./checkContext');
 const { strategyStateOf } = require('../strategy/versions');
 const { rebaselineExpired, commandIdsOf, rollbackDueOf } = require('./commandShared');
 const { tradingOf } = require('../exec/portfolio');
-const { getPortfolio, savePortfolio } = require('../db/portfolio');
+const { getPortfolio, savePortfolio, setTradingTrips } = require('../db/portfolio');
 
 // The trading part's trips (stage 3 spec §A8.5): each kind a loss effect trips, kept in force on the
 // row (`trading.tripped`) as the total's pause and kill are kept in the state.
@@ -20,16 +20,29 @@ const without = (tripped, kind) => {
   return out;
 };
 
+// The probation in force, as the key the trading part records (`<activeId>@<until>`), or null.
+function probationKeyOf(state) {
+  const { activeId, probation } = strategyStateOf(state);
+  if (!probation) return null;
+  const until = new Date(probation.until);
+  return `${activeId}@${Number.isFinite(until.getTime()) ? until.toISOString() : String(probation.until)}`;
+}
+
 // Stage 3 spec §A8.5 (Task 12 review): a probation is judged on its own losses. On its first
 // valuation with a band book, the trading part's day start and peak become its measure and its trips
-// are cleared; the row keeps which probation that was (`trading.probation`), so it happens once. The
+// are cleared; the row keeps which probation that was (`trading.probation`), so it happens once, and
+// while the key is there a book that closes and reopens keeps the part's own baselines (rollTrading).
+// Once that probation is over the key goes, and a row with no book mirrors the total again. The
 // total's baselines are not touched: its limits still pause and kill on every loss.
-function probationStart(state, p, val) {
-  const { activeId, probation } = strategyStateOf(state);
-  if (!probation || !p.trading || !Number.isFinite(val.tradingMeasureQuote)) return p;
-  const until = new Date(probation.until);
-  const key = `${activeId}@${Number.isFinite(until.getTime()) ? until.toISOString() : String(probation.until)}`;
-  if (p.trading.probation === key) return p;
+function probationBaselines(state, p, val, hasBook) {
+  if (!p.trading) return p;
+  const key = probationKeyOf(state);
+  if (key === null) {
+    if (p.trading.probation === undefined) return p;
+    const { probation, ...trading } = p.trading;
+    return { ...p, trading };
+  }
+  if (!hasBook || p.trading.probation === key || !Number.isFinite(val.tradingMeasureQuote)) return p;
   const m = val.tradingMeasureQuote;
   return { ...p, trading: { ...p.trading, dayStartCapitalQuote: m, peakCapitalQuote: m, tripped: {}, probation: key } };
 }
@@ -99,7 +112,10 @@ function createLimitEffects({ db, config, log, now }) {
   // step 9 saved it just before). A breach that stands is not a new trip, so it neither rolls back a
   // probation that started after it nor sets a refused rollback again on every tick. The state is
   // written before the new trips are kept on the row: a crash between the two makes the trip new
-  // again on the next tick, so it is never lost.
+  // again on the next tick, so it is never lost. A stored row that cannot be read counts no trip in
+  // force, so the total's effects always go in; a trip that cannot be kept is logged, and found new
+  // again next time. Only `trading.tripped` is written (an older copy passed in never overwrites the
+  // row), except when no row is stored yet: the one passed in is saved, its trips with it.
   // → { rollbackEffects: the new trips (null without a book), portfolio: the row as now stored }.
   async function lossLimits({ state, mode, portfolio, val, nowMs, hasBook = false }) {
     const limits = runtimeLimitsOf(state);
@@ -109,13 +125,23 @@ function createLimitEffects({ db, config, log, now }) {
       return { rollbackEffects: null, portfolio };
     }
     const trading = tradingOf(portfolio);
-    const inForce = trippedOf(await getPortfolio(db, mode));
+    let inForce = {};
+    try {
+      inForce = trippedOf(await getPortfolio(db, mode));
+    } catch (err) {
+      log.error(`the ${mode} row's trading trips in force could not be read, so none counts as in force this tick: ${err.message}`);
+    }
     const fresh = lossEffects({ capitalQuote: val.tradingMeasureQuote, portfolio: trading, limits, nowMs }).filter((e) => !inForce[tripKind(e)]);
     await applyEffects(total, { mode, nowMs, rollbackEffects: fresh });
     if (!fresh.length) return { rollbackEffects: fresh, portfolio };
     for (const e of fresh) inForce[tripKind(e)] = true;
     const out = { ...portfolio, trading: { ...trading, tripped: inForce } };
-    await savePortfolio(db, mode, out);
+    try {
+      if (!(await setTradingTrips(db, mode, inForce))) await savePortfolio(db, mode, out);
+    } catch (err) {
+      log.error(`the ${mode} row's new trading trips could not be kept, and count as new again next time: ${err.message}`);
+      return { rollbackEffects: fresh, portfolio };
+    }
     return { rollbackEffects: fresh, portfolio: out };
   }
 
@@ -130,10 +156,11 @@ function createLimitEffects({ db, config, log, now }) {
   // → { portfolio, commit }: the portfolio, re-baselined, and the async `commit` that clears the
   // flag, notes the commands and sends the status. The caller runs it once the portfolio is saved:
   // a crash before that leaves the flag, and the next tick re-baselines again (s1b-44).
-  // With a band book (`hasBook`) a probation's first valuation also re-baselines the trading part
-  // (probationStart); the row carries that in the save, so it needs no commit.
+  // With a band book (`hasBook`) a probation's first valuation also re-baselines the trading part, and
+  // a probation that is over has its key dropped (probationBaselines); the row carries that in the
+  // save, so it needs no commit.
   async function rebaseline({ state, mode, portfolio: given, val, nowMs, hasBook = false }) {
-    const portfolio = hasBook ? probationStart(state, given, val) : given;
+    const portfolio = probationBaselines(state, given, val, hasBook);
     const asked = state.rebaseline || {};
     const patch = {};
     const expired = [];

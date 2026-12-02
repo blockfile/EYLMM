@@ -215,7 +215,20 @@ test('a non-finite capital on a day roll does not roll: no NaN day start or end 
     assert.deepEqual([unset.trading.dayStartCapitalQuote, unset.trading.peakCapitalQuote], [60, 60]);
     const scaled = shiftTrading({ ...row, trading: t }, { before: 60, after: 30 });
     assert.deepEqual([scaled.trading.tripped, scaled.trading.probation], [t.tripped, 'v1.3@x'], 'a move scales the baselines and keeps the trips');
-    assert.deepEqual(rollTrading({ ...row, trading: t }, { day: '2026-12-03', measureQuote: 60, hasBook: false }).trading, { day: '2026-12-03', dayStartCapitalQuote: 110, peakCapitalQuote: 110 }, 'no book: the mirror carries no trips');
+    const { probation, ...noProbation } = t;
+    assert.equal(probation, 'v1.3@x');
+    assert.deepEqual(rollTrading({ ...row, trading: noProbation }, { day: '2026-12-03', measureQuote: 60, hasBook: false }).trading, { day: '2026-12-03', dayStartCapitalQuote: 110, peakCapitalQuote: 110 }, 'no book and no probation: the mirror carries no trips');
+  });
+
+  test('rollTrading with no book during a probation keeps the part\'s own baselines, trips and probation, rolled on the measure, instead of mirroring the row (Task 12 re-review 1)', () => {
+    const t = { day: '2026-12-03', dayStartCapitalQuote: 101.6, peakCapitalQuote: 105, tripped: { drawdown: true }, probation: 'v1.3@x' };
+    const kept = rollTrading({ ...row, trading: t }, { day: '2026-12-03', measureQuote: 97.6, hasBook: false });
+    assert.deepEqual(kept.trading, t, 'the book closed mid-probation: its own baselines, not the row\'s 110');
+    const peak = rollTrading({ ...row, trading: t }, { day: '2026-12-03', measureQuote: 107, hasBook: false });
+    assert.equal(peak.trading.peakCapitalQuote, 107);
+    const next = rollTrading({ ...row, trading: t }, { day: '2026-12-04', measureQuote: 97.6, hasBook: false });
+    assert.deepEqual([next.trading.day, next.trading.dayStartCapitalQuote, next.trading.probation], ['2026-12-04', 97.6, 'v1.3@x']);
+    assert.equal(rollTrading({ ...row, trading: t }, { day: '2026-12-03', measureQuote: NaN, hasBook: false }).trading, t, 'no measure: left as it is');
   });
 
   test('shiftTrading scales both baselines by measureAfter / measureBefore (unitised); an unset 0 stays 0, a measure before not above 0 unsets both', () => {

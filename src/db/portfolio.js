@@ -11,6 +11,13 @@ async function savePortfolio(db, mode, portfolio) {
   return doc;
 }
 
+// The trading part's trips in force (stage 3 spec §A8.5), written alone so an older copy of the row
+// never overwrites what is stored. → false when there is no row of `mode` to write them on.
+async function setTradingTrips(db, mode, tripped) {
+  const r = await db.collection('portfolio').updateOne({ _id: mode }, { $set: { 'trading.tripped': tripped } });
+  return r.matchedCount === 1;
+}
+
 async function upsertDaily(db, mode, row) {
   await db.collection('pnl_daily').updateOne({ mode, day: row.day }, { $set: { ...row, mode } }, { upsert: true });
   return db.collection('pnl_daily').findOne({ mode, day: row.day });
@@ -23,4 +30,4 @@ async function dailyPage(db, { mode, limit = 50, before = null } = {}) {
   return db.collection('pnl_daily').find(filter).sort({ day: -1 }).limit(pageSize(limit)).toArray();
 }
 
-module.exports = { getPortfolio, savePortfolio, upsertDaily, dailyPage };
+module.exports = { getPortfolio, savePortfolio, setTradingTrips, upsertDaily, dailyPage };

@@ -153,7 +153,9 @@ function createBookValuer({ config, db, now, log, live }) {
   // walk stops there, and a post due lands only once the swaps up to its landing time are recorded.
   // The one throw is a read with no usable price (NO_USABLE_PRICE). Any other failure (the pool not
   // loaded, a malformed row, a read past the ones handled below) is unvalued under the same 60 s and
-  // 600 s rule, then values degraded with nothing it could not read (Task 12 review).
+  // 600 s rule, then values degraded with nothing it could not read (Task 12 review): the positions
+  // from the counted bands' liquidity at the read's price whenever their records can be read (a
+  // paper principal is never zeroed, spec §A8.6), 0 only when they cannot.
   async function valueBook(args) {
     try {
       return await valueOnce(args);
@@ -161,7 +163,14 @@ function createBookValuer({ config, db, now, log, live }) {
       if ((err && err.code === NO_USABLE_PRICE) || args.mode !== 'paper') throw err;
       const stop = await unvalued({ why: `the band book could not be valued: ${err.message}`, bs: bandsStateOf(args.state), nowMs: args.nowMs });
       if (stop) return stop;
-      return staticBook({ portfolio: args.portfolio, counted: null, unknown: [], read: args.read });
+      let counted = null;
+      try {
+        counted = await repo.bandsOfMode(db, 'paper', COUNTED);
+      } catch (readErr) {
+        log.error(`own bands could not be read, so the degraded book counts their positions 0: ${readErr.message}`);
+      }
+      const unknown = (counted || []).filter((b) => b.status === 'unknown');
+      return staticBook({ portfolio: args.portfolio, counted, unknown, read: args.read });
     }
   }
 

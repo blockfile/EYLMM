@@ -213,3 +213,78 @@ test('a state write that fails after a new trip leaves the trip new on the next 
   assert.equal(out.rollbackEffects.length, 1);
   assert.equal((await stateNow()).strategy.rollbackDue.reason, 'loss_limit: daily_loss on the paper row\'s trading part');
 });
+
+// ---- Task 12 re-review (fix round 2) ----
+
+test('a probation loss across a book that closes and reopens is still the probation\'s: no second re-baseline, and the rollback becomes due (re-review 1)', async () => {
+  const { rollTrading, shiftTrading } = require('../exec/portfolio');
+  const fx = effects();
+  // Step 9 in order: rollTrading, the re-baseline, the save, the loss limits.
+  const step = async (p, { capital, measure, hasBook }) => {
+    const state = await stateNow();
+    const val = { capitalQuote: capital, tradingMeasureQuote: measure };
+    const rb = await fx.rebaseline({ state, mode: 'paper', portfolio: rollTrading(p, { day: '2026-12-03', measureQuote: measure, hasBook }), val, nowMs: NOW, hasBook });
+    await savePortfolio(db, 'paper', rb.portfolio);
+    await rb.commit();
+    await fx.lossLimits({ state, mode: 'paper', portfolio: rb.portfolio, val, nowMs: NOW, hasBook });
+    return strip(await getPortfolio(db, 'paper'));
+  };
+  let p = { quoteRaw: '0', tokenRaw: '0', day: '2026-12-03', dayStartCapitalQuote: 100, peakCapitalQuote: 100, trading: { day: '2026-12-03', dayStartCapitalQuote: 60, peakCapitalQuote: 60 } };
+  p = await step(p, { capital: 100, measure: 60, hasBook: true }); // the probation starts
+  p = await step(p, { capital: 97.6, measure: 57.6, hasBook: true }); // -4%
+  p = shiftTrading(p, { before: 57.6, after: 97.6 }); // bands_off: the book's 40 comes back (a flow, scaled)
+  p = await step(p, { capital: 97.6, measure: 97.6, hasBook: false });
+  assert.equal(p.trading.probation, `v1.3@${new Date(NOW + 86_400_000).toISOString()}`, 'kept through the closed book');
+  assert.ok(Math.abs(p.trading.dayStartCapitalQuote - 60 * (97.6 / 57.6)) < 1e-9, 'its own scaled baselines, not the row\'s 100');
+  p = shiftTrading(p, { before: 97.6, after: 57.6 }); // bands_on: 40 goes back out
+  p = await step(p, { capital: 97.6, measure: 57.6, hasBook: true });
+  assert.ok(Math.abs(p.trading.dayStartCapitalQuote - 60) < 1e-9, 'not re-baselined at the reopen');
+  assert.equal((await stateNow()).strategy.rollbackDue, undefined);
+  await step(p, { capital: 95.3, measure: 55.3, hasBook: true }); // -7.8% since the probation started
+  assert.equal((await stateNow()).strategy.rollbackDue.reason, 'loss_limit: daily_loss on the paper row\'s trading part');
+});
+
+test('once the probation is over, the re-baseline drops its key, and a row with no book mirrors the total again (re-review 1)', async () => {
+  const { rollTrading } = require('../exec/portfolio');
+  const key = `v1.3@${new Date(NOW + 86_400_000).toISOString()}`;
+  await patchState(db, { 'strategy.probation': null });
+  const p = { ...down(), trading: { ...down().trading, probation: key, tripped: { drawdown: true } } };
+  const { portfolio: out } = await effects().rebaseline({ state: await stateNow(), mode: 'paper', portfolio: p, val: { capitalQuote: 100, tradingMeasureQuote: 100 }, nowMs: NOW, hasBook: false });
+  assert.equal(out.trading.probation, undefined);
+  assert.deepEqual(out.trading.tripped, { drawdown: true }, 'only the key goes');
+  assert.deepEqual(rollTrading(out, { day: '2026-12-03', measureQuote: 100, hasBook: false }).trading, { day: '2026-12-03', dayStartCapitalQuote: 100, peakCapitalQuote: 100 });
+});
+
+test('a stored row that cannot be read counts no trip in force: the total\'s pause still goes in, the error is logged, and the tick goes on (re-review 2)', async () => {
+  const { dbFailing } = require('../../test/helpers/dbProxy');
+  const log = quietLog();
+  const fx = createLimitEffects({ db: dbFailing(db, 'portfolio', 'findOne', 1, 'portfolio read down'), config, log, now: () => NOW });
+  const out = await fx.lossLimits(limits({ portfolio: row(), val: { capitalQuote: 94, tradingMeasureQuote: 56 }, hasBook: true }));
+  const s = await stateNow();
+  assert.ok(s.pauses.daily_loss, 'the total\'s pause is not blocked');
+  assert.equal(s.strategy.rollbackDue.reason, 'loss_limit: daily_loss on the paper row\'s trading part', 'no trip read as in force: this one is new');
+  assert.equal(out.rollbackEffects.length, 1);
+  assert.equal(log.lines.filter((l) => l.level === 'error' && /portfolio read down/.test(l.message)).length, 1);
+});
+
+test('a trip that cannot be kept on the row is logged, and the total\'s effects already went in: the next valuation finds it new again (re-review 2)', async () => {
+  const { dbFailing } = require('../../test/helpers/dbProxy');
+  await savePortfolio(db, 'paper', row());
+  const log = quietLog();
+  const fx = createLimitEffects({ db: dbFailing(db, 'portfolio', 'updateOne', 1, 'portfolio write down'), config, log, now: () => NOW });
+  const out = await fx.lossLimits(limits({ portfolio: row(), val: { capitalQuote: 94, tradingMeasureQuote: 56 }, hasBook: true }));
+  assert.ok((await stateNow()).pauses.daily_loss);
+  assert.equal(out.rollbackEffects.length, 1);
+  assert.equal(log.lines.filter((l) => l.level === 'error' && /portfolio write down/.test(l.message)).length, 1);
+  assert.equal((await getPortfolio(db, 'paper')).trading.tripped, undefined, 'not kept');
+  assert.equal(out.portfolio.trading.tripped, undefined, 'the answer is the row as stored');
+});
+
+test('keeping a trip writes only trading.tripped: an older copy of the row passed in never overwrites the stored balances (re-review 3)', async () => {
+  const stored = { ...row(), quoteRaw: '500', tokenRaw: '7', bands: { quoteRaw: '40' } };
+  await savePortfolio(db, 'paper', stored);
+  const older = { ...row(), quoteRaw: '900', tokenRaw: '0', bands: { quoteRaw: '0' } };
+  await effects().lossLimits(limits({ portfolio: older, val: { capitalQuote: 97, tradingMeasureQuote: 56.9 }, hasBook: true }));
+  const now = strip(await getPortfolio(db, 'paper'));
+  assert.deepEqual(now, { ...stored, trading: { ...stored.trading, tripped: { daily_loss: true } } });
+});

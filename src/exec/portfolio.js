@@ -47,11 +47,17 @@ function scaleBaselines(t, { before, after }) {
 // The part's trips in force (`trading.tripped`, src/agent/limitEffects.js) go with the baseline
 // they were measured from: the daily loss's at the day roll, and each one's when its baseline starts
 // again from unset. Its other fields (the probation it was re-baselined for) are kept.
+// While the part carries a probation's key (`trading.probation`, set when the probation re-baselined
+// it, dropped when that probation is over), a book that closed does not make it mirror the row: it
+// keeps its own baselines, rolled on the measure (then the total), so a book reopened within the
+// same probation is judged from the probation's start (Task 12 re-review 1). The close itself was a
+// flow, already scaled (shiftTrading).
 function rollTrading(p, { day, measureQuote, hasBook }) {
   const gas = Number(bandsOf(p).tradingGasPendingQuote) || 0;
-  if (hasBook && !Number.isFinite(measureQuote)) return p;
+  const own = hasBook || Boolean(p.trading && p.trading.probation);
+  if (own && !Number.isFinite(measureQuote)) return p;
   const row = gas ? { ...p, bands: { ...p.bands, tradingGasPendingQuote: 0 } } : p;
-  if (!hasBook) {
+  if (!own) {
     if (!row.trading) return row;
     return { ...row, trading: { day: row.day, dayStartCapitalQuote: row.dayStartCapitalQuote, peakCapitalQuote: row.peakCapitalQuote } };
   }

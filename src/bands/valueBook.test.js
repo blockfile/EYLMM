@@ -692,3 +692,29 @@ test('a failure valueBook does not expect (here the pool never loaded) goes thro
   assert.deepEqual(late.book.positions, { quoteRaw: 0n, tokenRaw: 0n }, 'what cannot be read counts 0');
   assert.deepEqual(late.book.idle, { quoteRaw: 20n * E18, tokenRaw: 0n });
 });
+
+test('after 600 s, a failure valueBook does not expect still values the positions from the bands\' records when they can be read: a principal is never zeroed on paper (Task 12 re-review 4, spec §A8.6)', async () => {
+  const liveAt = new Date((T - 100) * 1000);
+  await repo.insertBands(db, [{ ...BID, status: 'live', liveAt }, { ...BID, id: 72, status: 'unknown', liveAt }]);
+  // A row whose band field fails on its first read in each valuation: an error the valuer does not expect.
+  const flaky = () => {
+    let first = true;
+    const p = markedRow({ 74: { ...MARK, feesQuoteRaw: '5000' }, 72: { ...MARK, feesQuoteRaw: E18.toString() } });
+    return new Proxy(p, { get(t, prop) {
+      if (prop === 'bands' && first) { first = false; throw new Error('row read glitch'); }
+      return Reflect.get(t, prop);
+    } });
+  };
+  const v = valuer();
+  const first = await at(v, 0, { portfolio: flaky() });
+  assert.deepEqual([first.ok, first.why], [false, 'the band book could not be valued: row read glitch']);
+  const late = await at(v, 600_000, { portfolio: flaky() });
+  assert.deepEqual([late.ok, late.degraded], [true, true]);
+  assert.deepEqual(late.book.positions, { quoteRaw: 2n * 6666599999999999999n, tokenRaw: 0n }, 'the live and the unknown band\'s principal, from their liquidity at the read\'s price');
+  assert.deepEqual(late.book.uncollected, { quoteRaw: 5000n, tokenRaw: 0n }, 'the unknown band\'s fees cannot be read: they count 0');
+  assert.deepEqual(late.book.idle, { quoteRaw: 20n * E18, tokenRaw: 0n });
+  // With the band records unreadable as well, only then do the positions count 0.
+  const down = valuer({ db: breaking('bands') });
+  const none = await at(down, 600_000, { portfolio: flaky() });
+  assert.deepEqual([none.ok, none.degraded, none.book.positions], [true, true, { quoteRaw: 0n, tokenRaw: 0n }]);
+});
