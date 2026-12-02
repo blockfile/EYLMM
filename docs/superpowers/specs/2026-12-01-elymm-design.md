@@ -251,7 +251,7 @@ Every proposal runs every check, and one failure blocks it. Each check returns `
 | `volume_share` | (our 60 min volume + this) / (pool 60 min volume + this) > `MAX_VOLUME_SHARE_PCT` (20) |
 | `net_buy` | Net quote spent on buys over 24 h (buys − sells), plus this buy, > `MAX_NET_BUY_PCT_24H` (20) % of capital |
 | `balance` | Not enough quote or token after keeping the gas reserve (`GAS_RESERVE_HYPE`, 0.05) |
-| `daily_loss` | Today's P&L ≤ −`MAX_DAILY_LOSS_PCT` (5) % of capital → also auto-pauses until 00:00 UTC |
+| `daily_loss` | Today's P&L ≤ −`MAX_DAILY_LOSS_PCT` (5) % of capital → also auto-pauses until 00:00 UTC; an unknown capital or time blocks the trade and writes no pause (it could not date one) |
 | `drawdown` | Capital ≤ peak × (1 − `MAX_DRAWDOWN_PCT`/100) (15) → also sets **kill**, cleared only by the operator |
 | `state` | Effective state is manipulated or unknown, or the side is switched off |
 | `band_in_range` | (Stage 3) one of our bands covers the current tick. Stage 1 always passes it and has a test that proves the hook point exists. |
