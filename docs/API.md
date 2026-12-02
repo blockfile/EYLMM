@@ -825,7 +825,7 @@ Automatic funding cycles, newest first, paged by `id`. A cycle claims the token'
   - `"empty"`: nothing came in;
   - `"failed"`: see `error`. This includes a send that was mined and reverted (it moved nothing but its gas), and a cycle abandoned once its sends were settled.
 - `claimed`: what came in.
-- `toTrading`: what reached the trading wallet. In splitter mode, that is the collect. On a `"failed"` cycle, `toTrading` and `toOwner` are what the transfers that landed moved, `"0"` for one that did not (final review I1): in recipient mode, `claimed − toTrading − toOwner` is what stayed in the fee wallet, to move by hand.
+- `toTrading`: what reached the trading wallet. In splitter mode, that is the collect. On a `"failed"` cycle, `toTrading` and `toOwner` are what the transfers that landed moved, `"0"` for one that did not (final review I1): in recipient mode, `claimed − toTrading − toOwner` is what stayed in the fee wallet, to move by hand. A claim held when its cycle stopped and mined later leaves `claimed` `null` (recovery does not read the amount): its `claim` step reads `"mined"`, the whole claim is in the fee wallet, and its `CreatorFeesClaimed` event on the explorer (the step's `hash`) gives the amount.
 - `toOwner`: what went to the owner, as the owner's share or because it was over the trading wallet's cap. In splitter mode it may exceed `claimed`: the sweep returns the trading wallet's whole excess over the cap, not only this cycle's collect. The trading wallet keeps back what it needs to go on trading (its gas reserve when the quote is HYPE, one gas top-up's worth otherwise); when that leaves nothing to return, `toOwner` is `"0"` and `error` says why, on a cycle that is otherwise `"done"`.
 - `steps`: each send, in order, with its Elysium transaction hash. The step names are:
   - `distribute`, `collect` and `holders` in splitter mode;
@@ -1495,7 +1495,7 @@ In a `status` event:
   - `"limits_corrupt"`: at start, a stored limit was not a valid number. It is left as it is, and the agent pauses trading (`pauses` → `"limits_corrupt"`) until a `PUT /api/operator/limits` sets it;
   - `"recipient_is_trading"`: the pool's fee recipient became the trading wallet, and the agent killed itself;
   - `"trade_stuck"`: a pending live trade's fill could not be read after 10 tries (the matching `trade` event has `stuck: true`);
-  - `"send_stuck"`: a send the node returns in a block, 10 times, but never with its receipt, that the agent cannot settle by itself (a funding send, or a swap whose `Swap` log is not there either). Nothing new is sent until it settles; it settles by its receipt once `MONTRA_RPC_URL` points at a node that returns it. Sent once per send.
+  - `"send_stuck"`: a send the node returns in a block, 10 times, but never with its receipt, that the agent cannot settle by itself (a funding send, or a swap whose `Swap` log is not there either). Nothing new is sent until it settles; it settles by its receipt once the read RPC (`READ_RPC_URL`, or `MONTRA_RPC_URL` when that is blank: the agent's log names it) points at a node that returns it. Sent once per send.
 
 In a `learning` event, `reason` is one of:
 - `"cycle_finished"`: a cycle ended. `cycleId` names it and `detail` is its `outcome`, a string such as `"no_winner"`; `versionId` is the version it wrote, when it wrote one;
