@@ -1,14 +1,14 @@
 'use strict';
 const { toQuantity } = require('ethers');
 const { GAS, buildBuy, buildSell } = require('../montra/trade');
-const { toNum } = require('../market/price');
+const { big, toNum } = require('../market/price');
 const { quoteExactInAt } = require('../market/pool');
+const { RpcError } = require('../rpc/client');
 
 // Spec 5.3 "Paper". The fill is priced at the landing block: the first block whose timestamp is
 // at least the decision block's time plus PAPER_LATENCY_SEC. Paper fills do not move the pool.
 const REVERT_GAS = 60000n;
 const PIPS = 1000000n;
-const big = (x) => BigInt(x ?? 0);
 const isRevert = (err) => Boolean(err && (err.revert || err.code === 3));
 
 // A paper swap reverts when the swap itself would revert at the landing block (outRaw null: no
@@ -36,19 +36,30 @@ async function swapGas(rpc, poolInfo, { side, amountInRaw, minOutRaw, from, bloc
     const out = await rpc.call('eth_estimateGas', [{ from, to: tx.to, data: tx.data, value: toQuantity(tx.value || 0n) }, toQuantity(block.number)]);
     const gas = BigInt(out);
     return gas > 0n ? gas : GAS.swapCap;
-  } catch {
-    return GAS.swapCap;
+  } catch (err) {
+    // Only the node's answer falls back to the cap; a transport error throws and the tick retries.
+    if (isRevert(err) || err instanceof RpcError) return GAS.swapCap;
+    throw err;
   }
 }
 
 async function paperFill({ rpc, poolInfo, proposal, latencySec, waitForBlock, from = null }) {
   const side = proposal.action;
   if (side !== 'buy' && side !== 'sell') throw new Error(`paperFill: cannot fill a ${side} proposal`);
+  if (!Number.isInteger(proposal.feePips) || proposal.feePips < 0 || proposal.feePips >= 1_000_000) {
+    throw new Error(`paperFill: the proposal's feePips ${proposal.feePips} is not a whole number in [0, 1000000)`);
+  }
   const amountInRaw = big(proposal.amountInRaw);
   const expectedOutRaw = big(proposal.expectedOutRaw);
   const minOutRaw = big(proposal.minOutRaw);
   const block = await waitForBlock(proposal.blockTime + latencySec);
-  const baseFee = big(block.baseFeePerGas);
+  if (!(Number.isSafeInteger(block.number) && Number.isFinite(block.timestamp) && block.timestamp >= proposal.blockTime + latencySec)) {
+    throw new Error(`paperFill: the landing block ${block.number} at ${block.timestamp} is before ${proposal.blockTime + latencySec}`);
+  }
+  if (typeof block.baseFeePerGas !== 'bigint' || block.baseFeePerGas <= 0n) {
+    throw new Error(`paperFill: the landing block ${block.number} has no usable base fee (${block.baseFeePerGas})`);
+  }
+  const baseFee = block.baseFeePerGas;
 
   let outRaw = null; // null: the swap itself would revert at the landing block
   try {

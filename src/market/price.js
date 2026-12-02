@@ -70,4 +70,7 @@ function shortHash(address) {
   return `t_${keccak256(toUtf8Bytes(String(address).toLowerCase())).slice(2, 12)}`;
 }
 
-module.exports = { toNum, toRaw, midFromSqrt, impactBps, shortHash };
+// A raw amount from a stored string, a number or a bigint; a missing one is 0.
+const big = (x) => BigInt(x ?? 0);
+
+module.exports = { big, toNum, toRaw, midFromSqrt, impactBps, shortHash };

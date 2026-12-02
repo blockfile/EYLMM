@@ -4,6 +4,7 @@
 const { ZeroAddress, getAddress } = require('ethers');
 const { ROUTER } = require('../../src/montra/abi');
 const { fakeRpc } = require('./fakeRpc');
+const { RpcError } = require('../../src/rpc/client');
 const { ethCallHandler } = require('./ethCall');
 
 const ADDR = Object.freeze({
@@ -57,7 +58,7 @@ function routerRpc({ poolInfo = poolInfoFixture(), quote, estimateGas } = {}) {
       return handler(params);
     },
     eth_estimateGas: (params) => {
-      if (!estimateGas) throw new Error('fake: eth_estimateGas unavailable');
+      if (!estimateGas) throw new RpcError({ code: -32601, message: 'fake: eth_estimateGas unavailable' });
       return estimateGas(params);
     },
   });

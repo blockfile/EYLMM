@@ -132,3 +132,60 @@ test('paperReverts: a swap that would revert at the landing block, or would deli
   assert.equal(paperReverts(995n, 995n), false);
   assert.equal(paperReverts(995n, '995'), false);
 });
+
+test('a landing block earlier than decision time + latency is refused (the wait helper is not trusted)', async () => {
+  const { rpc } = routerRpc({ quote: () => 996n * E18, estimateGas: () => '0x30d40' });
+  const early = waiter({ number: 101, timestamp: 1002, baseFeePerGas: GWEI });
+  await assert.rejects(() => fillWith(rpc, { waitForBlock: early.waitForBlock }), /the landing block 101 at 1002 is before 1003/);
+  const bad = waiter({ number: 1.5, timestamp: 1004, baseFeePerGas: GWEI });
+  await assert.rejects(() => fillWith(rpc, { waitForBlock: bad.waitForBlock }), /the landing block/);
+  const nan = waiter({ number: 101, timestamp: NaN, baseFeePerGas: GWEI });
+  await assert.rejects(() => fillWith(rpc, { waitForBlock: nan.waitForBlock }), /the landing block/);
+});
+
+test('a missing fee or base fee is refused, never booked as 0', async () => {
+  const { rpc } = routerRpc({ quote: () => 996n * E18, estimateGas: () => '0x30d40' });
+  const { feePips, ...noFee } = buy();
+  await assert.rejects(() => fillWith(rpc, { proposal: noFee }), /feePips/);
+  await assert.rejects(() => fillWith(rpc, { proposal: buy({ feePips: 1_000_000 }) }), /feePips/);
+  await assert.rejects(() => fillWith(rpc, { proposal: buy({ feePips: -1 }) }), /feePips/);
+  await assert.rejects(() => fillWith(rpc, { proposal: buy({ feePips: 0.5 }) }), /feePips/);
+  for (const baseFeePerGas of [null, undefined, 0n, 5]) {
+    const w = waiter({ number: 101, timestamp: 1004, baseFeePerGas });
+    await assert.rejects(() => fillWith(rpc, { waitForBlock: w.waitForBlock }), /base fee/);
+  }
+  assert.equal((await fillWith(rpc, { proposal: buy({ feePips: 0 }) })).status, 'filled');
+});
+
+test('a transport failure of the gas estimate throws; only the node\'s answer falls back to the cap', async () => {
+  const down = routerRpc({ quote: () => 996n * E18, estimateGas: () => { throw new Error('fetch failed'); } });
+  await assert.rejects(() => fillWith(down.rpc), /fetch failed/);
+  const reverts = routerRpc({ quote: () => 996n * E18, estimateGas: () => { throw new RpcError({ code: 3, message: 'execution reverted', data: '0x' }); } });
+  assert.equal((await fillWith(reverts.rpc)).gasWei, (GAS.swapCap * GWEI).toString());
+  const answered = routerRpc({ quote: () => 996n * E18, estimateGas: () => { throw new RpcError({ code: -32000, message: 'gas required exceeds allowance' }); } });
+  assert.equal((await fillWith(answered.rpc)).gasWei, (GAS.swapCap * GWEI).toString());
+});
+
+test('a sell that reverts (the quote under minOut) books only 60,000 gas at the base fee, and nothing moves', async () => {
+  const { rpc } = routerRpc({ quote: () => 970n * 10n ** 15n, estimateGas: () => '0x30d40' });
+  const proposal = buy({ action: 'sell', amountInRaw: 1000n * E18, expectedOutRaw: 990n * 10n ** 15n, minOutRaw: 980n * 10n ** 15n });
+  const t = await fillWith(rpc, { proposal });
+  assert.equal(t.status, 'reverted');
+  assert.equal(t.side, 'sell');
+  assert.equal(t.gasWei, (60000n * GWEI).toString());
+  assert.equal(t.tokenRaw, '0');
+  assert.equal(t.quoteRaw, '0');
+});
+
+test('the quote is read at the landing block, whichever block that is', async () => {
+  const byBlock = { 101: 996n * E18, 105: 994n * E18 };
+  const { rpc, quotes } = routerRpc({ quote: (side, amountIn, tag) => byBlock[Number(BigInt(tag))] });
+  const early = await fillWith(rpc);
+  assert.equal(early.status, 'filled');
+  assert.equal(early.amountOutRaw, (996n * E18).toString());
+  const late = waiter({ number: 105, timestamp: 1010, baseFeePerGas: GWEI });
+  const t = await fillWith(rpc, { waitForBlock: late.waitForBlock });
+  assert.equal(t.status, 'reverted', '994 is under minOut 995');
+  assert.deepEqual(quotes.map((q) => Number(BigInt(q.blockTag))), [101, 105]);
+  assert.equal(t.blockNumber, 105);
+});

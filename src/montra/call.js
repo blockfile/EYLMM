@@ -44,7 +44,7 @@ async function callMany(rpc, calls, { blockTag = 'latest', chunk: size = 50, pau
 
 async function latestBlock(rpc) {
   const b = await rpc.call('eth_getBlockByNumber', ['latest', false]);
-  return { number: Number(BigInt(b.number)), timestamp: Number(BigInt(b.timestamp)), baseFeePerGas: BigInt(b.baseFeePerGas ?? 0) };
+  return { number: Number(BigInt(b.number)), timestamp: Number(BigInt(b.timestamp)), baseFeePerGas: b.baseFeePerGas === undefined || b.baseFeePerGas === null ? null : BigInt(b.baseFeePerGas) };
 }
 
 module.exports = { callView, callMany, latestBlock, txFor };

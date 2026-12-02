@@ -30,6 +30,13 @@ test('latestBlock returns numbers and the base fee', async () => {
   assert.deepEqual(await latestBlock(rpc), { number: 100, timestamp: 100000000, baseFeePerGas: 500000000n });
 });
 
+test('latestBlock gives a null base fee for a block that carries none, never 0', async () => {
+  const rpc = fakeRpc({ eth_getBlockByNumber: () => ({ number: '0x64', timestamp: '0x5f5e100' }) });
+  assert.equal((await latestBlock(rpc)).baseFeePerGas, null);
+  const rpc2 = fakeRpc({ eth_getBlockByNumber: () => ({ number: '0x64', timestamp: '0x5f5e100', baseFeePerGas: null }) });
+  assert.equal((await latestBlock(rpc2)).baseFeePerGas, null);
+});
+
 test('callMany reads `chunk` calls a request with `pauseMs` between requests, in order', async () => {
   const batches = [];
   const base = fakeRpc({ eth_call: ethCallHandler({ [TOKEN]: { iface: ERC20, fns: { balanceOf: ([a]) => [BigInt(a)] } } }) });
