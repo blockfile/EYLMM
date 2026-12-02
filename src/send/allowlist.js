@@ -3,6 +3,7 @@ const { AbiCoder, Transaction, ZeroAddress, getAddress } = require('ethers');
 const { ERC20, HOOK, ROUTER, SPLITTER, TOKEN } = require('../montra/abi');
 const { PERMIT2, UNIVERSAL_ROUTER, V4_SWAP, SWAP_EXACT_IN_SETTLE_TAKE, EXACT_IN } = require('../montra/universal');
 const { SendError } = require('./sender');
+const { sameAddress: same } = require('../montra/address');
 
 // The send allowlist (spec 6.3). Every transaction is checked against it before it is signed:
 // (from wallet, to, selector, decoded arguments). Anything not listed throws NotAllowedError and
@@ -48,7 +49,6 @@ const undec = (call) => `${call}: undecodable or not canonical`;
 const nameOf = (s) => NAMES.get(s) || `selector ${s}`;
 
 const addr = (a) => (a ? getAddress(a) : null);
-const same = (a, b) => Boolean(a && b) && getAddress(a) === getAddress(b);
 const selectorOf = (data) => (typeof data === 'string' && data.length >= 10 ? data.slice(0, 10).toLowerCase() : null);
 const isPlain = (data) => data === undefined || data === null || data === '0x' || data === '';
 

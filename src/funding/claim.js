@@ -1,6 +1,7 @@
 'use strict';
 const { getAddress } = require('ethers');
 const { HOLDERS, HOOK, LENS, SPLITTER, TOKEN } = require('../montra/abi');
+const { sameAddress } = require('../montra/address');
 const { callView, latestBlock } = require('../montra/call');
 const { buildHypeTransfer, buildTransfer } = require('../montra/trade');
 const { runStep, findLogs, LegError } = require('../send/steps');
@@ -21,8 +22,7 @@ const LEG = 'funding';
 const keyOf = (fundingId, step) => ({ cycleId: `funding:${fundingId}`, leg: LEG, step });
 // The sender's error for a send that was mined and reverted (sender.js): maybeSent, but settled.
 const isReverted = (err) => err instanceof SendError && err.action === 'reverted';
-const same = (a, b) => Boolean(a && b) && getAddress(a) === getAddress(b);
-const isHoldersSlot = (address, poolInfo) => same(address, HOLDERS) || same(address, poolInfo.token);
+const isHoldersSlot = (address, poolInfo) => sameAddress(address, HOLDERS) || sameAddress(address, poolInfo.token);
 // A JS number of quote units as raw units, never in exponent notation.
 const rawOfNumber = (x, decimals) => toRaw(Math.max(0, x).toFixed(decimals), decimals);
 
@@ -37,18 +37,25 @@ async function checkFundingSetup({ rpc, poolInfo, config, tradingAddress, feeAdd
   const [recipient] = await callView(rpc, { to: poolInfo.hook, iface: HOOK, fn: 'recipientOf', args: [poolInfo.poolId] });
   if (mode === 'recipient') {
     if (!feeAddress) throw new Error('FUNDING_MODE=recipient needs the fee wallet (FEE_KEYSTORE or FEE_PRIVATE_KEY)');
-    if (!same(recipient, feeAddress)) throw new Error(`FUNDING_MODE=recipient: the pool's fee recipient is ${recipient}, not the fee wallet ${feeAddress}`);
+    if (!sameAddress(recipient, feeAddress)) throw new Error(`FUNDING_MODE=recipient: the pool's fee recipient is ${recipient}, not the fee wallet ${feeAddress}`);
     return { warnings: [RECIPIENT_RISK], tradingShareBps: null };
   }
   const splitter = config.funding.splitter;
+  const { index, shareBps } = await splitterShareOf(rpc, splitter, tradingAddress);
+  if (index < 0) throw new Error(`FUNDING_MODE=splitter: the splitter ${splitter} does not list the trading wallet ${tradingAddress}`);
+  const warnings = sameAddress(recipient, splitter) ? [] : [`the pool's fee recipient is ${recipient}, not the splitter ${splitter}: distribute() pulls nothing until it is`];
+  return { warnings, tradingShareBps: shareBps };
+}
+
+// An address's slot in the splitter: its index in recipients() (-1 when it has none) and its share
+// in basis points (0 when it has none).
+async function splitterShareOf(rpc, splitter, address) {
   const [[recipients], [shares]] = await Promise.all([
     callView(rpc, { to: splitter, iface: SPLITTER, fn: 'recipients' }),
     callView(rpc, { to: splitter, iface: SPLITTER, fn: 'shares' }),
   ]);
-  const i = [...recipients].findIndex((r) => same(r, tradingAddress));
-  if (i < 0) throw new Error(`FUNDING_MODE=splitter: the splitter ${splitter} does not list the trading wallet ${tradingAddress}`);
-  const warnings = same(recipient, splitter) ? [] : [`the pool's fee recipient is ${recipient}, not the splitter ${splitter}: distribute() pulls nothing until it is`];
-  return { warnings, tradingShareBps: Number(shares[i]) };
+  const index = [...recipients].findIndex((r) => sameAddress(r, address));
+  return { index, shareBps: index < 0 ? 0 : Number(shares[index]) };
 }
 
 // Whether a funding cycle is due (spec 6.2): every FUNDING_EVERY_MIN, or at once on the operator's
@@ -63,13 +70,11 @@ async function fundingDue({ rpc, poolInfo, config, tradingAddress, state, nowMs 
   let expected = BigInt(claimable);
   if (config.funding.mode === 'splitter') {
     const splitter = config.funding.splitter;
-    const [[recipients], [shares], [owed]] = await Promise.all([
-      callView(rpc, { to: splitter, iface: SPLITTER, fn: 'recipients' }),
-      callView(rpc, { to: splitter, iface: SPLITTER, fn: 'shares' }),
+    const [{ shareBps }, [owed]] = await Promise.all([
+      splitterShareOf(rpc, splitter, tradingAddress),
       callView(rpc, { to: splitter, iface: SPLITTER, fn: 'owed', args: [tradingAddress] }),
     ]);
-    const i = [...recipients].findIndex((r) => same(r, tradingAddress));
-    expected = BigInt(owed) + (i < 0 ? 0n : (BigInt(claimable) * BigInt(shares[i])) / 10000n);
+    expected = BigInt(owed) + (BigInt(claimable) * BigInt(shareBps)) / 10000n;
   }
   if (expected === 0n) return { due: false, evaluated: true, reason: 'nothing to claim', expectedRaw: 0n };
   if (expected < toRaw(config.funding.minClaim, poolInfo.quoteDecimals)) {
@@ -82,7 +87,7 @@ async function fundingDue({ rpc, poolInfo, config, tradingAddress, state, nowMs 
 // wallet already held is never split.
 function claimedAmount(receipt, { hook, poolId, to }) {
   const logs = findLogs(receipt, { address: hook, iface: HOOK, event: 'CreatorFeesClaimed' })
-    .filter((l) => String(l.args.poolId).toLowerCase() === String(poolId).toLowerCase() && same(l.args.to, to));
+    .filter((l) => String(l.args.poolId).toLowerCase() === String(poolId).toLowerCase() && sameAddress(l.args.to, to));
   if (!logs.length) throw new LegError('the claim was mined but the hook emitted no CreatorFeesClaimed for this pool and wallet');
   return logs.reduce((s, l) => s + BigInt(l.args.amount), 0n);
 }
@@ -91,7 +96,7 @@ function claimedAmount(receipt, { hook, poolId, to }) {
 // no such log is an error, as a claim with no CreatorFeesClaimed is: never a silent zero.
 function collectedAmount(receipt, { splitter, me }) {
   const logs = findLogs(receipt, { address: splitter, iface: SPLITTER, event: 'Collected' })
-    .filter((l) => same(l.args.recipient, me) && same(l.args.to, me));
+    .filter((l) => sameAddress(l.args.recipient, me) && sameAddress(l.args.to, me));
   if (!logs.length) throw new LegError('the collect was mined but the splitter emitted no Collected for the trading wallet');
   return logs.reduce((s, l) => s + BigInt(l.args.amount), 0n);
 }

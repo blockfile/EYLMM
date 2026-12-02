@@ -1,9 +1,9 @@
 'use strict';
 const os = require('os');
 const crypto = require('crypto');
-const { getAddress } = require('ethers');
 const { HOOK } = require('../montra/abi');
 const { latestBlock, callView } = require('../montra/call');
+const { sameAddress } = require('../montra/address');
 const { SendError } = require('../send/sender');
 const { buildAllowlist, guardAllowlist } = require('../send/allowlist');
 const { resolvePool } = require('../market/pool');
@@ -56,7 +56,6 @@ const strip = (doc) => {
   const { _id, ...rest } = doc;
   return rest;
 };
-const sameAddress = (a, b) => Boolean(a && b) && getAddress(a) === getAddress(b);
 const isBarred = (err) => err instanceof BarredError || (err instanceof SendError && err.code === 'barred');
 const publicPool = (p) => ({
   token: p.token, poolId: p.poolId, hook: p.hook, quote: p.quote, quoteIsNative: p.quoteIsNative, quoteIsCurrency0: p.quoteIsCurrency0,
