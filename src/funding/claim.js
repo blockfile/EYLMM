@@ -265,6 +265,38 @@ async function bookLandedFunding({ db, poolInfo, doc, repo, nowMs }) {
   }
 }
 
+// What a cycle that stops short (failed here, or abandoned by recovery) really moved, from its send
+// ledger rows (final review I1, L35): each step's status as its row settled it (a refused row is
+// `failed`, one still signed or sent `held`), with the steps the record missed (a crash before it
+// was written) added; and toTradingRaw/toOwnerRaw as what the transfers that landed moved, '0' for
+// one that did not. In splitter mode the collect is the claim and the toTrading: one that landed
+// after its cycle stopped counts as collectRaw, what recovery booked. So `claimedRaw − toTradingRaw
+// − toOwnerRaw` of a recipient cycle is what stayed in the fee wallet. → the patch for its record.
+const STEP_STATUS = { mined: 'mined', reverted: 'reverted', dropped: 'dropped', refused: 'failed', signed: 'held', sent: 'held' };
+function landedPatch(doc, rows) {
+  const steps = (doc.steps || []).map((x) => ({ ...x }));
+  for (const row of [...rows].sort((a, b) => new Date(a.at) - new Date(b.at))) {
+    const status = STEP_STATUS[row.status] || 'failed';
+    const found = steps.find((x) => x.name === row.step);
+    if (!found) steps.push({ name: row.step, hash: row.hash || null, status });
+    else {
+      found.status = status;
+      if (!found.hash && row.hash) found.hash = row.hash;
+    }
+  }
+  const landed = (name) => steps.some((x) => x.name === name && x.status === 'mined');
+  const amount = (name, raw) => (landed(name) ? String(raw ?? '0') : '0');
+  if (doc.mode !== 'splitter') return { steps, toTradingRaw: amount('to-trading', doc.toTradingRaw), toOwnerRaw: amount('to-owner', doc.toOwnerRaw) };
+  const collected = amount('collect', doc.toTradingRaw ?? doc.collectRaw);
+  const claimed = landed('collect') && (doc.claimedRaw === null || doc.claimedRaw === undefined) ? { claimedRaw: collected } : {};
+  return { steps, ...claimed, toTradingRaw: collected, toOwnerRaw: amount('to-owner', doc.toOwnerRaw) };
+}
+
+// landedPatch from the cycle's own rows in the send ledger.
+async function landedRecord({ doc, repo }) {
+  return landedPatch(doc, await repo.getSends({ cycleId: `funding:${doc.id}`, leg: LEG }));
+}
+
 // One funding cycle, recorded in `funding` and emitted as a `funding` event. Returns the document:
 // status 'done', 'empty' (nothing came in), 'failed' (a refusal, or a send mined and reverted: that
 // step moved nothing but its gas), or still 'running' with an error when a send may yet land (step 2
@@ -314,10 +346,12 @@ async function runFunding({ ctxTrading, ctxFee = null, db, poolInfo, config, fun
     // that mined but was not booked (a booking or a record that failed after its send, a collect
     // whose receipt has no Collected log) is booked now, once (the keys pass over the ones booked).
     // Should that throw too, the cycle is left running, and recovery books it.
-    if (!maybeSent) await bookLandedFunding({ db, poolInfo, doc, repo: createSendsRepo(db), nowMs });
+    // Its record then says what each step moved (landedPatch), as recovery's does for a cycle it abandons.
+    const repo = createSendsRepo(db);
+    if (!maybeSent) await bookLandedFunding({ db, poolInfo, doc, repo, nowMs });
     await record(maybeSent
       ? { error: `${err.message} (a send may still land; it is settled on a later tick)`, steps }
-      : { status: 'failed', error: reverted ? `${err.message} (it was mined and reverted: it moved nothing but its gas)` : err.message, steps });
+      : { status: 'failed', error: reverted ? `${err.message} (it was mined and reverted: it moved nothing but its gas)` : err.message, ...(await landedRecord({ doc: { ...doc, steps }, repo })) });
     await emitEvent(db, 'funding', doc);
     if (err instanceof SendError && err.code === 'barred') throw new BarredError(err.message);
     return doc;
@@ -326,4 +360,4 @@ async function runFunding({ ctxTrading, ctxFee = null, db, poolInfo, config, fun
   return doc;
 }
 
-module.exports = { runFunding, fundingDue, checkFundingSetup, claimedAmount, collectedAmount, bookFunding, bookLandedFunding, RECIPIENT_RISK };
+module.exports = { runFunding, fundingDue, checkFundingSetup, claimedAmount, collectedAmount, bookFunding, bookLandedFunding, landedPatch, landedRecord, RECIPIENT_RISK };

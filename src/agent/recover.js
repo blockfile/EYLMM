@@ -3,7 +3,7 @@ const { settleSend, observeSend } = require('../send/steps');
 const { createSendsRepo } = require('../db/sends');
 const { runningFunding, updateFunding } = require('../db/funding');
 const { emitEvent } = require('../db/events');
-const { bookLandedFunding } = require('../funding/claim');
+const { bookLandedFunding, landedRecord } = require('../funding/claim');
 
 const ABANDONED = 'interrupted before it finished; abandoned once its sends were settled. Anything claimed but not forwarded stays in the wallet that claimed it.';
 
@@ -16,7 +16,8 @@ const ABANDONED = 'interrupted before it finished; abandoned once its sends were
 // 2. a funding cycle still 'running' whose sends are all settled is marked failed (abandoned). First,
 //    each of its steps that landed after the cycle stopped (held, then mined) is booked on the live
 //    row, once (bookLandedFunding): that needs the pool (`poolInfo`); without it nothing is booked,
-//    and a warning says so.
+//    and a warning says so. Its record then shows each step as its send settled (a held one that
+//    landed reads mined) and what its transfers moved (landedRecord: final review I1, L35).
 // Pause and kill are left as stored. Returns { settled, unsettled, abandoned }: the tick trades
 // only when `unsettled` is 0.
 async function recover({ db, ctxs = {}, log, mayResend = () => false, poolInfo = null, now = Date.now }) {
@@ -53,7 +54,7 @@ async function recover({ db, ctxs = {}, log, mayResend = () => false, poolInfo =
     if (left.some((r) => r.cycle_id === `funding:${f.id}`)) continue;
     if (poolInfo) await bookLandedFunding({ db, poolInfo, doc: f, repo, nowMs: now() });
     else log.warn(`funding cycle ${f.id}: the pool is not known here, so a step of it that landed late is not booked`);
-    const doc = await updateFunding(db, f.id, { status: 'failed', error: f.error ? `${f.error}; ${ABANDONED}` : ABANDONED });
+    const doc = await updateFunding(db, f.id, { status: 'failed', error: f.error ? `${f.error}; ${ABANDONED}` : ABANDONED, ...(await landedRecord({ doc: f, repo })) });
     await emitEvent(db, 'funding', doc);
     abandoned.push(f.id);
     log.warn(`funding cycle ${f.id} ${ABANDONED}`);

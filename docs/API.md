@@ -823,13 +823,13 @@ Automatic funding cycles, newest first, paged by `id`. A cycle claims the token'
   - `"empty"`: nothing came in;
   - `"failed"`: see `error`. This includes a send that was mined and reverted (it moved nothing but its gas), and a cycle abandoned once its sends were settled.
 - `claimed`: what came in.
-- `toTrading`: what reached the trading wallet. In splitter mode, that is the collect.
+- `toTrading`: what reached the trading wallet. In splitter mode, that is the collect. On a `"failed"` cycle, `toTrading` and `toOwner` are what the transfers that landed moved, `"0"` for one that did not (final review I1): in recipient mode, `claimed − toTrading − toOwner` is what stayed in the fee wallet, to move by hand.
 - `toOwner`: what went to the owner, as the owner's share or because it was over the trading wallet's cap. In splitter mode it may exceed `claimed`: the sweep returns the trading wallet's whole excess over the cap, not only this cycle's collect. The trading wallet keeps back what it needs to go on trading (its gas reserve when the quote is HYPE, one gas top-up's worth otherwise); when that leaves nothing to return, `toOwner` is `"0"` and `error` says why, on a cycle that is otherwise `"done"`.
 - `steps`: each send, in order, with its Elysium transaction hash. The step names are:
   - `distribute`, `collect` and `holders` in splitter mode;
   - `claim` and `to-trading` in recipient mode;
   - `to-owner` in either mode.
-- `steps[].status`: `"mined"`, `"held"` (it may still land), `"reverted"` (mined and reverted) or `"failed"`. `hash` is `null` when nothing was sent (a refusal).
+- `steps[].status`: `"mined"`, `"held"` (it may still land), `"reverted"` (mined and reverted), `"dropped"` (it can never land: it moved nothing) or `"failed"`. When a cycle stops short, its steps are written as their sends settled: a step held when the cycle stopped, and settled later, reads `"mined"` or `"dropped"` once recovery abandons the cycle, and a step the record missed (a crash right after its send) is added from the send ledger. `hash` is `null` when nothing was sent (a refusal).
 - **What is booked.** What reaches the trading wallet (`collect`, `to-trading`) and what leaves it (`to-owner` in splitter mode) is booked on the live P&L row as `fundingQuote`, once per step. A step held when its cycle stopped, and mined later, is booked by a later tick when it settles the send: the cycle then shows `"failed"` (abandoned), and its step is booked all the same.
 
 ### `GET /api/limits`
