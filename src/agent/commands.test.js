@@ -672,6 +672,29 @@ test('strategy_probation_pass needs a probation, and the version on it', async (
   assert.deepEqual(await learningEvents(), [{ reason: 'probation_passed', versionId: 'v1.1', cycleId: null, detail: { previousId: 'v1.0', note: 'unjudged: no marks in the window' } }]);
 });
 
+test('strategy_activate whose active version has no document is refused unknown_version, and writes nothing', async () => {
+  const config = await strategyWorld();
+  await putVersion(config, 'v1.1', { status: 'proposed' });
+  await db.collection('strategies').deleteOne({ _id: 'v1.0' });
+  const [r] = await run(config, ['strategy_activate', { versionId: 'v1.1' }]);
+  assert.deepEqual([r.status, r.result.code], ['rejected', 'unknown_version']);
+  assert.match(r.result.message, /the active version v1\.0 is not in strategies/);
+  assert.equal(await statusOf('v1.1'), 'proposed');
+  assert.deepEqual(await strategyNow(config), NO_STRATEGY);
+});
+
+test('an activation leaves state.switches alone', async () => {
+  const config = await strategyWorld();
+  await putVersion(config, 'v1.1', { status: 'proposed' });
+  await patchState(db, { switches: { swaps: true, funding: false, learning: true } });
+  const before = (await getState(db, config)).switches;
+  const [r] = await run(config, ['strategy_activate', { versionId: 'v1.1' }]);
+  assert.equal(r.status, 'applied');
+  assert.equal((await strategyNow(config)).activeId, 'v1.1');
+  assert.deepEqual((await getState(db, config)).switches, before);
+  assert.deepEqual(before, { swaps: true, funding: false, learning: true });
+});
+
 test('strategy_rollback during probation returns to the previous version and ends the probation', async () => {
   const config = await strategyWorld();
   await onProbation(config);

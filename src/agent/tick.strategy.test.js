@@ -292,6 +292,58 @@ test('Claude\'s input shows the active version\'s engine settings, not the envir
   assert.equal(engine.slippageBps, a.config.engine.slippageBps, 'the rest is config.engine as before');
 });
 
+test('an unknown active id is refused once with a strategy_invalid status event, and the agent stays on v1.0', async () => {
+  const a = await agentFor();
+  await ensureBaseline(db, a.config);
+  await patchState(db, { 'strategy.activeId': 'v9.9' });
+  await lock(a);
+  await a.agent.tick();
+  a.clock.advance(5000);
+  await a.agent.tick();
+  assert.equal((await refusals()).length, 1, 'once, not every tick');
+  assert.equal(a.log.lines.filter((l) => l.level === 'error' && /^strategy v9\.9 refused: no such version; staying on v1\.0$/.test(l.message)).length, 1);
+  assert.equal(a.agent.strategyView().activeId, 'v1.0');
+  assert.equal((await getState(db, a.config)).strategy.activeId, 'v9.9', 'the agent refuses it; it does not rewrite state.strategy');
+  for (const d of await db.collection('decisions').find().toArray()) assert.equal(d.versionId, 'v1.0');
+});
+
+test('strategyView before the first tick has no active id', async () => {
+  const a = await agentFor();
+  assert.deepEqual(a.agent.strategyView(), { activeId: null, shadowId: null, probation: null });
+});
+
+test('with v1.0 active, the input engine of Claude is config.engine', async () => {
+  const client = fakeAnthropic([okReply()]);
+  const a = await agentFor({ env: { ANTHROPIC_API_KEY: 'test-key' }, anthropicClient: client });
+  await lock(a);
+  await a.agent.tick();
+  await waitFor(async () => (await db.collection('intel').countDocuments()) > 0);
+  const { engine } = (await db.collection('intel').findOne()).input.summary;
+  assert.deepEqual(engine, a.config.engine);
+});
+
+// The realistic cut-short activation: the state names v1.1 but its document is still `proposed`,
+// and v1.0's still `active`.
+test('at start an activation cut short is finished: the version of the active id becomes active, the other retired with no reason, both logged', async () => {
+  const a = await agentFor();
+  await ensureBaseline(db, a.config);
+  const v = await insertCandidate(db, { config: a.config, params: withParam(baselineParams(a.config), 'edgeBps', 60), parentId: 'v1.0', cycleId: null, changes: [] });
+  await setVersionStatus(db, v._id, 'proposed');
+  await patchState(db, { 'strategy.activeId': v._id });
+  assert.deepEqual([(await getVersion(db, v._id)).activatedAt, (await getVersion(db, 'v1.0')).status], [null, 'active']);
+  await lock(a);
+  await a.agent.tick();
+  const [now, old] = [await getVersion(db, v._id), await getVersion(db, 'v1.0')];
+  assert.deepEqual([now.status, old.status, old.reason], ['active', 'retired', null]);
+  assert.ok(now.activatedAt instanceof Date);
+  const warned = a.log.lines.filter((l) => l.level === 'warn' && /^version /.test(l.message)).map((l) => l.message);
+  assert.deepEqual(warned.sort(), [
+    `version ${v._id}: proposed -> active at start (state.strategy.activeId is ${v._id})`,
+    `version v1.0: active -> retired at start (state.strategy.activeId is ${v._id})`,
+  ].sort());
+  assert.equal(a.agent.strategyView().activeId, v._id);
+});
+
 // The start's warnings about the stored v1.0 (spec 3.1; ruling added during Task 3).
 const baselineWarnings = (a) => a.log.lines.filter((l) => l.level === 'warn' && /baseline v1\.0/.test(l.message)).map((l) => l.message);
 
