@@ -85,8 +85,9 @@ async function poolVolumeSince(db, sinceBlockTime) {
 // The swaps after a position `pos` ({ blockNumber, logIndex }) up to `toBlock`, oldest first: the
 // band book's fee cursor walks them (stage 3 spec §A7.4).
 function swapsAfter(db, pos, toBlock) {
+  if (!pos || !Number.isInteger(pos.blockNumber) || !Number.isInteger(pos.logIndex)) throw new Error('swapsAfter: position needs integer blockNumber and logIndex');
   return db.collection('swaps').find({
-    $or: [{ blockNumber: { $gt: pos.blockNumber, $lte: toBlock } }, { blockNumber: pos.blockNumber, logIndex: { $gt: pos.logIndex } }],
+    $or: [{ blockNumber: { $gt: pos.blockNumber, $lte: toBlock } }, { blockNumber: pos.blockNumber, $expr: { $lte: ['$blockNumber', toBlock] }, logIndex: { $gt: pos.logIndex } }],
   }, NO_ID).sort({ blockNumber: 1, logIndex: 1 }).toArray();
 }
 

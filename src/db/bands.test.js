@@ -44,7 +44,7 @@ test('posts: the one pending, a guarded status change, and pages newest first', 
   assert.equal(await repo.setPostStatus(db, 3, { set: { status: 'reverted' } }), false);
   assert.equal(await repo.pendingPost(db, 'paper'), null);
   assert.deepEqual((await repo.postsPage(db, { mode: 'paper', limit: 2 })).map((p) => p.id), [3, 2]);
-  assert.deepEqual((await repo.postsPage(db, { before: 2 })).map((p) => p.id), [1]);
+  assert.deepEqual((await repo.postsPage(db, { modes: 'all', before: 2 })).map((p) => p.id), [1]);
 });
 
 test('liveBandsAtTick: live-mode bands in the pool that contain the tick', async () => {
@@ -72,3 +72,42 @@ test('liveBandsAtTick: live-mode bands in the pool that contain the tick', async
     assert.deepEqual((await getTrade(db, t.id)).selfCross, { bandIds: [71], at: new Date(0) });
   });
 }
+
+test('a band or post with an unknown status or mode is refused on insert, and status changes are validated', async () => {
+  await assert.rejects(repo.insertBands(db, [band(1, { status: 'bogus' })]), /unknown band status/);
+  await assert.rejects(repo.insertBands(db, [band(1, { mode: 'dry' })]), /unknown mode/);
+  await assert.rejects(repo.insertPost(db, { id: 1, mode: 'paper', status: 'bogus' }), /unknown post status/);
+  await assert.rejects(repo.insertPost(db, { id: 1, mode: 'x', status: 'pending' }), /unknown mode/);
+  assert.equal(await db.collection('bands').countDocuments(), 0);
+  await repo.insertPost(db, { id: 1, mode: 'paper', status: 'pending' });
+  await assert.rejects(repo.setPostStatus(db, 1, { set: { status: 'bogus' } }), /unknown post status/);
+  await assert.rejects(repo.setPostStatus(db, 1, { from: ['bogus'], set: { status: 'landed' } }), /unknown post status/);
+  await repo.insertBands(db, [band(1)]);
+  await assert.rejects(repo.setBandStatus(db, 1, { from: ['live'], to: 'bogus' }), /unknown band status/);
+  await assert.rejects(repo.setBandStatus(db, 1, { from: ['bogus'], to: 'live' }), /unknown band status/);
+});
+
+test('postsPage needs a mode or modes: all, and a sound cursor', async () => {
+  await repo.insertPost(db, { id: 1, mode: 'paper', status: 'landed' });
+  await repo.insertPost(db, { id: 2, mode: 'live', status: 'landed' });
+  await assert.rejects(repo.postsPage(db, {}), /needs a mode/);
+  assert.deepEqual((await repo.postsPage(db, { modes: 'all' })).map((p) => p.id), [2, 1]);
+  await assert.rejects(repo.postsPage(db, { mode: 'paper', before: 'abc' }), /before/);
+  await assert.rejects(repo.postsPage(db, { mode: 'paper', before: 0 }), /before/);
+  await assert.rejects(repo.postsPage(db, { mode: 'paper', before: 1.5 }), /before/);
+});
+
+test('swapsAfter bounds both clauses by toBlock and checks its position; markSelfCross reports a match', async () => {
+  const { insertSwaps, swapsAfter } = require('./swaps');
+  const { insertTrade, markSelfCross } = require('./trades');
+  const sw = (blockNumber, logIndex) => ({ txHash: `0x${String(blockNumber * 100 + logIndex).padStart(64, '0')}`, logIndex, blockNumber, blockTime: blockNumber, side: 'buy', quote: 1, ours: false });
+  await insertSwaps(db, [sw(10, 1), sw(10, 2), sw(11, 0)]);
+  assert.deepEqual((await swapsAfter(db, { blockNumber: 10, logIndex: 0 }, 9)).map((s) => s.logIndex), [], 'same block past toBlock');
+  assert.equal((await swapsAfter(db, { blockNumber: 10, logIndex: 0 }, 10)).length, 2);
+  assert.throws(() => swapsAfter(db, { blockNumber: 1.5, logIndex: 0 }, 10), /position/);
+  assert.throws(() => swapsAfter(db, { blockNumber: 1, logIndex: '0' }, 10), /position/);
+  const t = await insertTrade(db, { mode: 'paper', status: 'filled', side: 'buy', blockTime: 1 });
+  assert.equal(await markSelfCross(db, t.id, { bandIds: [1], at: new Date(0) }), true);
+  assert.equal(await markSelfCross(db, 9999, { bandIds: [1], at: new Date(0) }), false);
+  await assert.rejects(markSelfCross(db, t.id, { bandIds: 1, at: new Date(0) }), /bandIds/);
+});

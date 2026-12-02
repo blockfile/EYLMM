@@ -149,6 +149,10 @@ test('ensureIndexes drops the old trades {mode, status} index that an earlier ve
 test('the band collections have the indexes of stage 3 spec §A11', async () => {
   const db = mongo.db;
   await ensureIndexes(db);
+  const count = async () => (await Promise.all(['bands', 'band_posts', 'band_fills', 'band_moves'].map((n) => indexes(db, n)))).flat().length;
+  const before = await count();
+  await ensureIndexes(db);
+  assert.equal(await count(), before, 'a second run adds nothing');
   assert.equal(find(await indexes(db, 'bands'), { id: -1 }).unique, true);
   assert.ok(find(await indexes(db, 'bands'), { mode: 1, status: 1 }));
   assert.ok(find(await indexes(db, 'bands'), { mode: 1, liveAt: 1 }));

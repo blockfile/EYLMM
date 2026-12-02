@@ -63,3 +63,9 @@ test('holds (spec §A9) keep the bands and stop placements', () => {
   assert.deepEqual(h({}, { unvalued: true }), ['book_unvalued']);
   assert.deepEqual(h({}, { tradePending: true }), ['trade_pending']);
 });
+
+test('a stored bands.on cannot override the switch; a removal check survives a malformed hold and a missing band', () => {
+  assert.equal(S.bandsStateOf({ switches: { bands: false }, bands: { on: true } }).on, false);
+  assert.equal(S.removalTrigger({ state: { bands: { hold: {} } }, band: { mode: 'off', why: 'hold' }, limits: {}, effective: null, nowMs: NOW }).reason, 'hold');
+  assert.equal(S.removalTrigger({ state: {}, limits: {}, effective: null, nowMs: NOW }), null);
+});

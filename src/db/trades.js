@@ -158,7 +158,9 @@ async function tradeStats(db, { mode, versionId = null, blockTimeNow, quoteDecim
 
 // A trade whose executed path crossed own bands (stage 3 spec §A5.8): { bandIds, at }.
 async function markSelfCross(db, id, selfCross) {
-  await db.collection('trades').updateOne({ id }, { $set: { selfCross } });
+  if (!selfCross || !Array.isArray(selfCross.bandIds)) throw new Error('markSelfCross: selfCross.bandIds must be an array');
+  const r = await db.collection('trades').updateOne({ id }, { $set: { selfCross } });
+  return r.matchedCount === 1;
 }
 
 module.exports = { markSelfCross, insertTrade, insertTradeOnce, getTrade, hasPendingTrade, unbookedTrades, markBooked, hasUnbookedTrade, tradesPage, tradeStats };

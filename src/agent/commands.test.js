@@ -217,6 +217,18 @@ test('a live switch the environment forbids is rejected; one it allows is applie
   assert.equal((await getState(db, on)).switches.swaps, true);
 });
 
+test('a live command works against a stage 2 state document without bands', async () => {
+  const on = liveConfig({ LIVE_SWAPS_ALLOWED: 'true' });
+  const { defaultState, STATE_ID } = require('../db/state');
+  const stage2 = defaultState(on);
+  delete stage2.bands;
+  delete stage2.switches.bands;
+  await db.collection('state').insertOne({ _id: STATE_ID, ...stage2 });
+  const [a] = await run(on, ['live', { swaps: true }]);
+  assert.equal(a.status, 'applied');
+  assert.equal((await getState(db, on)).switches.swaps, true);
+});
+
 test('limits: more careful is applied, less careful up to the ceiling is applied, past it is rejected', async () => {
   const config = liveConfig();
   const [careful, upTo, past, gap] = await run(config,

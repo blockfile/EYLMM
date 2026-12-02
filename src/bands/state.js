@@ -27,7 +27,7 @@ const inForce = (p, nowMs) => Boolean(p) && (!p.until || new Date(p.until).getTi
 
 function bandsStateOf(state) {
   const s = state || {};
-  return { on: !(s.switches && s.switches.bands === false), ...BANDS_DEFAULT, ...(s.bands || {}) };
+  return { ...BANDS_DEFAULT, ...(s.bands || {}), on: !(s.switches && s.switches.bands === false) };
 }
 
 // The band mode (spec §A2's table). Part A has paper or off; live is Part B's.
@@ -44,7 +44,7 @@ function bandModeOf({ state, swapMode, poolCheck }) {
 // limits_corrupt pause, a manipulated or unknown state, a book unvalued for 600 s, bands_off, a hold,
 // an unusable pool, or a cap of 0. `effective` is null with no read: stale data is not a trigger.
 // returnCapital: the capital goes back once nothing is counted (bands_off, a cap of 0).
-function removalTrigger({ state, band, limits, effective, nowMs }) {
+function removalTrigger({ state, band = {}, limits, effective, nowMs }) {
   const s = state || {};
   const bs = bandsStateOf(s);
   const pauses = s.pauses || {};
@@ -55,7 +55,7 @@ function removalTrigger({ state, band, limits, effective, nowMs }) {
   if (effective && (effective.state === 'manipulated' || effective.state === 'unknown')) return { reason: `state_${effective.state}`, returnCapital: false };
   if (bs.unvaluedSince && nowMs - new Date(bs.unvaluedSince).getTime() >= UNVALUED_REMOVE_MS) return { reason: 'book_unvalued', returnCapital: false };
   if (band.why === 'bands_off') return { reason: 'bands_off', returnCapital: true };
-  if (band.why === 'hold') return { reason: bs.hold.reason, returnCapital: false };
+  if (band.why === 'hold') return { reason: (bs.hold && bs.hold.reason) || 'hold', returnCapital: false };
   if (band.why && band.why.startsWith('pool_')) return { reason: band.why, returnCapital: false };
   if (limits && limits.bandsMaxPct === 0) return { reason: 'max_pct_zero', returnCapital: true };
   return null;
