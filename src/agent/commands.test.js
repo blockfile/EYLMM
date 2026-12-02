@@ -773,6 +773,29 @@ test('applyRollback: the agent\'s own rollback during probation, by the agent wi
   assert.equal((await learningEvents()).length, 1);
 });
 
+// Stage 2 parked item 1: a LEARN_RANGE_* narrowed during a probation can make the previous version
+// fail the agent's ranges; the agent then rolls back to v1.0, named as toId.
+test('applyRollback takes a toId: the agent\'s own rollback to v1.0 when the previous version fails its ranges', async () => {
+  const config = await strategyWorld({ LEARN_RANGE_EDGE_BPS: '10,55' }); // edgeBps 60 is out
+  await retire('v1.0', NOW - 2 * DAY);
+  await putVersion(config, 'v1.1', { status: 'retired', activatedAt: new Date(NOW - 2 * DAY), retiredAt: new Date(NOW - HOUR) });
+  await putVersion(config, 'v1.2', { status: 'active', activatedAt: new Date(NOW - HOUR), parentId: 'v1.1', params: withParam(baselineParams(config), 'edgeBps', 52) });
+  await setStrategy({ activeId: 'v1.2', shadowId: 'v1.1', shadowStartedAt: new Date(NOW - HOUR), probation: { previousId: 'v1.1', until: new Date(NOW + 47 * HOUR) } });
+  await markDue();
+  const refused = await applyRollback({ db, config, nowMs: NOW, reason: DUE.reason, by: 'agent' });
+  assert.deepEqual([refused.status, refused.result.code], ['rejected', 'invalid_params']);
+  assert.match(refused.result.message, /v1\.1 fails the agent's ranges: edgeBps: 60 is outside 10 to 55/);
+
+  const out = await applyRollback({ db, config, nowMs: NOW, reason: DUE.reason, by: 'agent', toId: 'v1.0' });
+  assert.equal(out.status, 'applied');
+  assert.deepEqual(out.result.versions, [{ id: 'v1.2', from: 'active', to: 'rolled_back' }, { id: 'v1.0', from: 'retired', to: 'active' }]);
+  assert.deepEqual(await strategyNow(config), NO_STRATEGY, 'the probation is over, and the marker is gone with it');
+  assert.deepEqual([await statusOf('v1.0'), await statusOf('v1.1'), await statusOf('v1.2')], ['active', 'retired', 'rolled_back']);
+  assert.equal((await versionOf('v1.2')).reason, DUE.reason);
+  assert.deepEqual(await learningEvents(), [{ reason: 'rolled_back', versionId: 'v1.0', cycleId: null, detail: { fromId: 'v1.2', reason: DUE.reason, by: 'agent' } }]);
+  assert.equal(await db.collection('commands').countDocuments(), 0, 'it queues nothing');
+});
+
 test('the agent leaves learning_run pending for the learner and applies the commands around it', async () => {
   const config = liveConfig();
   const done = await run(config, ['pause', { reason: 'x' }], ['learning_run', {}], ['resume', {}]);

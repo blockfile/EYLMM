@@ -119,6 +119,28 @@ async function startProbation(a) {
   return v;
 }
 
+// v1.0, then v1.1 (edgeBps 60), now v1.2 (edgeBps 52) active on probation with v1.1, retired, as
+// its previous version and its shadow: the state two activations leave. The versions are written
+// under the environment's full ranges; the agent may run with narrower ones (LEARN_RANGE_EDGE_BPS
+// narrowed during the probation). → [v1.1, v1.2].
+async function secondProbation(a) {
+  const wide = liveConfig();
+  await ensureBaseline(db, wide);
+  const base = baselineParams(wide);
+  const add = async (edgeBps, parentId) => {
+    const params = withParam(base, 'edgeBps', edgeBps);
+    return insertCandidate(db, { config: wide, params, parentId, cycleId: null, changes: diffParams(base, params) });
+  };
+  const v11 = await add(60, 'v1.0');
+  const v12 = await add(52, v11._id);
+  await setVersionStatus(db, 'v1.0', 'retired');
+  for (const status of ['active', 'retired']) await setVersionStatus(db, v11._id, status);
+  await setVersionStatus(db, v12._id, 'active');
+  const now = a.clock.now();
+  await patchState(db, { strategy: { activeId: v12._id, shadowId: v11._id, shadowStartedAt: new Date(now), probation: { previousId: v11._id, until: new Date(now + 48 * HOUR_MS) } } });
+  return [v11, v12];
+}
+
 // A paper portfolio of 1000 quote and no token, against a day start and a peak of our choosing.
 const seedPaper = (over) => savePortfolio(db, 'paper', { ...newPortfolio({ startQuoteRaw: 1000n * E18, day: '2026-12-01', avgCost: 0.001 }), ...over });
 
@@ -502,6 +524,53 @@ test('probation: a refused rollback (the previous version is gone) clears the ma
   state = await getState(db, a.config);
   assert.equal(rollbackDueOf(state), null);
   assert.equal(refused(), 1, 'not tried again');
+});
+
+// Stage 2 parked item 1: an operator who narrows LEARN_RANGE_* during a probation can make the
+// previous version fail the agent's ranges. The agent's own rollback then lands on v1.0, instead of
+// leaving the breaching version trading.
+test('probation: when the previous version fails the agent\'s ranges, the due rollback lands on v1.0, and the marker is gone', async () => {
+  const a = await agentFor({ env: { LEARN_RANGE_EDGE_BPS: '10,55' } }); // v1.1's edgeBps 60 is out
+  const [v11, v12] = await secondProbation(a);
+  await seedPaper({ dayStartCapitalQuote: 1100, peakCapitalQuote: 1100 }); // 9% down today
+  await a.agent.tick();
+  const state = await getState(db, a.config);
+  assert.ok(state.pauses.daily_loss, 'the pause is set');
+  const s = strategyStateOf(state);
+  assert.deepEqual([s.activeId, s.shadowId, s.probation, rollbackDueOf(state)], ['v1.0', null, null, null]);
+  assert.deepEqual([(await getVersion(db, v12._id)).status, (await getVersion(db, v12._id)).reason], ['rolled_back', 'loss_limit: daily_loss on the paper row']);
+  assert.deepEqual([(await getVersion(db, v11._id)).status, (await getVersion(db, 'v1.0')).status], ['retired', 'active']);
+  const learning = await db.collection('events').find({ type: 'learning' }).toArray();
+  assert.deepEqual(learning.map((e) => [e.data.reason, e.data.versionId, e.data.detail.fromId, e.data.detail.by]), [['rolled_back', 'v1.0', v12._id, 'agent']]);
+  const errors = a.log.lines.filter((l) => l.level === 'error').map((l) => l.message);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /^loss_limit: daily_loss on the paper row during v1\.2's probation: the rollback to v1\.1 was refused \(invalid_params\): v1\.1 fails the agent's ranges: edgeBps: 60 is outside 10 to 55; rolling back to v1\.0 instead$/);
+  assert.ok(a.log.lines.some((l) => l.level === 'warn' && /daily_loss on the paper row .*rolled back to v1\.0/.test(l.message)));
+});
+
+test('probation: when the fallback to v1.0 is refused too, the marker is cleared with an error log, and the active version stays', async () => {
+  const a = await agentFor({ env: { LEARN_RANGE_EDGE_BPS: '10,55' } });
+  const [v11, v12] = await secondProbation(a);
+  await a.agent.tick(); // a quiet tick
+  await db.collection('strategies').deleteOne({ _id: 'v1.0' });
+  await db.collection('portfolio').updateOne({ _id: 'paper' }, { $set: { dayStartCapitalQuote: 1100 } });
+  a.clock.advance(5000);
+  await a.agent.tick();
+  let state = await getState(db, a.config);
+  assert.ok(state.pauses.daily_loss);
+  assert.equal(rollbackDueOf(state), null);
+  assert.deepEqual([strategyStateOf(state).activeId, (await getVersion(db, v12._id)).status, (await getVersion(db, v11._id)).status], [v12._id, 'active', 'retired']);
+  const refusals = () => a.log.lines.filter((l) => l.level === 'error' && /rollback to v1\.\d was refused/.test(l.message)).map((l) => l.message);
+  assert.equal(refusals().length, 2);
+  assert.match(refusals()[0], /the rollback to v1\.1 was refused \(invalid_params\): .*; rolling back to v1\.0 instead$/);
+  assert.match(refusals()[1], /the rollback to v1\.0 was refused too \(unknown_version\): there is no version v1\.0$/);
+  assert.deepEqual(await reasons('learning'), []);
+
+  a.clock.advance(5000);
+  await a.agent.tick();
+  state = await getState(db, a.config);
+  assert.equal(rollbackDueOf(state), null);
+  assert.equal(refusals().length, 2, 'not tried again');
 });
 
 test('a rollback left due by a crash is applied when the agent starts, before the commands queued while it was down', async () => {

@@ -12,7 +12,7 @@ const { getPortfolio } = require('../db/portfolio');
 const { utcDay } = require('../exec/portfolio');
 const { toNum } = require('../market/price');
 const { switchesSideOn } = require('../strategy/params');
-const { getVersion, versionsWithStatus, strategyStateOf, baselineRanges, checkVersionParams } = require('../strategy/versions');
+const { getVersion, versionsWithStatus, strategyStateOf, agentRanges, checkVersionParams, BASELINE_ID } = require('../strategy/versions');
 const { scoreOf } = require('./replay/run');
 const { stateForLearner, noteVersionEvidence, trialFills, midPoints, lossLimitBlocked, liveInWindow } = require('../db/learning');
 
@@ -155,8 +155,24 @@ async function compareRows({ db, config, state, shadowVersion, mainVersion, star
   };
 }
 
+// The version a probation-end rollback names (stage 2 parked item 1): one the agent accepts, active
+// before, not active now, inside the agent's ranges (`ranges`, agentRanges), or the agent refuses
+// it (invalid_params) and every later check would queue it again. The previous version, else v1.0,
+// which the agent's ranges are built around. → { toId, note } (note: why not the previous one), or
+// { toId: null, why } when the agent would accept neither.
+function rollbackTarget({ previous, v1, activeId, ranges }) {
+  const accepts = (v) => Boolean(v && v.activatedAt) && v._id !== activeId && checkVersionParams(v, ranges).ok;
+  if (accepts(previous)) return { toId: previous._id, note: null };
+  if (accepts(v1)) return { toId: BASELINE_ID, note: `${previous._id} fails the agent's ranges, so the rollback is to ${BASELINE_ID}` };
+  return {
+    toId: null,
+    why: activeId === BASELINE_ID ? `${previous._id} fails the agent's ranges, and ${BASELINE_ID} is the active version` : `neither ${previous._id} nor ${BASELINE_ID} passes the agent's ranges`,
+  };
+}
+
+// `log` (optional) gets the warning for a rollback with no target the agent would accept.
 // → [{ type, body, commandId, evidence }], one per command queued on this check.
-async function checkTrials({ db, config, nowMs }) {
+async function checkTrials({ db, config, nowMs, log = null }) {
   const state = await stateForLearner(db);
   if (!state) return [];
   const L = config.learn;
@@ -201,11 +217,12 @@ async function checkTrials({ db, config, nowMs }) {
   // 2. Auto mode (spec 9): with both keys on, a proposed version is activated at once, unless it
   // switches a side back on for a state, which is always the operator's call. Nor one the agent
   // would refuse (final review item 6): measured against another version than the active one
-  // (stale_parent), or outside the agent's ranges (invalid_params). Its refusal would end the
-  // command, and every later check would queue it again; it waits for the operator instead.
+  // (stale_parent), or outside the agent's ranges (invalid_params; the ones it wrote to
+  // state.learnRanges, not this process's LEARN_RANGE_*). Its refusal would end the command, and
+  // every later check would queue it again; it waits for the operator instead.
   if (L.autoAllowed && state.switches && state.switches.learning === true) {
     const active = await getVersion(db, s.activeId);
-    const ranges = await baselineRanges(db, config);
+    const ranges = await agentRanges(db, config, state);
     for (const v of await versionsWithStatus(db, ['proposed'])) {
       if (!active || isQueued(['strategy_activate'], v._id)) continue;
       if (switchesSideOn(active.params, v.params)) continue;
@@ -221,7 +238,9 @@ async function checkTrials({ db, config, nowMs }) {
   // window starts at shadowStartedAt, which the agent sets when it activates the version and starts
   // the previous one as the shadow. A probation no snapshot marked (they live 7 days) passes, said
   // to be unjudged in its command (and so in the agent's probation_passed event). Every comparison
-  // is kept as the version's evidence.probation.
+  // is kept as the version's evidence.probation. The rollback goes to a version the agent accepts
+  // (rollbackTarget): when it accepts none, nothing is queued, the comparison says so (noTarget),
+  // and the warning is logged once per probation; the probation goes on until the operator decides.
   const rollbackDue = state.strategy && state.strategy.rollbackDue;
   if (s.probation && s.shadowStartedAt && !rollbackDue && nowMs >= timeOf(s.probation.until) && !isQueued(['strategy_probation_pass', 'strategy_rollback'])) {
     const fromMs = timeOf(s.shadowStartedAt);
@@ -237,15 +256,25 @@ async function checkTrials({ db, config, nowMs }) {
         evidence = { ...cmp, pass: true, unjudged: true, note: UNJUDGED };
         command = ['strategy_probation_pass', { versionId: active._id, note: UNJUDGED }];
       } else if (!cmp.noTrades && lead > L.rollbackMargin) {
-        const reason = `probation: ${previous._id} scored ${fmt(cmp.shadow.score)} against ${active._id} ${fmt(cmp.main.score)} (margin ${L.rollbackMargin})`;
-        evidence = { ...cmp, pass: false, reason };
-        command = ['strategy_rollback', { toId: previous._id, reason }];
+        const scored = `probation: ${previous._id} scored ${fmt(cmp.shadow.score)} against ${active._id} ${fmt(cmp.main.score)} (margin ${L.rollbackMargin})`;
+        const ranges = await agentRanges(db, config, state);
+        const target = rollbackTarget({ previous, v1: await getVersion(db, BASELINE_ID), activeId: active._id, ranges });
+        if (target.toId) {
+          const reason = target.note ? `${scored}; ${target.note}` : scored;
+          evidence = { ...cmp, pass: false, reason };
+          command = ['strategy_rollback', { toId: target.toId, reason }];
+        } else {
+          const note = `${target.why}: no rollback is queued, the operator decides`;
+          const before = active.evidence && active.evidence.probation;
+          if (log && !(before && before.noTarget === true && timeOf(before.to) === untilMs)) log.warn(`${scored}; ${note}`);
+          evidence = { ...cmp, pass: false, reason: scored, noTarget: true, note };
+        }
       } else {
         evidence = { ...cmp, pass: true };
         command = ['strategy_probation_pass', { versionId: active._id }];
       }
       await noteVersionEvidence(db, active._id, 'probation', evidence);
-      await queue(command[0], command[1], evidence);
+      if (command) await queue(command[0], command[1], evidence);
     }
   }
   return actions;

@@ -7,10 +7,14 @@ const { createSendContext } = require('../send/context');
 const { createSendsRepo } = require('../db/sends');
 const { acquireLock } = require('../db/lock');
 const { getState, patchState } = require('../db/state');
+const { insertCommand } = require('../db/commands');
 const { ensureIndexes } = require('../db/index');
 const { updateRef } = require('../engine/reference');
 const { baselineParams, getParam, withParam } = require('../strategy/params');
-const { ensureBaseline, getVersion, insertCandidate, setVersionStatus } = require('../strategy/versions');
+const {
+  ensureBaseline, getVersion, insertCandidate, setVersionStatus, versionsWithStatus, strategyStateOf, baselineRanges, agentRanges, learnRangesOf,
+} = require('../strategy/versions');
+const { rollbackTargetOf } = require('./commands');
 const { createAgent } = require('./tick');
 const { startMongo } = require('../../test/helpers/mongo');
 const { fakeClock } = require('../../test/helpers/clock');
@@ -340,30 +344,34 @@ test('a stage 1 env value changed after v1.0 was seeded: v1.0\'s value stays in 
 });
 
 // Final-review item 8: a partly written applyRollback (state first, then the versions) can leave the
-// version documents disagreeing with state.strategy.activeId.
-test('at start the version documents are reconciled with state.strategy.activeId: one active, the others retired, each change logged', async () => {
+// version documents disagreeing with state.strategy.activeId. Stage 2 parked item 2: an extra
+// `active` activated after the active id's version is the one a cut-short rollback demoted.
+test('at start the version documents are reconciled with state.strategy.activeId: one active, a later-activated extra rolled_back, any other retired, each change logged', async () => {
   const a = await agentFor();
-  await ensureBaseline(db, a.config);
+  const v1 = await ensureBaseline(db, a.config);
   const base = baselineParams(a.config);
-  const add = async (edgeBps, status) => {
+  const add = async (edgeBps, status, atMs) => {
     const params = withParam(base, 'edgeBps', edgeBps);
     const v = await insertCandidate(db, { config: a.config, params, parentId: 'v1.0', cycleId: null, changes: [] });
-    await setVersionStatus(db, v._id, status);
+    await setVersionStatus(db, v._id, status, { at: new Date(atMs) });
     return v._id;
   };
-  // v1.1 and v1.2 both "active" in their documents, v1.0 "retired"; the state says v1.0.
-  const v11 = await add(60, 'active');
-  const v12 = await add(70, 'active');
-  await setVersionStatus(db, 'v1.0', 'retired');
+  // v1.1 and v1.2 both "active" in their documents, v1.0 "retired"; the state says v1.0. v1.1 was
+  // activated before v1.0 was, v1.2 after.
+  const v10At = v1.activatedAt.getTime();
+  const v11 = await add(60, 'active', v10At - 3_600_000);
+  const v12 = await add(70, 'active', v10At + 3_600_000);
+  await setVersionStatus(db, 'v1.0', 'retired', { at: new Date(v10At + 7_200_000) });
   await lock(a);
   await a.agent.tick();
   const status = async (id) => (await getVersion(db, id)).status;
-  assert.deepEqual([await status('v1.0'), await status(v11), await status(v12)], ['active', 'retired', 'retired']);
-  assert.match((await getVersion(db, v11)).reason, /reconciled at start: v1\.0 is the active version/);
+  assert.deepEqual([await status('v1.0'), await status(v11), await status(v12)], ['active', 'retired', 'rolled_back']);
+  assert.equal((await getVersion(db, v11)).reason, null);
+  assert.equal((await getVersion(db, v12)).reason, 'reconciled at start: a rollback to v1.0 was cut short');
   const warned = a.log.lines.filter((l) => l.level === 'warn' && /^version /.test(l.message)).map((l) => l.message);
   assert.deepEqual(warned.sort(), [
     `version ${v11}: active -> retired at start (state.strategy.activeId is v1.0)`,
-    `version ${v12}: active -> retired at start (state.strategy.activeId is v1.0)`,
+    `version ${v12}: active -> rolled_back at start (state.strategy.activeId is v1.0: a rollback to v1.0 was cut short)`,
     'version v1.0: retired -> active at start (state.strategy.activeId is v1.0)',
   ].sort());
   assert.equal((await db.collection('decisions').findOne()).versionId, 'v1.0');
@@ -373,6 +381,61 @@ test('at start the version documents are reconciled with state.strategy.activeId
   await lock(b);
   await b.agent.tick();
   assert.deepEqual(b.log.lines.filter((l) => /^version /.test(l.message)), []);
+});
+
+// Stage 2 parked item 2: reconcile used to mark the version a cut-short rollback demoted `retired`,
+// with the newest retiredAt, so an operator rollback with no toId then resolved to the very version
+// that breached.
+test('after the agent\'s own rollback was cut short, a rollback with no toId never resolves to the version it demoted', async () => {
+  const a = await agentFor();
+  await ensureBaseline(db, a.config);
+  const ago = (hours) => new Date(a.clock.now() - hours * 3_600_000); // the agent's clock
+  const base = baselineParams(a.config);
+  const add = async (edgeBps, parentId) => (await insertCandidate(db, { config: a.config, params: withParam(base, 'edgeBps', edgeBps), parentId, cycleId: null, changes: [] }))._id;
+  const v11 = await add(60, 'v1.0');
+  const v12 = await add(70, v11);
+  // v1.0, then v1.1, then v1.2 on probation; the agent's rollback to v1.1 wrote the state and died.
+  await setVersionStatus(db, v11, 'active', { at: ago(2) });
+  await setVersionStatus(db, 'v1.0', 'retired', { at: ago(2) });
+  await setVersionStatus(db, v12, 'active', { at: ago(1) });
+  await setVersionStatus(db, v11, 'retired', { at: ago(1) });
+  await patchState(db, { strategy: { activeId: v11, shadowId: null, shadowStartedAt: null, probation: null } });
+  await lock(a);
+  await a.agent.tick();
+  assert.deepEqual([(await getVersion(db, v12)).status, (await getVersion(db, v12)).reason], ['rolled_back', `reconciled at start: a rollback to ${v11} was cut short`]);
+  assert.deepEqual([(await getVersion(db, v11)).status, (await getVersion(db, 'v1.0')).status], ['active', 'retired']);
+
+  // The server's resolution and the agent's agree: the version retired last is v1.0.
+  const state = await getState(db, a.config);
+  assert.equal(rollbackTargetOf(strategyStateOf(state), await versionsWithStatus(db, ['retired'])), 'v1.0');
+  await insertCommand(db, { type: 'strategy_rollback', body: {}, by: 'ab12cd34' });
+  a.clock.advance(5000);
+  await a.agent.tick();
+  const cmd = await db.collection('commands').findOne({ type: 'strategy_rollback' });
+  assert.equal(cmd.status, 'applied');
+  assert.deepEqual(cmd.result.versions, [{ id: v11, from: 'active', to: 'rolled_back' }, { id: 'v1.0', from: 'retired', to: 'active' }]);
+  assert.equal(strategyStateOf(await getState(db, a.config)).activeId, 'v1.0');
+  assert.equal((await getVersion(db, v12)).status, 'rolled_back', 'the breaching version is never active again');
+});
+
+// Stage 2 parked item 4: the learner predicts the agent's refusals with the ranges the agent writes.
+test('init writes the agent\'s ranges to state.learnRanges, and writes them again at every start', async () => {
+  const a = await agentFor({ env: { LEARN_RANGE_EDGE_BPS: '20,70' } });
+  await lock(a);
+  await a.agent.tick();
+  let state = await getState(db, a.config);
+  assert.deepEqual(state.learnRanges, learnRangesOf(await baselineRanges(db, a.config)));
+  assert.deepEqual(state.learnRanges.edgeBps, [20, 70]);
+  assert.deepEqual(await agentRanges(db, liveConfig(), state), await baselineRanges(db, a.config), 'a learner with a wider environment reads the agent\'s');
+
+  // The next start, under the full built-in range, writes its own.
+  await patchState(db, { learnRanges: 'stale' });
+  const b = await agentFor();
+  await lock(b);
+  await b.agent.tick();
+  state = await getState(db, b.config);
+  assert.deepEqual(state.learnRanges, learnRangesOf(await baselineRanges(db, b.config)));
+  assert.deepEqual(state.learnRanges.edgeBps, [10, 300]);
 });
 
 test('a stored v1.0 that fails validation refuses the start: there is no good version to run', async () => {

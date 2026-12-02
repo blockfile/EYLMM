@@ -567,11 +567,12 @@ async function applyCommands({ db, config, nowMs }) {
 }
 
 // The agent's own rollback (stage 2 spec 4.3: a loss limit tripped during probation):
-// strategy_rollback with no target, applied on the spot. It queues nothing.
-// → { status: 'applied' | 'rejected', result } (result as a command's).
-async function applyRollback({ db, config, nowMs, reason = null, by = 'agent' }) {
+// strategy_rollback, applied on the spot, to `toId` when given (the agent's fallback to v1.0 when
+// the previous version fails its ranges), else with no target (the probation's previous version).
+// It queues nothing. → { status: 'applied' | 'rejected', result } (result as a command's).
+async function applyRollback({ db, config, nowMs, reason = null, by = 'agent', toId = null }) {
   const state = await getState(db, config);
-  const cmd = { type: 'strategy_rollback', body: reason ? { reason } : {}, by };
+  const cmd = { type: 'strategy_rollback', body: { ...(toId ? { toId } : {}), ...(reason ? { reason } : {}) }, by };
   const out = planCommand(cmd, { state, config, nowMs, versions: await strategyContext(db, cmd.body, state) });
   if (out.reject) return { status: 'rejected', result: out.reject };
   await writePlan(db, out);

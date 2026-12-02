@@ -42,7 +42,9 @@ const { recover } = require('./recover');
 const { runShadow, strategyForVersion } = require('./shadow');
 const { REPEAT_MS, paperBalances, checkProposal, lossEffects, lossTrips, decisionSig } = require('./checkContext');
 const { PARAMS, baselineParams, getParam, validateParams, strategyOf } = require('../strategy/params');
-const { ensureBaseline, baselineRanges, getVersion, versionsWithStatus, setVersionStatus, strategyStateOf, BASELINE_ID } = require('../strategy/versions');
+const {
+  ensureBaseline, baselineRanges, learnRangesOf, getVersion, versionsWithStatus, setVersionStatus, strategyStateOf, BASELINE_ID,
+} = require('../strategy/versions');
 const { version: VERSION } = require('../../package.json');
 
 const LEASE_MS = 60_000; // spec 1: a 60 s lease, renewed every tick
@@ -198,7 +200,12 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     const v1Ranges = await baselineRanges(db, config);
     const v1Check = validateParams(v1.params, v1Ranges);
     if (!v1Check.ok) throw new Error(`the stored baseline v1.0 is invalid: ${v1Check.errors.join('; ')}; no good strategy version to run`);
-    await patchState(db, { info: { version: VERSION, tradingAddress, pool: publicPool(info) }, ...(state.strategy ? {} : { strategy: strategyStateOf(state) }) });
+    // state.learnRanges: these ranges, for the learner to predict what this agent refuses (stage 2
+    // parked item 4). Written at every start: the learner's LEARN_RANGE_* may differ from these.
+    await patchState(db, {
+      info: { version: VERSION, tradingAddress, pool: publicPool(info) }, learnRanges: learnRangesOf(v1Ranges),
+      ...(state.strategy ? {} : { strategy: strategyStateOf(state) }),
+    });
     await reconcileVersions(strategyStateOf(state).activeId);
     await clampStoredLimits(state);
     prevSnapshot = await latestSnapshot(db);
@@ -254,17 +261,29 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // A strategy write is the state first, then each version (no transaction), and the agent's own
   // rollback has no saved plan to finish: one cut short leaves version documents that disagree with
   // state.strategy.activeId, such as two `active` ones (final review item 8). At start the document
-  // of the active id is made the only `active` one: any other `active` becomes `retired` (with the
-  // reason), the active id's becomes `active` if it is not; each change logged. Idempotent, so a
-  // retried init changes nothing more. The state is what the agent trades by, so it decides.
+  // of the active id is made the only `active` one, and the active id's becomes `active` if it is
+  // not; each change logged. Any other `active` activated after the active id's version was the
+  // version a cut-short rollback to it demoted: it becomes `rolled_back` with the reason, so a later
+  // rollback with no target (rollbackTargetOf: the version retired last) never resolves to the
+  // version that breached (stage 2 parked item 2). Any other becomes `retired` (an activation cut
+  // short, whose saved plan finishes it). Idempotent, so a retried init changes nothing more. The
+  // state is what the agent trades by, so it decides.
   async function reconcileVersions(activeId) {
     const why = `state.strategy.activeId is ${activeId}`;
+    const doc = await getVersion(db, activeId);
+    const activeSince = doc && doc.activatedAt ? new Date(doc.activatedAt).getTime() : null;
     for (const v of await versionsWithStatus(db, ['active'])) {
       if (v._id === activeId) continue;
-      await setVersionStatus(db, v._id, 'retired', { reason: `reconciled at start: ${activeId} is the active version`, at: new Date(now()) });
-      log.warn(`version ${v._id}: active -> retired at start (${why})`);
+      const at = new Date(now());
+      if (activeSince !== null && v.activatedAt && new Date(v.activatedAt).getTime() > activeSince) {
+        const cutShort = `a rollback to ${activeId} was cut short`;
+        await setVersionStatus(db, v._id, 'rolled_back', { reason: `reconciled at start: ${cutShort}`, at });
+        log.warn(`version ${v._id}: active -> rolled_back at start (${why}: ${cutShort})`);
+      } else {
+        await setVersionStatus(db, v._id, 'retired', { at });
+        log.warn(`version ${v._id}: active -> retired at start (${why})`);
+      }
     }
-    const doc = await getVersion(db, activeId);
     if (doc && doc.status !== 'active') {
       await setVersionStatus(db, activeId, 'active', { at: new Date(now()) });
       log.warn(`version ${activeId}: ${doc.status} -> active at start (${why})`);
@@ -815,9 +834,12 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // trigger. It acts on the stored marker: after step 9 and after step 12 for this tick's own
   // trips, and before any command at the start of each tick and of start(), so a rollback that a
   // failure or a crash cut short is tried again before a probation_pass queued meanwhile could end
-  // the probation. An applied rollback writes state.strategy whole, without the marker. A refusal is
-  // final (the same state gives the same refusal), and so is a probation that has ended: the marker
-  // is cleared, with an error log. A throw leaves it for the next try. → the state as it now is.
+  // the probation. An applied rollback writes state.strategy whole, without the marker. A previous
+  // version that fails the agent's ranges (invalid_params: a LEARN_RANGE_* narrowed during the
+  // probation) is replaced by v1.0, which the ranges are built around, unless v1.0 is the version
+  // on probation (stage 2 parked item 1). Any other refusal is final (the same state gives the same
+  // refusal), and so is a refused fallback and a probation that has ended: the marker is cleared,
+  // with an error log. A throw leaves it for the next try. → the state as it now is.
   async function rollbackIfDue({ state = null, nowMs }) {
     const s = state || (await getState(db, config));
     const due = rollbackDueOf(s);
@@ -830,15 +852,29 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       return patchState(db, { 'strategy.rollbackDue': null });
     }
     const what = `${due.reason} during ${activeId}'s probation`;
-    let out;
-    try {
-      out = await applyRollback({ db, config, nowMs, reason: due.reason, by: 'agent' });
-    } catch (err) {
-      log.error(`${what}: rolling back to ${probation.previousId} failed: ${err.message}; tried again on the next tick`);
-      return getState(db, config);
-    }
-    if (out.status !== 'applied') {
-      log.error(`${what}: the rollback to ${probation.previousId} was refused (${out.result.code}): ${out.result.message}`);
+    // One try, to `toId` (null: the probation's previous version). → its outcome, or null when it
+    // threw, which leaves the marker for the next tick.
+    const attempt = async (toId) => {
+      try {
+        return await applyRollback({ db, config, nowMs, reason: due.reason, by: 'agent', toId });
+      } catch (err) {
+        log.error(`${what}: rolling back to ${toId || probation.previousId} failed: ${err.message}; tried again on the next tick`);
+        return null;
+      }
+    };
+    let out = await attempt(null);
+    if (!out) return getState(db, config);
+    const refusal = (to, too = '') => `${what}: the rollback to ${to} was refused${too} (${out.result.code}): ${out.result.message}`;
+    if (out.status !== 'applied' && out.result.code === 'invalid_params' && activeId !== BASELINE_ID && probation.previousId !== BASELINE_ID) {
+      log.error(`${refusal(probation.previousId)}; rolling back to ${BASELINE_ID} instead`);
+      out = await attempt(BASELINE_ID);
+      if (!out) return getState(db, config);
+      if (out.status !== 'applied') {
+        log.error(refusal(BASELINE_ID, ' too'));
+        return patchState(db, { 'strategy.rollbackDue': null });
+      }
+    } else if (out.status !== 'applied') {
+      log.error(refusal(probation.previousId));
       return patchState(db, { 'strategy.rollbackDue': null });
     }
     let after = await getState(db, config);

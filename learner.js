@@ -59,7 +59,7 @@ function createLearner({
     lastTrials = now();
     trialsRunning = (async () => {
       try {
-        for (const a of await trialCheck({ db, config, nowMs: now() })) log.info(`queued ${a.type} ${JSON.stringify(a.body)}`);
+        for (const a of await trialCheck({ db, config, nowMs: now(), log })) log.info(`queued ${a.type} ${JSON.stringify(a.body)}`);
       } catch (err) {
         log.error(`checking the trials failed: ${err.message}`);
       } finally {

@@ -1,12 +1,15 @@
 'use strict';
 const { nextSeq } = require('../db/counters');
 const { pageSize } = require('../db/decisions');
-const { baselineParams, rangesFor, validateParams } = require('./params');
+const { PARAMS, baselineParams, rangesFor, validateParams } = require('./params');
 
 // The `strategies` collection (stage 2 spec 3.2): one document per version, immutable except for
 // `status`, its timestamps, `evidence`, `explanation` and `reason`. `_id` is the label ('v1.3').
 const BASELINE_ID = 'v1.0';
 const STATUSES = ['candidate', 'shadow', 'proposed', 'active', 'retired', 'rejected', 'rolled_back'];
+// The statuses a version has a `reason` in (docs/API.md: why it was rejected or rolled back).
+const REASON_STATUSES = ['rejected', 'rolled_back'];
+const NUMBER_PARAMS = PARAMS.filter((p) => p.kind === 'number').map((p) => p.name);
 const EVIDENCE_KEYS = ['replay', 'stress', 'own', 'shadow'];
 const EXTRA_KEYS = ['evidence', 'explanation', 'reason', 'at'];
 const DUPLICATE_KEY = 11000;
@@ -62,6 +65,36 @@ async function baselineRanges(db, config) {
   return rangesAround(config, await getVersion(db, BASELINE_ID));
 }
 
+// The agent's ranges as it writes them to state.learnRanges at every start, for the learner (stage
+// 2 parked item 4): plain JSON-safe data, an infinite bound stored as null (JSON has no Infinity).
+function learnRangesOf(ranges) {
+  const bound = (x) => (Number.isFinite(x) ? x : null);
+  return Object.fromEntries(Object.entries(ranges).map(([name, [lo, hi]]) => [name, [bound(lo), bound(hi)]]));
+}
+
+// state.learnRanges read back: a range for every number param, each [lo, hi] of numbers (null for
+// an infinite bound) with lo <= hi. → the ranges, or null when it is absent or malformed.
+function rangesFromState(stored) {
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return null;
+  const out = {};
+  for (const name of NUMBER_PARAMS) {
+    const r = stored[name];
+    if (!Array.isArray(r) || r.length !== 2) return null;
+    const lo = r[0] === null ? -Infinity : r[0];
+    const hi = r[1] === null ? Infinity : r[1];
+    if (typeof lo !== 'number' || typeof hi !== 'number' || Number.isNaN(lo) || Number.isNaN(hi) || lo > hi) return null;
+    out[name] = [lo, hi];
+  }
+  return out;
+}
+
+// The ranges the agent validates against, as another process predicts its refusals with them: the
+// ones the agent wrote to state.learnRanges, else baselineRanges under this process's config. Each
+// process reads its own LEARN_RANGE_*, which may differ (stage 2 parked item 4).
+async function agentRanges(db, config, state) {
+  return rangesFromState(state && state.learnRanges) || baselineRanges(db, config);
+}
+
 // A stored version checked as the agent checks one when it reads it (spec 3.1, 10): validateParams
 // against `ranges`, a malformed document (one that makes it throw, or has no params) failing too.
 // → { ok, errors }.
@@ -96,18 +129,23 @@ async function insertCandidate(db, { config, params, parentId, cycleId = null, c
 // Moves a version to `status`. Stamps statusAt; `active` sets activatedAt (and clears retiredAt: a
 // rollback target is active again), `retired` sets retiredAt. `extra` may carry `evidence`
 // ({ replay | stress | own | shadow }, each replacing that one field), `explanation`, `reason`, and
-// `at` (a Date, default now). It never touches params or changes.
+// `at` (a Date, default now). It never touches params or changes. A `reason` says why a version
+// was rejected or rolled back (docs/API.md): it is given only with those two statuses, and every
+// other status clears it.
 async function setVersionStatus(db, id, status, extra = {}) {
   if (!STATUSES.includes(status)) throw new Error(`setVersionStatus: unknown status "${status}"`);
   for (const k of Object.keys(extra)) {
     if (!EXTRA_KEYS.includes(k)) throw new Error(`setVersionStatus: unknown field "${k}"`);
   }
+  const keepsReason = REASON_STATUSES.includes(status);
+  if (!keepsReason && extra.reason !== undefined && extra.reason !== null) throw new Error(`setVersionStatus: a ${status} version has no reason`);
   const at = extra.at ?? new Date();
   const $set = { status, statusAt: at };
   if (status === 'active') { $set.activatedAt = at; $set.retiredAt = null; }
   if (status === 'retired') $set.retiredAt = at;
   if (extra.explanation !== undefined) $set.explanation = extra.explanation;
-  if (extra.reason !== undefined) $set.reason = extra.reason;
+  if (!keepsReason) $set.reason = null;
+  else if (extra.reason !== undefined) $set.reason = extra.reason;
   for (const [k, v] of Object.entries(extra.evidence ?? {})) {
     if (!EVIDENCE_KEYS.includes(k)) throw new Error(`setVersionStatus: unknown evidence field "${k}"`);
     $set[`evidence.${k}`] = v;
@@ -145,6 +183,6 @@ function strategyStateOf(state) {
 }
 
 module.exports = {
-  ensureBaseline, baselineRanges, rangesAround, checkVersionParams, getVersion, getVersions, insertCandidate, setVersionStatus,
-  versionsPage, versionsWithStatus, strategyStateOf, BASELINE_ID, STATUSES,
+  ensureBaseline, baselineRanges, rangesAround, agentRanges, learnRangesOf, checkVersionParams, getVersion, getVersions, insertCandidate,
+  setVersionStatus, versionsPage, versionsWithStatus, strategyStateOf, BASELINE_ID, STATUSES,
 };

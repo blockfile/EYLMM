@@ -4,9 +4,10 @@ const assert = require('node:assert/strict');
 const { startMongo } = require('../../test/helpers/mongo');
 const { loadConfig } = require('../config');
 const { baselineParams, withParam, rangesFor, validateParams } = require('./params');
+const { getState, patchState } = require('../db/state');
 const {
   ensureBaseline, getVersion, getVersions, insertCandidate, setVersionStatus,
-  versionsPage, versionsWithStatus, strategyStateOf, baselineRanges, BASELINE_ID, STATUSES,
+  versionsPage, versionsWithStatus, strategyStateOf, baselineRanges, agentRanges, learnRangesOf, BASELINE_ID, STATUSES,
 } = require('./versions');
 
 const config = loadConfig({ MONGODB_URI: 'mongodb://x', PAPER_START_QUOTE: '1000', MIN_TRADE_QUOTE: '5', TOKEN: '0x7a11000000000000000000000000000000007a11', EDGE_BPS: '60' });
@@ -160,17 +161,33 @@ test('setVersionStatus defaults the time to now', async () => {
 test('setVersionStatus sets one evidence field at a time, explanation and reason', async () => {
   await ensureBaseline(db, config);
   const v = await candidate({ evidence: { replay: { gain: 0.2 }, stress: { ok: true } } });
-  const out = await setVersionStatus(db, v._id, 'proposed', {
+  const out = await setVersionStatus(db, v._id, 'rejected', {
     evidence: { shadow: { gain: 0.15 }, replay: { gain: 0.25 } },
     explanation: 'Wider edge helped.',
-    reason: 'shadow beat paper',
+    reason: 'shadow lost to paper',
   });
   assert.deepEqual(out.evidence, { replay: { gain: 0.25 }, stress: { ok: true }, own: null, shadow: { gain: 0.15 } });
   assert.equal(out.explanation, 'Wider edge helped.');
-  assert.equal(out.reason, 'shadow beat paper');
-  const kept = await setVersionStatus(db, v._id, 'active');
+  assert.equal(out.reason, 'shadow lost to paper');
+  const kept = await setVersionStatus(db, v._id, 'rejected', { at: new Date('2026-12-02T10:00:00Z') });
   assert.equal(kept.explanation, 'Wider edge helped.', 'fields not named in extra are left alone');
+  assert.equal(kept.reason, 'shadow lost to paper');
   assert.deepEqual(kept.evidence, out.evidence);
+});
+
+// docs/API.md: `reason` is why a version was rejected or rolled back, null otherwise (stage 2
+// parked item 3: reconcile's reason lingered on a version a replayed plan moved on).
+test('setVersionStatus clears a stale reason on a move to any status but rejected and rolled_back, and refuses a reason for one', async () => {
+  await ensureBaseline(db, config);
+  const v = await candidate();
+  assert.equal((await setVersionStatus(db, v._id, 'rolled_back', { reason: 'loss_limit' })).reason, 'loss_limit');
+  assert.equal((await setVersionStatus(db, v._id, 'active')).reason, null, 'active again: the rollback\'s reason is gone');
+  assert.equal((await setVersionStatus(db, v._id, 'rejected', { reason: 'superseded' })).reason, 'superseded');
+  assert.equal((await setVersionStatus(db, v._id, 'retired')).reason, null);
+  for (const status of ['candidate', 'shadow', 'proposed', 'active', 'retired']) {
+    await assert.rejects(setVersionStatus(db, v._id, status, { reason: 'why' }), new RegExp(`setVersionStatus: a ${status} version has no reason`));
+  }
+  assert.equal((await getVersion(db, v._id)).status, 'retired', 'a refusal changes nothing');
 });
 
 test('setVersionStatus refuses an unknown version, status, or extra key', async () => {
@@ -286,4 +303,41 @@ test('insertCandidate validates against the stored v1.0\'s ranges, not the curre
     insertCandidate(db, { config: withEnv({ EDGE_BPS: '5' }), params: withParam(base(), 'edgeBps', 7), parentId: 'v1.0' }),
     /insertCandidate: invalid params: edgeBps: 7 is outside 10 to 300/,
   );
+});
+
+// Stage 2 parked item 4: the learner predicts the agent's refusals with the agent's own ranges,
+// which the agent writes to state.learnRanges at every start: the two processes' LEARN_RANGE_*
+// can differ.
+test('agentRanges prefers the ranges the agent wrote to state.learnRanges, and falls back to baselineRanges when they are absent or malformed', async () => {
+  await ensureBaseline(db, config);
+  const own = await baselineRanges(db, config);
+  const agents = await baselineRanges(db, withEnv({ EDGE_BPS: '60', LEARN_RANGE_EDGE_BPS: '20,70' }));
+  assert.deepEqual([own.edgeBps, agents.edgeBps], [[10, 300], [20, 70]]);
+  assert.deepEqual(await agentRanges(db, config, { learnRanges: learnRangesOf(agents) }), agents);
+
+  const stored = learnRangesOf(agents);
+  const { edgeBps, ...missing } = stored;
+  assert.deepEqual(edgeBps, [20, 70]);
+  const malformed = [
+    undefined, null, 'wide', [], {}, missing,
+    { ...stored, edgeBps: [20] }, { ...stored, edgeBps: ['20', 70] }, { ...stored, edgeBps: [70, 20] }, { ...stored, edgeBps: [Number.NaN, 70] },
+    { ...stored, edgeBps: { 0: 20, 1: 70 } },
+  ];
+  for (const learnRanges of malformed) {
+    assert.deepEqual(await agentRanges(db, config, { learnRanges }), own, `falls back for ${JSON.stringify(learnRanges)}`);
+  }
+  assert.deepEqual(await agentRanges(db, config, null), own, 'no state document');
+});
+
+test('state.learnRanges is plain JSON-safe data, and an infinite bound survives the round trip through MongoDB', async () => {
+  await db.collection('state').deleteMany({});
+  await ensureBaseline(db, config);
+  const ranges = { ...(await baselineRanges(db, config)), edgeBps: [-Infinity, Infinity], trendPct: [3, Infinity] };
+  const stored = learnRangesOf(ranges);
+  assert.deepEqual(JSON.parse(JSON.stringify(stored)), stored, 'JSON keeps every bound');
+  await getState(db, config);
+  await patchState(db, { learnRanges: stored });
+  const back = await agentRanges(db, config, await getState(db, config));
+  assert.deepEqual(back, ranges);
+  assert.deepEqual([back.edgeBps[0], back.edgeBps[1], back.trendPct[1]], [-Infinity, Infinity, Infinity]);
 });

@@ -9,10 +9,11 @@ const { insertTrade } = require('../db/trades');
 const { insertDecision } = require('../db/decisions');
 const { pendingCommands } = require('../db/commands');
 const { newPortfolio } = require('../exec/portfolio');
-const { ensureBaseline, insertCandidate, setVersionStatus, getVersion } = require('../strategy/versions');
+const { ensureBaseline, insertCandidate, setVersionStatus, getVersion, baselineRanges, learnRangesOf } = require('../strategy/versions');
 const { baselineParams, withParam, diffParams } = require('../strategy/params');
 const { startMongo } = require('../../test/helpers/mongo');
 const { testConfig } = require('../../test/helpers/montra');
+const { quietLog } = require('../../test/helpers/liveWorld');
 
 const E18 = 10n ** 18n;
 const HOUR = 3_600_000;
@@ -212,20 +213,84 @@ test('auto mode never queues an activation the agent would refuse: params outsid
   assert.equal(await db.collection('commands').countDocuments(), 0);
 });
 
+// Stage 2 parked item 4: the agent and the learner may run with different LEARN_RANGE_*. What the
+// agent would refuse is judged by the ranges it wrote to state.learnRanges at its start.
+test('auto mode judges a proposed version by the agent\'s ranges, not the learner\'s LEARN_RANGE_*', async () => {
+  const auto = { LEARN_AUTO_ALLOWED: 'true' };
+  const wide = testConfig(auto);
+  const narrowed = testConfig({ ...auto, LEARN_RANGE_EDGE_BPS: '10,55' }); // v1.1's edgeBps 60 is out
+  await versions(wide);
+  await setVersionStatus(db, 'v1.1', 'proposed');
+  await patchState(db, { 'switches.learning': true, learnRanges: learnRangesOf(await baselineRanges(db, narrowed)) });
+  assert.deepEqual(await checkTrials({ db, config: wide, nowMs: T0 }), [], 'the agent runs narrowed: it would refuse v1.1');
+  assert.equal(await db.collection('commands').countDocuments(), 0);
+  await patchState(db, { learnRanges: learnRangesOf(await baselineRanges(db, wide)) });
+  const actions = await checkTrials({ db, config: narrowed, nowMs: T0 });
+  assert.deepEqual(actions.map((a) => [a.type, a.body]), [['strategy_activate', { versionId: 'v1.1' }]], 'the agent runs wide: it accepts v1.1');
+});
+
 // v1.1 active since T0 on probation until T0 + 48 h, with v1.0 (retired) as the shadow. The paper
 // row (v1.1) and the shadow row (v1.0) each made the buy given ([quote in, tokens out]) half an
-// hour in, or none.
-async function probation(config, { paper = null, shadow = null, rollbackDue = null } = {}) {
+// hour in, or none. With `second`, one activation later: v1.2 (edgeBps 52) on probation, and
+// v1.1 (edgeBps 60, retired) its previous version and shadow.
+async function probation(config, { paper = null, shadow = null, rollbackDue = null, second = false } = {}) {
   await versions(config);
+  let [previousId, activeId] = ['v1.0', 'v1.1'];
   await setVersionStatus(db, 'v1.1', 'active');
   await setVersionStatus(db, 'v1.0', 'retired');
-  await patchState(db, { strategy: { activeId: 'v1.1', shadowId: 'v1.0', shadowStartedAt: new Date(T0), probation: { previousId: 'v1.0', until: new Date(T0 + 48 * HOUR) }, ...(rollbackDue ? { rollbackDue } : {}) } });
+  if (second) {
+    const from = (await getVersion(db, 'v1.1')).params;
+    const params = withParam(from, 'edgeBps', 52);
+    await insertCandidate(db, { config, params, parentId: 'v1.1', cycleId: 'c2', changes: diffParams(from, params) });
+    await setVersionStatus(db, 'v1.1', 'retired');
+    await setVersionStatus(db, 'v1.2', 'active');
+    [previousId, activeId] = ['v1.1', 'v1.2'];
+  }
+  await patchState(db, { strategy: { activeId, shadowId: previousId, shadowStartedAt: new Date(T0), probation: { previousId, until: new Date(T0 + 48 * HOUR) }, ...(rollbackDue ? { rollbackDue } : {}) } });
   await flatMids(48);
   await savePortfolio(db, 'paper', paper ? row(1000n - paper[0], paper[1]) : row(1000n, 0n));
-  await savePortfolio(db, 'shadow', row(shadow ? 1000n - shadow[0] : 1000n, shadow ? shadow[1] : 0n, { mode: 'shadow', versionId: 'v1.0', startedAt: new Date(T0) }));
-  if (paper) await buy('paper', 'v1.1', paper[0], paper[1], 1800);
-  if (shadow) await buy('shadow', 'v1.0', shadow[0], shadow[1], 1800);
+  await savePortfolio(db, 'shadow', row(shadow ? 1000n - shadow[0] : 1000n, shadow ? shadow[1] : 0n, { mode: 'shadow', versionId: previousId, startedAt: new Date(T0) }));
+  if (paper) await buy('paper', activeId, paper[0], paper[1], 1800);
+  if (shadow) await buy('shadow', previousId, shadow[0], shadow[1], 1800);
 }
+
+// Stage 2 parked item 1: the agent refuses a rollback to a version outside its ranges (invalid_params),
+// so the learner's rollback names one it accepts: v1.0, which the ranges are built around.
+test('at the end of probation the learner rolls back to v1.0 when the previous version fails the agent\'s ranges', async () => {
+  const config = testConfig();
+  await probation(config, { paper: [100n, 80n], shadow: [100n, 110n], second: true });
+  await patchState(db, { learnRanges: learnRangesOf(await baselineRanges(db, testConfig({ LEARN_RANGE_EDGE_BPS: '10,55' }))) });
+  const [a, ...rest] = await checkTrials({ db, config, nowMs: T0 + 48 * HOUR });
+  assert.deepEqual(rest, []);
+  assert.equal(a.type, 'strategy_rollback');
+  assert.deepEqual(a.body, { toId: 'v1.0', reason: 'probation: v1.1 scored 0.21 against v1.2 -4.84 (margin 0.25); v1.1 fails the agent\'s ranges, so the rollback is to v1.0' });
+  const ev = (await getVersion(db, 'v1.2')).evidence.probation;
+  assert.deepEqual([ev.pass, ev.reason], [false, a.body.reason]);
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 48 * HOUR + 60_000 }), [], 'queued once');
+});
+
+test('at the end of probation the learner queues no rollback the agent would refuse: with no acceptable target it warns once per probation', async () => {
+  const config = testConfig();
+  await probation(config, { paper: [100n, 80n], shadow: [100n, 110n], second: true });
+  // Ranges that v1.2 (52) passes, and v1.1 (60) and v1.0 (50) fail. The agent never writes such
+  // ranges (they are built around v1.0), but the learner does not count on it.
+  await patchState(db, { learnRanges: { ...learnRangesOf(await baselineRanges(db, config)), edgeBps: [51, 55] } });
+  const log = quietLog();
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 48 * HOUR, log }), []);
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 48 * HOUR + 60_000, log }), [], 'nor on the next check');
+  assert.equal(await db.collection('commands').countDocuments(), 0);
+  const warned = log.lines.filter((l) => l.level === 'warn').map((l) => l.message);
+  assert.equal(warned.length, 1, 'once per probation');
+  assert.match(warned[0], /^probation: v1\.1 scored 0\.21 against v1\.2 -4\.84 \(margin 0\.25\); neither v1\.1 nor v1\.0 passes the agent's ranges: no rollback is queued, the operator decides$/);
+  const ev = (await getVersion(db, 'v1.2')).evidence.probation;
+  assert.deepEqual([ev.pass, ev.noTarget], [false, true], 'the comparison is kept, and says why nothing was queued');
+
+  // The agent's ranges allow v1.1 again (the operator widened LEARN_RANGE_EDGE_BPS and restarted it).
+  await patchState(db, { learnRanges: learnRangesOf(await baselineRanges(db, config)) });
+  const [a] = await checkTrials({ db, config, nowMs: T0 + 48 * HOUR + 120_000, log });
+  assert.deepEqual([a.type, a.body.toId], ['strategy_rollback', 'v1.1']);
+  assert.equal(log.lines.filter((l) => l.level === 'warn').length, 1);
+});
 
 test('at the end of probation the learner rolls back, to the previous version by name, when it beat the new one by more than the margin', async () => {
   const config = testConfig();
