@@ -123,7 +123,7 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
         newSwaps = ing.swaps;
         cursor = ing.cursor;
         // Short of fromBlock: block fromBlock has swaps whose trader the node did not return.
-        if (ing.cursor < fromBlock) log.warn(`swap ingest: the cursor is stuck at block ${ing.cursor}: block ${fromBlock} has swaps whose trader could not be looked up: ${ing.stuck.reason}`);
+        if (ing.cursor < fromBlock) log.warn(`swap ingest: the cursor is stuck at block ${ing.cursor}: block ${fromBlock} has swaps whose trader could not be looked up: ${ing.stuck ? ing.stuck.reason : 'unknown'}`);
       } catch (err) {
         log.warn(`swap ingest failed: ${err.message}`);
       }

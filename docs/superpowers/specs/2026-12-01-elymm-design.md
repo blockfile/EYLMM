@@ -91,7 +91,7 @@ Each file has one job and is tested on its own (`*.test.js` beside it).
 4. **Swap logs** from the last processed block to the latest:
    - The PoolManager's `Swap` filtered by `poolId` (topic 1).
    - The hook's `FeeAccrued` filtered by `poolId`, paired one-to-one with `Swap` (docs 1445).
-   - A query names a contract and an indexed topic, so it may span 100,000 blocks (docs 2192), and the node answers at most 10,000 logs: a range it refuses for holding more is split in two and asked again (`scanLogs`, `src/learn/rpc.js`). One call ingests at most 10,000 blocks.
+   - A query names a contract and an indexed topic, so it may span 100,000 blocks (docs 2192), and the node answers at most 10,000 logs: a range it refuses for holding more is split in two and asked again (`scanLogs`, `src/learn/rpc.js`). Callers such as the corpus window their calls at 10,000 blocks; the live agent passes the whole gap since its cursor, which `scanLogs` reads in 100,000-block queries (legal because every ingest query names a contract and the indexed `poolId` topic; Montra docs of 2026-12-03, `.superpowers/montra-docs-2026-12-03.txt` L2519).
    - Each swap is stored once (unique on `txHash + logIndex`) with:
      - block, time, side (buy = quote in: the same direction rule that pairs its `FeeAccrued`), quote and token amounts, price after;
      - `fee` and `protocolPart` from `FeeAccrued`;

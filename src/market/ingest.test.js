@@ -233,6 +233,15 @@ test('the same transaction and log index under two poolIds are two corpus rows',
   assert.deepEqual(rows.map((r) => r.poolId), ['0xaa', '0xbb']);
 });
 
+test('a range over 100,000 blocks is cut into queries of at most 100,000 blocks', async () => {
+  const { rpc, poolInfo } = await world({ latest: 130_000 });
+  const out = await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: 1, toBlock: 100_001 });
+  assert.equal(out.cursor, 100_001);
+  const ranges = rpc.calls.filter((c) => c.method === 'eth_getLogs' && getAddress(c.params[0].address) === A.poolManager)
+    .map((c) => [num(c.params[0].fromBlock), num(c.params[0].toBlock)]);
+  assert.deepEqual(ranges, [[1, 100_000], [100_001, 100_001]]);
+});
+
 test('swaps at blocks 10,000 and 10,001 (either side of a chunk boundary) come back in order and are stored', async () => {
   const { rpc, poolInfo } = await world({ logs: [sell(10_001, 0, tx(2)), buy(10_000, 0, tx(1))], from: { [tx(1)]: STRANGER, [tx(2)]: STRANGER }, latest: 20_000 });
   const out = await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: 1, toBlock: 15_000 });
