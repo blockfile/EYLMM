@@ -58,11 +58,10 @@ async function ensureIndexes(db) {
     c('learning_cycles').createIndex({ startedAt: -1 }),
     c('learning_cycles').createIndex({ status: 1, seq: -1 }),
     // The corpus (spec 12): the unique key of a corpus swap (also insertSwaps' upsert filter, which
-    // adds a row's poolId), the replay's reads by pool and time, a log looked up by its transaction
-    // and index, and pruneCorpus ({ blockTime }).
+    // adds a row's poolId; every corpus read names its pool), the replay's reads by pool and time, and
+    // pruneCorpus ({ blockTime }).
     c('corpus_swaps').createIndex({ poolId: 1, txHash: 1, logIndex: 1 }, { unique: true }),
     c('corpus_swaps').createIndex({ poolId: 1, blockTime: 1 }),
-    c('corpus_swaps').createIndex({ txHash: 1, logIndex: 1 }),
     c('corpus_swaps').createIndex({ blockTime: 1 }),
   ]);
 }

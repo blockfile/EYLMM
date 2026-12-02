@@ -126,3 +126,12 @@ test('the unique swap index refuses a second copy of a log', async () => {
   await swaps.insertOne({ txHash: '0x01', logIndex: 0 });
   await assert.rejects(swaps.insertOne({ txHash: '0x01', logIndex: 0 }), (e) => e.code === 11000);
 });
+
+test('ensureIndexes creates no corpus_swaps index on { txHash, logIndex } alone: every corpus read names its pool', async () => {
+  const { db } = mongo;
+  await db.collection('corpus_swaps').drop().catch(() => {});
+  await ensureIndexes(db);
+  const list = await indexes(db, 'corpus_swaps');
+  assert.equal(find(list, { txHash: 1, logIndex: 1 }), undefined);
+  assert.equal(find(list, { poolId: 1, txHash: 1, logIndex: 1 }).unique, true);
+});

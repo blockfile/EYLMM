@@ -56,7 +56,7 @@ test('ensureIndexes creates the corpus_swaps indexes, and the unique one refuses
   const find = (key) => idx.find((i) => JSON.stringify(i.key) === JSON.stringify(key));
   assert.equal(find({ poolId: 1, txHash: 1, logIndex: 1 }).unique, true);
   assert.ok(find({ poolId: 1, blockTime: 1 }));
-  assert.ok(find({ txHash: 1, logIndex: 1 }));
+  assert.equal(find({ txHash: 1, logIndex: 1 }), undefined, 'every corpus read names its pool');
   assert.ok(find({ blockTime: 1 }));
   await db.collection('corpus_swaps').insertOne({ poolId: '0xp1', txHash: '0x01', logIndex: 0 });
   await assert.rejects(db.collection('corpus_swaps').insertOne({ poolId: '0xp1', txHash: '0x01', logIndex: 0 }), (e) => e.code === 11000);
