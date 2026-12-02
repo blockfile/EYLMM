@@ -5,14 +5,13 @@ const path = require('node:path');
 const express = require('express');
 const { spawnSync } = require('node:child_process');
 const { createApp } = require('./app');
-const { ensureIndexes } = require('../db/index');
-const { startMongo } = require('../../test/helpers/mongo');
+const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { listen, request, readSse } = require('../../test/helpers/http');
 const { liveConfig } = require('../../test/helpers/liveWorld');
 
 let mongo;
 let db;
-test.before(async () => { mongo = await startMongo(); db = mongo.db; await db.dropDatabase(); await ensureIndexes(db); });
+test.before(async () => { mongo = await startMongo(); db = mongo.db; await clearDatabase(db); });
 test.after(async () => { await mongo.stop(); });
 
 async function withApp(env, fn, appDb = db, extra = {}) {

@@ -4,10 +4,9 @@ const assert = require('node:assert/strict');
 const { createApp } = require('./app');
 const { fingerprint } = require('./auth');
 const { applyCommands } = require('../agent/commands');
-const { ensureIndexes } = require('../db/index');
 const { insertTrade } = require('../db/trades');
 const { createSendsRepo } = require('../db/sends');
-const { startMongo } = require('../../test/helpers/mongo');
+const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { listen, request } = require('../../test/helpers/http');
 const { seedApi, NOW, TRADING } = require('../../test/helpers/apiSeed');
 const { liveConfig } = require('../../test/helpers/liveWorld');
@@ -21,8 +20,7 @@ test.after(async () => { await mongo.stop(); });
 
 async function withApp(env, fn) {
   const config = liveConfig({ OPERATOR_API_KEY: KEY, ...env });
-  await db.dropDatabase();
-  await ensureIndexes(db);
+  await clearDatabase(db);
   await seedApi(db, config);
   const server = await listen(createApp({ db, config, now: () => NOW }));
   const op = (method, path, body, key = KEY) => request(server.base, `/api/operator${path}`, { method, body, headers: key ? { 'x-api-key': key } : {} });

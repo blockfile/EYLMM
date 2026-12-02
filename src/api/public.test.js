@@ -2,8 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createApp } = require('./app');
-const { ensureIndexes } = require('../db/index');
-const { startMongo } = require('../../test/helpers/mongo');
+const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { listen, request } = require('../../test/helpers/http');
 const { seedApi, NOW, TRADING, STRANGER, hash, snapshot } = require('../../test/helpers/apiSeed');
 const { liveConfig, TRADING_KEY } = require('../../test/helpers/liveWorld');
@@ -19,8 +18,7 @@ const get = (path) => request(server.base, path);
 test.before(async () => {
   mongo = await startMongo();
   db = mongo.db;
-  await db.dropDatabase();
-  await ensureIndexes(db);
+  await clearDatabase(db);
   seeded = await seedApi(db, config);
   server = await listen(createApp({ db, config, now: () => NOW }));
 });

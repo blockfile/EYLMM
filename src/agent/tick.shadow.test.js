@@ -12,14 +12,13 @@ const { insertCommand } = require('../db/commands');
 const { insertTrade } = require('../db/trades');
 const { decisionsPage } = require('../db/decisions');
 const { getPortfolio, savePortfolio } = require('../db/portfolio');
-const { ensureIndexes } = require('../db/index');
 const { newPortfolio } = require('../exec/portfolio');
 const { baselineParams, withParam, diffParams } = require('../strategy/params');
 const { ensureBaseline, insertCandidate, setVersionStatus, getVersion, strategyStateOf } = require('../strategy/versions');
 const { seedShadow } = require('./shadow');
 const { createAgent } = require('./tick');
 const { rollbackDueOf } = require('./commandShared');
-const { startMongo } = require('../../test/helpers/mongo');
+const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { fakeClock } = require('../../test/helpers/clock');
 const { TRADING_KEY, liveWorld, liveConfig, quietLog } = require('../../test/helpers/liveWorld');
 
@@ -32,10 +31,10 @@ const traderB = '0xb0b0000000000000000000000000000000000b0b';
 let mongo;
 let db;
 test.before(async () => { mongo = await startMongo(); db = mongo.db; });
-test.beforeEach(async () => { await db.dropDatabase(); await ensureIndexes(db); });
+test.beforeEach(async () => { await clearDatabase(db); });
 test.after(async () => { await mongo.stop(); });
 
-const fresh = async () => { await db.dropDatabase(); await ensureIndexes(db); };
+const fresh = async () => { await clearDatabase(db); };
 const failing = (d) => d.checks.filter((c) => !c.ok).map((c) => c.code);
 const reasons = async (type) => (await db.collection('events').find({ type }).toArray()).map((e) => e.data.reason);
 

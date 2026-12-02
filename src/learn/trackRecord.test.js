@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { startMongo } = require('../../test/helpers/mongo');
+const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { trackRecord, latestTrackRecord, latestTrackRecordCycle } = require('./trackRecord');
 
 const E18 = 10n ** 18n;
@@ -20,7 +20,7 @@ const rulesAt = (i) => {
 let mongo;
 let db;
 test.before(async () => { mongo = await startMongo({ indexes: false }); db = mongo.db; }); // no TTL index: the fixtures are dated 2026-12-01
-test.beforeEach(async () => { await db.dropDatabase(); });
+test.beforeEach(async () => { await clearDatabase(db); });
 test.after(async () => { await mongo.stop(); });
 
 const read = (id, i, state) => ({ id, at: at(i), parsed: state ? { state, confidence: 0.8 } : null, error: state ? null : 'timeout' });

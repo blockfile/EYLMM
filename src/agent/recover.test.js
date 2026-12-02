@@ -9,10 +9,9 @@ const { buildHypeTransfer } = require('../montra/trade');
 const { createSendsRepo } = require('../db/sends');
 const { insertFunding, updateFunding } = require('../db/funding');
 const { getPortfolio } = require('../db/portfolio');
-const { ensureIndexes } = require('../db/index');
 const { bookLandedFunding } = require('../funding/claim');
 const { recover } = require('./recover');
-const { startMongo } = require('../../test/helpers/mongo');
+const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { fakeClock } = require('../../test/helpers/clock');
 const { W, TRADING_KEY, FEE_KEY, liveWorld, liveConfig, quietLog } = require('../../test/helpers/liveWorld');
 
@@ -21,7 +20,7 @@ const fee = new Wallet(FEE_KEY);
 let mongo;
 let db;
 test.before(async () => { mongo = await startMongo(); db = mongo.db; });
-test.beforeEach(async () => { await db.dropDatabase(); await ensureIndexes(db); });
+test.beforeEach(async () => { await clearDatabase(db); });
 test.after(async () => { await mongo.stop(); });
 
 function setup() {

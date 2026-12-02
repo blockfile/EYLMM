@@ -5,8 +5,7 @@ const { createApp } = require('./app');
 const { fingerprint } = require('./auth');
 const { eventView } = require('./serialize');
 const { applyCommands } = require('../agent/commands');
-const { ensureIndexes } = require('../db/index');
-const { startMongo } = require('../../test/helpers/mongo');
+const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { listen, request } = require('../../test/helpers/http');
 const { seedApi, NOW, STRANGER, POOL } = require('../../test/helpers/apiSeed');
 const { seedLearning } = require('../../test/helpers/learnSeed');
@@ -22,8 +21,7 @@ test.after(async () => { await mongo.stop(); });
 
 async function withApp(env, fn) {
   const config = liveConfig({ OPERATOR_API_KEY: KEY, ...env });
-  await db.dropDatabase();
-  await ensureIndexes(db);
+  await clearDatabase(db);
   await seedApi(db, config);
   await seedLearning(db, config);
   const server = await listen(createApp({ db, config, now: () => NOW }));

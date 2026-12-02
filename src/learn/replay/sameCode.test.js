@@ -3,14 +3,13 @@
 // same recorded market, make the same decisions.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { startMongo } = require('../../../test/helpers/mongo');
+const { startMongo, clearDatabase } = require('../../../test/helpers/mongo');
 const { fakeClock } = require('../../../test/helpers/clock');
 const { liveWorld, liveConfig, quietLog } = require('../../../test/helpers/liveWorld');
 const { liquidityForDepth } = require('../../../test/helpers/v4');
 const { sqrtOf } = require('../../../test/helpers/replaySteps');
 const { acquireLock } = require('../../db/lock');
 const { getState } = require('../../db/state');
-const { ensureIndexes } = require('../../db/index');
 const { createAgent } = require('../../agent/tick');
 const { baselineParams, strategyOf } = require('../../strategy/params');
 const { poolMetaOf, buildSteps } = require('./market');
@@ -44,7 +43,7 @@ const failingOf = (checks) => checks.filter((c) => !c.ok).map((c) => c.code);
 let mongo;
 let db;
 test.before(async () => { mongo = await startMongo(); db = mongo.db; });
-test.beforeEach(async () => { await db.dropDatabase(); await ensureIndexes(db); });
+test.beforeEach(async () => { await clearDatabase(db); });
 test.after(async () => { await mongo.stop(); });
 
 // The world's market moves only at its scheduled times, whoever moves the clock: the test between

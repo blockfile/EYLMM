@@ -8,7 +8,6 @@ const { createSendsRepo } = require('../db/sends');
 const { acquireLock } = require('../db/lock');
 const { getState, patchState } = require('../db/state');
 const { insertCommand } = require('../db/commands');
-const { ensureIndexes } = require('../db/index');
 const { updateRef } = require('../engine/reference');
 const { baselineParams, getParam, withParam } = require('../strategy/params');
 const {
@@ -16,7 +15,7 @@ const {
 } = require('../strategy/versions');
 const { rollbackTargetOf } = require('./commands');
 const { createAgent } = require('./tick');
-const { startMongo } = require('../../test/helpers/mongo');
+const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { fakeClock } = require('../../test/helpers/clock');
 const { fakeAnthropic, okReply } = require('../../test/helpers/fakeAnthropic');
 const { TRADING_KEY, liveWorld, liveConfig, quietLog } = require('../../test/helpers/liveWorld');
@@ -28,7 +27,7 @@ const traderB = '0xb0b0000000000000000000000000000000000b0b';
 let mongo;
 let db;
 test.before(async () => { mongo = await startMongo(); db = mongo.db; });
-test.beforeEach(async () => { await db.dropDatabase(); await ensureIndexes(db); });
+test.beforeEach(async () => { await clearDatabase(db); });
 test.after(async () => { await mongo.stop(); });
 
 // From tick.test.js: one paper agent on the fake chain, its trading context dry and guarded by a

@@ -1,10 +1,9 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { startMongo } = require('../../test/helpers/mongo');
+const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { fakeClock } = require('../../test/helpers/clock');
 const { liveWorld, liveConfig } = require('../../test/helpers/liveWorld');
-const { ensureIndexes } = require('../db/index');
 const { getPortfolio } = require('../db/portfolio');
 const { readPool } = require('../market/pool');
 const { toNum } = require('../market/price');
@@ -21,7 +20,7 @@ const CALM = Object.freeze({ state: 'calm', source: 'rules', reasons: [], sugges
 let mongo;
 let db;
 test.before(async () => { mongo = await startMongo(); db = mongo.db; });
-test.beforeEach(async () => { await db.dropDatabase(); await ensureIndexes(db); });
+test.beforeEach(async () => { await clearDatabase(db); });
 test.after(async () => { await mongo.stop(); });
 
 // One pool on the fake chain (mid 0.001, 0.2% fee, a HYPE quote) and what runShadow takes besides
