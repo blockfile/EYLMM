@@ -127,3 +127,12 @@ test('buildProposal is orderSize, the quote at the read block, then tradeProposa
   const w = signal({ action: 'wait', reason: 'inside_band', sizeQuote: 0 });
   assert.deepEqual(await propose(rpc, { signal: w }), waitProposal(w, poolRead));
 });
+
+test('orderSize: a sell sized exactly at MIN_TRADE_QUOTE is not refused for the truncation of its raw amount', () => {
+  const { toNum, toRaw } = require('../market/price');
+  const mid = 9 / 7919;
+  assert.ok(toNum(toRaw(10 / mid, 18), 18) * mid < 10, 'precondition: truncation lands the float under 10');
+  const r = orderSize({ signal: signal({ action: 'sell', sizeQuote: 10 }), mid, tokenRaw: 10n ** 30n, poolInfo, engine: { ...ENGINE, minTradeQuote: '10' } });
+  assert.equal(r.wait, undefined);
+  assert.ok(r.amountInRaw > 0n);
+});

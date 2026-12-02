@@ -30,7 +30,9 @@ function orderSize({ signal, mid, tokenRaw, poolInfo, engine }) {
     amountInQuote = toNum(amountInRaw, poolInfo.tokenDecimals) * mid;
   }
   if (amountInRaw <= 0n) return { wait: signal.action === 'sell' ? 'no_tokens' : 'below_min_trade' };
-  if (amountInQuote < Number(engine.minTradeQuote)) return { wait: 'below_min_trade' };
+  // Truncation to raw units only ever shrinks the amount, by at most one raw unit: far under 1e-9 relative.
+  // signal.js has already held the size to the minimum, so a sell sized at it must not be refused for that.
+  if (amountInQuote < Number(engine.minTradeQuote) * (1 - 1e-9)) return { wait: 'below_min_trade' };
   return { amountInRaw, amountInQuote };
 }
 
