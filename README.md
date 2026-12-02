@@ -199,7 +199,11 @@ All of this is in `docs/API.md`:
 
 Stage 1 trades by a fixed table: the same market gets the same response forever. Stage 2 lets the agent learn from how that response has worked out, within fences that keep it safe. **The learner is optional.** Without it the agent runs its active strategy version, which is `v1.0` until one is promoted, exactly as it did before.
 
-**The learner never sends and never writes the agent's state.** It holds no keys and builds no wallet. Its RPC client cannot send. It writes only its own collections (versions, cycles, the corpus) and asks the agent for every other change through commands, which the agent applies.
+**The learner never sends and never writes the agent's state.** It holds no keys and builds no wallet: the wallet variables a shared `.env` gives it (`TRADING_*`, `FEE_*`, `KEYSTORE_PASSPHRASE`) are dropped from its environment before its config is loaded. Its RPC client cannot send. It asks the agent for every change to the agent's state through commands, which the agent applies. What it writes:
+- its own collections: `learning_cycles`, the corpus (`corpus_launches`, `corpus_tokens`, `corpus_swaps`), and `strategies` (new candidate versions, and their `evidence`; never a status, which only the agent sets);
+- `swaps`: the own token's backfill (real chain rows, as the agent's ingest writes them), and each row's liquidity fill and `fillTried` mark;
+- `trades`: `markouts` and `costBps`, each set once, only where absent;
+- `commands` (always `by: "learner"`), `events` (its `learning` events), `counters` (version and cycle numbers) and `locks` (its own lease, `learner`).
 
 **v1.0 is seeded once.** On its first start the agent stores `v1.0` from your stage 1 settings (`EDGE_BPS`, `REF_HALFLIFE_MIN`, `TARGET_TOKEN_PCT`, `VOL_HIGH`, `THIN_IMPACT_BPS`, `TREND_PCT` and the stage 1 state table). After that the stored `v1.0` is the baseline, and changing those variables is warned about at start, not applied. To change the baseline, learn a new version or approve one. The ranges below are built around the stored `v1.0`, not the current environment.
 
