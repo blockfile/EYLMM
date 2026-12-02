@@ -58,6 +58,9 @@ test('ensureIndexes creates the indexes the hot queries need (final review item 
   assert.ok(find(await indexes(db, 'trades'), { mode: 1, blockTime: -1 }), 'tradeStats: trades {mode:1,blockTime:-1}');
   assert.ok(find(await indexes(db, 'trades'), { mode: 1, side: 1, status: 1, blockTime: -1, id: -1 }), 'lastBuyAt, lastSellAt: trades {mode:1,side:1,status:1,blockTime:-1,id:-1}');
   assert.ok(find(await indexes(db, 'trades'), { mode: 1, status: 1, blockTime: -1, id: -1 }), 'lastTradeAt: trades {mode:1,status:1,blockTime:-1,id:-1}');
+  const unbooked = find(await indexes(db, 'trades'), { mode: 1, booked: 1 });
+  assert.ok(unbooked, 'unbookedTrades, hasUnbookedTrade: trades {mode:1,booked:1}');
+  assert.deepEqual(unbooked.partialFilterExpression, { booked: false });
   assert.ok(find(await indexes(db, 'intel'), { at: -1 }), 'spentToday: intel {at:-1}');
   const byDecision = find(await indexes(db, 'trades'), { decisionId: 1 });
   assert.ok(byDecision, 'trades {decisionId:1}');

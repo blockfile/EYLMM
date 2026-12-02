@@ -46,6 +46,23 @@ async function hasPendingTrade(db, mode) {
   return Boolean(await db.collection('trades').findOne({ mode, status: 'pending' }, { projection: { _id: 1 } }));
 }
 
+// Trades of this mode moved out of pending (by resolvePendingTrades or a settle) and written with
+// their final fields and `booked: false`, but not yet booked onto the portfolio row: a crash or a
+// booking that threw came between. Oldest first. Only such a trade has `booked: false`.
+function unbookedTrades(db, mode) {
+  return db.collection('trades').find({ mode, booked: false }, { projection: { _id: 0 } }).sort({ id: 1 }).toArray();
+}
+
+// The trade is booked onto its row: written once, only from `booked: false`.
+async function markBooked(db, id) {
+  await db.collection('trades').updateOne({ id, booked: false }, { $set: { booked: true } });
+}
+
+// Whether a trade of this mode is written but not yet booked onto its row (unbookedTrades).
+async function hasUnbookedTrade(db, mode) {
+  return Boolean(await db.collection('trades').findOne({ mode, booked: false }, { projection: { _id: 1 } }));
+}
+
 async function tradesPage(db, { mode = null, limit = 50, before = null } = {}) {
   return db.collection('trades').find(pageFilter({ mode, before }, 'trade')).sort({ id: -1 }).limit(pageSize(limit)).toArray();
 }
@@ -140,4 +157,4 @@ async function tradeStats(db, { mode, versionId = null, blockTimeNow, quoteDecim
   };
 }
 
-module.exports = { insertTrade, insertTradeOnce, getTrade, hasPendingTrade, tradesPage, tradeStats };
+module.exports = { insertTrade, insertTradeOnce, getTrade, hasPendingTrade, unbookedTrades, markBooked, hasUnbookedTrade, tradesPage, tradeStats };

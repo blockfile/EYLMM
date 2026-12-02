@@ -17,7 +17,7 @@ const { insertSnapshot, latestSnapshot, snapshotsSince, insertAnomalies, liveAno
 const { swapsSince } = require('../db/swaps');
 const { latestIntel } = require('../db/intel');
 const { latestTrackRecord } = require('../learn/trackRecord');
-const { hasPendingTrade } = require('../db/trades');
+const { hasPendingTrade, hasUnbookedTrade } = require('../db/trades');
 const { decisionsPage } = require('../db/decisions');
 const { getPortfolio, savePortfolio, upsertDaily } = require('../db/portfolio');
 const { runtimeLimitsOf } = require('../risk/limits');
@@ -213,8 +213,10 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     portfolio = await rebaseline({ state, mode, portfolio, val, nowMs });
     // While a live trade is pending, the wallet already shows what its fill will book when it
     // settles: the stored row keeps its own balances, and only rollDay's fields (and a re-baseline)
-    // are saved, so the fill is counted once. This is also the row step 12 books onto.
-    if (mode === 'live' && found.stored && (await hasPendingTrade(db, 'live'))) {
+    // are saved, so the fill is counted once. This is also the row step 12 books onto. The same
+    // while a finished trade is not yet booked (its booking failed, or step 2 could not run): step 2
+    // books it onto this row on a later tick.
+    if (mode === 'live' && found.stored && ((await hasPendingTrade(db, 'live')) || (await hasUnbookedTrade(db, 'live')))) {
       portfolio = {
         ...found.stored, day: portfolio.day, dayStartCapitalQuote: portfolio.dayStartCapitalQuote, peakCapitalQuote: portfolio.peakCapitalQuote, today: portfolio.today,
       };

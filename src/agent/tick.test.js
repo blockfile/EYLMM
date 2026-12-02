@@ -606,6 +606,40 @@ test('a live buy pending across ticks, with its tokens already in the wallet, bo
   assert.equal(live.tokenRaw, a.world.balanceOf(W.token, trading.address).toString(), 'the wallet is the truth again');
 });
 
+// hd-15: a fill written filled but not yet booked (a crash, or a booking that threw) is booked by
+// step 2 on a later tick. Until then step 9 keeps the stored live row: re-based onto the wallet,
+// which already shows the fill, the row would then book it a second time.
+test('a fill left unbooked keeps step 9 from re-basing the live row onto the wallet', async () => {
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner }, switches: { swaps: true, funding: false } });
+  const tokens = 990n * E18;
+  a.world.setHype(trading.address, 999n * E18);
+  a.world.setBalance(W.token, trading.address, tokens); // the wallet already shows the buy
+  await savePortfolio(db, 'live', newPortfolio({ startQuoteRaw: 1000n * E18, day: '2026-12-01' }));
+  const decision = await insertDecision(db, { at: new Date(a.clock.now()), mode: 'live', outcome: 'live_pending', proposal: null, checks: [], tradeId: null, error: null });
+  const blockTime = Math.floor(a.clock.now() / 1000) - 60;
+  const t = await insertTrade(db, {
+    mode: 'live', decisionId: decision.id, side: 'buy', status: 'filled', blockNumber: 1, blockTime, at: new Date(blockTime * 1000),
+    amountInRaw: String(E18), amountOutRaw: String(tokens), quoteRaw: String(E18), tokenRaw: String(tokens), expectedOutRaw: String(tokens), minOutRaw: String(tokens),
+    impactBps: 1, feeRaw: '0', creatorPartRaw: '0', gasWei: '0', txHash: '0x' + '12'.repeat(32), booked: false,
+  });
+  // A send recovery cannot settle (from a wallet this agent has no key for) keeps step 2 from running.
+  const raw = await fee.signTransaction({ type: 2, chainId: 99901, nonce: 0, to: W.owner, value: 1n, data: '0x', gasLimit: 21000n, maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 0n });
+  await createSendsRepo(db).recordSend({ cycleId: 'funding:1', leg: 'collect', step: 'collect', status: 'sent', raw, hash: keccak256(raw), nonce: 0, dryRun: false, from: fee.address });
+  await lock(a);
+  await a.agent.tick();
+  assert.equal((await db.collection('trades').findOne({ id: t.id })).booked, false, 'step 2 did not run');
+  assert.equal((await getPortfolio(db, 'live')).tokenRaw, '0', 'the stored row keeps its own balances');
+
+  await db.collection('sends').deleteMany({ cycle_id: 'funding:1' });
+  a.clock.advance(5000);
+  await a.agent.tick();
+  assert.equal((await db.collection('trades').findOne({ id: t.id })).booked, true);
+  const live = await getPortfolio(db, 'live');
+  assert.deepEqual([live.today.trades, live.bookedTradeIds], [1, [t.id]]);
+  assert.ok(Math.abs(live.avgCost - 1 / 990) < 1e-15, `avgCost ${live.avgCost}: one booking's, 1 quote for 990 tokens`);
+  assert.equal(live.tokenRaw, String(tokens), 'the wallet is the truth again');
+});
+
 test('Claude\'s input carries inventory and P&L from the last valuation: numbers only', async () => {
   const client = fakeAnthropic([okReply(), okReply()]);
   const a = await agentFor({ env: { ANTHROPIC_API_KEY: 'test-key', PAPER_START_TOKEN: '1000' }, anthropicClient: client });

@@ -261,6 +261,9 @@ async function resolvePendingTrades({ ctx, db, poolInfo, onError = null }) {
         continue;
       }
       if (fields.blockTime) fields.at = atOf(fields, null);
+      // Written with its final fields, not yet booked: the caller books it onto the live row once
+      // (src/agent/pendingTrades.js), and step 2 books it later should that fail part way.
+      fields.booked = false;
       // Only from pending: a trade another pass already finished is never booked again. A trade
       // that was stuck and settles after all is no longer stuck (its attempts stay as history).
       const r = await col.updateOne({ id: t.id, status: 'pending' }, { $set: fields, $unset: { stuck: '', error: '' } });
@@ -408,6 +411,7 @@ async function settleStuckTrade({ ctx, db, poolInfo, tradeId, amountOutRaw, reas
     ...(estimate ? { blockTimeFrom: 'settle' } : {}),
     settledBy: 'operator',
     settleReason: reason,
+    booked: false, // as resolvePendingTrades writes it: the caller books it once
   };
   fields.at = atOf(fields, null);
   const r = await col.updateOne(open, { $set: fields, $unset: { stuck: '', error: '' } });
