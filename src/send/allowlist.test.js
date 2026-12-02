@@ -146,6 +146,28 @@ test('the gas route is refused without one configured, and any other route with 
   refused(list(erc, { gasRoute: ROUTE }), trading.address, call(W.permit2, PERMIT2, 'approve', [W.token, W.universalRouter, 1n, 1]), /Permit2/);
 });
 
+test('an array is refused with the plain-object message, not "no contract creation"', () => {
+  const a = list(erc);
+  refused(a, trading.address, [buildSell(swapArgs(erc))], /a transaction must be a plain { to, data, value } object/);
+});
+
+test('every refusal starts with its Contract.function label', () => {
+  const a = list(erc);
+  const dirty = (d) => d.slice(0, 10) + 'ff' + d.slice(12); // a bit set in the address word's padding
+  const badData = (to, fn, iface) => ({ to, data: dirty(iface.encodeFunctionData(fn, [W.router, 5n])), value: 0n });
+  refused(a, trading.address, { to: W.token, data: ERC20.encodeFunctionData('approve', [W.stranger, 5n]), value: 0n }, /^not on the send allowlist: token\.approve: only to LaunchRouter/);
+  refused(a, trading.address, { to: W.quote, data: ERC20.encodeFunctionData('approve', [W.stranger, 5n]), value: 0n }, /^not on the send allowlist: quote\.approve: only to LaunchRouter/);
+  refused(a, trading.address, { to: W.quote, data: ERC20.encodeFunctionData('transfer', [W.stranger, 5n]), value: 0n }, /^not on the send allowlist: quote\.transfer: from the trading wallet, only to OWNER_ADDRESS/);
+  refused(a, fee.address, { to: W.quote, data: ERC20.encodeFunctionData('transfer', [W.stranger, 5n]), value: 0n }, /^not on the send allowlist: quote\.transfer: from the fee wallet, only to the trading wallet or OWNER_ADDRESS/);
+  refused(a, trading.address, buildBuy(swapArgs(erc, { recipient: W.stranger })), /^not on the send allowlist: LaunchRouter\.swapExactIn: the recipient/);
+  refused(a, trading.address, buildBuy(swapArgs(erc, { key: { ...erc.key, fee: 1 } })), /^not on the send allowlist: LaunchRouter\.swapExactIn: not this token's pool/);
+  refused(a, trading.address, { ...buildBuy(swapArgs(erc)), value: 5n }, /^not on the send allowlist: LaunchRouter\.swapExactIn: value must equal/);
+  refused(a, trading.address, badData(W.token, 'approve', ERC20), /^not on the send allowlist: token\.approve: /);
+  refused(a, trading.address, badData(W.quote, 'approve', ERC20), /^not on the send allowlist: quote\.approve: /);
+  refused(a, trading.address, badData(W.quote, 'transfer', ERC20), /^not on the send allowlist: quote\.transfer: /);
+  refused(a, fee.address, badData(W.quote, 'transfer', ERC20), /^not on the send allowlist: quote\.transfer: /);
+});
+
 test('a wallet that is neither ours, and a contract creation, are refused', () => {
   const a = list(erc);
   refused(a, W.stranger, buildSell(swapArgs(erc)), /neither/);
@@ -367,8 +389,11 @@ test('a dirty word in a masked uint or bool is refused at the top level', () => 
   // zeroForOne is a bool inside the swap tuple: find its word by encoding both values
   const words = (d) => d.slice(10).match(/.{64}/g);
   const w = words(swap.data);
-  const k = w.findIndex((x) => /^0{63}[01]$/.test(x));
-  assert.ok(k >= 0);
+  // The same arguments bought and sold differ only in zeroForOne: diff the words to find it.
+  const sellWords = words(buildSell(swapArgs(erc)).data);
+  const differing = w.map((x, i) => (x === sellWords[i] ? -1 : i)).filter((i) => i >= 0);
+  assert.equal(differing.length, 1, 'exactly one word differs between a buy and a sell');
+  const k = differing[0];
   const mutated = w.slice();
   mutated[k] = '0'.repeat(63) + '2';
   refused(a, trading.address, { ...swap, data: swap.data.slice(0, 10) + mutated.join('') }, UNDEC);
@@ -390,4 +415,12 @@ test('the guard requires a plain object tx and signs exactly the snapshot it che
   const sent = inner.calls[0][1].tx;
   assert.equal(sent.to, good.to);
   assert.equal(Object.isFrozen(sent), true);
+});
+
+test('the gas route refusals start with UniversalRouter.execute', () => {
+  const a = list(erc, { gasRoute: ROUTE });
+  const noRoute = list(erc);
+  const bad = { to: W.universalRouter, data: UNIVERSAL_ROUTER.encodeFunctionData('execute', ['0x10', ['0x'], 2_000_000_000n]), value: 0n };
+  refused(a, trading.address, bad, /^not on the send allowlist: UniversalRouter\.execute: /);
+  refused(noRoute, trading.address, bad, /./);
 });
