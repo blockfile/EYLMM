@@ -396,5 +396,8 @@ test('an events insert that throws after the intel row is stored still counts th
   assert.ok(logged.some((m) => /events down/.test(m)), 'the error is logged');
   assert.equal(await spentToday(db, T0), costOf(USAGE, INTEL), 'the spend counts');
   assert.equal(intel.inFlight(), false);
-  assert.ok(intel.maybeRead(args({ trigger: 'operator', nowMs: T0 + 1000 })), 'the next read is not blocked');
+  assert.equal(await mustRead(intel, args({ trigger: 'operator', nowMs: T0 + 1000 })), null, 'the next read runs (its events insert fails again)');
+  assert.equal(client.calls.length, 2, 'the next read reached the API');
+  assert.equal(await db.collection('intel').countDocuments(), 2, 'its row is stored too');
+  assert.equal(intel.inFlight(), false);
 });

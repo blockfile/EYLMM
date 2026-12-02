@@ -98,3 +98,11 @@ test('sanitize hides an address as an object key, a padded topic and a bare 40-h
   assert.equal(out.topic, shortHash(addr));
   assert.equal(out.bare, shortHash(addr));
 });
+
+test('a 64-hex value with 44 leading zeros is not an address and stays; a padded address with a nonzero tail is hidden', () => {
+  const word = `0x${'0'.repeat(44)}${'1f'.repeat(10)}`;
+  assert.equal(sanitize({ amount: word }).amount, word);
+  const padded = `0x${'0'.repeat(24)}${'0'.repeat(19)}1${'ab'.repeat(10)}`; // 19 zeros then a nonzero digit
+  assert.equal(sanitize({ topic: padded }).topic, shortHash(`0x${padded.slice(26)}`));
+  assert.ok(!JSON.stringify(sanitize({ topic: padded })).includes(padded.slice(26)));
+});

@@ -7,7 +7,11 @@ const MAX_SWAPS = 20;
 const MAX_DECISIONS = 5;
 const ADDRESS = /0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g;
 
-const PADDED_TOPIC = /0x0{24}(?!0{20})([0-9a-fA-F]{40})(?![0-9a-fA-F])/g; // not a hash that merely starts with zeros
+// (?!0{20}): a 64-hex word whose address part starts with 20 zero hex digits is a small number (an
+// amount) or a hash that happens to start with zeros, not a padded address. A real EOA or
+// CREATE/CREATE2 address is below 2^80 with probability about 2^-80, so only zero, precompile and
+// system-style public addresses pass, and small uint256 words are not mangled.
+const PADDED_TOPIC = /0x0{24}(?!0{20})([0-9a-fA-F]{40})(?![0-9a-fA-F])/g;
 const BARE_ADDRESS = /(?<![0-9a-fA-Fx])[0-9a-fA-F]{40}(?![0-9a-fA-F])/g;
 
 // An address in any form becomes its short hash: a left-padded topic, a 0x address, a bare 40-hex.
