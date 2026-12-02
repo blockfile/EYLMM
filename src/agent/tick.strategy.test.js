@@ -83,6 +83,13 @@ const STAGE1_DECISIONS = [
   { outcome: 'blocked', ref: 0.0010000327536798385, mid: 0.00102, state: 'calm', action: 'sell', reason: 'd 2.00% beyond t 0.90%, skew -0.46', d: 0.019966592340788614, t: 0.009000000000000001, amountInRaw: '42134839503614000000000', expectedOutRaw: '42889737846000000000', minOutRaw: '42675289156770000000', blocked: ['opposite_side_gap', 'min_trade_gap', 'volume_share'] },
   { outcome: 'wait', ref: 0.0010045139552311189, mid: 0.00102, state: 'calm', action: 'wait', reason: 'inside_band', d: 0.015416455578576967, t: 0.009000000000000001, amountInRaw: '0', expectedOutRaw: '0', minOutRaw: '0', blocked: [] },
 ];
+// M5 (final review): thin or gapped history is unknown, never calm. v1.0 decides as stage 1 did,
+// except on the cold start's first ticks (under 3 prices: a wait, state unknown, before stage 1's
+// first wait) and after buyBlockWait's 11 min jump (a gap over half the 15 min window: its wait is
+// unknown, not calm). So these are stage 1's decisions with those two unknown waits.
+const unknownWait = (d) => ({ ...d, state: 'unknown', reason: 'state_unknown' });
+const V1_DECISIONS = [unknownWait(STAGE1_DECISIONS[0]), ...STAGE1_DECISIONS.slice(0, 3), unknownWait(STAGE1_DECISIONS[3])];
+const V1_RULES_STATES = ['unknown', 'unknown', 'calm', 'calm', 'calm', 'unknown'];
 const STAGE1_TRADE = { side: 'buy', status: 'filled', amountInRaw: '41587718427161654000', tokenRaw: '42134839503614000000000', quoteRaw: '41587718427161654000' };
 const STAGE1_REFS = [0.001, 0.001, 0.001, 0.0009999711466536344, 0.0010000327536798385, 0.0010045139552311189];
 
@@ -127,12 +134,12 @@ test('the baseline v1.0 reproduces stage 1\'s decisions exactly, and every decis
   await buyBlockWait(a);
 
   const decisions = await db.collection('decisions').find().sort({ id: 1 }).toArray();
-  assert.deepEqual(decisions.map(decisionView), STAGE1_DECISIONS);
+  assert.deepEqual(decisions.map(decisionView), V1_DECISIONS);
   const trades = await db.collection('trades').find().sort({ id: 1 }).toArray();
   assert.deepEqual(trades.map(tradeView), [STAGE1_TRADE]);
   const snapshots = await db.collection('snapshots').find().sort({ at: 1 }).toArray();
   assert.deepEqual(snapshots.map((s) => s.ref), STAGE1_REFS);
-  assert.deepEqual(snapshots.map((s) => s.rulesState), ['calm', 'calm', 'calm', 'calm', 'calm', 'calm']);
+  assert.deepEqual(snapshots.map((s) => s.rulesState), V1_RULES_STATES);
 
   for (const d of decisions) assert.equal(d.versionId, 'v1.0', `decision #${d.id}`);
   assert.equal(trades[0].versionId, 'v1.0');
@@ -163,10 +170,11 @@ test('a learned version with a higher edgeBps waits on the dip that the baseline
   assert.equal(await db.collection('trades').countDocuments(), 0);
   const dip = await db.collection('snapshots').find().sort({ at: -1 }).limit(1).next();
   assert.equal(dip.d, STAGE1_DECISIONS[1].d, 'the same 1.5% dip as the baseline\'s buy');
-  // One wait, written on the first tick and not again while it stays the same.
+  // One wait, written once the rules read calm (after the cold start's unknown one, M5) and not
+  // again while it stays the same.
   const decisions = await db.collection('decisions').find().toArray();
-  assert.deepEqual(decisions.map((d) => [d.versionId, d.outcome, d.proposal.reason]), [[id, 'wait', 'inside_band']]);
-  assert.ok(Math.abs(decisions[0].proposal.t - 0.024) < 1e-12, `t ${decisions[0].proposal.t}: the 0.4% fee floor plus 200 bps`);
+  assert.deepEqual(decisions.map((d) => [d.versionId, d.outcome, d.proposal.reason]), [[id, 'wait', 'state_unknown'], [id, 'wait', 'inside_band']]);
+  assert.ok(Math.abs(decisions[1].proposal.t - 0.024) < 1e-12, `t ${decisions[1].proposal.t}: the 0.4% fee floor plus 200 bps`);
   assert.deepEqual(a.agent.strategyView(), { activeId: id, shadowId: null, probation: null });
 });
 
@@ -382,7 +390,8 @@ test('a v1.0 seeded outside the built-in range stays valid under a later environ
   assert.equal(refusedLogs(a).length, 0);
   assert.equal(a.agent.strategyView().activeId, 'v1.0');
   const decisions = await db.collection('decisions').find().sort({ id: 1 }).toArray();
-  assert.deepEqual(decisions.map((d) => [d.versionId, d.outcome]), [['v1.0', 'wait'], ['v1.0', 'paper_filled']]);
+  // The cold start's unknown wait (M5), then the calm one and the buy.
+  assert.deepEqual(decisions.map((d) => [d.versionId, d.outcome]), [['v1.0', 'wait'], ['v1.0', 'wait'], ['v1.0', 'paper_filled']]);
   for (const d of decisions) assert.ok(Math.abs(d.proposal.t - 0.0045) < 1e-12, `t ${d.proposal.t}: the 0.4% fee floor plus v1.0's 5 bps, not the environment's 50`);
   assert.deepEqual(baselineWarnings(a), [
     'strategy baseline v1.0: edgeBps 5 is outside its built-in range 10 to 300; the range is widened to include it',
@@ -396,7 +405,7 @@ test('a stage 1 env value changed after v1.0 was seeded: v1.0\'s value stays in 
   await buyBlockWait(a);
 
   const decisions = await db.collection('decisions').find().sort({ id: 1 }).toArray();
-  assert.deepEqual(decisions.map(decisionView), STAGE1_DECISIONS, 'stage 1\'s decisions at v1.0\'s 50 bps, not the environment\'s 80');
+  assert.deepEqual(decisions.map(decisionView), V1_DECISIONS, 'stage 1\'s decisions (with M5\'s unknown waits) at v1.0\'s 50 bps, not the environment\'s 80');
   for (const d of decisions) assert.equal(d.versionId, 'v1.0', `decision #${d.id}`);
   assert.deepEqual(baselineWarnings(a), [
     'EDGE_BPS is 80, but the stored baseline v1.0 has edgeBps 50: v1.0\'s value is in force (the environment seeds v1.0 once, at the first start)',

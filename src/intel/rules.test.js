@@ -1,10 +1,11 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { classifyByRules } = require('./rules');
+const { classifyByRules, depthMaxAgeSec, MIN_POINTS } = require('./rules');
 
 const IC = { volHigh: 0.03, thinImpactBps: 100, trendPct: 10 };
-const win = (o = {}) => ({ priceChangePct: 0, volatility: 0.01, trades: 10, buyVolQuote: 5, sellVolQuote: 5, imbalance: 0, uniqueTraders: 4, topTraderShare: 0.3, ourShare: 0, poolVolQuote: 10, ourVolQuote: 0, ...o });
+// A window whose history has no gap (M5: thin history is unknown).
+const win = (o = {}) => ({ priceChangePct: 0, volatility: 0.01, trades: 10, buyVolQuote: 5, sellVolQuote: 5, imbalance: 0, uniqueTraders: 4, topTraderShare: 0.3, ourShare: 0, poolVolQuote: 10, ourVolQuote: 0, points: 60, gapSec: 5, ...o });
 const metrics = ({ vol = 0.01, change = 0 } = {}) => ({ w5m: win(), w15m: win({ volatility: vol }), w1h: win({ priceChangePct: change }), w24h: win() });
 const depth = (buy1x, sell1x) => [{ mult: 0.25, buyImpactBps: 1, sellImpactBps: 1 }, { mult: 1, buyImpactBps: buy1x, sellImpactBps: sell1x }, { mult: 4, buyImpactBps: 900, sellImpactBps: 900 }];
 const classify = (o = {}) => classifyByRules({ metrics: metrics(), anomalies: [], depth: depth(10, 10), intelConfig: IC, ...o });
@@ -32,7 +33,10 @@ test('15 min volatility at VOL_HIGH is volatile; just under is not', () => {
 test('the worse side of the 1x probe at THIN_IMPACT_BPS is thin; the 4x probe is ignored', () => {
   assert.equal(classify({ depth: depth(20, 100) }).state, 'thin');
   assert.equal(classify({ depth: depth(99.9, 20) }).state, 'calm');
-  assert.equal(classify({ depth: null }).state, 'calm', 'no depth yet skips the rule');
+  // M5 (final review): no 1x probe is not calm. Before, "no depth yet skips the rule".
+  const none = classify({ depth: null });
+  assert.equal(none.state, 'unknown', 'no depth yet is unknown');
+  assert.ok(none.reasons.some((x) => /no 1x depth probe/.test(x)));
 });
 
 test('a 1 h change beyond TREND_PCT is a trend; exactly TREND_PCT is not', () => {
@@ -110,4 +114,37 @@ test('no metrics plus a critical anomaly is manipulated, with the no-metrics rea
   assert.ok(r.reasons.some((x) => x.includes('sandwich')));
   assert.ok(r.reasons.includes('no metrics yet'));
   assert.deepEqual(classify({ metrics: null, anomalies: null }), { state: 'unknown', reasons: ['no metrics yet'] });
+});
+
+// M5 (final review): missing or thin market history is unknown, never calm.
+test('M5: a 1x depth probe too old to read is unknown, and so is one without a 1x row', () => {
+  const stale = classify({ depthStale: true });
+  assert.equal(stale.state, 'unknown');
+  assert.ok(stale.reasons.some((x) => /1x depth probe too old/.test(x)));
+  assert.equal(classify({ depthStale: true, depth: depth(500, 500) }).state, 'unknown', 'an old thin probe is unknown too');
+  assert.equal(classify({ depth: [{ mult: 4, buyImpactBps: 1, sellImpactBps: 1 }] }).state, 'unknown');
+  assert.equal(classify({ depthStale: false }).state, 'calm');
+});
+
+test('M5: the depth age limit is three probe intervals, and never under 5 minutes', () => {
+  assert.equal(depthMaxAgeSec(6, 5), 300, 'the default 6 ticks of 5 s: 5 min');
+  assert.equal(depthMaxAgeSec(6, 15), 300, '15 s replay steps: 270 s, so 5 min');
+  assert.equal(depthMaxAgeSec(40, 5), 600);
+});
+
+test('M5: a window with fewer than 3 prices, or a stretch over half of it without one, is unknown', () => {
+  assert.equal(MIN_POINTS, 3);
+  const m = (w15, w1h) => ({ ...metrics(), w15m: win(w15), w1h: win(w1h) });
+  assert.equal(classify({ metrics: m({ points: 3, gapSec: 450 }, { points: 3, gapSec: 1800 }) }).state, 'calm');
+  const few = classify({ metrics: m({ points: 2 }, {}) });
+  assert.equal(few.state, 'unknown');
+  assert.ok(few.reasons.some((x) => /the 15 min window holds 2 prices, under 3/.test(x)));
+  assert.equal(classify({ metrics: m({ gapSec: 451 }, {}) }).state, 'unknown');
+  const hole = classify({ metrics: m({}, { gapSec: 1801 }) });
+  assert.equal(hole.state, 'unknown');
+  assert.ok(hole.reasons.some((x) => /the 1 h window has 1801 s without a price, over half of it/.test(x)));
+  assert.equal(classify({ metrics: m({ points: undefined }, {}) }).state, 'unknown', 'no count is unknown');
+  assert.equal(classify({ metrics: m({}, { gapSec: NaN }) }).state, 'unknown');
+  // A restart 10 min after a 2 h gap: the hour holds the 10 min since (50 min without a price).
+  assert.equal(classify({ metrics: m({ points: 120, gapSec: 300 }, { points: 120, gapSec: 3000 }) }).state, 'unknown');
 });

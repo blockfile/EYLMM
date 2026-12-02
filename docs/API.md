@@ -292,6 +292,7 @@ The latest tick's view of the pool. It answers `503 no_data` before the first ti
   - `uniqueTraders`, `topTraderShare`: how many wallets traded, and the largest one's share of the volume.
   - `ourShare`, `ourVolQuote`: ELYMM's own volume and its share.
   - `poolVolQuote`: the total volume.
+  - `points` and `gapSec`: how many prices the window holds, and its longest stretch, in seconds, without one (counted from the last price before the window when there is one). The rules read a 15-minute or 1-hour window with fewer than 3 prices, or a stretch over half the window, as `unknown` (as they do a 1× depth probe missing or older than three probe intervals, at least 5 minutes).
 - `state`: the rules' state (`rules`), the state acted on (`effective`), whether Claude made it more careful (`source` is `"claude"` or `"rules"`), and why (`reasons`).
 - `valuation`: the active mode's capital at liquidation value (what selling every token would bring now), its token share, and its unrealized P&L.
 

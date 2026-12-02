@@ -25,6 +25,23 @@ function volatilityOf(points) {
   return Math.sqrt(variance);
 }
 
+// The longest stretch of the window [fromSec, nowSec] with no price, from `points` (all of them,
+// sorted) and the window's own. A stretch counts from the last price before the window when there
+// is one (clipped at the window's start), and runs to nowSec after the last price. With no price
+// before it (a fresh start), the time before the window's first price is not counted: nothing is
+// known to be missing there.
+function longestGap(points, inWindow, fromSec, nowSec) {
+  const before = points.some((p) => p.blockTime < fromSec);
+  let prev = before ? fromSec : null;
+  let gap = 0;
+  for (const p of inWindow) {
+    if (prev !== null) gap = Math.max(gap, p.blockTime - prev);
+    prev = p.blockTime;
+  }
+  if (prev !== null) gap = Math.max(gap, nowSec - prev);
+  return gap;
+}
+
 function windowMetrics(swaps, points, fromSec, nowSec, ourAddress) {
   let buyVolQuote = 0;
   let sellVolQuote = 0;
@@ -49,6 +66,10 @@ function windowMetrics(swaps, points, fromSec, nowSec, ourAddress) {
   const first = inWindow[0];
   const last = inWindow[inWindow.length - 1];
   return {
+    // How much price history the window holds (final review M5; src/intel/rules.js reads a thin
+    // window as unknown): its prices, and its longest stretch without one.
+    points: inWindow.length,
+    gapSec: longestGap(points, inWindow, fromSec, nowSec),
     priceChangePct: inWindow.length >= 2 ? (last.mid / first.mid - 1) * 100 : 0,
     volatility: volatilityOf(inWindow),
     trades,
@@ -72,4 +93,13 @@ function computeMetrics({ swaps = [], snapshots = [], nowSec, ourAddress = null 
   return out;
 }
 
-module.exports = { computeMetrics, volatilityOf, WINDOWS };
+// The points from `cutoffSec` on, sorted, plus the last one before it: the price a window's gap is
+// counted from (longestGap). Used to trim the history a caller keeps.
+function keepSince(points, cutoffSec) {
+  const sorted = [...points].sort((a, b) => a.blockTime - b.blockTime);
+  const i = sorted.findIndex((p) => p.blockTime >= cutoffSec);
+  if (i === -1) return sorted.slice(-1);
+  return sorted.slice(Math.max(0, i - 1));
+}
+
+module.exports = { computeMetrics, volatilityOf, keepSince, WINDOWS };

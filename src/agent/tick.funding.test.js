@@ -280,9 +280,13 @@ test('M-2: a confirmed resume after a fee-recipient kill reads the recipient aga
   await lock(a);
   await a.agent.tick();
   a.world.state.recipient = trading.address;
-  a.clock.advance(10 * 60_000);
-  await lock(a);
-  await a.agent.tick();
+  // 10 minutes to the next recipient check, ticking every 200 s: a gap over half the 15 min window
+  // would read unknown for minutes after (M5), and the agent would not trade below.
+  for (let i = 0; i < 3; i += 1) {
+    a.clock.advance(200_000);
+    await lock(a);
+    await a.agent.tick();
+  }
   assert.equal((await getState(db, a.config)).kill.by, 'agent', 'the recipient check killed it');
   assert.equal(await statusCount('recipient_is_trading'), 1);
   // While it is killed the price dips under the reference: a buy, once it may trade again.

@@ -215,10 +215,11 @@ test('our own impact is carried only to the same side and only within LEARN_IMPA
 test('an unreadable step on a depth-probe turn uses that turn: the next probe is DEPTH_EVERY_TICKS steps after it, as the agent tick counter does', () => {
   // Thin liquidity from step 4 on; step 4 (a probe turn at every 4) cannot be read. Its turn is used, so
   // the last probe (calm, step 0) holds through steps 5-7 and the next probe at step 8 reads thin.
+  // Steps 0-1 hold fewer than 3 prices: unknown (M5).
   const steps = stepsFrom(midsOf(12, () => 0.001));
   for (let i = 4; i < 12; i += 1) steps[i] = { ...steps[i], liquidity: i === 4 ? null : 10n ** 21n };
   const r = replay(steps, { cfg: liveConfig({ DEPTH_EVERY_TICKS: '4' }), params: withParam(BASE, 'targetTokenPct', 0), startTokenPct: 0 });
-  assert.deepEqual(r.trace.map((e) => e.rulesState), ['calm', 'calm', 'calm', 'calm', 'calm', 'calm', 'calm', 'thin', 'thin', 'thin', 'thin'], 'no step 4 in the trace; thin only from step 8');
+  assert.deepEqual(r.trace.map((e) => e.rulesState), ['unknown', 'unknown', 'calm', 'calm', 'calm', 'calm', 'calm', 'thin', 'thin', 'thin', 'thin'], 'no step 4 in the trace; thin only from step 8');
 });
 
 test('the pool\'s LP fee counts: the engine\'s cost floor is the hook\'s fee plus the LP fee, and a fill pays both', () => {
@@ -252,9 +253,10 @@ test('depth is probed every DEPTH_EVERY_TICKS steps, as the agent probes, and th
   const steps = stepsFrom(midsOf(12, () => 0.001));
   for (const i of [1, 2, 4, 5]) steps[i] = { ...steps[i], liquidity: 10n ** 21n };
   const states = (every) => replay(steps, { cfg: liveConfig({ DEPTH_EVERY_TICKS: every }), params: withParam(BASE, 'targetTokenPct', 0), startTokenPct: 0 }).trace.map((e) => e.rulesState);
-  const [C, T] = ['calm', 'thin'];
-  assert.deepEqual(states('4'), [C, C, C, C, T, T, T, T, C, C, C, C]);
-  assert.deepEqual(states('1'), [C, T, T, C, T, T, C, C, C, C, C, C]);
+  // Steps 0-1 hold fewer than 3 prices: unknown, whatever the probe says (M5).
+  const [C, T, U] = ['calm', 'thin', 'unknown'];
+  assert.deepEqual(states('4'), [U, U, C, C, T, T, T, T, C, C, C, C]);
+  assert.deepEqual(states('1'), [U, U, T, C, T, T, C, C, C, C, C, C]);
 });
 
 test('inventoryDevPct is time-weighted: a step that could not be read or valued holds the last share', () => {

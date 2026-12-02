@@ -9,9 +9,9 @@ const { getPortfolio } = require('../db/portfolio');
 const { insertCommand, listCommands } = require('../db/commands');
 const { overlayRpc } = require('../../test/helpers/fakeRpc');
 const { dbFailing, dbOverriding } = require('../../test/helpers/dbProxy');
-const { LockLostError } = require('./tick');
+const { LockLostError, createAgent } = require('./tick');
 const { fakeAnthropic, okReply, CALM_READ } = require('../../test/helpers/fakeAnthropic');
-const { W } = require('../../test/helpers/liveWorld');
+const { W, quietLog } = require('../../test/helpers/liveWorld');
 const { trading, fee, E18, OWNER, traderA, agentFor, dipAndTick, sendCalls, lock, ADDRESS, FUND_ENV, FUND_WORLD, unbroadcast, setupDb, waitForIntel } = require('../../test/helpers/agentHarness');
 
 let db;
@@ -67,6 +67,9 @@ test('Claude\'s read never blocks the tick, and once it lands the next tick merg
   assert.equal(client.calls.length, 1);
   assert.equal(await db.collection('intel').countDocuments(), 0);
   assert.equal((await db.collection('snapshots').findOne()).effective.source, 'rules');
+  // M5: the rules need 3 prices before they read calm (an unknown state Claude cannot loosen).
+  a.clock.advance(5000);
+  await a.agent.tick();
 
   release();
   await waitForIntel(db, 1);
@@ -317,4 +320,43 @@ test('C1: a paper fill whose trade event fails is booked in the same tick, once'
   assert.equal(BigInt(after.tokenRaw) - BigInt(before.tokenRaw), BigInt(t.tokenRaw));
   assert.deepEqual([after.today.trades, after.bookedTradeIds], [1, [t.id]]);
   assert.ok(a.log.lines.some((l) => l.level === 'warn' && /paper trade #\d+ .*is booked, but its events were not sent: events down/.test(l.message)));
+});
+
+// M5 (final review): missing or thin market history is unknown, never calm.
+const isProbe = (reqs) => reqs.length > 0 && reqs.every((r) => r.method === 'eth_call' && String(r.params[0].to).toLowerCase() === W.router.toLowerCase());
+
+test('M5: a depth probe that fails every tick leaves the state unknown, and nothing trades on the dip', async () => {
+  const a = await agentFor({ readRpc: (rpc) => ({ ...rpc, call: (m, p) => rpc.call(m, p), batch: (reqs) => (isProbe(reqs) ? Promise.reject(new Error('probe down')) : rpc.batch(reqs)) }) });
+  await dipAndTick(a);
+  await a.agent.tick();
+  assert.equal(await db.collection('trades').countDocuments(), 0);
+  const latest = await db.collection('snapshots').find().sort({ at: -1 }).limit(1).next();
+  assert.equal(latest.rulesState, 'unknown');
+  assert.ok(latest.effective.reasons.some((r) => /no 1x depth probe/.test(r)), latest.effective.reasons.join('; '));
+  const d = await db.collection('decisions').find().sort({ id: -1 }).limit(1).next();
+  assert.deepEqual([d.outcome, d.proposal.reason], ['wait', 'state_unknown']);
+});
+
+test('M5: a restart after a 2 h gap, at a price that moved meanwhile, is unknown: the hour is not read as calm', async () => {
+  const a = await agentFor();
+  await dipAndTick(a);
+  a.world.setMid(0.001);
+  for (let i = 0; i < 3; i += 1) {
+    a.clock.advance(5000);
+    await a.agent.tick();
+  }
+  assert.equal((await db.collection('snapshots').find().sort({ at: -1 }).limit(1).next()).rulesState, 'calm');
+  // Down for 2 h; the price fell 1.5 % meanwhile (a buy, were the hour read as calm). A new agent.
+  a.clock.advance(2 * 3_600_000);
+  a.world.setMid(0.000985);
+  const b = createAgent({ config: a.config, db, readRpc: a.world.rpc, wallets: { trading }, now: a.clock.now, sleep: a.clock.sleep, log: quietLog(), owner: OWNER });
+  await lock(a);
+  for (let i = 0; i < 3; i += 1) {
+    a.clock.advance(5000);
+    await b.tick();
+  }
+  const latest = await db.collection('snapshots').find().sort({ at: -1 }).limit(1).next();
+  assert.equal(latest.rulesState, 'unknown');
+  assert.ok(latest.effective.reasons.some((r) => /without a price, over half of it/.test(r)), latest.effective.reasons.join('; '));
+  assert.equal(await db.collection('trades').countDocuments(), 0, 'no buy on the unread hour');
 });

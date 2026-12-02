@@ -25,7 +25,7 @@ There are three processes, sharing one MongoDB.
 | `learner.js` | `npm run learner` | The learning cycle: collect history, measure results, search, ask Claude, replay, gate, propose. Optional. | no |
 
 Four rules hold throughout:
-- **Claude is advisory.** The rules classify the market on every tick. Claude's read can only make the agent more careful, and any failure falls back to the rules. Its input holds no address (a trader is a short hash, even as a key or a padded topic), its `reasons` and `risk_flags` are cut to 5 and 10 entries of at most 300 characters, and a refusal's category is stored.
+- **Claude is advisory.** The rules classify the market on every tick, and read thin or missing history as `unknown`, which never trades: a fresh start waits for 3 prices, a restart after a gap waits until the gap is under half of the 15-minute and 1-hour windows (7.5 and 30 minutes), and a 1× depth probe missing or older than three probe intervals (at least 5 minutes) is not read as calm. Claude's read can only make the agent more careful, and any failure falls back to the rules. Its input holds no address (a trader is a short hash, even as a key or a padded topic), its `reasons` and `risk_flags` are cut to 5 and 10 entries of at most 300 characters, and a refusal's category is stored.
 - **Risk checks are code.** Every proposed trade runs all 16 checks, and any one can block it. The checks cover:
   - never trading both sides within 10 minutes;
   - never buying in an anti-snipe window;

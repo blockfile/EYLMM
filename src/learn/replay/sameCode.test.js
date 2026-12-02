@@ -155,7 +155,8 @@ test('the agent\'s tick and replayVersion over the same recorded market make the
   assert.ok(agentFills.filter((f) => f.side === 'sell').length >= 3, 'sells');
   const failing = new Set(decisions.flatMap((d) => failingOf(d.checks)));
   assert.ok(failing.has('min_trade_gap') && failing.has('opposite_side_gap'), [...failing].join(','));
-  assert.deepEqual([...new Set(snapshots.map((s) => s.effectiveState))].sort(), ['calm', 'manipulated', 'thin', 'volatile']);
+  // And unknown on the first ticks, before the rules hold 3 prices (M5).
+  assert.deepEqual([...new Set(snapshots.map((s) => s.effectiveState))].sort(), ['calm', 'manipulated', 'thin', 'unknown', 'volatile']);
   // The liquidity drop reads `thin` in both (every snapshot above matched its replay step), and the
   // recorded sandwich is a critical anomaly in both: from its tick on, neither makes a trade.
   const sandwichSec = (START_MS + SANDWICH_TICK * STEP_SEC * 1000) / 1000;
