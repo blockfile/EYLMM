@@ -323,11 +323,78 @@ test('the system prompt explains the track record in one constant paragraph, and
   assert.equal(a.system[0].text, SYSTEM_PROMPT);
   assert.deepEqual({ ...a, system: null, messages: null }, { ...b, system: null, messages: null });
   const lines = (r) => r.messages[0].content.split('\n');
-  assert.deepEqual(lines(a).slice(0, 3), lines(b).slice(0, 3));
-  const jsonA = JSON.parse(lines(a)[3]);
-  const jsonB = JSON.parse(lines(b)[3]);
+  assert.deepEqual(lines(a).slice(0, 4), lines(b).slice(0, 4));
+  const jsonA = JSON.parse(lines(a)[4]);
+  const jsonB = JSON.parse(lines(b)[4]);
   assert.equal('trackRecord' in jsonA, false);
   assert.deepEqual(jsonB.trackRecord.byState.thin.confirmedPct, 25);
   delete jsonB.trackRecord;
   assert.deepEqual(jsonB, jsonA, 'the track record block is the only difference');
+});
+
+test('a reply with 7 reasons, one of 5,000 characters, and 12 flags is stored bounded', async () => {
+  const read = { ...CALM_READ, reasons: Array.from({ length: 7 }, (_, i) => (i === 0 ? 'x'.repeat(5000) : `r${i}`)), risk_flags: Array.from({ length: 12 }, (_, i) => `f${i}`) };
+  const { intel } = setup([okReply(read)]);
+  const saved = await mustRead(intel, args());
+  assert.equal(saved.error, null);
+  assert.equal(saved.parsed.reasons.length, 5);
+  assert.ok(saved.parsed.reasons.every((r) => r.length <= 300));
+  assert.equal(saved.parsed.risk_flags.length, 10);
+});
+
+test('the confidence floor is in the message, not the system prompt', () => {
+  const req = buildRequest(config({ minConfidence: 0.7 }), { trigger: 'schedule', rulesState: 'calm', summaryInput: {} });
+  assert.match(req.messages[0].content, /^Confidence floor: 0\.7$/m);
+  assert.ok(!SYSTEM_PROMPT.includes('0.5'));
+  assert.match(SYSTEM_PROMPT, /below the confidence floor given in the message is ignored/);
+});
+
+test("a refusal's category and explanation are stored; without details it stays 'refusal'", async () => {
+  const withDetails = { ...okReply(CALM_READ, { stop_reason: 'refusal' }), stop_details: { type: 'refusal', category: 'cyber', explanation: 'x' } };
+  const { intel } = setup([withDetails, { ...withDetails, stop_details: { type: 'refusal', category: null, explanation: 'y'.repeat(500) } }]);
+  assert.equal((await mustRead(intel, args())).error, 'refusal (cyber): x');
+  const long = await mustRead(intel, args({ trigger: 'operator', nowMs: T0 + 1000 }));
+  assert.equal(long.error, `refusal: ${'y'.repeat(200)}`);
+});
+
+test('a max_tokens reply stores the cut-off output, no parse, and books the cost', async () => {
+  const { intel } = setup([okReply(CALM_READ, { stop_reason: 'max_tokens', text: '{"state":"ca' })]);
+  const saved = await mustRead(intel, args());
+  assert.equal(saved.error, 'max_tokens');
+  assert.equal(saved.output, '{"state":"ca');
+  assert.equal(saved.parsed, null);
+  assert.equal(saved.costUsd, costOf(USAGE, INTEL));
+  assert.equal(await spentToday(db, T0), costOf(USAGE, INTEL));
+});
+
+test('an events insert that throws after the intel row is stored still counts the spend and frees the next read', async () => {
+  const logged = [];
+  const flaky = new Proxy(db, {
+    get(target, prop) {
+      if (prop === 'collection') {
+        return (name) => {
+          const c = target.collection(name);
+          if (name !== 'events') return c;
+          return new Proxy(c, {
+            get(t, p) {
+              if (p === 'insertOne') return async () => { throw new Error('events down'); };
+              const v = Reflect.get(t, p, t);
+              return typeof v === 'function' ? v.bind(t) : v;
+            },
+          });
+        };
+      }
+      const v = Reflect.get(target, prop, target);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+  const client = fakeAnthropic([okReply(), okReply()]);
+  const log = { ...silent, error: (m) => logged.push(m) };
+  const intel = createIntel({ client, db: flaky, config: config(), now: fakeClock(T0).now, log });
+  assert.equal(await intel.maybeRead(args({ trigger: 'operator' })), null);
+  assert.equal(await db.collection('intel').countDocuments(), 1, 'the row is stored');
+  assert.ok(logged.some((m) => /events down/.test(m)), 'the error is logged');
+  assert.equal(await spentToday(db, T0), costOf(USAGE, INTEL), 'the spend counts');
+  assert.equal(intel.inFlight(), false);
+  assert.ok(intel.maybeRead(args({ trigger: 'operator', nowMs: T0 + 1000 })), 'the next read is not blocked');
 });

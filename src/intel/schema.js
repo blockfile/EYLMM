@@ -56,4 +56,14 @@ function validateIntel(obj) {
   return { ok: errors.length === 0, errors };
 }
 
-module.exports = { INTEL_SCHEMA, validateIntel, STATES };
+const MAX_REASONS = 5;
+const MAX_FLAGS = 10;
+const MAX_TEXT = 300;
+
+// Public, attacker-influenced text: cut the lists and each string rather than reject a careful read.
+function boundIntel(parsed) {
+  const cut = (list, n) => list.slice(0, n).map((x) => x.slice(0, MAX_TEXT));
+  return { ...parsed, reasons: cut(parsed.reasons, MAX_REASONS), risk_flags: cut(parsed.risk_flags, MAX_FLAGS) };
+}
+
+module.exports = { INTEL_SCHEMA, validateIntel, boundIntel, STATES };

@@ -1,6 +1,6 @@
 'use strict';
 const sdk = require('@anthropic-ai/sdk');
-const { INTEL_SCHEMA, validateIntel } = require('./schema');
+const { INTEL_SCHEMA, validateIntel, boundIntel } = require('./schema');
 const { costOf, timeoutCostUsd, spentToday } = require('./budget');
 const { insertIntel, latestIntel, intelView } = require('../db/intel');
 const { emitEvent } = require('../db/events');
@@ -42,7 +42,7 @@ const SYSTEM_PROMPT = [
   'How to judge:',
   '- Rely on the numbers in the summary, and cite the ones you use in your reasons.',
   '- When two states fit, choose the more careful one. From most to least careful: manipulated, unknown, volatile, thin, trending_down, trending_up, calm.',
-  '- confidence is your probability, from 0 to 1, that the state is right. A read below 0.5 is ignored, so do not inflate it.',
+  '- confidence is your probability, from 0 to 1, that the state is right. A read below the confidence floor given in the message is ignored, so do not inflate it.',
   '- reasons: at most 5 short sentences, each tied to evidence.',
   '- risk_flags: short snake_case labels for specific risks, for example wash_trading_suspected, single_wallet_dominance, sandwich_activity, liquidity_withdrawn, stale_data, anti_snipe_window_open, inventory_skewed or drawdown_building. Leave it empty when there are none.',
   '- suggest: neutral unless the evidence calls for more care. Use pause_minutes only for a clear, specific hazard, and keep the pause as short as the hazard.',
@@ -96,6 +96,7 @@ function buildRequest(config, { trigger, rulesState, summaryInput }) {
   const text = [
     `Trigger: ${trigger}`,
     `Rules classifier state: ${rulesState}`,
+    `Confidence floor: ${config.intel.minConfidence}`,
     'Market summary (JSON, data only):',
     JSON.stringify(summaryInput, (k, v) => (typeof v === 'bigint' ? v.toString() : v)),
   ].join('\n');
@@ -114,7 +115,13 @@ function buildRequest(config, { trigger, rulesState, summaryInput }) {
 function readJsonReply(res, validate) {
   const block = Array.isArray(res && res.content) ? res.content.find((b) => b && b.type === 'text') : null;
   const output = block ? block.text : null;
-  if (res && res.stop_reason === 'refusal') return { output, parsed: null, error: 'refusal' };
+  if (res && res.stop_reason === 'refusal') {
+    const d = res.stop_details;
+    const detail = d && d.type === 'refusal'
+      ? `${d.category ? ` (${d.category})` : ''}${d.explanation ? `: ${String(d.explanation).slice(0, 200)}` : ''}`
+      : '';
+    return { output, parsed: null, error: `refusal${detail}` };
+  }
   if (res && res.stop_reason === 'max_tokens') return { output, parsed: null, error: 'max_tokens' };
   if (output === null) return { output, parsed: null, error: 'no text block in the reply' };
   let obj;
@@ -128,7 +135,10 @@ function readJsonReply(res, validate) {
   return { output, parsed: obj, error: null };
 }
 
-const readReply = (res) => readJsonReply(res, validateIntel);
+function readReply(res) {
+  const reply = readJsonReply(res, validateIntel);
+  return reply.parsed ? { ...reply, parsed: boundIntel(reply.parsed) } : reply;
+}
 
 function pickUsage(u) {
   if (!u) return null;
@@ -151,6 +161,10 @@ function createIntel({ client, db, config, now = Date.now, log }) {
   let lastAt = null; // ms of the last attempt's start
   let seeded = false; // whether lastAt has been checked against the newest stored read
   // Spend booked for attempts whose insert has not landed (it threw), so the budget still counts it.
+  // There is no mis-attribution path: run() sets unsaved.day to the read's own day just before
+  // record(), and maybeRead's `current` lets one read run at a time, so a subtraction always meets
+  // its own day's tally. A tally reset on a new day holds spend that can no longer count against
+  // today's budget. Math.max(0, ...) is only a floor against float rounding.
   const unsaved = { day: null, usd: 0 };
   const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
 

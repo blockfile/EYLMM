@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { INTEL_SCHEMA, validateIntel } = require('./schema');
+const { INTEL_SCHEMA, validateIntel, boundIntel } = require('./schema');
 
 const good = () => ({
   state: 'thin', confidence: 0.7, reasons: ['1x impact is 140 bps'], risk_flags: ['liquidity_withdrawn'],
@@ -55,4 +55,14 @@ test('a malformed suggest fails field by field', () => {
 
 test('a non-object reply fails', () => {
   for (const x of [null, 'calm', 3, ['calm']]) assert.equal(validateIntel(x).ok, false);
+});
+
+test('boundIntel cuts reasons to 5, risk_flags to 10 and each string to 300 characters', () => {
+  const g = { ...good(), reasons: Array.from({ length: 7 }, (_, i) => (i === 0 ? 'x'.repeat(5000) : `r${i}`)), risk_flags: Array.from({ length: 12 }, (_, i) => `f${i}`) };
+  const b = boundIntel(g);
+  assert.equal(b.reasons.length, 5);
+  assert.ok(b.reasons.every((r) => r.length <= 300));
+  assert.equal(b.risk_flags.length, 10);
+  assert.equal(b.state, g.state);
+  assert.equal(g.reasons.length, 7, 'the input is not mutated');
 });
