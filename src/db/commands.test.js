@@ -2,10 +2,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { insertCommand, pendingCommands, setCommandPlan, finishCommand, noteCommand, listCommands } = require('./commands');
-const { startMongo } = require('../../test/helpers/mongo');
+const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 
 let mongo;
 test.before(async () => { mongo = await startMongo(); });
+test.beforeEach(async () => { if (mongo) await clearDatabase(mongo.db); });
 test.after(async () => { if (mongo) await mongo.stop(); });
 
 test('a command is inserted pending with the next id, and pending ones come back oldest first', async () => {
@@ -25,6 +26,7 @@ test('a command is inserted pending with the next id, and pending ones come back
 
 test('finishCommand applies or rejects a pending command once', async () => {
   const { db } = mongo;
+  for (const type of ['pause', 'limits', 'intel_run']) await insertCommand(db, { type, by: 'ab12cd34' });
   const done = await finishCommand(db, 1, { status: 'applied', result: { paused: true } });
   assert.equal(done.status, 'applied');
   assert.deepEqual(done.result, { paused: true });
@@ -38,7 +40,7 @@ test('finishCommand applies or rejects a pending command once', async () => {
 
 test('listCommands pages newest first by id', async () => {
   const { db } = mongo;
-  for (let i = 0; i < 3; i++) await insertCommand(db, { type: 'resume', by: 'x' });
+  for (let i = 0; i < 6; i++) await insertCommand(db, { type: 'resume', by: 'x' });
   assert.deepEqual((await listCommands(db)).map((x) => x.id), [6, 5, 4, 3, 2, 1]);
   assert.deepEqual((await listCommands(db, { limit: 2 })).map((x) => x.id), [6, 5]);
   assert.deepEqual((await listCommands(db, { limit: 2, before: 5 })).map((x) => x.id), [4, 3]);
@@ -91,4 +93,36 @@ test('setCommandPlan saves a plan on a pending command only, and the command car
   assert.equal(await setCommandPlan(db, c.id, { patch: {}, writes: [] }), false, 'finished: left as it was');
   assert.deepEqual((await listCommands(db, { limit: 1 }))[0].plan, plan);
   assert.equal(await setCommandPlan(db, 9999, plan), false, 'no such command');
+});
+
+// s1a-17: an id can be visible before a lower one (the ids come from a counter, the insert follows).
+const rawCommand = (id, at, over = {}) => ({ id, type: 'pause', body: { reason: 'x' }, by: 'ab12cd34', at, status: 'pending', result: null, appliedAt: null, ...over });
+
+test('a pending command behind an id that is not there yet is held for holdGapMs, then passed over', async () => {
+  const { db } = mongo;
+  const at = new Date('2026-12-01T12:00:00Z');
+  await db.collection('commands').insertMany([rawCommand(1, at), rawCommand(3, at)]);
+  const ids = async (nowMs, holdGapMs = 2000) => (await pendingCommands(db, { holdGapMs, nowMs })).map((c) => c.id);
+  assert.deepEqual(await ids(at.getTime()), [1], 'id 2 may still be on its way');
+  assert.deepEqual(await ids(at.getTime() + 1999), [1]);
+  assert.deepEqual(await ids(at.getTime() + 2001), [1, 3], 'a gap older than 2 s is an insert that never happened');
+  assert.deepEqual((await pendingCommands(db)).map((c) => c.id), [1, 3], 'with no hold, every pending command');
+  assert.deepEqual((await pendingCommands(db, { holdGapMs: 0, nowMs: at.getTime() })).map((c) => c.id), [1, 3]);
+});
+
+test('a lone id 2 with no id 1 is held the same way; a finished lower id is not a gap', async () => {
+  const { db } = mongo;
+  const at = new Date('2026-12-01T12:00:00Z');
+  await db.collection('commands').insertOne(rawCommand(2, at));
+  assert.deepEqual(await pendingCommands(db, { holdGapMs: 2000, nowMs: at.getTime() }), []);
+  assert.deepEqual((await pendingCommands(db, { holdGapMs: 2000, nowMs: at.getTime() + 2001 })).map((c) => c.id), [2]);
+  await db.collection('commands').insertOne(rawCommand(1, at, { status: 'applied' }));
+  assert.deepEqual((await pendingCommands(db, { holdGapMs: 2000, nowMs: at.getTime() })).map((c) => c.id), [2], 'id 1 exists, finished');
+});
+
+test('id 1 is never a gap: the first command is not held', async () => {
+  const { db } = mongo;
+  const at = new Date('2026-12-01T12:00:00Z');
+  await db.collection('commands').insertOne(rawCommand(1, at));
+  assert.deepEqual((await pendingCommands(db, { holdGapMs: 2000, nowMs: at.getTime() })).map((c) => c.id), [1]);
 });

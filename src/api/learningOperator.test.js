@@ -211,7 +211,8 @@ test('a rollback without toId is stored with the target the server resolved: dur
     assert.deepEqual(await stored({}), { toId: 'v1.0' }, 'during probation: the version it replaced');
 
     // The agent applies what the operator saw, though another version was retired since.
-    await db.collection('commands').deleteMany({});
+    // (Finished, not deleted: the agent holds a command whose lower id is missing for 2 s.)
+    await db.collection('commands').updateMany({}, { $set: { status: 'applied' } });
     await db.collection('state').updateOne({ _id: 'agent' }, { $set: { 'strategy.shadowId': null, 'strategy.probation': null } });
     await stored({});
     await db.collection('strategies').insertOne(retired('v1.8', 9, 1000));

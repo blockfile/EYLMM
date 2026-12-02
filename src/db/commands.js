@@ -25,11 +25,20 @@ async function insertCommand(db, { type, body = {}, by }) {
 // Pending commands, oldest first: they are applied in the order they were made. `types` keeps only
 // those types (the learner reads its learning_run this way); `excludeTypes` leaves some to another
 // process (the agent leaves learning_run to the learner).
-function pendingCommands(db, { types = null, excludeTypes = [] } = {}) {
+// An id comes from a counter and the insert follows, so two posts a few ms apart can show id N+1
+// before N. With `holdGapMs` > 0 the list is cut at the first command whose id - 1 does not exist
+// (in any status) and whose `at` is under `holdGapMs` before `nowMs`: the one before it may still
+// be on its way. A gap older than that is an insert that never happened, and is passed over.
+async function pendingCommands(db, { types = null, excludeTypes = [], holdGapMs = 0, nowMs = Date.now() } = {}) {
   const filter = { status: 'pending' };
   if (types) filter.type = { $in: types };
   if (excludeTypes.length) filter.type = { ...filter.type, $nin: excludeTypes };
-  return db.collection('commands').find(filter, NO_ID).sort({ id: 1 }).toArray();
+  const pending = await db.collection('commands').find(filter, NO_ID).sort({ id: 1 }).toArray();
+  if (!(holdGapMs > 0) || !pending.length) return pending;
+  const lo = Math.max(1, pending[0].id - 1);
+  const have = new Set((await db.collection('commands').find({ id: { $gte: lo, $lte: pending[pending.length - 1].id } }, { projection: { _id: 0, id: 1 } }).toArray()).map((c) => c.id));
+  const cut = pending.findIndex((c) => c.id - 1 >= 1 && !have.has(c.id - 1) && nowMs - new Date(c.at).getTime() < holdGapMs);
+  return cut === -1 ? pending : pending.slice(0, cut);
 }
 
 // Saves on a pending command what the agent is about to write for it, before it writes anything: a
