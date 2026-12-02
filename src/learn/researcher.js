@@ -3,7 +3,7 @@ const { PARAMS, applyChanges } = require('../strategy/params');
 const { getVersions } = require('../strategy/versions');
 const { costOf, timeoutCostUsd } = require('../intel/budget');
 const { callWithTimeout, describeError, pickUsage, readJsonReply } = require('../intel/claude');
-const { RESEARCH_SCHEMA, EXPLAIN_SCHEMA, validateResearch, validateExplain, MAX_DIAGNOSIS, MAX_CANDIDATES, MAX_EXPLAIN_WORDS } = require('./schema');
+const { RESEARCH_SCHEMA, EXPLAIN_SCHEMA, validateResearch, validateExplain, MAX_EXPLAIN_WORDS } = require('./schema');
 
 const MAX_TOKENS = 16000;
 const PARAM_NAMES = new Set(PARAMS.map((p) => p.name));
@@ -191,12 +191,12 @@ function createResearcher({ client, db, config, now = Date.now, log }) {
       }
       const candidates = [];
       const discarded = [];
-      r.parsed.candidates.slice(0, MAX_CANDIDATES).forEach((c, i) => {
+      r.parsed.candidates.forEach((c, i) => {
         const cand = toCandidate(c, i, inp.active, inp.ranges);
         (cand.applied.length ? candidates : discarded).push(cand);
       });
       return {
-        diagnosis: r.parsed.diagnosis.slice(0, MAX_DIAGNOSIS), candidates, discarded,
+        diagnosis: r.parsed.diagnosis, candidates, discarded,
         note: r.parsed.note_for_next_cycle, error: null, costUsd: r.costUsd,
       };
     } catch (err) {

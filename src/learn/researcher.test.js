@@ -158,7 +158,7 @@ test('each failure degrades to no Claude candidates, with a reason and the cost 
     assert.deepEqual(out.discarded, [], name);
     assert.deepEqual(out.diagnosis, [], name);
     assert.equal(out.note, '', name);
-    if (billed && name !== 'refusal' && name !== 'cut off' && name !== 'missing key') assert.ok(out.costUsd > 0, `${name} is still billed`);
+    if (billed) assert.equal(out.costUsd, costOf(okReply().usage, base.intel), `${name} is billed for its usage, exactly`);
     if (!billed) assert.equal(out.costUsd, 0, name);
   }
 });
