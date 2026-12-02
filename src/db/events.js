@@ -2,7 +2,10 @@
 const { nextSeq } = require('./counters');
 
 // `learning` (stage 2 spec 11): a version or a cycle moved on; its data is emitLearning's.
-const EVENT_TYPES = ['tick', 'decision', 'trade', 'intel', 'anomaly', 'funding', 'status', 'learning'];
+// Stage 3 (spec §A10.3): the band events. Until Task 15 gives them public views, eventView's
+// default branch serves `{}` for them, which leaks nothing.
+const EVENT_TYPES = ['tick', 'decision', 'trade', 'intel', 'anomaly', 'funding', 'status', 'learning',
+  'band_placed', 'band_removed', 'band_converted', 'band_post_failed', 'band_self_cross'];
 
 // The SSE feed (spec 8): each event gets the next `seq`; the server tails by seq. `data` is the
 // JSON the matching REST route returns for one item (already serialized: no bigint).
