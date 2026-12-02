@@ -23,11 +23,7 @@ const { REPEAT_MS, paperBalances, checkProposal, lossEffects, lossTrips, decisio
 
 const SHADOW = 'shadow';
 
-const strip = (doc) => {
-  if (!doc) return doc;
-  const { _id, ...rest } = doc;
-  return rest;
-};
+const { strip } = require('./strip');
 const timeOf = (d) => (d === null || d === undefined ? null : new Date(d).getTime());
 
 // A stored version as the shadow's runtime view, validated on read (spec 3.1) against `ranges`:

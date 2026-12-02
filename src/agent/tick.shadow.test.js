@@ -18,6 +18,7 @@ const { baselineParams, withParam, diffParams } = require('../strategy/params');
 const { ensureBaseline, insertCandidate, setVersionStatus, getVersion, strategyStateOf } = require('../strategy/versions');
 const { seedShadow } = require('./shadow');
 const { createAgent } = require('./tick');
+const { rollbackDueOf } = require('./commandShared');
 const { startMongo } = require('../../test/helpers/mongo');
 const { fakeClock } = require('../../test/helpers/clock');
 const { TRADING_KEY, liveWorld, liveConfig, quietLog } = require('../../test/helpers/liveWorld');
@@ -37,7 +38,6 @@ test.after(async () => { await mongo.stop(); });
 const fresh = async () => { await db.dropDatabase(); await ensureIndexes(db); };
 const failing = (d) => d.checks.filter((c) => !c.ok).map((c) => c.code);
 const reasons = async (type) => (await db.collection('events').find({ type }).toArray()).map((e) => e.data.reason);
-const rollbackDueOf = (state) => (state.strategy && state.strategy.rollbackDue) || null;
 
 // Fault injection in the driver: the next `method` call on collection `name` whose arguments pass
 // `when` throws, once. (The driver's findOne calls find, so `when` picks the query.) → restore().

@@ -2,6 +2,7 @@
 const { getState, patchState } = require('../db/state');
 const { emitStatus, applyRollback } = require('./commands');
 const { strategyForVersion } = require('./shadow');
+const { rollbackDueOf } = require('./commandShared');
 const { PARAMS, baselineParams, widenings, validateParams, strategyOf } = require('../strategy/params');
 const { getVersion, versionsWithStatus, setVersionStatus, strategyStateOf, BASELINE_ID } = require('../strategy/versions');
 
@@ -10,8 +11,6 @@ const { getVersion, versionsWithStatus, setVersionStatus, strategyStateOf, BASEL
 // loaded each tick, the shadow version's view, and the rollback a loss limit made due during
 // probation.
 
-// Stage 2 spec 4.3: the rollback a loss limit made due during probation, stored in state.strategy.
-const rollbackDueOf = (state) => (state && state.strategy && state.strategy.rollbackDue) || null;
 // The stage 1 environment variables that seed v1.0's params (stage 2 spec 3.1).
 const STAGE1_ENV = Object.freeze({
   edgeBps: 'EDGE_BPS', refHalflifeMin: 'REF_HALFLIFE_MIN', targetTokenPct: 'TARGET_TOKEN_PCT',
@@ -211,4 +210,4 @@ function createStrategyRuntime({ db, config, log, now }) {
   return { setBaseline, reconcileVersions, loadStrategy, strategyView, loadShadow, rollbackIfDue };
 }
 
-module.exports = { createStrategyRuntime, baselineWarnings, rollbackDueOf };
+module.exports = { createStrategyRuntime, baselineWarnings };

@@ -1,7 +1,7 @@
 'use strict';
 const { getVersions, versionsWithStatus, strategyStateOf, rangesAround, checkVersionParams, rollbackRefusal, BASELINE_ID } = require('../strategy/versions');
 const { switchesSideOn } = require('../strategy/params');
-const { STRATEGY_TYPES, refuse, actor } = require('./commandShared');
+const { STRATEGY_TYPES, refuse, actor, rollbackDueOf } = require('./commandShared');
 
 // The strategy commands' planner (stage 2 spec 4.1, 4.3, 9), for commands.js: the plan each
 // strategy command makes from the state and the version documents, the replay of a plan saved
@@ -13,8 +13,6 @@ const timeOf = (d) => (d ? new Date(d).getTime() : 0);
 // same time); `extra` is what setVersionStatus sets with it (a `reason`).
 const move = (v, to, at, extra = {}) => ({ id: v._id, from: v.status, to, extra: { ...extra, at } });
 
-// The rollback a loss limit made due during probation (stage 2 spec 4.3, state.strategy.rollbackDue).
-const rollbackDueOf = (state) => (state && state.strategy && state.strategy.rollbackDue) || null;
 // While it is due, nothing may end the probation or replace the version but the rollback itself
 // (final review item 2): a pass would end the probation the rollback needs, an activation would
 // start another on top of the breaching version.

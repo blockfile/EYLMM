@@ -6,8 +6,7 @@ const { clampLimits, runtimeLimitsOf } = require('../risk/limits');
 const { emitStatus, corruptLimitsPause } = require('./commands');
 const { lossEffects, lossTrips } = require('./checkContext');
 const { strategyStateOf } = require('../strategy/versions');
-const { rollbackDueOf } = require('./strategyRuntime');
-const { rebaselineExpired, commandIdsOf } = require('./commandShared');
+const { rebaselineExpired, commandIdsOf, rollbackDueOf } = require('./commandShared');
 
 // What the agent writes itself from its runtime limits, for tick.js: the stored limits re-clamped
 // to the environment at start, the pause or kill a loss limit trips (with the rollback it makes

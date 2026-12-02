@@ -14,11 +14,7 @@ const { emitStatus } = require('./commands');
 
 const BOOKED_KEEP = 50; // the live row remembers the ids of the trades it booked last
 
-const strip = (doc) => {
-  if (!doc) return doc;
-  const { _id, ...rest } = doc;
-  return rest;
-};
+const { strip } = require('./strip');
 
 // One per agent. init() gives it the pool and the self-rebate share (setPool) before anything is
 // booked. → the functions tick.js calls, and settleHook for applyCommands (null with no trading key).

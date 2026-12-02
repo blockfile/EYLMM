@@ -20,6 +20,9 @@ function actor(by) {
   return typeof by === 'string' && OPERATOR_BY.test(by) ? 'operator' : 'unknown';
 }
 
+// The rollback a loss limit made due during probation (stage 2 spec 4.3), stored in state.strategy.
+const rollbackDueOf = (state) => (state && state.strategy && state.strategy.rollbackDue) || null;
+
 // A re-baseline flag (state.rebaseline.<kind>: { commandIds, at, modes }) waits for a mode's next
 // valuation, and for no longer than this after the latest resume that asked for it: a mode switched
 // on months later would otherwise forgive the drawdown it built while dormant (s1b-46).
@@ -32,4 +35,4 @@ function rebaselineExpired(flag, nowMs) {
 // The resume commands a flag stands for: `commandIds`, or the old single `commandId`.
 const commandIdsOf = (flag) => (Array.isArray(flag.commandIds) ? flag.commandIds : [flag.commandId]);
 
-module.exports = { STRATEGY_TYPES, LEARNER_TYPES, REBASELINE_MAX_AGE_MS, rawOf, refuse, actor, rebaselineExpired, commandIdsOf };
+module.exports = { STRATEGY_TYPES, LEARNER_TYPES, REBASELINE_MAX_AGE_MS, rawOf, refuse, actor, rebaselineExpired, commandIdsOf, rollbackDueOf };

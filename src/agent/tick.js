@@ -27,7 +27,8 @@ const { applyCommands, modeOf, fundingLive, emitStatus } = require('./commands')
 const { recover } = require('./recover');
 const { runShadow } = require('./shadow');
 const { REPEAT_MS, checkProposal, decisionSig } = require('./checkContext');
-const { createStrategyRuntime, baselineWarnings, rollbackDueOf } = require('./strategyRuntime');
+const { createStrategyRuntime, baselineWarnings } = require('./strategyRuntime');
+const { rollbackDueOf } = require('./commandShared');
 const { createLimitEffects } = require('./limitEffects');
 const { createPendingTrades } = require('./pendingTrades');
 const { createMarketStep } = require('./marketStep');
@@ -51,11 +52,7 @@ class LockLostError extends Error {
   }
 }
 
-const strip = (doc) => {
-  if (!doc) return doc;
-  const { _id, ...rest } = doc;
-  return rest;
-};
+const { strip } = require('./strip');
 const isBarred = (err) => err instanceof BarredError || (err instanceof SendError && err.code === 'barred');
 const publicPool = (p) => ({
   token: p.token, poolId: p.poolId, hook: p.hook, quote: p.quote, quoteIsNative: p.quoteIsNative, quoteIsCurrency0: p.quoteIsCurrency0,
@@ -165,6 +162,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     for (const w of baselineWarnings(config, v1.params)) log.warn(w);
     setBaseline(v1Ranges, v1);
     installAllowlist(allowlist);
+    // Each module keeps its own copy of poolInfo (and the booking module the rebate share): set here
+    // once, in one synchronous run, and never reassigned. Keep it that way, or the copies drift.
     setBookingPool(info, rebateShare);
     setMarketPool(info);
     poolInfo = info;

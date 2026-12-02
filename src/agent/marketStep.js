@@ -31,11 +31,7 @@ const { paperBalances } = require('./checkContext');
 
 const DAY_MS = 86_400_000;
 
-const strip = (doc) => {
-  if (!doc) return doc;
-  const { _id, ...rest } = doc;
-  return rest;
-};
+const { strip } = require('./strip');
 // The engine settings Claude is shown: config.engine with the active version's knobs in place of
 // the environment's (stage 2 spec 3.2). Same keys as stage 1, so the baseline's input is unchanged.
 const engineFor = (engine, view) => ({ ...engine, refHalflifeMin: view.refHalflifeMin, edgeBps: view.edgeBps, targetTokenPct: view.targetTokenPct });
