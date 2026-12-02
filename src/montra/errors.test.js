@@ -127,3 +127,48 @@ test('decodeRevert unwraps UnexpectedRevertBytes and WrappedError, and keeps the
   const opaque = ALL_ERRORS.encodeErrorResult('UnexpectedRevert', ['0xdeadbeef']);
   assert.equal(decodeRevert(opaque).name, 'UnexpectedRevert');
 });
+
+// The sequencer's own words (geth's), as the Montra RPC passes them on since its docs of 2026-12-03.
+const sequencer = (message) => new RpcError({ code: -32000, message });
+
+test('the sequencer\'s own refusals (-32000, no data.montra) are read by their message', () => {
+  const low = explainRefusal(sequencer('nonce too low: address 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A, tx: 0 state: 3'));
+  assert.deepEqual({ action: low.action, code: low.code, next: low.next }, { action: 'use-next', code: 'nonce-low', next: 3 });
+  const high = explainRefusal(sequencer('nonce too high: address 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A, tx: 9 state: 7'));
+  assert.deepEqual({ action: high.action, code: high.code, next: high.next }, { action: 'use-next', code: 'nonce-high', next: 7 });
+  const bare = explainRefusal(sequencer('nonce too low'));
+  assert.equal(bare.action, 'permanent');
+  assert.match(bare.message, /without a usable next nonce/);
+  assert.equal(bare.next, undefined);
+  const fee = explainRefusal(sequencer('max fee per gas less than block base fee: address 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A, maxFeePerGas: 1000000000, baseFee: 1500000000'));
+  assert.equal(fee.action, 'raise-fee');
+  assert.equal(fee.need, 3_000_000_000n);
+  assert.equal(explainRefusal(sequencer('insufficient funds for gas * price + value: address 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A have 0 want 21000000000000')).action, 'funds');
+  const gas = explainRefusal(sequencer('intrinsic gas too low: have 20000, want 21000'));
+  assert.deepEqual({ action: gas.action, code: gas.code }, { action: 'permanent', code: 'gas-low' });
+  assert.equal(explainRefusal(sequencer('already known')).action, 'reconcile');
+});
+
+test('an RPC that does not send (read-only, public-rpc, -32601, or its own words) is off: nothing was sent', () => {
+  for (const err of [
+    refusal({ montra: 'public-rpc' }),
+    refusal({ montra: 'read-only' }),
+    new RpcError({ code: -32601, message: 'the method eth_sendRawTransaction does not exist/is not available' }),
+    new RpcError({ code: -32000, message: 'this RPC no longer sends transactions' }),
+  ]) {
+    const r = explainRefusal(err);
+    assert.equal(r.action, 'off', err.message);
+    assert.match(r.message, /MONTRA_RPC_URL/);
+  }
+});
+
+test('an answer that may have been taken stays unknown, whatever it is called', () => {
+  for (const err of [
+    refusal({ montra: 'unsure' }),
+    refusal({ montra: 'not-taken' }),
+    new RpcError({ code: -32005, message: 'sends are refused for 30 s after five unsure answers' }),
+    sequencer('no answer in time; last error: nonce too low: address 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A, tx: 0 state: 3'),
+  ]) {
+    assert.equal(explainRefusal(err).action, 'unknown', err.message);
+  }
+});

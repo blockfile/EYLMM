@@ -399,3 +399,51 @@ test('maybeSent is true when a first send times out and then is refused, and for
   const u = setup({ lookup: () => null, sendHandler: (raw, n) => { if (n === 1) throw new Error('timeout'); throw refuse({ montra: 'nonce-low', next: 1 }); } });
   await assert.rejects(u.sender.send({ wallet: u.wallet, tx: { to: TO, gasLimit: 21000n } }), (e) => e.action === 'unconfirmed' && e.maybeSent === true);
 });
+
+// The sequencer's own refusals, passed on by the RPC in its words (Montra's docs of 2026-12-03).
+const NONCE_LOW_3 = () => new RpcError({ code: -32000, message: 'nonce too low: address 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A, tx: 0 state: 3' });
+
+test('a fresh send refused \'nonce too low … state: 3\' re-signs at nonce 3 and lands', async () => {
+  const { sender, sent, wallet } = setup({ sendHandler: (raw, n) => { if (n === 1) throw NONCE_LOW_3(); return keccak256(raw); } });
+  const out = await sender.send({ wallet, tx: { to: TO, gasLimit: 21000n } });
+  assert.equal(sent.length, 2);
+  assert.equal(Transaction.from(sent[1]).nonce, 3);
+  assert.equal(out.nonce, 3);
+});
+
+test('a fresh send under the base fee re-signs at twice the base fee in the message', async () => {
+  const underBase = () => new RpcError({ code: -32000, message: 'max fee per gas less than block base fee: address 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A, maxFeePerGas: 1000000000, baseFee: 1500000000' });
+  const { sender, sent, wallet } = setup({ sendHandler: (raw, n) => { if (n === 1) throw underBase(); return keccak256(raw); } });
+  await sender.send({ wallet, tx: { to: TO, gasLimit: 21000n } });
+  assert.equal(sent.length, 2);
+  assert.equal(Transaction.from(sent[1]).nonce, 0);
+  assert.equal(Transaction.from(sent[1]).maxFeePerGas, 3_000_000_000n);
+});
+
+test('a resend refused \'nonce too low … state: 3\' is never re-signed', async () => {
+  // resend() has no way to re-sign: the refusal comes back as it is, marked maybe sent, and the
+  // caller (steps.js settleHeld) keeps the step held for the receipt or the two-phase drop rule.
+  const { sender, sent, wallet } = setup({ sendHandler: () => { throw NONCE_LOW_3(); }, lookup: () => null });
+  await assert.rejects(sender.resend({ address: wallet.address, raw: '0x02', hash: '0xh', nonce: 0 }), (e) => e instanceof SendError && e.action === 'use-next' && e.maybeSent === true);
+  assert.equal(sent.length, 1);
+});
+
+test('a first send answered public-rpc (the RPC no longer sends) is off, with maybeSent false', async () => {
+  const { sender, sent, wallet } = setup({ sendHandler: () => { throw refuse({ montra: 'public-rpc' }); } });
+  await assert.rejects(sender.send({ wallet, tx: { to: TO, gasLimit: 21000n } }), (e) => e instanceof SendError && e.action === 'off' && e.maybeSent === false && /MONTRA_RPC_URL/.test(e.message));
+  assert.equal(sent.length, 1, 'not retried');
+});
+
+test('the 30 s hold as a limit waits retryAfter and sends the identical bytes', async () => {
+  const { sender, sent, sleeps, wallet } = setup({ sendHandler: (raw, n) => { if (n === 1) throw refuse({ montra: 'limit', scope: 'all-minute', retryAfter: 30 }); return keccak256(raw); } });
+  await sender.send({ wallet, tx: { to: TO, gasLimit: 21000n } });
+  assert.ok(sleeps.includes(30_000));
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1], sent[0]);
+});
+
+test('a may-have answer is never followed by different bytes', async () => {
+  const { sender, sent, wallet } = setup({ sendHandler: () => { throw refuse({ montra: 'unsure' }); } });
+  await assert.rejects(sender.send({ wallet, tx: { to: TO, gasLimit: 21000n } }), (e) => e instanceof SendError && e.action === 'unknown' && e.maybeSent === true);
+  assert.equal(sent.length, 1);
+});

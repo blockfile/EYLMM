@@ -39,8 +39,33 @@ function usableNonce(v) {
 const NO_NONCE = (code) => ({
   action: 'permanent',
   code,
-  message: `Montra refused the nonce (${code}) without a usable next nonce; check the account before retrying.`,
+  message: `The RPC refused the nonce (${code}) without a usable next nonce; check the account before retrying.`,
 });
+
+// The sequencer's own refusals, passed on in its words (docs 2026-12-03 2507): geth's messages, the five
+// Montra's site reads the same way for a wallet on another RPC, plus "already known". Each says the
+// sequencer did not take the bytes ("already known": it has them). Read only for code -32000, with no
+// data.montra, and only at the start of the message, so an answer that quotes one stays unknown.
+const SEQUENCER = [
+  [/^nonce too (low|high)\b/i, (m, msg) => {
+    const code = `nonce-${m[1].toLowerCase()}`;
+    const next = usableNonce((/\bstate:\s*(\d+)/i.exec(msg) || [])[1]);
+    return next === undefined ? NO_NONCE(code) : { action: 'use-next', code, next, message: `The sequencer refused the nonce (${code}); re-signing at ${next}.` };
+  }],
+  [/^max fee per gas less than block base fee\b/i, (m, msg) => {
+    const base = parseUint((/\bbaseFee:\s*(\d+)/i.exec(msg) || [])[1]);
+    // Twice the base fee: the sender's own rule (send/fees.js feeFieldsFromBase).
+    return base ? { action: 'raise-fee', code: 'fee-low', need: 2n * base, message: 'The fee cap is under the base fee; raising it.' }
+      : { action: 'permanent', code: 'fee-low', message: 'The sequencer refused the fee cap without a usable base fee; check the fee settings before retrying.' };
+  }],
+  [/^insufficient funds for gas \* price \+ value\b/i, () => ({ action: 'funds', code: 'funds', message: 'The wallet cannot pay for this transaction; top it up.' })],
+  [/^intrinsic gas too low\b/i, () => ({ action: 'permanent', code: 'gas-low', message: 'The sequencer refused the gas limit (gas-low); fix the gas limit for this transaction.' })],
+  [/^already known\b/i, () => ({ action: 'reconcile', code: 'already-known', message: 'The sequencer already has these bytes; waiting for them to land.' })],
+];
+
+// The send RPC will not send at all: Montra's site knows 'read-only' and 'public-rpc', and -32601 for a
+// method an RPC does not serve. Nothing was sent, and nothing will be through this RPC.
+const NO_SENDS = /^this RPC (is read-only|no longer (sends transactions|serves wallets))/i;
 
 function hexFrom(data) {
   if (typeof data === 'string' && /^0x[0-9a-fA-F]{8,}$/.test(data)) return data;
@@ -86,6 +111,14 @@ function explainRefusalUnsafe(err) {
   const code = d.montra;
   if (err && err.code === 429) return { action: 'wait', code: 'http-429', retryAfterSec: Number(d.retryAfter) || 2, message: 'The RPC is rate-limiting this server.' };
   if (WAIT.has(code)) return { action: 'wait', code, retryAfterSec: Number(d.retryAfter) || 5, message: `Montra RPC is holding sends (${code}).` };
+  const said = String((err && err.message) || '').trim();
+  if (code === 'read-only' || code === 'public-rpc' || (err && err.code === -32601) || (code === undefined && NO_SENDS.test(said))) {
+    return {
+      action: 'off',
+      code: code || (err.code === -32601 ? 'no-send-method' : /serves wallets/i.test(said) ? 'public-rpc' : 'read-only'),
+      message: 'The send RPC does not send transactions; nothing was sent. Point MONTRA_RPC_URL at another Elysium RPC (Elysium\'s own: https://rpc.elysium.kinetiq.xyz) and restart the agent.',
+    };
+  }
   switch (code) {
     case 'nonce-low':
     case 'nonce-high': {
@@ -119,14 +152,24 @@ function explainRefusalUnsafe(err) {
     default:
       if (PERMANENT.has(code)) return { action: 'permanent', code, message: `Montra refused this transaction permanently (${code}).` };
   }
+  if (code === undefined && err && err.code === -32000) {
+    for (const [re, read] of SEQUENCER) {
+      const m = re.exec(said);
+      if (m) return read(m, said);
+    }
+  }
   const revert = decodeRevert(data);
   if (revert) return { action: 'revert', code: code || 'revert', revert, message: revert.message };
-  // Docs 2218: "While sending is switched off, every send answers -32003." With no data.montra
-  // (scope, the other -32003, has one) it is that answer, and like every refusal but not-posted
-  // it sent nothing. Never unknown, which is read as "may have been posted".
+  // Montra's 2026-11-27 docs (old docs 2218): "While sending is switched off, every send answers
+  // -32003." With no data.montra (scope, the other -32003, has one) it is that answer, and like every
+  // refusal but not-posted it sent nothing. Never unknown, which is read as "may have been posted".
   if (err && err.code === -32003 && !code) {
-    return { action: 'off', code: 'off', message: 'Montra has sending switched off (-32003); nothing was sent. Press Resume once its /health shows sends enabled.' };
+    return { action: 'off', code: 'off', message: 'The send RPC answered -32003 with no code (Montra\'s 2026-11-27 docs: sending switched off); nothing was sent.' };
   }
+  // Anything else may have been sent: Montra's "may have" answers (no answer in time, a connection
+  // cut mid-answer, and its 30 s hold after five of them when it does not say when) have no
+  // documented shape (docs 2026-12-03 2509). The sender then never signs different bytes, and reads
+  // the receipt or the nonce before it sends the same bytes again.
   return { action: 'unknown', code, message: (err && err.message) || 'Unknown RPC error' };
 }
 
