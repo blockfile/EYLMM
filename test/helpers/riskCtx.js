@@ -1,5 +1,7 @@
 'use strict';
 // A riskCtx that passes every check. Tests override one field to make one check fail.
+const { CLEAR_CROSS } = require('../../src/bands/selfCross');
+
 const E18 = 10n ** 18n;
 const NOW_MS = Date.UTC(2026, 11, 1, 15, 30);
 const BLOCK_TIME = NOW_MS / 1000;
@@ -33,7 +35,8 @@ function riskCtx(over = {}) {
     balances: { quoteRaw: 50n * E18, tokenRaw: 50000n * E18, hypeRaw: 50n * E18 },
     gasReserveHype: 5n * 10n ** 16n,
     quoteIsNative: true,
-    bandInRange: false,
+    tradingCapitalQuote: 100,
+    bandCross: CLEAR_CROSS,
   };
   const out = { ...base, ...over };
   for (const k of ['poolRead', 'proposal', 'limits', 'state', 'effective', 'balances']) out[k] = { ...base[k], ...(over[k] || {}) };

@@ -118,7 +118,7 @@ function trades_per_hour(ctx) {
 
 function trade_size(ctx) {
   const code = 'trade_size';
-  const capital = num(ctx.capitalQuote);
+  const capital = num(ctx.tradingCapitalQuote); // the trading part (stage 3 spec §A8.2)
   const pct = num(ctx.limits.maxTradePct);
   const amount = num(ctx.proposal.amountInQuote);
   if (!finite(capital, pct, amount) || !(capital > 0) || amount < 0) return fail(code, 'capital or size unknown');
@@ -166,7 +166,7 @@ function volume_share(ctx) {
 function net_buy(ctx) {
   const code = 'net_buy';
   if (ctx.proposal.action !== 'buy') return pass(code, 'a sale reduces net buying');
-  const capital = num(ctx.capitalQuote);
+  const capital = num(ctx.tradingCapitalQuote); // the trading part (stage 3 spec §A8.2)
   const amount = num(ctx.proposal.amountInQuote);
   const net = num(ctx.netBuy24hQuote) + amount;
   const pct = num(ctx.limits.maxNetBuyPct24h);
@@ -243,9 +243,16 @@ function state(ctx) {
   return pass(code, s);
 }
 
-// Stage 3 sets bandInRange when one of our bands covers the current tick. Stage 1 passes false.
+// Stage 3 spec §A5.9: ctx.bandCross is bandCross's answer for this proposal against every counted
+// own band (src/bands/selfCross.js). Not known, or not given, fails closed.
 function band_in_range(ctx) {
-  return ctx.bandInRange ? fail('band_in_range', 'one of our bands covers the current tick') : pass('band_in_range', 'no band in range');
+  const code = 'band_in_range';
+  const c = ctx.bandCross;
+  if (!c || c.known !== true) return fail(code, `own band state unknown: ${(c && c.why) || 'not given'}`);
+  if (c.inside) return fail(code, `the price is inside own band #${c.bandId}`);
+  if (c.behind) return fail(code, `own band #${c.bandId} is within ${c.h} spacing(s) behind the price`);
+  if (c.reaches) return fail(code, `post-trade tick ${c.postTick} reaches own band #${c.bandId}'s guard at ${c.edge}`);
+  return pass(code, c.count ? `clear of ${c.count} own bands` : 'no own bands');
 }
 
 const CHECKS = Object.freeze({

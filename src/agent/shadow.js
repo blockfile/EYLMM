@@ -141,6 +141,8 @@ async function decide({ db, config, poolInfo, read, readAt, effective, strategy,
   const checks = await checkProposal({
     db, config, poolInfo, mode: SHADOW, versionId, read, readAt, now, proposal, limits, state: shadowStateOf(row), effective,
     capitalQuote: val.capitalQuote, portfolio: row, balances, stateTable: strategy.table,
+    // Until the band runtime is wired in (stage 3 Task 13): no bands, so the whole row trades.
+    guard: { known: true, why: null, bands: [] }, tradingCapitalQuote: val.capitalQuote,
   });
   const checked = keepEffects(row, checks.effects || [], nowMs);
   if (!checks.ok) return writeOnce(db, checked, { ...base, proposal, checks: checks.results, outcome: 'blocked' }, nowMs);

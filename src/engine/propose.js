@@ -70,4 +70,15 @@ async function buildProposal({ rpc, poolInfo, poolRead, signal, balances, engine
   return tradeProposal({ signal, poolRead, poolInfo, order, expectedOutRaw, engine });
 }
 
-module.exports = { buildProposal, waitProposal, orderSize, minOutOf, tradeProposal };
+// Stage 3 spec §A5.6 step 4: the proposal again at a smaller amount, quoted at the read's block, its
+// reason marked "; fit to own bands". `proposal` stands in for the signal (action, reason, d, t,
+// state). → the new proposal.
+async function requoteProposal({ rpc, poolInfo, poolRead, proposal, amountInRaw, engine }) {
+  const side = proposal.action;
+  const amountInQuote = side === 'buy' ? toNum(amountInRaw, poolInfo.quoteDecimals) : toNum(amountInRaw, poolInfo.tokenDecimals) * poolRead.mid;
+  const expectedOutRaw = await quoteExactInAt(rpc, poolInfo, { side, amountInRaw, blockTag: poolRead.blockNumber });
+  const out = tradeProposal({ signal: proposal, poolRead, poolInfo, order: { amountInRaw, amountInQuote }, expectedOutRaw, engine });
+  return { ...out, reason: `${proposal.reason}; fit to own bands` };
+}
+
+module.exports = { buildProposal, waitProposal, orderSize, minOutOf, tradeProposal, requoteProposal };

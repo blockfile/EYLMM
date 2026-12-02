@@ -136,3 +136,23 @@ test('orderSize: a sell sized exactly at MIN_TRADE_QUOTE is not refused for the 
   assert.equal(r.wait, undefined);
   assert.ok(r.amountInRaw > 0n);
 });
+
+{
+  const { requoteProposal } = require('./propose');
+  const { poolInfoFixture: fixture, routerRpc: router } = require('../../test/helpers/poolFixture');
+  const RQ_E18 = 10n ** 18n;
+  test('requoteProposal re-quotes a smaller amount at the read\'s block and says it was fit to own bands', async () => {
+    const { rpc, quotes } = router({ quote: (side, amountIn) => amountIn * 990n });
+    const read = { blockNumber: 4242, blockTime: 1_800_000_000, mid: 0.001, totalFee: 10000, buyFee: 10000 };
+    const p = { action: 'buy', reason: 'd -2.00% beyond t 1.00%, skew 0.00', d: -0.02, t: 0.01, amountInRaw: 12n * RQ_E18, amountInQuote: 12, expectedOutRaw: 11880n * RQ_E18, minOutRaw: 0n, impactBps: 0, blockNumber: 4242, blockTime: 1_800_000_000, state: 'calm', feePips: 10000 };
+    const out = await requoteProposal({ rpc, poolInfo: fixture(), poolRead: read, proposal: p, amountInRaw: 5n * RQ_E18, engine: { slippageBps: 50 } });
+    assert.equal(BigInt(quotes[0].blockTag), 4242n);
+    assert.equal(out.action, 'buy');
+    assert.equal(out.amountInRaw, 5n * RQ_E18);
+    assert.equal(out.amountInQuote, 5);
+    assert.equal(out.expectedOutRaw, 4950n * RQ_E18);
+    assert.equal(out.minOutRaw, (4950n * RQ_E18 * 9950n) / 10000n);
+    assert.equal(out.reason, 'd -2.00% beyond t 1.00%, skew 0.00; fit to own bands');
+    assert.equal(out.feePips, 10000);
+  });
+}

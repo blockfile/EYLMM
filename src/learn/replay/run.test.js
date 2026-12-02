@@ -340,3 +340,12 @@ test('malformed inputs are refused: scoredFrom must be a step index, a prepared 
   for (const startTokenPct of [undefined, null, -1, 101, '50']) assert.throws(() => run({ startTokenPct }), /startTokenPct/, String(startTokenPct));
   assert.equal(run({ scoredFrom: 10 }).scoredSteps, 0, 'scoredFrom = steps.length: all warm-up, nothing scored');
 });
+
+test('the replay sizes on its whole row as the trading part and passes an empty, known band guard (stage 3 re-review N1)', () => {
+  const r = replay(stepsFrom(stepMids(2 * H, H, 0.97)));
+  assert.ok(fillsOf(r).length > 0, 'it trades as before');
+  // Without tradingCapitalQuote every replayed proposal would fail trade_size ("capital or size
+  // unknown"), and without a cross band_in_range would fail: neither ever does.
+  const failing = r.trace.flatMap((e) => e.failing || []);
+  for (const code of ['trade_size', 'band_in_range']) assert.ok(!failing.includes(code), `${code} failed in the replay`);
+});

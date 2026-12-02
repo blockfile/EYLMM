@@ -13,6 +13,7 @@ const { paperBalances, lossEffects, lossTrips } = require('../../agent/checkCont
 const { newPortfolio, applyFill, valuation, rollDay, utcDay } = require('../../exec/portfolio');
 const { paperLegs, paperReverts } = require('../../exec/paper');
 const { quoteOut, MIN_SQRT_PRICE, MAX_SQRT_PRICE } = require('./impact');
+const { CLEAR_CROSS } = require('../../bands/selfCross');
 
 // Spec 7.3 and 7.4: one strategy version over one recorded segment, through the agent's own pure
 // functions, called in the order of the agent's tick (src/agent/tick.js, steps 5 to 12).
@@ -401,7 +402,8 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
     }
 
     // 12. Propose, check, and send the paper fill on its way. The pool read the proposal and the
-    // checks see: stale_data, anti_snipe and band_in_range pass by construction (spec 7.3 step 6).
+    // checks see: stale_data and anti_snipe pass by construction (spec 7.3 step 6), and
+    // band_in_range passes: the replay has no bands.
     const poolRead = { blockNumber: i, blockTime: t, mid: step.mid, totalFee: totalFeeOf(step), buyFee: totalFeeOf(step), earlyBuyFeeUntil: 0 };
     const signal = decideSignal({
       mid: step.mid, ref, totalFee: totalFeeOf(step), capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare,
@@ -435,7 +437,10 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
       balances: paperBalances(portfolio, { poolInfo: { quoteIsNative }, config }),
       gasReserveHype: config.gas.reserveHype,
       quoteIsNative,
-      bandInRange: false,
+      // Stage 3 (re-review N1): the replay has no bands (D14), so its whole row is the trading part
+      // and its guard is known and empty.
+      tradingCapitalQuote: val.capitalQuote,
+      bandCross: CLEAR_CROSS,
       stateTable: strategy.table,
     });
     trip(checks.effects, nowMs);

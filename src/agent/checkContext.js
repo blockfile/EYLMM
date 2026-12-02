@@ -3,6 +3,7 @@ const { runChecks } = require('../risk');
 const { CHECKS } = require('../risk/checks');
 const { tradeStats } = require('../db/trades');
 const { poolVolumeSince } = require('../db/swaps');
+const { bandCross } = require('../bands/selfCross');
 
 // The risk side of step 12, written once for the active version's trade (tick.js) and the
 // shadow's (shadow.js), so the shadow runs every check on the same kind of inputs (stage 2 spec
@@ -24,9 +25,12 @@ function paperBalances(row, { poolInfo, config }) {
 // only when one is given (the shadow's; paper and live count every version's). `state` holds the
 // pauses and kill the `paused` check reads, `portfolio` the peak and day start, and `stateTable`
 // is the table of the version that made the proposal. stale_data measures from the successful pool
-// read (readAt) to now(), read here at check time (final review item 14). → runChecks' result.
+// read (readAt) to now(), read here at check time (final review item 14). `guard` is the band
+// runtime's `guardFor(mode)`, read after step 12a (stage 3 spec §A5.2); `tradingCapitalQuote` sizes
+// trade_size and net_buy, `capitalQuote` (the total) the loss limits. → runChecks' result.
 async function checkProposal({
-  db, config, poolInfo, mode, versionId = null, read, readAt, now, proposal, limits, state, effective, capitalQuote, portfolio, balances, stateTable,
+  db, config, poolInfo, mode, versionId = null, read, readAt, now, proposal, limits, state, effective, capitalQuote, tradingCapitalQuote, portfolio, balances,
+  stateTable, guard = null,
 }) {
   const stats = await tradeStats(db, { mode, versionId, blockTimeNow: read.blockTime, quoteDecimals: poolInfo.quoteDecimals });
   const vol = await poolVolumeSince(db, read.blockTime - 3600);
@@ -35,7 +39,9 @@ async function checkProposal({
     lastBuyAt: stats.lastBuyAt, lastSellAt: stats.lastSellAt, lastTradeAt: stats.lastTradeAt, tradesLastHour: stats.tradesLastHour,
     poolVol60mQuote: vol.poolVolQuote, ourVol60mQuote: stats.ourVol60mQuote, ourImpact60mBps: stats.ourImpact60mBps, netBuy24hQuote: stats.netBuy24hQuote,
     capitalQuote, peakCapitalQuote: portfolio.peakCapitalQuote, dayStartCapitalQuote: portfolio.dayStartCapitalQuote,
-    balances, gasReserveHype: config.gas.reserveHype, quoteIsNative: poolInfo.quoteIsNative, bandInRange: false, stateTable,
+    balances, gasReserveHype: config.gas.reserveHype, quoteIsNative: poolInfo.quoteIsNative,
+    tradingCapitalQuote, bandCross: bandCross({ proposal, read, poolInfo, guard, settings: config.bands }),
+    stateTable,
   });
 }
 

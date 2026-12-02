@@ -352,6 +352,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     const checks = await checkProposal({
       db, config, poolInfo, mode, read, readAt: m.readAt, now, proposal, limits: runtimeLimitsOf(state), state, effective,
       capitalQuote: val.capitalQuote, portfolio, balances, stateTable: strategy.view.table,
+      // Until the band runtime is wired in (stage 3 Task 13): no bands, so the whole row trades.
+      guard: { known: true, why: null, bands: [] }, tradingCapitalQuote: val.capitalQuote,
     });
     await applyEffects(checks.effects || [], { mode, nowMs });
     if (!checks.ok) {

@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const C = require('./checks');
 const { riskCtx, ago, NOW_MS, BLOCK_TIME, E18 } = require('../../test/helpers/riskCtx');
+const { CLEAR_CROSS } = require('../bands/selfCross');
 
 const ok = (r, code) => {
   assert.equal(r.code, code);
@@ -106,7 +107,7 @@ test('trade_size: exactly 5% of capital passes, a hair more blocks', () => {
 test('trade_size: MAX_TRADE_QUOTE caps below the percentage; no capital blocks', () => {
   ok(C.trade_size(riskCtx({ proposal: { amountInQuote: 2 }, limits: { maxTradeQuote: 2 } })), 'trade_size');
   blocked(C.trade_size(riskCtx({ proposal: { amountInQuote: 3 }, limits: { maxTradeQuote: 2 } })), 'trade_size');
-  blocked(C.trade_size(riskCtx({ capitalQuote: 0 })), 'trade_size');
+  blocked(C.trade_size(riskCtx({ tradingCapitalQuote: 0 })), 'trade_size');
 });
 
 // price_impact
@@ -147,15 +148,15 @@ test('volume_share: a negative or unknown volume cannot shrink the share', () =>
 
 // net_buy
 test('net_buy: a buy landing exactly on 20% of capital passes; 0.001 more blocks', () => {
-  ok(C.net_buy(riskCtx({ capitalQuote: 1000, netBuy24hQuote: 150, proposal: { amountInQuote: 50 } })), 'net_buy');
-  blocked(C.net_buy(riskCtx({ capitalQuote: 1000, netBuy24hQuote: 150, proposal: { amountInQuote: 50.001 } })), 'net_buy');
+  ok(C.net_buy(riskCtx({ tradingCapitalQuote: 1000, netBuy24hQuote: 150, proposal: { amountInQuote: 50 } })), 'net_buy');
+  blocked(C.net_buy(riskCtx({ tradingCapitalQuote: 1000, netBuy24hQuote: 150, proposal: { amountInQuote: 50.001 } })), 'net_buy');
 });
 test('net_buy: at the cap even a tiny buy is blocked', () => {
-  blocked(C.net_buy(riskCtx({ capitalQuote: 1000, netBuy24hQuote: 200, proposal: { amountInQuote: 0.0001 } })), 'net_buy');
+  blocked(C.net_buy(riskCtx({ tradingCapitalQuote: 1000, netBuy24hQuote: 200, proposal: { amountInQuote: 0.0001 } })), 'net_buy');
 });
 test('net_buy: unknown history or no capital blocks a buy; a sell passes even far over the cap', () => {
   blocked(C.net_buy(riskCtx({ netBuy24hQuote: NaN })), 'net_buy');
-  blocked(C.net_buy(riskCtx({ capitalQuote: 0 })), 'net_buy');
+  blocked(C.net_buy(riskCtx({ tradingCapitalQuote: 0 })), 'net_buy');
   ok(C.net_buy(riskCtx({ netBuy24hQuote: 10000, proposal: sell() })), 'net_buy');
 });
 
@@ -222,9 +223,32 @@ test('state: with a strategy table, its rows decide which sides are on; manipula
 });
 
 // band_in_range
-test('band_in_range: stage 1 passes; the hook point blocks when a band covers the tick', () => {
-  ok(C.band_in_range(riskCtx()), 'band_in_range');
-  blocked(C.band_in_range(riskCtx({ bandInRange: true })), 'band_in_range');
+test('band_in_range reads ctx.bandCross: unknown, inside, behind and reaching block, naming the band (spec §A5.9)', () => {
+  const r = (bandCross) => C.band_in_range(riskCtx({ bandCross }));
+  ok(r(CLEAR_CROSS), 'band_in_range');
+  assert.equal(r(CLEAR_CROSS).detail, 'no own bands');
+  assert.equal(r({ ...CLEAR_CROSS, count: 3, h: 1 }).detail, 'clear of 3 own bands');
+  const unknown = r({ known: false, why: 'own band #9 is unknown', count: 0 });
+  blocked(unknown, 'band_in_range');
+  assert.equal(unknown.detail, 'own band state unknown: own band #9 is unknown');
+  const missing = C.band_in_range({ ...riskCtx(), bandCross: undefined });
+  blocked(missing, 'band_in_range');
+  assert.equal(missing.detail, 'own band state unknown: not given', 'the undefined-passes behaviour of stage 1 is gone');
+  assert.equal(r({ ...CLEAR_CROSS, count: 2, h: 1, inside: true, bandId: 71 }).detail, 'the price is inside own band #71');
+  assert.equal(r({ ...CLEAR_CROSS, count: 2, h: 1, behind: true, bandId: 74, edge: 105600 }).detail, 'own band #74 is within 1 spacing(s) behind the price');
+  assert.equal(r({ ...CLEAR_CROSS, count: 2, h: 1, reaches: true, bandId: 71, edge: 104800, postTick: 104785 }).detail, 'post-trade tick 104785 reaches own band #71\'s guard at 104800');
+  for (const c of [{ inside: true }, { behind: true }, { reaches: true }]) blocked(r({ ...CLEAR_CROSS, count: 1, h: 1, bandId: 1, ...c }), 'band_in_range');
+});
+
+test('trade_size and net_buy size against the trading part, and fail closed without it (spec §A8.2)', () => {
+  ok(C.trade_size(riskCtx({ capitalQuote: 1000, tradingCapitalQuote: 100, proposal: { amountInQuote: 5 } })), 'trade_size');
+  blocked(C.trade_size(riskCtx({ capitalQuote: 1000, tradingCapitalQuote: 100, proposal: { amountInQuote: 5.0001 } })), 'trade_size');
+  blocked(C.trade_size(riskCtx({ tradingCapitalQuote: undefined })), 'trade_size');
+  ok(C.net_buy(riskCtx({ capitalQuote: 100, tradingCapitalQuote: 1000, netBuy24hQuote: 150, proposal: { amountInQuote: 50 } })), 'net_buy');
+  blocked(C.net_buy(riskCtx({ tradingCapitalQuote: undefined })), 'net_buy');
+  // The loss limits keep the total.
+  blocked(C.daily_loss(riskCtx({ capitalQuote: 94, tradingCapitalQuote: 1000, dayStartCapitalQuote: 100 })), 'daily_loss');
+  blocked(C.drawdown(riskCtx({ capitalQuote: 85, tradingCapitalQuote: 1000, peakCapitalQuote: 100 })), 'drawdown');
 });
 
 // Fix round 1: malformed inputs block (the brief's rule: missing, NaN or malformed blocks)
