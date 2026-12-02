@@ -29,12 +29,16 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Another provider's limit (RPC_URL may be a node of one's own, such as QuickNode's) is a rate
 // limit too: -32007, or its message ("50/second request limit reached"). Reads only are retried.
 const PROVIDER_LIMIT = /request limit reached|rate limit|too many requests/i;
+// A -32005 with no data that names a log limit is no rate limit: asked again, it is refused again.
+// Measured on 2026-12-03: "query exceeds max block range 10000: ask for 10000 blocks at a time, or
+// name a contract and an indexed topic to ask for up to 100000" (docs 2026-12-03 2519).
+const LOG_LIMIT = /exceeds max block range|more than [\d,]+ results|answer is too large/i;
 function isRateLimit(err) {
   if (!(err instanceof RpcError)) return false;
   if (err.code === 429 || err.code === -32007) return true;
   if (err.code !== -32005) return PROVIDER_LIMIT.test(err.message || '');
   const montra = err.data && typeof err.data === 'object' ? err.data.montra : undefined;
-  return montra === undefined || RATE_LIMIT_CODES.has(montra);
+  return montra === undefined ? !LOG_LIMIT.test(err.message || '') : RATE_LIMIT_CODES.has(montra);
 }
 
 function backoffMs(err, attempt) {
@@ -84,7 +88,11 @@ function createRpc({ url, fetchImpl = globalThis.fetch, sleep = defaultSleep, ma
         if (out.error) throw new RpcError(out.error);
         return out.result;
       } catch (err) {
-        const retry = !SEND_METHODS.has(method) && isRateLimit(err) && attempt < maxReadRetries;
+        // A log query the node is too busy for is not asked again here: a node too slow for a range
+        // stays too slow for it, so scanLogs (src/learn/rpc.js, every eth_getLogs) halves it instead.
+        // A rate limit (429, or data.montra) is still retried.
+        const busyLogs = method === 'eth_getLogs' && err && err.code === -32005 && !(err.data && err.data.montra);
+        const retry = !SEND_METHODS.has(method) && isRateLimit(err) && !busyLogs && attempt < maxReadRetries;
         if (!retry) throw err;
         await sleep(backoffMs(err, attempt));
       }
@@ -138,4 +146,4 @@ function createRpc({ url, fetchImpl = globalThis.fetch, sleep = defaultSleep, ma
   return { url, call, batch };
 }
 
-module.exports = { createRpc, RpcError, SEND_METHODS, isRateLimit };
+module.exports = { createRpc, RpcError, SEND_METHODS, isRateLimit, LOG_LIMIT };

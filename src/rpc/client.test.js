@@ -256,3 +256,35 @@ test('a read\'s retry-after over 60 s waits 60 s', async () => {
   assert.equal(clock.now() - t0, 60_000);
 });
 
+// Measured on Montra's RPC on 2026-12-03 (read-only): a log query over its range limit answers HTTP 200
+// with this error and no data.
+const OVER_RANGE = 'query exceeds max block range 10000: ask for 10000 blocks at a time, or name a contract and an indexed topic to ask for up to 100000';
+
+test('a -32005 that names a log limit is not retried', async () => {
+  const f = fakeFetch([(url, init) => ({ json: { jsonrpc: '2.0', id: JSON.parse(init.body).id, error: { code: -32005, message: OVER_RANGE } } })]);
+  const rpc = createRpc({ url: 'https://x.invalid', fetchImpl: f, sleep: async () => {} });
+  await assert.rejects(rpc.call('eth_call', [{}, 'latest']), (e) => e instanceof RpcError && e.code === -32005);
+  assert.equal(f.seen.length, 1);
+});
+
+test('an eth_getLogs answered busy is left to scanLogs', async () => {
+  const f = fakeFetch([(url, init) => ({ json: busyNoData(JSON.parse(init.body).id) })]);
+  const rpc = createRpc({ url: 'https://x.invalid', fetchImpl: f, sleep: async () => {} });
+  await assert.rejects(rpc.call('eth_getLogs', [{ fromBlock: '0x0', toBlock: '0x186a0' }]), (e) => e instanceof RpcError && e.code === -32005);
+  assert.equal(f.seen.length, 1);
+});
+
+test('an eth_getLogs answered with a rate limit is still retried', async () => {
+  const clock = fakeClock();
+  let n = 0;
+  const f = fakeFetch([(url, init) => {
+    n += 1;
+    const body = JSON.parse(init.body);
+    if (n === 1) return { status: 429, headers: { 'retry-after': '1' }, json: {} };
+    if (n === 2) return { json: { jsonrpc: '2.0', id: body.id, error: { code: -32005, message: 'x', data: { montra: 'limit', retryAfter: 1 } } } };
+    return rpcOk([])(url, init);
+  }]);
+  const rpc = createRpc({ url: 'https://x.invalid', fetchImpl: f, sleep: clock.sleep });
+  assert.deepEqual(await rpc.call('eth_getLogs', [{ fromBlock: '0x0', toBlock: '0x1' }]), []);
+  assert.equal(n, 3);
+});

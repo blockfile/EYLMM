@@ -67,10 +67,13 @@ test('countCalls counts each call, and each call of a batch', async () => {
 });
 
 // A node with one log at each block listed, refusing (or, with `cut`, silently cutting) an answer
-// of more than `cap` logs.
-function logsNode(blocks, { cap = Infinity, cut = false } = {}) {
+// of more than `cap` logs, and too busy (Montra's busy answer, no data) for a query over more than
+// `busyOver` blocks.
+const BUSY = 'this RPC is busy; try again in a second';
+function logsNode(blocks, { cap = Infinity, cut = false, busyOver = Infinity } = {}) {
   return fakeRpc({
     eth_getLogs: ([f]) => {
+      if (Number(BigInt(f.toBlock)) - Number(BigInt(f.fromBlock)) + 1 > busyOver) throw new RpcError({ code: -32005, message: BUSY });
       const found = blocks.filter((b) => b >= Number(BigInt(f.fromBlock)) && b <= Number(BigInt(f.toBlock)))
         .map((b, i) => ({ blockNumber: toQuantity(b), logIndex: toQuantity(i), removed: false }));
       if (found.length <= cap) return found;
@@ -141,4 +144,39 @@ test('a descending scan over the log cap is split newest first', async () => {
   assert.equal(ranges[0][1], 39);
   assert.equal(ranges[ranges.length - 1][0], 0);
   assert.ok(ranges.length > 2 && ranges.every(([a, b]) => b - a < 20), 'the 20-block ranges holding 2 logs were split');
+});
+
+const queriedRanges = (rpc) => rpc.calls.filter((c) => c.method === 'eth_getLogs').map((c) => [Number(BigInt(c.params[0].fromBlock)), Number(BigInt(c.params[0].toBlock))]);
+
+test('scanLogs halves a range the node is too busy for, and reads the rest at that size', async () => {
+  const blocks = Array.from({ length: 10 }, (_, i) => 5 + 20 * i); // 5, 25, 45, …, 185
+  const rpc = logsNode(blocks, { busyOver: 20 });
+  const seen = [];
+  const out = await scanLogs(rpc, { address: '0x01', topics: ['0x02'], fromBlock: 0, toBlock: 199, maxBlocks: 80, onRange: (logs) => { seen.push(...blocksOf(logs)); } });
+  assert.equal(out.complete, true);
+  assert.deepEqual(seen, blocks, 'every block, in order');
+  const queried = queriedRanges(rpc);
+  assert.deepEqual(queried.filter(([a, b]) => b - a + 1 > 20), [[0, 79], [0, 39], [40, 79]], 'three busy answers: the first range, then each half of 40');
+  const afterBusy = queried.slice(queried.findIndex(([a, b]) => a === 40 && b === 79) + 1);
+  assert.ok(afterBusy.length > 0 && afterBusy.every(([a, b]) => b - a + 1 <= 20), 'no later query over 20 blocks');
+  // Newest first, the same: the fresh ranges below the busy one are read at the halved size.
+  const down = logsNode(blocks, { busyOver: 20 });
+  const seenDown = [];
+  const outDown = await scanLogs(down, { address: '0x01', topics: ['0x02'], fromBlock: 0, toBlock: 199, maxBlocks: 80, descending: true, onRange: (logs) => { seenDown.push(...blocksOf(logs)); } });
+  assert.equal(outDown.complete, true);
+  assert.deepEqual(seenDown, [...blocks].reverse());
+  assert.equal(queriedRanges(down).filter(([a, b]) => b - a + 1 > 20).length, 3);
+});
+
+test('a single block too busy to read is an error, and so is a rate limit', async () => {
+  await assert.rejects(scanLogs(logsNode([5], { busyOver: 0 }), { fromBlock: 5, toBlock: 5, maxBlocks: 10 }), (e) => e.code === -32005 && /busy/.test(e.message));
+  const limited = fakeRpc({ eth_getLogs: () => { throw new RpcError({ code: -32005, message: 'too many requests', data: { montra: 'limit', retryAfter: 1 } }); } });
+  await assert.rejects(scanLogs(limited, { fromBlock: 0, toBlock: 99, maxBlocks: 10 }), (e) => e.data && e.data.montra === 'limit');
+  assert.equal(limited.calls.length, 1, 'thrown at the first query, not split');
+});
+
+test('a busy answer that outlasts the query budget leaves the scan incomplete, never complete', async () => {
+  const rpc = logsNode([5, 25], { busyOver: 10 });
+  const out = await scanLogs(rpc, { address: '0x01', topics: ['0x02'], fromBlock: 0, toBlock: 39, maxBlocks: 40, maxQueries: 3, onRange: () => {} });
+  assert.deepEqual(out, { queries: 3, complete: false });
 });

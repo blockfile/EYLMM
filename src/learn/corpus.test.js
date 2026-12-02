@@ -11,6 +11,8 @@ const { loadAddresses } = require('../montra/registry');
 const { A, testConfig } = require('../../test/helpers/montra');
 const { launchWorld, tokenAt, poolIdOf, timeOf, TRADER } = require('../../test/helpers/launches');
 const { startMongo } = require('../../test/helpers/mongo');
+const { overlayRpc } = require('../../test/helpers/fakeRpc');
+const { RpcError } = require('../rpc/client');
 
 let mongo;
 test.before(async () => { mongo = await startMongo(); });
@@ -327,6 +329,32 @@ test('a span the scan did not finish marks nothing tried', async () => {
   assert.equal(await mongo.db.collection('swaps').countDocuments({ fillTried: true }), 0, 'unread rows are not marked: the span was not read completely');
   w.rpc.calls.length = 0;
   await backfillOwn({ rpc: w.rpc, db: mongo.db, config: cfg(), poolInfo, toBlock: T0 });
+  assert.deepEqual((await mongo.db.collection('swaps').find({ fillTried: true }).toArray()).map((r) => r.blockNumber), [240_000], 'a complete read marks the row no log holds');
+});
+
+// Montra's busy answer (no data) for a log query over more than `over` blocks: scanLogs halves the range.
+const busyOver = (rpc, over) => overlayRpc(rpc, {
+  eth_getLogs: ([f], next) => (num(f.toBlock) - num(f.fromBlock) + 1 > over
+    ? Promise.reject(new RpcError({ code: -32005, message: 'this RPC is busy; try again in a second' }))
+    : next()),
+});
+
+test('a span the node was too busy to read in full marks nothing tried, and a single busy block fails the fill', async () => {
+  const w = market();
+  const poolInfo = await stage1(w);
+  await mongo.db.collection('swaps').insertOne({ txHash: '0x' + 'cd'.repeat(32), logIndex: 0, blockNumber: 240_000, blockTime: timeOf(240_000), trader: lower(WALLET), side: 'buy', ours: false });
+  // The span is 240,000 to 260,000: busy, then its lower half busy, then 240,000-245,000 read; the budget ends there.
+  const busy = busyOver(w.rpc, 10_000);
+  const out = await backfillOwn({ rpc: busy, db: mongo.db, config: cfg(), poolInfo, toBlock: T0, maxCalls: 3 });
+  assert.equal(logQueries(busy).length, 3);
+  assert.equal(out.filled, 0, 'neither stored swap\'s range was read');
+  assert.equal(await mongo.db.collection('swaps').countDocuments({ fillTried: true }), 0, 'unread rows are not marked: the span was not read completely');
+  // A node too busy even for one block: the scan throws, and nothing is marked.
+  await assert.rejects(backfillOwn({ rpc: busyOver(w.rpc, 0), db: mongo.db, config: cfg(), poolInfo, toBlock: T0 }), /busy/);
+  assert.equal(await mongo.db.collection('swaps').countDocuments({ fillTried: true }), 0);
+  // With the budget to finish, the halved ranges read the whole span.
+  const done = await backfillOwn({ rpc: busyOver(w.rpc, 10_000), db: mongo.db, config: cfg(), poolInfo, toBlock: T0 });
+  assert.equal(done.filled, 2);
   assert.deepEqual((await mongo.db.collection('swaps').find({ fillTried: true }).toArray()).map((r) => r.blockNumber), [240_000], 'a complete read marks the row no log holds');
 });
 
