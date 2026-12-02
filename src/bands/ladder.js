@@ -37,8 +37,9 @@ function rawRanges({ T0, n, G, W, where }) {
 // The ladder for this tick (spec §A3.2, §A3.3). Asks hold the token and sit where its price is
 // higher (below the price when up = -1); bids hold the quote and sit on the other side. Every edge
 // stays within ±887,200; no bid passes the opening; a band narrower than one spacing after a clamp
-// is dropped. A side's amount is split equally among the count bands, a dropped band's share staying idle (spec §A3.2), and a side
-// whose bands are each worth under minQuote is dropped whole (its capital stays idle). Each band's
+// is dropped. A side's amount is split equally among the count bands, a dropped band's share left
+// unplaced, and a side whose bands are each worth under minQuote is dropped whole. What is unplaced
+// is not moved into the book: it stays in the trading wallet (spec §A3.2, §A4.1). Each band's
 // liquidity holds its share, and its held currency's maximum is mintOwed rounded up; the other
 // currency's maximum is 0, so a mint the price has reached reverts (facts §3.8).
 function planLadder({ tick, poolInfo, openingTick, settings, sides, budget }) {

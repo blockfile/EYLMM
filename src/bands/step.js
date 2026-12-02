@@ -27,6 +27,7 @@ const MODE = 'paper';
 const KEEP_NUM = 11n;
 const KEEP_DEN = 10n;
 const big = (x) => BigInt(x ?? 0);
+const least = (a, b) => (a < b ? a : b);
 const brief = (b, status = b.status) => ({ id: b.id, side: b.side, index: b.index, tickLower: b.tickLower, tickUpper: b.tickUpper, status });
 const inPool = (bands) => bands.filter((b) => IN_POOL.includes(b.status));
 // A book with no idle and no band marked on it: there is nothing left in it.
@@ -40,6 +41,7 @@ function createBandStep({ config, db, readRpc, now, log }) {
   const setPool = (info, table) => { poolInfo = info; v1Table = table; };
   // What the trading part keeps back from a move in: its gas reserve, when HYPE is the quote.
   const reserves = () => ({ quoteRaw: poolInfo.quoteIsNative ? config.gas.reserveHype : 0n, tokenRaw: 0n });
+  let movesSaved = 0; // moves saved on the paper row so far: a step that throws says whether it moved capital
 
   async function writeSummary({ band, read, counted, inFlight, nowMs }) {
     const stage = read && Number.isInteger(read.stage) ? read.stage : null;
@@ -73,6 +75,7 @@ function createBandStep({ config, db, readRpc, now, log }) {
     p = shiftTrading(p, { before: measure(portfolio, liqBefore), after: measure(p, liqAfter) });
     if (direction === 'out' && emptyBook(bandsOf(p))) p = { ...p, bands: { ...bandsOf(p), feeCursor: null } };
     await savePortfolio(db, MODE, p);
+    movesSaved += 1;
     for (const [currency, amount] of [['quote', big(quoteRaw)], ['token', big(tokenRaw)]]) {
       if (amount <= 0n) continue;
       await repo.insertMove(db, { id: await nextSeq(db, 'band_move'), mode: MODE, currency, amountRaw: amount.toString(), direction, reason, at: new Date(nowMs), sendKey: null, status: 'booked' });
@@ -154,7 +157,10 @@ function createBandStep({ config, db, readRpc, now, log }) {
   // decided at the clock's time and lands at the price of its landing read. → the step's answer.
   async function postRemoval({ counted, reason, read, nowMs, bs }) {
     const burning = inPool(counted);
-    if (!burning.length) return { moved: false, action: 'none', reason: 'nothing_provable' };
+    if (!burning.length) {
+      log.warn(`removing the bands (${reason}): no band in the pool to burn, ${counted.map((b) => `#${b.id} ${b.status}`).join(', ')} cannot be proven; an operator repairs them (Plan ruling 23)`);
+      return { moved: false, action: 'none', reason: 'nothing_provable' };
+    }
     const postId = await nextSeq(db, 'band_post');
     const { post } = paperPost({
       postId, purpose: 'remove', ladderId: bs.ladder ? bs.ladder.id : null, planned: [], burnIds: burning.map((b) => b.id), bandIds: [], reason,
@@ -170,9 +176,13 @@ function createBandStep({ config, db, readRpc, now, log }) {
 
   // A place or re-centre (spec §A4.1, §A4.3): one post minting the new ladder and, for a re-centre,
   // burning every band in the pool, with any move in booked first. Everything that can refuse (the
-  // plan, the post's documents) is built before anything is written: a refusal moves no capital, and
-  // nothing moves in for a post that mints nothing. The post is inserted before its bands, so a crash
-  // between them leaves a post that lands with fewer mints, never a band no post will land.
+  // plan, the post's documents) is built before anything is written: a refusal moves no capital. Each
+  // currency moves in at most what the placed bands mint in it, within the budget's move: a side with
+  // no placed band, or a band dropped from a side (past the opening, at the range's edge, under
+  // BAND_MIN_QUOTE), leaves its share in the trading wallet. On a re-centre the budget's move is
+  // usually the smaller: the burned bands' holdings, already in the book, pay the rest. The post is
+  // inserted before its bands, so a crash between them leaves a post that lands with fewer mints,
+  // never a band no post will land.
   async function executePost({ action, reason, m, portfolio, counted, sides, limits, nowMs, bs }) {
     const read = m.read;
     const burning = action === 'recentre' ? inPool(counted) : [];
@@ -189,9 +199,12 @@ function createBandStep({ config, db, readRpc, now, log }) {
       decidedSec: read.blockTime, decidedSqrtPriceX96: read.sqrtPriceX96, settings,
       budget: { capitalQuote: m.val.capitalQuote, bandsMaxPct: limits.bandsMaxPct, placedQuote }, prevLadder: bs.ladder,
     });
+    const mints = { quoteRaw: 0n, tokenRaw: 0n };
+    for (const b of plan.bands) mints[b.side === 'ask' ? 'tokenRaw' : 'quoteRaw'] += BigInt(b.amountRaw);
+    const moveIn = { quoteRaw: least(budget.movesIn.quoteRaw, mints.quoteRaw), tokenRaw: least(budget.movesIn.tokenRaw, mints.tokenRaw) };
     let moved = false;
-    if (plan.bands.length && (budget.movesIn.quoteRaw > 0n || budget.movesIn.tokenRaw > 0n)) {
-      await bookMove({ m, portfolio, direction: 'in', quoteRaw: budget.movesIn.quoteRaw, tokenRaw: budget.movesIn.tokenRaw, reason: action, nowMs });
+    if (moveIn.quoteRaw > 0n || moveIn.tokenRaw > 0n) {
+      await bookMove({ m, portfolio, direction: 'in', quoteRaw: moveIn.quoteRaw, tokenRaw: moveIn.tokenRaw, reason: action, nowMs });
       moved = true;
     }
     await repo.insertPost(db, { ...post, decidedBlock: read.blockNumber, centreTick: plan.centreTick });
@@ -209,14 +222,24 @@ function createBandStep({ config, db, readRpc, now, log }) {
   // the read's price (its conversion booked first, its `returned` filled), its holdings and fees and
   // all idle move into the paper row's trading part, a post in flight is dropped, and band_removed
   // follows. The book is then closed: no `trading` (the measure is the total again) and no fee cursor
-  // (a later book walks the swaps from its own first post). → true when there was a book to close.
+  // (a later book walks the swaps from its own first post). Nothing is done, and false answered, when
+  // nothing is left to close: no band in the pool or minting, no post in flight, no idle. An unknown
+  // band (Plan ruling 23) is not closed: it stays, with its mark, for an operator, and is not closed
+  // again on every tick. Each burned band's `returned` is written before the row is saved and its
+  // status after, so a crash between them keeps it: the redo, whose row has no mark left for the band,
+  // does not write it again.
   async function closePaperBook({ read, nowMs, reason }) {
     const stored = strip(await getPortfolio(db, MODE));
+    if (!stored) return false;
     const counted = await repo.bandsOfMode(db, MODE, COUNTED);
     const pending = await repo.pendingPost(db, MODE);
-    if (!stored || (!counted.length && !pending && emptyBook(bandsOf(stored)))) return false;
     const removed = inPool(counted);
+    const b0 = bandsOf(stored);
+    const idleLeft = big(b0.quoteRaw) > 0n || big(b0.tokenRaw) > 0n;
+    if (!removed.length && !counted.some((b) => b.status === 'pending_mint') && !pending && !idleLeft) return false;
     const returned = new Map(returnedOf(stored, removed, { sqrtPriceX96: read.sqrtPriceX96 }, poolInfo).map(({ id, ...r }) => [id, r]));
+    const marked = (band) => Boolean(b0.marks[String(band.id)]);
+    for (const band of removed) if (marked(band)) await repo.updateBand(db, band.id, { returned: returned.get(band.id) });
     const meta = { blockNumber: read.blockNumber, blockTime: read.blockTime, oursMoved: false, lpStage: Number.isInteger(read.stage) ? read.stage : null };
     let p = stored;
     const fills = [];
@@ -234,7 +257,12 @@ function createBandStep({ config, db, readRpc, now, log }) {
     const at = new Date(read.blockTime * 1000);
     for (const band of counted) {
       if (band.status === 'pending_mint') await repo.setBandStatus(db, band.id, { from: ['pending_mint'], to: 'failed', set: { reason } });
-      else if (IN_POOL.includes(band.status)) await repo.setBandStatus(db, band.id, { from: [...IN_POOL], to: 'removed', set: { removedAt: at, reason, returned: returned.get(band.id) } });
+      else if (IN_POOL.includes(band.status)) {
+        // A band with no mark returns nothing (burnBand books nothing for it); one already given its
+        // figures before a crash keeps them.
+        const nothing = !marked(band) && !band.returned ? { returned: returned.get(band.id) } : {};
+        await repo.setBandStatus(db, band.id, { from: [...IN_POOL], to: 'removed', set: { removedAt: at, reason, ...nothing } });
+      }
     }
     if (pending) await repo.setPostStatus(db, pending.id, { set: { status: 'dropped', error: reason, resolvedAt: new Date(nowMs) } });
     if (fills.length) {
@@ -251,7 +279,20 @@ function createBandStep({ config, db, readRpc, now, log }) {
     return true;
   }
 
-  async function step({ state, swapMode, m, nowMs, blocked = false, lockOrStop }) {
+  // A step that throws says whether it moved capital first (`err.bandMoved`): the tick makes no swap
+  // after a move, and may after a throw that moved nothing.
+  async function step(args) {
+    const before = movesSaved;
+    try {
+      return await stepOnce(args);
+    } catch (err) {
+      const e = err instanceof Error ? err : new Error(String(err));
+      e.bandMoved = movesSaved !== before;
+      throw e;
+    }
+  }
+
+  async function stepOnce({ state, swapMode, m, nowMs, blocked = false, lockOrStop }) {
     await lockOrStop();
     const read = m ? m.read : null;
     const band = bandModeOf({ state, swapMode, poolCheck: poolCheck(read, poolInfo) });
@@ -282,11 +323,19 @@ function createBandStep({ config, db, readRpc, now, log }) {
     const sides = bandSides({ settings, effective, v1Table });
     // The book against its budget, with Plan ruling 10's placeable sides, only when no removal is due:
     // planLadder refuses a read it cannot plan on (a seed tick that is not a whole number, say), and a
-    // removal goes ahead of everything, such a read included (spec §A4.3 step 1).
+    // removal goes ahead of everything, such a read included (spec §A4.3 step 1). With none due, such
+    // a read places and re-centres nothing, logged.
     let book = null;
     if (!removal && m && m.val && read && portfolio) {
       const budget = budgetFor({ m, portfolio, burning: inPool(counted), limits });
-      book = { valueQuote: m.val.bandBookQuote, budgetQuote: budget.budgetQuote, placeable: placeableSides({ read, sides, targets: budget.targets, rho: m.val.rho }) };
+      let placeable;
+      try {
+        placeable = placeableSides({ read, sides, targets: budget.targets, rho: m.val.rho });
+      } catch (err) {
+        log.warn(`the band ladder cannot be planned on this read, so nothing is placed or re-centred: ${err.message}`);
+        return { moved: false, action: 'none', reason: 'cannot_plan' };
+      }
+      book = { valueQuote: m.val.bandBookQuote, budgetQuote: budget.budgetQuote, placeable };
     }
     const decision = decideBands({
       nowSec: read ? read.blockTime : Math.floor(nowMs / 1000), read, settings, bandsState: bs, counted, inFlight: Boolean(inFlight),

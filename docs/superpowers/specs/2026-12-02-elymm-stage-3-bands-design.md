@@ -296,7 +296,7 @@ For `i = 0 … n−1`:
 - **Clamps.**
   - Every edge stays within ±887,200.
   - No bid goes past the opening. When `up = −1`, a bid's `tickUpper` is cut to `openingTick`. When `up = +1`, a bid's `tickLower` is raised to it.
-  - A bid narrower than one spacing after the cut is dropped (`why: "past_opening"`), and its capital stays idle (facts §2.2).
+  - A bid narrower than one spacing after the cut is dropped (`why: "past_opening"`), and its capital is not moved into the book: it stays in the trading wallet (facts §2.2; §A4.1).
 
 ### A3.3 Liquidity and amounts
 
@@ -331,8 +331,8 @@ At a placement or re-centre, with the row's valuation from step 9 (§A8.1):
 
 **What the book can use:**
 - **Available** is what the band book will hold once this post's burns land: idle holdings, plus the burned bands' holdings at the decision price, plus their uncollected fees. **On a HYPE quote, the band wallet's gas reserve (`BAND_GAS_RESERVE_HYPE`) and one removal's gas come off the quote first** (re-review 2, R3). Paper has no band wallet and keeps no gas reserve: paper band gas is taken from the trading quote (§A7.2), so on paper there is nothing to carve out.
-- **Moves in** (review I10). A currency short of its target by more than 10% moves in `min(target − available, what the trading part holds above its gas reserve)`. On paper this is a book entry; live, a plain transfer.
-- **Sizing.** Each side's amount is `min(target, available × 0.98)`, split equally among its bands. A band worth under `BAND_MIN_QUOTE` is dropped, and its share stays idle.
+- **Moves in** (review I10). A currency short of its target by more than 10% moves in `min(target − available, what the trading part holds above its gas reserve)`, and never more than the bands placed on its side mint in it. A side with no placed band moves nothing in. On paper this is a book entry; live, a plain transfer.
+- **Sizing.** Each side's amount is `min(target, available × 0.98)`, with `available` counting that move, split equally among its bands. A band worth under `BAND_MIN_QUOTE` is dropped, and its share is not moved into the book: it stays in the trading wallet. A band dropped at the opening or the range's edge (§A3.2) is the same.
 
 **Returns (review M9).** For each currency, the book's holdings, idle plus positions at the read's price, above 1.1 × that currency's target go back to the trading part. They are taken from idle, at most all of it, once nothing holds the book (plan ruling 28). This keeps a re-centred book within the same 1.1 × bound the over-cap trigger uses. Read literally, "idle above 1.1 × target" would let a book hold positions at the target and idle at 1.1 × it besides. Returns happen only:
 - after a **re-centre** lands;
@@ -341,7 +341,7 @@ At a placement or re-centre, with the row's valuation from step 9 (§A8.1):
 A **risk removal** (§A9) keeps the capital in the book.
 
 **Pause and kill.** No capital moves under any pause or kill, with three exceptions:
-- the returns that follow `bands_off` or live bands off. They go ahead under a pause, and wait for a kill to clear;
+- the returns that follow `bands_off` or live bands off. They go ahead under a pause, and wait for a kill to clear. In Part A they also wait while a removal ranked above `bands_off` in §A9's order is in force (the `daily_loss` or `limits_corrupt` pause, a `manipulated` or `unknown` state, a book unvalued for 600 s), and follow once it clears: more careful than going ahead;
 - the band wallet's gas moves (§B6, cycle `bandgas:`), which a removal needs;
 - **a return already signed before a kill, still held, and past its tracking deadline**, which is re-sent under the kill only when a removal is waiting for its nonce (§B2.3). Those bytes were decided before the kill, and re-sending them is what frees the nonce. This is the one way capital can move under a kill, and this is the rule that settles the contradiction the re-review found (re-review 2, R10).
 

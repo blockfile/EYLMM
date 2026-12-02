@@ -142,6 +142,51 @@ test('init takes its options as optional (review Minor 8)', async () => {
     assert.deepEqual(await rt.detectFill({ mode: 'paper', trade, nowMs: D * 1000 }), { crossed: [80] });
   });
 
+  test('a self-cross sets the hold and the removal before it marks the trade: a failed mark loses neither (fix round 1, Important 1, S2)', async () => {
+    // The trades collection refuses writes; the state does not.
+    const flaky = new Proxy(db, { get(t, prop) {
+      if (prop === 'collection') {
+        return (n) => {
+          const c = t.collection(n);
+          if (n !== 'trades') return c;
+          return new Proxy(c, { get(ct, p) {
+            if (p === 'updateOne') return async () => { throw new Error('transient write error'); };
+            const v = Reflect.get(ct, p, ct);
+            return typeof v === 'function' ? v.bind(ct) : v;
+          } });
+        };
+      }
+      const v = Reflect.get(t, prop, t);
+      return typeof v === 'function' ? v.bind(t) : v;
+    } });
+    const rt = make({ db: flaky });
+    await rt.init(poolInfoFixture(), { v1Table: STATE_TABLE });
+    await getState(db, config);
+    await insertBands(db, [bid]);
+    const trade = await insertTrade(db, { mode: 'paper', status: 'filled', side: 'sell', blockTime: D, txHash: null, startSqrtPriceX96: sqrtAtTick(105500).toString(), endSqrtPriceX96: sqrtAtTick(105700).toString() });
+    await assert.rejects(rt.detectFill({ mode: 'paper', trade, nowMs: D * 1000 }), /transient write error/);
+    const st = await getState(db, config);
+    assert.deepEqual([st.bands.hold && st.bands.hold.reason, st.bands.removeDue && st.bands.removeDue.reason], ['self_cross', 'self_cross']);
+  });
+
+  test('a paper fill with no stored path is answered unchecked, with a warning naming the trade and its pathError (fix round 1, Minor 2, S5)', async () => {
+    const log = quietLog();
+    const rt = make({ log });
+    await rt.init(poolInfoFixture(), { v1Table: STATE_TABLE });
+    await getState(db, config);
+    await insertBands(db, [bid]);
+    const t = await insertTrade(db, { mode: 'paper', status: 'filled', side: 'sell', blockTime: D, txHash: null, startSqrtPriceX96: null, endSqrtPriceX96: null, pathError: 'read: x' });
+    assert.deepEqual(await rt.detectFill({ mode: 'paper', trade: t, nowMs: D * 1000 }), { crossed: [], unchecked: true });
+    const warned = log.lines.filter((l) => l.level === 'warn');
+    assert.equal(warned.length, 1);
+    assert.match(warned[0].message, new RegExp(`#${t.id}\\b.*read: x`));
+    const startOnly = await insertTrade(db, { mode: 'paper', status: 'filled', side: 'sell', blockTime: D, txHash: null, startSqrtPriceX96: sqrtAtTick(105500).toString(), endSqrtPriceX96: null });
+    assert.deepEqual(await rt.detectFill({ mode: 'paper', trade: startOnly, nowMs: D * 1000 }), { crossed: [], unchecked: true });
+    const reverted = await insertTrade(db, { mode: 'paper', status: 'reverted', side: 'sell', blockTime: D, txHash: null });
+    assert.deepEqual(await rt.detectFill({ mode: 'paper', trade: reverted, nowMs: D * 1000 }), { crossed: [] }, 'a reverted trade moved no price');
+    assert.equal((await getState(db, config)).bands.hold, null);
+  });
+
   test('an OURS_ADDRESS swap that crossed a paper band is reported only: no hold, no removal (re-review N8)', async () => {
     const rt = make();
     await rt.init(poolInfoFixture(), { v1Table: STATE_TABLE });

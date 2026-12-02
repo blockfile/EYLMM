@@ -49,23 +49,30 @@ function createBandRuntime({ config, db, readRpc, now, log, live = createLiveStu
     loaded = true;
   }
 
-  // A self-cross (spec §A5.8): the event, the trade marked, every band of the mode removed (removeDue)
-  // and held until bands_on.
+  // A self-cross (spec §A5.8): every band of the mode removed (removeDue) and held until bands_on, the
+  // trade marked, the event. The hold and the removal are written first: a trade that cannot be
+  // marked (a failed write) must not cost them, since the fill is never checked again.
   async function selfCross({ mode, tradeId, txHash, start, end, bandIds, nowMs }) {
     const at = new Date(nowMs);
-    if (tradeId !== null) await markSelfCross(db, tradeId, { bandIds, at });
     await patchState(db, {
       'bands.hold': { reason: 'self_cross', at, by: 'agent' },
       'bands.removeDue': { reason: 'self_cross', at, alertedAt: null, returnCapital: false },
     });
+    if (tradeId !== null) await markSelfCross(db, tradeId, { bandIds, at });
     await emitEvent(db, 'band_self_cross', { mode, tradeId, txHash: txHash ?? null, startTick: tickAtSqrt(BigInt(start)), endTick: tickAtSqrt(BigInt(end)), bandIds });
     log.error(`self-cross: a ${mode} swap crossed own band(s) #${bandIds.join(', #')}; every band is removed and held until bands_on`);
   }
 
   // Step 12b (spec §A5.8, Plan ruling 17): a paper fill's stored path against the bands of its mode
   // live at its time. Bands decided at this tick's 12a are not live yet; bands:check re-checks them.
+  // A fill with no stored path cannot be checked: it is answered `unchecked`, with a warning, never
+  // as a clear one.
   async function detectFill({ mode, trade, nowMs }) {
-    if (!trade || trade.status !== 'filled' || !trade.startSqrtPriceX96 || !trade.endSqrtPriceX96) return { crossed: [] };
+    if (!trade || trade.status !== 'filled') return { crossed: [] };
+    if (!trade.startSqrtPriceX96 || !trade.endSqrtPriceX96) {
+      log.warn(`trade #${trade.id} has no stored price path (${trade.pathError || 'no reason recorded'}), so it cannot be checked for a self-cross`);
+      return { crossed: [], unchecked: true };
+    }
     const bands = await repo.bandsLiveAt(db, { mode, atSec: trade.blockTime });
     const crossed = crossedBands({ startSqrtX96: trade.startSqrtPriceX96, endSqrtX96: trade.endSqrtPriceX96, bands });
     if (crossed.length) await selfCross({ mode, tradeId: trade.id, txHash: trade.txHash, start: trade.startSqrtPriceX96, end: trade.endSqrtPriceX96, bandIds: crossed, nowMs });
