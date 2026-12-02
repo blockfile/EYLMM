@@ -445,6 +445,7 @@ test('with its own collect and replay on an empty chain, a cycle reads the chain
   assert.deepEqual(r.antiSnipe, { [poolInfoFixture().poolId]: 0 });
   assert.deepEqual(r.gaps.map((g) => g.part), ['corpus_choice']);
   assert.equal(r.pruned, 1);
+  assert.equal(r.ownStuck, null, 'the own backfill was not stuck');
   assert.equal(await db.collection('corpus_swaps').countDocuments(), 0);
   assert.equal(cycle.steps.research.status, 'skipped');
   assert.equal(cycle.steps.search.result.segments.training, 0);

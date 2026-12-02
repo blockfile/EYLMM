@@ -51,25 +51,38 @@ async function scanLaunches({ rpc, db, addresses, toBlock, maxQueries = 5_000 })
 
 // What ingestSwaps and the replay need of each launch, from the reads resolvePool makes (the lens's
 // tokenView for the pool's hook, the token's and the quote's decimals), in batched eth_calls. A
-// launch whose hook Montra's registry does not name comes back null (docs 451).
-async function describeLaunches(rpc, addresses, launches) {
-  const calls = [];
-  for (const l of launches) {
-    calls.push({ to: addresses.lens, iface: LENS, fn: 'tokenView', args: [getAddress(l.token)] });
-    calls.push({ to: getAddress(l.token), iface: ERC20, fn: 'decimals' });
-    if (getAddress(l.quote) !== NATIVE) calls.push({ to: getAddress(l.quote), iface: ERC20, fn: 'decimals' });
-  }
-  const out = await callMany(rpc, calls);
+// launch whose hook Montra's registry does not name comes back null (docs 451). With `skipErrors`
+// (the automatic choice) a throw from the batch is retried one launch at a time, and a launch whose
+// reads throw comes back null too, so one unreadable token does not fail the choice; without it
+// (a listed corpus) the throw stands.
+async function describeLaunches(rpc, addresses, launches, { skipErrors = false } = {}) {
   const known = new Set(addresses.hooks.map(lower));
-  let k = 0;
-  return launches.map((l) => {
-    const [view] = out[k++];
-    const tokenDecimals = Number(out[k++][0]);
-    const quoteDecimals = getAddress(l.quote) === NATIVE ? 18 : Number(out[k++][0]);
-    const hook = lower(view.key.hooks);
-    if (!known.has(hook)) return null;
-    return { _id: l._id, token: l.token, poolId: l.poolId, hook, quote: l.quote, quoteIsCurrency0: l.quoteIsCurrency0, quoteDecimals, tokenDecimals, launchBlock: l.block };
-  });
+  const describeBatch = async (batch) => {
+    const calls = [];
+    for (const l of batch) {
+      calls.push({ to: addresses.lens, iface: LENS, fn: 'tokenView', args: [getAddress(l.token)] });
+      calls.push({ to: getAddress(l.token), iface: ERC20, fn: 'decimals' });
+      if (getAddress(l.quote) !== NATIVE) calls.push({ to: getAddress(l.quote), iface: ERC20, fn: 'decimals' });
+    }
+    const out = await callMany(rpc, calls);
+    let k = 0;
+    return batch.map((l) => {
+      const [view] = out[k++];
+      const tokenDecimals = Number(out[k++][0]);
+      const quoteDecimals = getAddress(l.quote) === NATIVE ? 18 : Number(out[k++][0]);
+      const hook = lower(view.key.hooks);
+      if (!known.has(hook)) return null;
+      return { _id: l._id, token: l.token, poolId: l.poolId, hook, quote: l.quote, quoteIsCurrency0: l.quoteIsCurrency0, quoteDecimals, tokenDecimals, launchBlock: l.block };
+    });
+  };
+  if (!skipErrors) return describeBatch(launches);
+  try {
+    return await describeBatch(launches);
+  } catch {
+    const each = [];
+    for (const l of launches) each.push(await describeBatch([l]).then(([d]) => d, () => null));
+    return each;
+  }
 }
 
 // Swaps in [fromBlock, toBlock] per launched pool: one scan of the PoolManager's Swap event (no
@@ -143,7 +156,7 @@ async function chooseCorpus({ rpc, db, config, ownToken, ownQuote, nowSec, toBlo
     .slice(0, CANDIDATES_PER_SLOT * learn.corpusSize);
   const chosen = [];
   if (candidates.length) {
-    const described = await describeLaunches(rpc, addresses, candidates.map((c) => c.launch));
+    const described = await describeLaunches(rpc, addresses, candidates.map((c) => c.launch), { skipErrors: true });
     const windowFrom = await blockAtTime(rpc, nowSec - learn.windowDays * DAY_SEC, toBlock);
     const bar = learn.corpusMinSwapsDay * learn.windowDays;
     for (let i = 0; i < candidates.length && chosen.length < learn.corpusSize; i++) {
@@ -160,7 +173,9 @@ async function chooseCorpus({ rpc, db, config, ownToken, ownQuote, nowSec, toBlo
 // corpus_swaps (spec 5.2): from its cursor (the window's start, or its launch, the first time) to
 // toBlock, 10,000 blocks an ingest, the cursor stored after each. Each token gets an equal share of
 // maxCalls; a token whose share runs out, or whose ingest cannot move (a transaction the node does
-// not return yet), is recorded as a gap and carries on at the next cycle.
+// not return yet), is recorded as a gap and carries on at the next cycle. The budget is soft:
+// maxCalls is checked between ingests, so a token may overshoot its share by one ingest, and the
+// setup reads (the addresses, blockAtTime) are counted but not budgeted.
 async function backfillCorpus({ rpc, db, config, toBlock, nowSec, maxCalls = 20_000 }) {
   const tokens = await activeCorpus(db);
   const out = { tokens: tokens.length, swaps: 0, gaps: [] };
@@ -191,11 +206,15 @@ async function backfillCorpus({ rpc, db, config, toBlock, nowSec, maxCalls = 20_
 }
 
 // Stage 1 rows lack the Swap event's liquidity, tick, sqrtPriceX96 and fee (lpFeePips, the pool's
-// LP fee; spec 5.1). They are read back from the pool's Swap logs, oldest rows first and at most
-// maxRows a call, one query (naming the pool id: 100,000 blocks) per span of rows, and written with
-// fillSwapLiquidity after each span. Returns how many rows were filled.
+// LP fee; spec 5.1); a row stored with a liquidity but no LP fee is read again for the fee. They are
+// read back from the pool's Swap logs, oldest rows first and at most maxRows a call, one query
+// (naming the pool id: 100,000 blocks) per span of rows, and written with fillSwapLiquidity after
+// each span. A row the pool's logs do not hold, in a span read completely, is marked fillTried and
+// not selected again (it would otherwise fill the front of the list for good). Returns how many rows
+// were filled.
 async function fillOwnLiquidity({ rpc, db, poolInfo, maxCalls, maxRows }) {
-  const rows = await db.collection('swaps').find({ liquidity: { $exists: false } }, { projection: { _id: 0, txHash: 1, logIndex: 1, blockNumber: 1 } })
+  const missing = { fillTried: { $ne: true }, $or: [{ liquidity: { $exists: false } }, { lpFeePips: { $exists: false } }] };
+  const rows = await db.collection('swaps').find(missing, { projection: { _id: 0, txHash: 1, logIndex: 1, blockNumber: 1 } })
     .sort({ blockNumber: 1, logIndex: 1 }).limit(maxRows).toArray();
   const wanted = new Set(rows.map((r) => `${r.txHash}:${r.logIndex}`));
   let filled = 0;
@@ -204,7 +223,7 @@ async function fillOwnLiquidity({ rpc, db, poolInfo, maxCalls, maxRows }) {
     let j = i;
     while (j < rows.length && rows[j].blockNumber < fromBlock + MAX_BLOCKS_INDEXED) j += 1;
     const found = [];
-    await scanLogs(rpc, {
+    const scan = await scanLogs(rpc, {
       address: poolInfo.addresses.poolManager, topics: [SWAP_TOPIC, poolInfo.poolId], fromBlock, toBlock: rows[j - 1].blockNumber, maxBlocks: MAX_BLOCKS_INDEXED,
       onRange: (logs) => {
         for (const log of logs) {
@@ -217,6 +236,11 @@ async function fillOwnLiquidity({ rpc, db, poolInfo, maxCalls, maxRows }) {
       },
     });
     if (found.length) filled += await fillSwapLiquidity(db, found);
+    if (scan.complete) {
+      const got = new Set(found.map((f) => `${f.txHash}:${f.logIndex}`));
+      const absent = rows.slice(i, j).filter((r) => !got.has(`${r.txHash}:${r.logIndex}`));
+      if (absent.length) await db.collection('swaps').updateMany({ $or: absent.map((r) => ({ txHash: r.txHash, logIndex: r.logIndex })) }, { $set: { fillTried: true } });
+    }
     i = j;
   }
   return filled;
@@ -228,7 +252,10 @@ async function fillOwnLiquidity({ rpc, db, poolInfo, maxCalls, maxRows }) {
 // and tick on the rows that lack them. The span is fixed at the first call and its cursor kept in
 // corpus_launches, so a later call carries on and a finished one reads nothing. `state` is only
 // read: the agent's cursor, and its trading address to mark our own swaps. The collect step passes
-// `config` with the other arguments; nothing here reads it.
+// `config` with the other arguments; nothing here reads it. maxCalls is soft: it is checked between
+// ingests, so the call may overshoot it by one ingest, and then the liquidity fill starts only while
+// the count is still under it. A call that cannot go on (a transaction the node does not return)
+// carries `stuck: { fromBlock }`.
 async function backfillOwn({ rpc, db, poolInfo, toBlock, maxCalls = 20_000, maxRows = 5_000 }) {
   const counted = countCalls(rpc);
   const token = lower(poolInfo.token);
@@ -248,7 +275,10 @@ async function backfillOwn({ rpc, db, poolInfo, toBlock, maxCalls = 20_000, maxR
     while (from <= job.until && counted.count < maxCalls) {
       const r = await ingestSwaps({ rpc: counted, db, poolInfo, ourAddress, fromBlock: from, toBlock: Math.min(job.until, from + INGEST_BLOCKS - 1), maxTxLookups: LOOKUPS_PER_INGEST });
       out.swaps += r.swaps.length;
-      if (r.cursor < from) break; // a transaction the node does not return yet: the next cycle tries again
+      if (r.cursor < from) { // a transaction the node does not return yet: the next cycle tries again
+        out.stuck = { fromBlock: from };
+        break;
+      }
       await setOwnBackfill(db, { cursor: r.cursor });
       from = r.cursor + 1;
     }

@@ -129,3 +129,16 @@ test('blockAtTime finds the first block at or after a time by binary search', as
   await blockAtTime(w.rpc, timeOf(777), 1_000);
   assert.ok(w.rpc.calls.length <= 12, `${w.rpc.calls.length} reads`);
 });
+
+test('a descending scan over the log cap is split newest first', async () => {
+  const rpc = logsNode([5, 6, 7, 30, 31]);
+  const ranges = [];
+  const seen = [];
+  const out = await scanLogs(rpc, { address: '0x01', topics: ['0x02'], fromBlock: 0, toBlock: 39, maxBlocks: 20, logCap: 2, descending: true, onRange: (logs, r) => { ranges.push([r.from, r.to]); seen.push(blocksOf(logs)); } });
+  assert.equal(out.complete, true);
+  assert.deepEqual(seen.flat(), [31, 30, 7, 6, 5], 'newest range first, each range read once');
+  assert.ok(ranges.every((r, i) => i === 0 || r[1] < ranges[i - 1][0]), 'ranges go down without overlap');
+  assert.equal(ranges[0][1], 39);
+  assert.equal(ranges[ranges.length - 1][0], 0);
+  assert.ok(ranges.length > 2 && ranges.every(([a, b]) => b - a < 20), 'the 20-block ranges holding 2 logs were split');
+});

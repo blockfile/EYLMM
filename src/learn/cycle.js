@@ -136,7 +136,7 @@ async function collectHistory({ db, rpc, config, poolInfo, log, heartbeat = asyn
     launches: launches ? { added: launches.added, cursor: launches.cursor } : null,
     corpus,
     corpusTokens: backfill ? backfill.tokens : null, corpusSwaps: backfill ? backfill.swaps : null, corpusGaps: backfill ? backfill.gaps : null,
-    ownSwaps: own ? own.swaps : null, ownFilled: own ? own.filled : null,
+    ownSwaps: own ? own.swaps : null, ownFilled: own ? own.filled : null, ownStuck: own && own.stuck ? own.stuck : null,
     pruned,
     gaps,
   };

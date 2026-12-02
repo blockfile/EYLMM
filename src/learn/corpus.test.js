@@ -299,3 +299,90 @@ test('pruneCorpus deletes corpus swaps older than the window plus 7 days', async
   assert.equal(await pruneCorpus(mongo.db, cfg(), NOW), 1);
   assert.deepEqual((await mongo.db.collection('corpus_swaps').find({}).sort({ blockTime: 1 }).toArray()).map((s) => s.blockTime), [cutoff, NOW]);
 });
+
+test('rows no Swap log holds are marked tried and skipped, so they do not starve a later row', async () => {
+  const w = market();
+  const poolInfo = await stage1(w);
+  const fake = [240_000, 241_000].map((blockNumber, i) => ({
+    txHash: '0x' + (0xdead00 + i).toString(16).padStart(64, '0'), logIndex: 0, blockNumber, blockTime: timeOf(blockNumber), trader: lower(WALLET), side: 'buy', ours: false,
+  }));
+  await mongo.db.collection('swaps').insertMany(fake);
+  const run = () => backfillOwn({ rpc: w.rpc, db: mongo.db, config: cfg(), poolInfo, toBlock: T0, maxRows: 2 });
+  assert.equal((await run()).filled, 0, 'the 2 oldest rows are no pool log: nothing to fill');
+  assert.deepEqual((await mongo.db.collection('swaps').find({ fillTried: true }).toArray()).map((r) => r.blockNumber).sort(), [240_000, 241_000]);
+  assert.equal((await run()).filled, 2, 'the next call reaches the fillable rows');
+  assert.equal(await mongo.db.collection('swaps').countDocuments({ fillTried: true }), 2, 'filled rows are not marked');
+  assert.equal(await mongo.db.collection('swaps').countDocuments({ liquidity: { $exists: true } }), 2);
+});
+
+test('a span the scan did not finish marks nothing tried', async () => {
+  const w = market();
+  const poolInfo = await stage1(w);
+  await mongo.db.collection('swaps').deleteMany({});
+  await mongo.db.collection('swaps').insertOne({ txHash: '0x' + 'cd'.repeat(32), logIndex: 0, blockNumber: 250_000, blockTime: timeOf(250_000), trader: lower(WALLET), side: 'buy', ours: false });
+  const out = await backfillOwn({ rpc: w.rpc, db: mongo.db, config: cfg(), poolInfo, toBlock: T0, maxCalls: 0 });
+  assert.equal(out.filled, 0);
+  assert.equal(await mongo.db.collection('swaps').countDocuments({ fillTried: true }), 0, 'no query was made, so nothing is known about the row');
+});
+
+test('a row stored with a liquidity but no LP fee gets its lpFeePips from the next backfillOwn', async () => {
+  const w = market();
+  const poolInfo = await stage1(w);
+  const own = w.launches.find((l) => l.token === OWN);
+  const s = own.swaps.find((x) => x.block === 260_000);
+  await mongo.db.collection('swaps').updateOne({ blockNumber: 260_000 }, { $set: { liquidity: s.liquidity.toString(), tick: s.tick, sqrtPriceX96: s.sqrtPriceX96.toString() } });
+  assert.deepEqual(await backfillOwn({ rpc: w.rpc, db: mongo.db, config: cfg(), poolInfo, toBlock: T0 }), { swaps: 0, filled: 2, launchBlock: null });
+  const rows = await mongo.db.collection('swaps').find({}).sort({ blockNumber: 1 }).toArray();
+  assert.deepEqual(rows.map((r) => r.lpFeePips), [0, 3000]);
+  assert.deepEqual(rows.map((r) => r.liquidity), own.swaps.slice(-2).map((x) => x.liquidity.toString()), 'the same liquidity back');
+  w.rpc.calls.length = 0;
+  assert.equal((await backfillOwn({ rpc: w.rpc, db: mongo.db, config: cfg(), poolInfo, toBlock: T0 })).filled, 0);
+  assert.equal(logQueries(w.rpc).length, 0, 'a row with both is not read again');
+});
+
+test('backfillOwn that cannot go on says where it is stuck', async () => {
+  const w = market();
+  await scanned(w);
+  const poolInfo = await stage1(w);
+  const own = w.launches.find((l) => l.token === OWN);
+  w.unknownTx.add(own.swaps.find((s) => s.block === 100_500).txHash);
+  const out = await backfillOwn({ rpc: w.rpc, db: mongo.db, config: cfg(), poolInfo, toBlock: T0 });
+  assert.deepEqual(out.stuck, { fromBlock: 100_500 });
+  assert.equal(out.swaps, 1, 'the swap before it was stored');
+  const done = await backfillOwn({ rpc: w.rpc, db: mongo.db, config: cfg(), poolInfo, toBlock: T0 });
+  assert.deepEqual(done.stuck, { fromBlock: 100_500 }, 'and it still is, next call');
+  w.unknownTx.clear();
+  assert.equal((await backfillOwn({ rpc: w.rpc, db: mongo.db, config: cfg(), poolInfo, toBlock: T0 })).stuck, undefined, 'a call that finishes carries none');
+});
+
+test('an automatic choice skips a launch whose tokenView reverts, and a listed corpus naming it still throws', async () => {
+  const w = market();
+  w.launches.find((l) => l.token === T3).revertView = true;
+  await scanned(w);
+  assert.deepEqual(ids(await choose(w)), [T4, T2].map(lower), 'T3 is skipped, the others are chosen');
+  await assert.rejects(choose(w, cfg({ corpusTokens: [T3, T4].map(lower) })), /execution reverted/);
+});
+
+test('only 3 x corpusSize candidates are described and counted', async () => {
+  const w = market();
+  await scanned(w);
+  // Active today, own quote first: T7 (9; unknown hook), T4 (8), T6 (3), then T3 (2) and, on another quote, T2 (7).
+  const out = await choose(w, cfg({ corpusSize: 1, corpusMinSwapsDay: 100 }));
+  assert.deepEqual(out, [], 'none has 200 swaps');
+  assert.deepEqual([T4, T6].map((t) => naming(w.rpc, t).length > 0), [true, true]);
+  assert.deepEqual([T3, T2, T7].map((t) => naming(w.rpc, t).length), [0, 0, 0], 'the 4th and 5th are not counted, the unknown hook never is');
+  const viewed = w.rpc.calls.filter((c) => c.method === 'eth_call' || c.method === 'batch').length;
+  assert.ok(viewed > 0);
+});
+
+test('changing LEARN_CORPUS_TOKENS between two calls replaces the corpus, and the old tokens turn inactive', async () => {
+  const w = market();
+  await scanned(w);
+  assert.deepEqual(ids(await choose(w, cfg({ corpusTokens: [T6, T5].map(lower) }))), [T6, T5].map(lower));
+  assert.deepEqual(ids(await choose(w, cfg({ corpusTokens: [T5, T8].map(lower) }))), [T5, T8].map(lower));
+  const all = await mongo.db.collection('corpus_tokens').find({}).sort({ _id: 1 }).toArray();
+  assert.deepEqual(all.map((t) => [t._id, t.active]), [[lower(T5), true], [lower(T6), false], [lower(T8), true]]);
+  assert.deepEqual(ids(await activeCorpus(mongo.db)), [T5, T8].map(lower));
+  assert.deepEqual(ids(await choose(w, cfg())), [T4, T3, T2].map(lower), 'no list: the automatic choice replaces the listed one');
+  assert.equal((await mongo.db.collection('corpus_tokens').findOne({ _id: lower(T5) })).active, false);
+});
