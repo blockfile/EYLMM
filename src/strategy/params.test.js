@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { loadConfig } = require('../config');
 const { STATE_TABLE } = require('../engine/states');
 const {
-  PARAMS, LEARNABLE_STATES, baselineParams, rangesFor, getParam, withParam,
+  PARAMS, LEARNABLE_STATES, baselineParams, rangesFor, widenings, getParam, withParam,
   validateParams, applyChanges, diffParams, switchesSideOn, strategyOf,
 } = require('./params');
 
@@ -273,4 +273,25 @@ test('strategyOf follows a learned version and shares nothing with it', () => {
   assert.equal(s.table.manipulated.sizeMult, 0);
   s.table.volatile.thresholdMult = 99;
   assert.equal(p.states.volatile.thresholdMult, 3);
+});
+
+test('widenings: every number param whose base range does not hold the baseline value, and which range it was', () => {
+  assert.deepEqual(widenings(cfg(), baseline()), []);
+  assert.deepEqual(widenings(cfg({ EDGE_BPS: '5', TREND_PCT: '40' }), baseline({ EDGE_BPS: '5', TREND_PCT: '40' })), [
+    { name: 'edgeBps', value: 5, from: [10, 300], to: [5, 300], narrowed: false },
+    { name: 'trendPct', value: 40, from: [3, 30], to: [3, 40], narrowed: false },
+  ]);
+  const c = cfg({ LEARN_RANGE_EDGE_BPS: '60,100' });
+  assert.deepEqual(widenings(c, baseline()), [{ name: 'edgeBps', value: 50, from: [60, 100], to: [50, 100], narrowed: true }]);
+  assert.deepEqual(rangesFor(c, baseline()).edgeBps, [50, 100]);
+});
+
+test('applyChanges: without maxStepPct a number is only range-clamped; a current value outside its range falls back to the range clamp', () => {
+  const from = baseline();
+  const r = ranges();
+  const free = applyChanges({ from, ranges: r, changes: { edgeBps: 500 } });
+  assert.deepEqual(free.applied, [{ param: 'edgeBps', from: 50, to: 300, clamped: true, clampedFrom: 500 }]);
+  // cur 50 is outside [100, 200]; the step window [37.5, 62.5] misses the range, so only the range binds.
+  const out = applyChanges({ from, ranges: { ...r, edgeBps: [100, 200] }, maxStepPct: 25, changes: { edgeBps: 90 } });
+  assert.deepEqual(out.applied, [{ param: 'edgeBps', from: 50, to: 100, clamped: true, clampedFrom: 90 }]);
 });

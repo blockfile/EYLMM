@@ -54,12 +54,15 @@ function withParam(params, name, value) {
   return next;
 }
 
+// One state's row as a version and the runtime view carry it (calm's threshold is fixed at 1).
+const rowOf = (row, s) => ({ thresholdMult: s === 'calm' ? 1 : row.thresholdMult, sizeMult: row.sizeMult, allowBuys: row.allowBuys, allowSells: row.allowSells });
+
 // Stage 1's environment values and STATE_TABLE, as a version (the baseline v1.0).
 function baselineParams(config) {
   const states = {};
   for (const s of LEARNABLE_STATES) {
     const row = STATE_TABLE[s];
-    states[s] = { thresholdMult: s === 'calm' ? 1 : row.thresholdMult, sizeMult: row.sizeMult, allowBuys: row.allowBuys, allowSells: row.allowSells };
+    states[s] = rowOf(row, s);
   }
   return {
     edgeBps: config.engine.edgeBps,
@@ -73,18 +76,31 @@ function baselineParams(config) {
   };
 }
 
+// The one widening rule (spec 3.1): every number param whose base range (config.learn.ranges when
+// set, else the built-in one; `narrowed` says which) does not hold the baseline's value, as
+// { name, value, from: [lo, hi], to: [lo, hi] with the value included, narrowed }.
+function widenings(config, baseline) {
+  const out = [];
+  for (const p of PARAMS) {
+    if (p.kind !== 'number') continue;
+    const set = config.learn.ranges[p.name];
+    const [lo, hi] = set || p.range;
+    const v = getParam(baseline, p.name);
+    if (typeof v === 'number' && Number.isFinite(v) && (v < lo || v > hi)) {
+      out.push({ name: p.name, value: v, from: [lo, hi], to: [Math.min(lo, v), Math.max(hi, v)], narrowed: Boolean(set) });
+    }
+  }
+  return out;
+}
+
 // The built-in range, narrowed by config.learn.ranges (config already checked it lies inside), then
 // widened to include the baseline's value so the baseline is always valid as it stands (spec 3.1).
 function rangesFor(config, baseline) {
-  const narrowed = (config.learn && config.learn.ranges) || {};
   const out = {};
   for (const p of PARAMS) {
-    if (p.kind !== 'number') continue;
-    let [lo, hi] = narrowed[p.name] || p.range;
-    const v = getParam(baseline, p.name);
-    if (typeof v === 'number' && Number.isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
-    out[p.name] = [lo, hi];
+    if (p.kind === 'number') out[p.name] = config.learn.ranges[p.name] || p.range;
   }
+  for (const w of widenings(config, baseline)) out[w.name] = w.to;
   return out;
 }
 
@@ -184,7 +200,7 @@ function strategyOf(params) {
   const table = {};
   for (const s of LEARNABLE_STATES) {
     const row = params.states[s];
-    table[s] = { thresholdMult: s === 'calm' ? 1 : row.thresholdMult, sizeMult: row.sizeMult, allowBuys: row.allowBuys, allowSells: row.allowSells };
+    table[s] = rowOf(row, s);
   }
   for (const s of NEVER_TRADE_STATES) table[s] = { thresholdMult: null, sizeMult: 0, allowBuys: false, allowSells: false };
   return {
@@ -198,5 +214,5 @@ function strategyOf(params) {
 }
 
 module.exports = {
-  PARAMS, LEARNABLE_STATES, baselineParams, rangesFor, getParam, withParam, validateParams, applyChanges, diffParams, switchesSideOn, strategyOf,
+  PARAMS, LEARNABLE_STATES, baselineParams, rangesFor, widenings, getParam, withParam, validateParams, applyChanges, diffParams, switchesSideOn, strategyOf,
 };

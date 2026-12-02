@@ -309,6 +309,19 @@ test('a stage 1 value outside its built-in range widens that range with one warn
   assert.equal((await refusals()).length, 0);
 });
 
+test('a LEARN_RANGE_* narrowed to exclude v1.0 is widened back with one warning, and v1.0 still validates', async () => {
+  const a = await agentFor({ env: { LEARN_RANGE_EDGE_BPS: '60,100' } }); // v1.0's edgeBps is 50
+  await lock(a);
+  await a.agent.tick();
+  a.clock.advance(5000);
+  await a.agent.tick();
+  assert.deepEqual(baselineWarnings(a), [
+    'strategy baseline v1.0: edgeBps 50 is outside LEARN_RANGE_EDGE_BPS 60,100; the range is widened to include it',
+  ]);
+  assert.equal(a.agent.strategyView().activeId, 'v1.0');
+  assert.equal((await refusals()).length, 0);
+});
+
 test('a v1.0 seeded outside the built-in range stays valid under a later environment: its params run, nothing is refused', async () => {
   const a = await agentFor(); // this start's environment: EDGE_BPS 50
   await ensureBaseline(db, liveConfig({ EDGE_BPS: '5' })); // v1.0, as an earlier start at 5 bps seeded it

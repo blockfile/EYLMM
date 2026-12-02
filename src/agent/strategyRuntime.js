@@ -2,7 +2,7 @@
 const { getState, patchState } = require('../db/state');
 const { emitStatus, applyRollback } = require('./commands');
 const { strategyForVersion } = require('./shadow');
-const { PARAMS, baselineParams, getParam, validateParams, strategyOf } = require('../strategy/params');
+const { PARAMS, baselineParams, widenings, validateParams, strategyOf } = require('../strategy/params');
 const { getVersion, versionsWithStatus, setVersionStatus, strategyStateOf, BASELINE_ID } = require('../strategy/versions');
 
 // The strategy versions as the agent runs them (stage 2 spec 3, 4), for tick.js: v1.0's warnings
@@ -22,13 +22,11 @@ const STAGE1_ENV = Object.freeze({
 // stage 1 value changed since has no effect (v1.0's is in force). One warning each.
 function baselineWarnings(config, v1Params) {
   const out = [];
-  for (const p of PARAMS) {
-    if (p.kind !== 'number') continue;
-    const v = getParam(v1Params, p.name);
-    const [lo, hi] = p.range;
-    if (Number.isFinite(v) && (v < lo || v > hi)) {
-      out.push(`strategy baseline v1.0: ${p.name} ${v} is outside its built-in range ${lo} to ${hi}; the range is widened to include it`);
-    }
+  const envKeys = new Map(PARAMS.map((p) => [p.name, p.envKey]));
+  for (const w of widenings(config, v1Params)) {
+    const [lo, hi] = w.from;
+    const which = w.narrowed ? `LEARN_RANGE_${envKeys.get(w.name)} ${lo},${hi}` : `its built-in range ${lo} to ${hi}`;
+    out.push(`strategy baseline v1.0: ${w.name} ${w.value} is outside ${which}; the range is widened to include it`);
   }
   const env = baselineParams(config);
   for (const [name, envName] of Object.entries(STAGE1_ENV)) {
