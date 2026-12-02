@@ -27,10 +27,10 @@ function setupDb(onDb) {
   test.after(async () => { await mongo.stop(); });
 }
 
-// Waits until the n-th Claude read has been fully recorded. The read lands in two steps, the intel row and then its
+// Waits until the n-th Claude read (in `db`, the file's own connection) has been fully recorded. The read lands in two steps, the intel row and then its
 // event (src/intel/claude.js record), and the event is the last write: a test that waits for the row alone ends with
 // that write still to come, and it then lands after the next test's clearDatabase (a duplicate event seq).
-const waitForIntel = async (n = 1) => {
+const waitForIntel = async (db, n = 1) => {
   for (let i = 0; i < 2000; i += 1) {
     if (await db.collection('events').countDocuments({ type: 'intel' }) >= n) return;
     await new Promise((r) => setImmediate(r));

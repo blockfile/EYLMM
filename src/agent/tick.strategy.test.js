@@ -16,6 +16,7 @@ const {
 const { rollbackTargetOf } = require('./commands');
 const { createAgent } = require('./tick');
 const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
+const { waitForIntel } = require('../../test/helpers/agentHarness');
 const { fakeClock } = require('../../test/helpers/clock');
 const { fakeAnthropic, okReply } = require('../../test/helpers/fakeAnthropic');
 const { TRADING_KEY, liveWorld, liveConfig, quietLog } = require('../../test/helpers/liveWorld');
@@ -47,13 +48,6 @@ async function agentFor({ env = {}, anthropicClient = null } = {}) {
 }
 
 const lock = (a) => acquireLock(db, OWNER, 60_000, { nowMs: a.clock.now() });
-// Waits until a Claude read is fully recorded: its event is the last write (src/intel/claude.js record), and a test that
-// waits for the intel row alone ends with that write still to come, landing after the next test's clearDatabase.
-const waitForIntel = async () => {
-  for (let i = 0; i < 2000 && (await db.collection('events').countDocuments({ type: 'intel' })) === 0; i += 1) await new Promise((r) => setImmediate(r));
-  assert.ok(await db.collection('events').countDocuments({ type: 'intel' }), 'the Claude read was recorded');
-};
-
 // From tick.test.js: three quiet ticks with two other traders' swaps (pool volume for the
 // volume-share check), then the price dips 1.5% under the reference: a buy for stage 1.
 async function dipAndTick(a) {
@@ -290,7 +284,7 @@ test('Claude\'s input shows the active version\'s engine settings, not the envir
   await activate(a, { edgeBps: 120, targetTokenPct: 40, refHalflifeMin: 60 });
   await lock(a);
   await a.agent.tick();
-  await waitForIntel();
+  await waitForIntel(db);
   const { engine } = (await db.collection('intel').findOne()).input.summary;
   assert.deepEqual([engine.edgeBps, engine.targetTokenPct, engine.refHalflifeMin], [120, 40, 60]);
   assert.equal(engine.slippageBps, a.config.engine.slippageBps, 'the rest is config.engine as before');
@@ -321,7 +315,7 @@ test('with v1.0 active, the input engine of Claude is config.engine', async () =
   const a = await agentFor({ env: { ANTHROPIC_API_KEY: 'test-key' }, anthropicClient: client });
   await lock(a);
   await a.agent.tick();
-  await waitForIntel();
+  await waitForIntel(db);
   const { engine } = (await db.collection('intel').findOne()).input.summary;
   assert.deepEqual(engine, a.config.engine);
 });

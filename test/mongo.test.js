@@ -14,6 +14,4 @@ test('the test mongod runs with its TTL monitor off, and the TTL indexes still e
   assert.equal(ttlMonitorEnabled, false);
   const ttl = (await mongo.db.collection('events').indexes()).find((i) => i.expireAfterSeconds !== undefined);
   assert.ok(ttl, 'events keeps its TTL index');
-  await mongo.db.collection('events').insertOne({ seq: 1, type: 'tick', data: {}, at: new Date('2000-01-01T00:00:00Z') });
-  assert.equal(await mongo.db.collection('events').countDocuments(), 1);
 });

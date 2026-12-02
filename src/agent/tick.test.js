@@ -68,7 +68,7 @@ test('Claude\'s read never blocks the tick, and once it lands the next tick merg
   assert.equal((await db.collection('snapshots').findOne()).effective.source, 'rules');
 
   release();
-  await waitForIntel(1);
+  await waitForIntel(db, 1);
   a.clock.advance(5000);
   await a.agent.tick();
   const latest = await db.collection('snapshots').find().sort({ at: -1 }).limit(1).next();
@@ -121,7 +121,7 @@ test('Claude\'s input names traders only by short hash: no full address reaches 
   await lock(a);
   a.world.externalSwap({ trader: traderA, side: 'buy', quote: 150 });
   await a.agent.tick();
-  await waitForIntel(1);
+  await waitForIntel(db, 1);
   assert.equal(client.calls.length, 1);
   const request = JSON.stringify(client.calls[0]);
   assert.doesNotMatch(request, ADDRESS);
@@ -166,13 +166,13 @@ test('Claude\'s input carries inventory and P&L from the last valuation: numbers
   const a = await agentFor({ env: { ANTHROPIC_API_KEY: 'test-key', PAPER_START_TOKEN: '1000' }, anthropicClient: client });
   await lock(a);
   await a.agent.tick();
-  await waitForIntel(1);
+  await waitForIntel(db, 1);
   assert.equal((await db.collection('intel').findOne({ id: 1 })).input.summary.inventory, null, 'nothing valued before the first tick');
   const { valuation: v } = await db.collection('snapshots').findOne();
   await insertCommand(db, { type: 'intel_run', body: {}, by: 'ab12cd34' });
   a.clock.advance(5000);
   await a.agent.tick();
-  await waitForIntel(2);
+  await waitForIntel(db, 2);
   const inventory = (await db.collection('intel').findOne({ id: 2 })).input.summary.inventory;
   assert.deepEqual(inventory, { mode: 'paper', capitalQuote: v.capitalQuote, tokenValueShare: v.tokenValueShare, unrealizedQuote: v.unrealizedQuote, realizedQuote: 0 });
   assert.ok(v.tokenValueShare > 0 && v.unrealizedQuote < 0, 'real numbers: tokens held, valued after the fee');
@@ -262,7 +262,7 @@ test('Claude\'s input carries the latest finished cycle\'s track record: numbers
   await lock(a);
   a.world.externalSwap({ trader: traderA, side: 'buy', quote: 150 });
   await a.agent.tick();
-  await waitForIntel(1);
+  await waitForIntel(db, 1);
   const summary = (await db.collection('intel').findOne({ id: 1 })).input.summary;
   assert.deepEqual(summary.trackRecord, { windowHours: 48, byState: { thin: { n: 4, confirmedPct: 25, meanVol: 0.0123, meanChangePct: -1.5, pnlQuote: 0.4 } } });
   assert.doesNotMatch(JSON.stringify(client.calls[0]), ADDRESS);
@@ -272,7 +272,7 @@ test('Claude\'s input carries the latest finished cycle\'s track record: numbers
   await insertCommand(db, { type: 'intel_run', body: {}, by: 'ab12cd34' });
   a.clock.advance(5000);
   await a.agent.tick();
-  await waitForIntel(2);
+  await waitForIntel(db, 2);
   const second = (await db.collection('intel').findOne({ id: 2 })).input.summary;
   assert.equal('trackRecord' in second, false, 'no learning cycle: the stage 1 input');
   assert.equal(client.calls[1].messages[0].content.includes('trackRecord'), false);
