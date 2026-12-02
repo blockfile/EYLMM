@@ -28,6 +28,7 @@ const { applyStress } = require('./replay/stress');
 const { searchCandidates } = require('./search');
 const { STRESS_KINDS, splitSegments, evaluate, passes, pickWinner } = require('./gates');
 const { templateExplanation } = require('./researcher');
+const { corruptLimitKeys } = require('../agent/commands');
 
 const DAY_SEC = 86_400;
 const HOUR_MS = 3_600_000;
@@ -310,7 +311,13 @@ function createCycleRunner({
     if (!pool) pool = await resolvePool(rpc, { registry: config.registry, token: config.token });
     return pool;
   }
+  // The stored limits over the environment's. Only read once corruptLimitsNow found none corrupt.
   const limitsOf = (state) => ({ ...config.limits, ...((state && state.limits) || {}) });
+  // The stored runtime limits that are corrupt now (the agent's rule), by name.
+  async function corruptLimitsNow() {
+    const state = await stateForLearner(db);
+    return state ? corruptLimitKeys(state.limits, config) : [];
+  }
   // A cycle's replay markets, loaded once. Every version is replayed from the baseline's split (its
   // targetTokenPct; final review item 3), so a candidate's score never includes a free move to its
   // own target at mid.
@@ -656,6 +663,17 @@ function createCycleRunner({
         return cycle;
       }
       await heartbeat();
+      // While a stored runtime limit is corrupt the agent does not trade (its limits_corrupt pause),
+      // and the learner does not measure: a replay or a trial scored with it scores garbage (stage 1
+      // parked M-3). The cycle stops before the step, as failed, so it is tried again on the
+      // failed-cycle schedule.
+      const corrupt = await corruptLimitsNow();
+      if (corrupt.length) {
+        const error = `limits_corrupt: stored runtime limits not valid: ${corrupt.join(', ')}; the learner does not measure until a limits command sets them`;
+        log.error(`cycle ${cycle._id}: ${name} not run: ${error}`);
+        await setCycleStep(db, cycle._id, name, { status: 'failed', error, at: new Date(now()) });
+        return finish(cycle._id, 'failed', 'limits_corrupt');
+      }
       let out;
       try {
         out = await steps[name](cycle);

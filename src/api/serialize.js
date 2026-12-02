@@ -356,8 +356,9 @@ function commandView(c) {
 // start), so a value past a ceiling lowered by a redeploy is never published, even before the agent
 // has restarted and saved the clamped limits. A corrupt stored one (stage 1 parked M-3) is shown as
 // `corrupt: true` with no value: neither what is stored nor the environment's value is in force.
+// With no state document yet, nothing is stored (the environment's values); a stored null is corrupt.
 function limitsView({ config, state }) {
-  const { limits, corrupt } = clampLimits(state && state.limits, config);
+  const { limits, corrupt } = clampLimits(state ? state.limits : undefined, config);
   const bad = new Set(corrupt.map((c) => c.key));
   const out = {};
   for (const [k, b] of Object.entries(limitBounds(config))) {

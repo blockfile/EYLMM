@@ -184,7 +184,7 @@ What the agent is doing and why.
   - `"daily_loss"`, until 00:00 UTC;
   - `"barred"`, for an hour, when Montra holds the account's sends after repeated drops;
   - `"claude"`, Claude's suggested pause, until `until`;
-  - `"limits_corrupt"`, set by the agent at start when a stored runtime limit is not a valid number (`reason` names it, and [`GET /api/limits`](#get-apilimits) shows it as `corrupt`). It is never replaced by the deployment's value, which may be less careful than yours. A `resume` does not clear this pause: only a [`PUT /api/operator/limits`](#put-apioperatorlimits) that leaves every limit valid does.
+  - `"limits_corrupt"`, set by the agent at start when a stored runtime limit is not a valid number (`reason` names it, and [`GET /api/limits`](#get-apilimits) shows it as `corrupt`). It is never replaced by the deployment's value, which may be less careful than yours. A `resume` does not clear this pause: only a [`PUT /api/operator/limits`](#put-apioperatorlimits) that leaves every limit valid does. Meanwhile the learner does not measure either.
 
   `until` is `null` when only a command can clear the pause.
 - `killed` and `kill`: a stop that only an operator's `resume` with `{"confirm":"resume-after-kill"}` clears. `kill.by` is `"operator"`, or `"agent"` when the agent set it: the drawdown limit, or the pool's fee recipient becoming the trading wallet (`kill.reason` says which).
@@ -850,7 +850,7 @@ The runtime risk limits and how far an operator may move each one. They are publ
 - `moreCareful: "lower"`: the operator may lower the limit freely, and raise it up to `ceiling`. `ceiling` is set in the deployment (`ceilingEnv`), and `null` means no cap.
 - `moreCareful: "higher"` (the two gaps): the operator may raise it freely, and lower it down to `floor`.
 - `value` is the limit in force. The deployment's values only seed the limits when the agent first starts with a new database; after that the operator's values stand. But a `value` is never past its `ceiling` (or under its `floor`): the agent re-clamps the stored limits on every start, and this route shows them clamped to the current deployment even before the agent has restarted.
-- `corrupt: true`, with `value: null`, marks a stored limit that is not a valid number (not a finite number 0 or more, a fraction where a whole number is required, or `null` where no cap is not allowed). It is present only then. Neither the stored value nor the deployment's is in force: at start the agent pauses trading (`pauses` → `"limits_corrupt"`) until a `PUT /api/operator/limits` sets it.
+- `corrupt: true`, with `value: null`, marks a stored limit that is not a valid number (not a finite number 0 or more, a fraction where a whole number is required, or `null` where no cap is not allowed). It is present only then. Stored limits that are not an object at all (`null` included) mark every limit. Neither the stored value nor the deployment's is in force: at start the agent pauses trading (`pauses` → `"limits_corrupt"`) until a `PUT /api/operator/limits` sets it, and meanwhile the learner does not measure (a cycle ends `"limits_corrupt"`, and no shadow trial or probation is judged).
 
 | Limit | Blocks a trade when |
 | --- | --- |
@@ -1301,6 +1301,7 @@ The learner's cycles, newest first, paged by `seq`. A cycle collects history, me
   - `"winner_pending"`: there was a winner, but another version was in its trial, proposed or on probation, so it was only recorded;
   - `"no_winner"`;
   - `"model_error"`: the replay's price model was too far from the agent's own paper fills, so nothing was proposed;
+  - `"limits_corrupt"`: a stored runtime limit was not a valid number (the agent's `limits_corrupt` pause), so the cycle stopped before its next step, which is marked failed with the limits in its `error`. The `status` is `"failed"`, and the learner tries again an hour later;
   - `"failed"`;
   - `"abandoned"`.
 
@@ -1820,7 +1821,7 @@ Body `{}`, or `{ "confirm": "resume-after-kill" }`.
 - It clears the operator pause, the daily-loss pause and the barred pause.
   - Only a pause still in force counts as cleared. One whose time is already up is dropped without being listed.
 - While the agent is killed, it is rejected unless `confirm` is exactly `"resume-after-kill"`, which also clears the kill.
-  - With live swaps allowed, the agent then reads the pool's fee recipient on that same tick, before it sends anything. If the recipient is still the trading wallet, it kills itself again. Until that read succeeds, nothing is sent.
+  - With live swaps allowed, the agent then reads the pool's fee recipient on that same tick, before it sends anything. If the recipient is still the trading wallet, it kills itself again. Until that read succeeds, nothing is sent. The agent goes by the state: a kill it saw that is gone has the read done even if the resume's command failed after clearing it.
 - It does not clear a pause Claude suggested, nor the `limits_corrupt` pause (see [`PUT /api/operator/limits`](#put-apioperatorlimits)).
 - **It re-baselines the limit it cleared.** A cleared kill or daily-loss pause would otherwise trip again at once on the same numbers. So at the agent's next valuation of each portfolio (paper and live):
   - after a cleared kill, `peakCapitalQuote` becomes the current capital, so the drawdown limit starts afresh;
@@ -1890,9 +1891,8 @@ Body: any subset of the limits in `GET /api/limits`, as numbers, such as `{ "max
 - A name that is not one of the limits in `GET /api/limits` answers `400 bad_request`, whatever it is (`constructor` and `__proto__` included).
 - `maxTradeQuote` also accepts `null` (no cap) when its ceiling is `null`.
 - Whole numbers are required for `oppositeSideGapSec`, `minTradeGapSec` and `maxTradesPerHour`.
-- The command's `result` is `{ "limits": { … } }`, the limits as stored after it. While the `limits_corrupt` pause is in force, the result also says what is left:
-  - `"cleared": ["limits_corrupt"]` when every limit is now valid, and the pause is lifted;
-  - otherwise `"corrupt": [...]`, the limits still not valid, and the pause holds (its `reason` names them). If the stored limits were not an object at all, the command replaces them with what it sets, and every limit it leaves out is still listed.
+- The command's `result` is `{ "limits": { … } }`, the limits as stored after it (the limits in `GET /api/limits` only). A stored limit that is still not a valid number is shown there as `null`, never as what is stored, and `"corrupt": [...]` names every such limit. If the stored limits were not an object at all, the command replaces them with what it sets, and every limit it leaves out is listed in `corrupt` too.
+- While the `limits_corrupt` pause is in force, the pause holds as long as `corrupt` lists anything (its `reason` names what is left). Once every limit is valid, the pause is lifted, and the result says `"cleared": ["limits_corrupt"]`.
 - A value past its bound answers `422`:
 
 ```json

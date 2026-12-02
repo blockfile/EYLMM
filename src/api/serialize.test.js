@@ -94,9 +94,16 @@ test('limitsView shows a corrupt stored limit as corrupt, with no value: never t
   assert.deepEqual(limits.maxImpactBps, { value: null, corrupt: true, moreCareful: 'lower', ceiling: 200, ceilingEnv: 'HARD_MAX_IMPACT_BPS' });
   assert.deepEqual(limits.minTradeGapSec, { value: null, corrupt: true, moreCareful: 'higher', floor: 60, floorEnv: 'MIN_TRADE_GAP_SEC' });
   assert.equal(limits.maxTradePct.value, 5);
-  // Stored limits that are not an object: every one is corrupt.
-  const whole = limitsView({ config, state: { limits: 'garbage' } }).limits;
-  assert.ok(Object.values(whole).every((l) => l.value === null && l.corrupt === true));
+  // Stored limits that are not an object, null among them: every one is corrupt.
+  for (const stored of ['garbage', null]) {
+    const whole = limitsView({ config, state: { limits: stored } }).limits;
+    assert.ok(Object.values(whole).every((l) => l.value === null && l.corrupt === true), String(stored));
+  }
+  // No state document yet (the agent has not run), or one without limits: the environment's values.
+  for (const state of [null, {}]) {
+    const seeded = limitsView({ config, state }).limits;
+    assert.ok(Object.entries(seeded).every(([k, l]) => l.value === config.limits[k] && l.corrupt === undefined), JSON.stringify(state));
+  }
 });
 
 test('anomalyView is live until it expires; eventView renders each type with its REST view', () => {

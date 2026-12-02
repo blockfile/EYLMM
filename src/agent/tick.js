@@ -74,8 +74,6 @@ const strip = (doc) => {
 const rollbackDueOf = (state) => (state && state.strategy && state.strategy.rollbackDue) || null;
 const sameAddress = (a, b) => Boolean(a && b) && getAddress(a) === getAddress(b);
 const isBarred = (err) => err instanceof BarredError || (err instanceof SendError && err.code === 'barred');
-// An applied resume that cleared a kill (applyCommands' list of what it finished).
-const clearedKill = (c) => c.type === 'resume' && c.status === 'applied' && Boolean(c.result) && Array.isArray(c.result.cleared) && c.result.cleared.includes('kill');
 const publicPool = (p) => ({
   token: p.token, poolId: p.poolId, hook: p.hook, quote: p.quote, quoteIsNative: p.quoteIsNative, quoteIsCurrency0: p.quoteIsCurrency0,
   quoteSymbol: p.quoteSymbol, tokenSymbol: p.tokenSymbol, quoteDecimals: p.quoteDecimals, tokenDecimals: p.tokenDecimals,
@@ -130,7 +128,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // Spec 5.2: with a trading key and live swaps allowed, the fee recipient must never be the trading wallet.
   const guardRecipient = Boolean(tradingAddress) && config.live.swapsAllowed;
   let lastRecipientCheck = -Infinity;
-  let recipientRecheck = false; // a resume cleared a kill: the recipient is read before anything is sent
+  let recipientRecheck = false; // a kill was cleared: the recipient is read before anything is sent
+  let killSeen = false; // whether the last state a tick read had a kill (noteKill)
   let starting = null; // start()'s way in (startUp), while it runs: stop() waits for it
   let lastWritten = { sig: null, at: 0 };
   let stopping = false;
@@ -243,10 +242,10 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
 
   // The fee recipient can be changed on chain at any time, so it is read again at least every
   // RECIPIENT_CHECK_MS. Once it is the trading wallet, the agent kills itself (by: 'agent'); a read
-  // that fails is retried on the next tick. After a resume that cleared a kill (recipientRecheck,
-  // stage 1 parked M-2) it is read on that tick, before any send, rather than up to 10 min later:
-  // still the trading wallet, the agent kills itself again. Until that read succeeds the last one
-  // stands, so nothing is sent (fail closed). → false while nothing may be sent for that reason.
+  // that fails is retried on the next tick. Once a kill is cleared (recipientRecheck, set by
+  // noteKill; stage 1 parked M-2) it is read before any send, rather than up to 10 min later: still
+  // the trading wallet, the agent kills itself again. Until that read succeeds the last one stands,
+  // so nothing is sent (fail closed). → false while nothing may be sent for that reason.
   async function watchRecipient(nowMs) {
     if (!guardRecipient) return true;
     if (!recipientRecheck && nowMs - lastRecipientCheck < RECIPIENT_CHECK_MS) return true;
@@ -267,6 +266,17 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     await emitStatus(db, config, { reason: 'recipient_is_trading' });
     log.error(`killed: ${reason}`);
     return true; // the kill itself stops every send
+  }
+
+  // M-2, from the state itself: a kill in the last state a tick read that is gone from this one was
+  // cleared by a resume, so the fee recipient is read before anything is sent. Not from
+  // applyCommands' answer: a resume whose finish, status event or later command threw has already
+  // cleared the kill, and the tick it failed never got that answer. The flag stays until a read
+  // succeeds. → the state.
+  function noteKill(state) {
+    if (killSeen && !state.kill) recipientRecheck = true;
+    killSeen = Boolean(state.kill);
+    return state;
   }
 
   // A strategy write is the state first, then each version (no transaction), and the agent's own
@@ -936,11 +946,12 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     ticks += 1;
     const nowMs = now();
     // Stage 2 spec 4.3: a rollback still due from an earlier tick comes before any command.
-    await rollbackIfDue({ nowMs });
+    noteKill(await rollbackIfDue({ nowMs }));
 
-    // 1. Operator commands. A resume that cleared a kill has the fee recipient read now (M-2).
-    const applied = await applyCommands({ db, config, nowMs, settleTrade: settleHook, log });
-    if (applied.some(clearedKill)) recipientRecheck = true;
+    // 1. Operator commands. A kill cleared by one (or by one of a batch that failed on an earlier
+    // tick) has the fee recipient read now, before anything is sent (M-2).
+    await applyCommands({ db, config, nowMs, settleTrade: settleHook, log });
+    noteKill(await getState(db, config));
     const recipientKnown = await watchRecipient(nowMs);
     let state = await getState(db, config);
     const mode = modeOf({ config, state, tradingAddress });

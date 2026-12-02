@@ -73,13 +73,13 @@ const NOT_AN_OBJECT = 'the stored limits are not an object';
 // ceiling (or raises a gap's floor) would otherwise leave a value the operator set earlier past it.
 // Each limit goes to its ceiling, or up to its floor for the gaps; a missing one is the
 // environment's own value. A corrupt one (limitKindError; every one when the stored limits are not
-// an object) is never replaced by the environment's value (stage 1 parked M-3): it is kept as it
-// is and listed in `corrupt`, and the agent pauses trading until the operator sets it. Unknown
-// stored keys are kept as they are. Pure: the agent applies it at start and saves the result, and
-// limitsView shows the same values before it has.
+// an object, null included) is never replaced by the environment's value (stage 1 parked M-3): it
+// is kept as it is and listed in `corrupt`, and the agent pauses trading until the operator sets
+// it. Only `undefined` means none stored yet. Unknown stored keys are kept as they are. Pure: the
+// agent applies it at start and saves the result, and limitsView shows the same values before it has.
 // → { limits, changes: [{ key, from, to, why }], corrupt: [{ key, value, why }] }.
 function clampLimits(stored, config) {
-  const readable = stored === undefined || stored === null || isPlainObject(stored); // none yet: every one is missing
+  const readable = stored === undefined || isPlainObject(stored); // undefined: none yet, every one is missing
   const src = isPlainObject(stored) ? stored : {};
   const limits = { ...src };
   const changes = [];
@@ -121,6 +121,23 @@ function invalidLimits(limits, config) {
   const { corrupt } = clampLimits(limits, config);
   const missing = Object.keys(limitBounds(config)).filter((k) => !Object.hasOwn(limits, k));
   return [...corrupt.map((c) => c.key), ...missing];
+}
+
+// The stored runtime limits that are corrupt (clampLimits' rule), by name. While there is one the
+// agent does not trade (its limits_corrupt pause), and the learner does not measure.
+function corruptLimitKeys(stored, config) {
+  return clampLimits(stored, config).corrupt.map((c) => c.key);
+}
+
+// The limits as a limits command's result shows them: the limits only, none of a stored key that is
+// not one, and a value that is not valid (`invalid`, named in result.corrupt) as null, so a corrupt
+// stored value never reaches the command's status event on the public stream.
+function limitsShown(limits, invalid, config) {
+  const out = {};
+  for (const k of Object.keys(limitBounds(config))) {
+    if (Object.hasOwn(limits, k)) out[k] = invalid.includes(k) ? null : limits[k];
+  }
+  return out;
 }
 
 // Stage 1 parked M-3: the pause a corrupt stored limit sets, naming the limits not valid. It has no
@@ -585,15 +602,16 @@ function planCommand(cmd, { state, config, nowMs, portfolioModes = [], versions 
       if (plain) for (const [k, x] of Object.entries(v.body)) patch[`limits.${k}`] = x;
       else patch.limits = { ...v.body };
       const limits = { ...(plain ? state.limits : {}), ...v.body };
-      const result = { limits };
-      // Stage 1 parked M-3: the limits_corrupt pause ends once every limit is valid; until then it
-      // names those left, and the result lists them.
+      // Stage 1 parked M-3: the limits still not valid after this write are named in the result
+      // (and shown there as null). The limits_corrupt pause ends once there are none; until then it
+      // names those left.
+      const left = invalidLimits(limits, config);
+      const result = { limits: limitsShown(limits, left, config) };
+      if (left.length) result.corrupt = left;
       const held = state.pauses && state.pauses.limits_corrupt;
       if (held) {
-        const left = invalidLimits(limits, config);
         patch['pauses.limits_corrupt'] = left.length ? corruptLimitsPause(left, held.at) : null;
-        if (left.length) result.corrupt = left;
-        else result.cleared = ['limits_corrupt'];
+        if (!left.length) result.cleared = ['limits_corrupt'];
       }
       return { patch, result };
     }
@@ -735,6 +753,6 @@ async function applyRollback({ db, config, nowMs, reason = null, by = 'agent', t
 }
 
 module.exports = {
-  applyCommands, validateCommand, planCommand, settleRefusal, limitBounds, clampLimits, corruptLimitsPause, modeOf, fundingLive, emitStatus, emitLearning, applyRollback, rollbackTargetOf,
+  applyCommands, validateCommand, planCommand, settleRefusal, limitBounds, clampLimits, corruptLimitKeys, corruptLimitsPause, modeOf, fundingLive, emitStatus, emitLearning, applyRollback, rollbackTargetOf,
   CONFIRM_KILL, STRATEGY_TYPES, LEARNER_TYPES, LEARNING_REASONS,
 };

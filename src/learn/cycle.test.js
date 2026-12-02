@@ -297,6 +297,43 @@ test('a failed step ends the cycle as failed, with the error on the step and a c
   assert.equal(s.collect.calls.length, 1, 'the failed step is not run again');
 });
 
+// Hardening Task 4 (stage 1 parked M-3): a corrupt stored limit pauses the agent; the learner does
+// not measure with it (a replay or a trial scored with it would score garbage).
+test('while a stored runtime limit is corrupt a cycle does not measure: it stops at its first step (limits_corrupt), as failed, and runs once the limits are valid', async () => {
+  const s = await setup();
+  await patchState(db, { 'limits.maxTradePct': 'lots' });
+  const cycle = await s.runner.runCycle({ trigger: 'schedule' });
+  assert.deepEqual([cycle.status, cycle.outcome], ['failed', 'limits_corrupt'], 'failed: the learner tries again an hour later');
+  assert.deepEqual(Object.keys(cycle.steps), ['collect']);
+  assert.equal(cycle.steps.collect.status, 'failed');
+  assert.match(cycle.steps.collect.error, /^limits_corrupt: stored runtime limits not valid: maxTradePct;/);
+  assert.equal(s.collect.calls.length, 0, 'nothing collected');
+  assert.equal(s.markets.calls.load, 0, 'nothing replayed');
+  assert.deepEqual(await learningEvents(), [{ reason: 'cycle_finished', cycleId: 'c1', detail: 'limits_corrupt' }]);
+  assert.ok(s.log.lines.some((l) => l.level === 'error' && /^cycle c1: collect not run: limits_corrupt/.test(l.message)));
+  // Stored limits that are not an object, null among them: the same.
+  for (const limits of ['garbage', null]) {
+    await patchState(db, { limits });
+    const c = await s.runner.runCycle({ trigger: 'schedule' });
+    assert.deepEqual([c.status, c.outcome], ['failed', 'limits_corrupt'], String(limits));
+  }
+  // Valid again (the operator's limits command): the next cycle runs.
+  await patchState(db, { limits: { ...s.config.limits } });
+  const after = await s.runner.runCycle({ trigger: 'schedule' });
+  assert.equal(after.status, 'finished');
+  assertLearnerWritesOnly(s.spy);
+});
+
+test('a stored limit found corrupt during a cycle stops it before its next step', async () => {
+  // The agent restarts during the collect step and finds a corrupt stored limit.
+  const s = await setup({ collectOpts: { onCall: () => patchState(db, { 'limits.maxDrawdownPct': -1 }) } });
+  const cycle = await s.runner.runCycle({ trigger: 'schedule' });
+  assert.deepEqual([cycle.status, cycle.outcome], ['failed', 'limits_corrupt']);
+  assert.deepEqual([cycle.steps.collect.status, cycle.steps.measure.status], ['done', 'failed']);
+  assert.match(cycle.steps.measure.error, /^limits_corrupt: stored runtime limits not valid: maxDrawdownPct;/);
+  assert.equal(s.markets.calls.load, 0, 'nothing replayed');
+});
+
 test('a failed research call degrades: the step is marked failed, the search candidates go on alone, and the cycle finishes', async () => {
   const s = await setup({ researcher: fakeResearcher({ error: 'timeout after 120000 ms' }) });
   const cycle = await s.runner.runCycle({ trigger: 'schedule' });

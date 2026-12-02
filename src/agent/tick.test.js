@@ -1101,33 +1101,39 @@ test('trade_settle books a stuck trade once, with live swaps switched off too: a
 
 // ---- stage 1 parked items M-1, M-2, M-3 (hardening Task 4) ----
 
+// The test's db, with `method` of `collection` replaced by `fn(call, args)`: `call(...args)` is the
+// real method. Every other call goes straight through.
+function dbOverriding(collection, method, fn) {
+  const wrap = (coll) => new Proxy(coll, {
+    get(target, prop) {
+      const v = Reflect.get(target, prop, target);
+      if (typeof v !== 'function') return v;
+      if (prop !== method) return v.bind(target);
+      return (...args) => fn((...a) => v.apply(target, a), args);
+    },
+  });
+  return new Proxy(db, {
+    get(target, prop) {
+      if (prop === 'collection') return (name, ...rest) => (name === collection ? wrap(target.collection(name, ...rest)) : target.collection(name, ...rest));
+      const v = Reflect.get(target, prop, target);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+}
+
 // The test's db, with the first `op` on the `locks` collection held open: the operation itself runs
 // (a lock it takes is in the database), and only its answer waits for release(). `reached`
-// resolves once it is held. Every other call goes straight through.
+// resolves once it is held.
 function heldLocksDb(op) {
   let release = null;
   let reachedNow = null;
   const gate = new Promise((r) => { release = r; });
   const reached = new Promise((r) => { reachedNow = r; });
   let first = true;
-  const locks = (coll) => new Proxy(coll, {
-    get(target, prop) {
-      const v = Reflect.get(target, prop, target);
-      if (typeof v !== 'function') return v;
-      if (prop !== op) return v.bind(target);
-      return async (...args) => {
-        const out = await v.apply(target, args);
-        if (first) { first = false; reachedNow(); await gate; }
-        return out;
-      };
-    },
-  });
-  const proxy = new Proxy(db, {
-    get(target, prop) {
-      if (prop === 'collection') return (name, ...rest) => (name === 'locks' ? locks(target.collection(name, ...rest)) : target.collection(name, ...rest));
-      const v = Reflect.get(target, prop, target);
-      return typeof v === 'function' ? v.bind(target) : v;
-    },
+  const proxy = dbOverriding('locks', op, async (call, args) => {
+    const out = await call(...args);
+    if (first) { first = false; reachedNow(); await gate; }
+    return out;
   });
   return { db: proxy, reached, release: () => release() };
 }
@@ -1229,27 +1235,64 @@ test('M-2: a confirmed resume after a fee-recipient kill reads the recipient aga
   assert.equal(await db.collection('trades').countDocuments({ mode: 'live', status: 'filled' }), 1);
 });
 
-test('M-2: while the recipient read a resume asked for fails, nothing is sent; the next tick that reads it trades', async () => {
+test('M-2: the re-read comes from the state: a resume whose batch failed after it cleared the kill still has the recipient read before any send', async () => {
+  let failId = null;
+  // A command's finish fails once (a database blip), after the resume before it was applied.
+  const agentDb = dbOverriding('commands', 'findOneAndUpdate', async (call, [filter, ...rest]) => {
+    if (failId !== null && filter && filter.id === failId && filter.status === 'pending') {
+      failId = null;
+      throw new Error('a database blip');
+    }
+    return call(filter, ...rest);
+  });
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true' }, world: { recipient: W.stranger }, switches: { swaps: true, funding: false }, agentDb });
+  a.world.setHype(trading.address, 1000n * E18);
+  await patchState(db, { kill: { reason: 'the pool\'s fee recipient is now the trading wallet', at: new Date(a.clock.now()), by: 'agent' } });
+  await dipAndTick(a); // killed throughout; init read the recipient (a stranger then)
+  a.world.state.recipient = trading.address;
+  await insertCommand(db, { type: 'resume', body: { confirm: 'resume-after-kill' }, by: 'ab12cd34' });
+  failId = (await insertCommand(db, { type: 'limits', body: { maxTradePct: 4 }, by: 'ab12cd34' })).id;
+  await assert.rejects(a.agent.tick(), /a database blip/);
+  assert.equal((await getState(db, a.config)).kill, null, 'the resume cleared the kill before the batch failed');
+  assert.equal(a.sends.length, 0);
+  // The next tick: the limits command is applied again, and neither command says a kill was cleared.
+  a.clock.advance(5000);
+  await lock(a);
+  await a.agent.tick();
+  const { kill } = await getState(db, a.config);
+  assert.equal(kill && kill.by, 'agent', 'the recipient was read again: still the trading wallet, killed again');
+  assert.equal(await statusCount('recipient_is_trading'), 1);
+  assert.equal(a.sends.length, 0, 'nothing was sent');
+  assert.equal(await db.collection('trades').countDocuments(), 0);
+});
+
+test('M-2: while the recipient read a resume asked for fails, nothing is sent or re-sent; the next tick that reads it re-sends and trades', async () => {
   let failRead = false;
   const a = await agentFor({
-    env: { LIVE_SWAPS_ALLOWED: 'true' }, world: { recipient: W.stranger }, switches: { swaps: true, funding: false },
+    env: { LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner }, world: { recipient: W.stranger }, switches: { swaps: true, funding: false },
     readRpc: (rpc) => overlayRpc(rpc, { eth_call: async (p, next) => { if (failRead && isRecipientRead(p)) throw new Error('read timed out'); return next(); } }),
   });
   a.world.setHype(trading.address, 1000n * E18);
   await patchState(db, { kill: { reason: 'the pool\'s fee recipient is now the trading wallet', at: new Date(a.clock.now()), by: 'agent' } });
   await dipAndTick(a);
+  await unbroadcast('trade:14'); // held bytes that step 2 re-sends once it may
   await insertCommand(db, { type: 'resume', body: { confirm: 'resume-after-kill' }, by: 'ab12cd34' });
   failRead = true;
   await a.agent.tick();
   assert.equal((await getState(db, a.config)).kill, null, 'the resume was applied');
   assert.equal(a.sends.length, 0, 'the recipient is not known: nothing is sent');
+  assert.equal(a.resends.length, 0, 'nor re-sent');
+  assert.equal(a.world.attempts.length, 0);
+  assert.equal((await swapRow('trade:14')).status, 'sent');
   assert.equal(await db.collection('trades').countDocuments(), 0);
   assert.ok(a.log.lines.some((l) => l.level === 'warn' && /fee recipient failed: read timed out.*nothing is sent until it is read/.test(l.message)));
   failRead = false;
   a.clock.advance(5000);
   await lock(a);
   await a.agent.tick();
-  assert.equal(await db.collection('trades').countDocuments({ mode: 'live', status: 'filled' }), 1, 'read, and not the trading wallet: it trades');
+  assert.equal(a.resends.length, 1, 'read, and not the trading wallet: the held bytes are re-sent');
+  assert.equal((await swapRow('trade:14')).status, 'mined');
+  assert.equal(await db.collection('trades').countDocuments({ mode: 'live', status: 'filled' }), 1, 'and it trades');
   assert.equal((await getState(db, a.config)).kill, null);
 });
 
@@ -1268,7 +1311,7 @@ test('M-3: a corrupt stored limit is never replaced by the environment: an error
   assert.equal(corrupt.data.state.pauses.limits_corrupt.reason, state.pauses.limits_corrupt.reason);
   assert.ok(a.log.lines.some((l) => l.level === 'error' && /maxImpactBps 'lots'/.test(l.message)));
   assert.ok(a.log.lines.some((l) => l.level === 'warn' && /maxTradePct 9 -> 6/.test(l.message)));
-  assert.ok(!a.log.lines.some((l) => /maxImpactBps 'lots' -> /.test(l.message)), 'never logged as a clamp');
+  assert.ok(!a.log.lines.some((l) => l.level === 'warn' && /maxImpactBps .*->/.test(l.message)), 'never logged as a clamp');
   // The price has dipped: a buy, but the pause holds, and a resume does not clear it.
   await insertCommand(db, { type: 'resume', body: {}, by: 'ab12cd34' });
   await a.agent.tick();
@@ -1282,6 +1325,21 @@ test('M-3: a corrupt stored limit is never replaced by the environment: an error
   assert.equal(state.pauses.limits_corrupt, null);
   assert.equal(state.limits.maxImpactBps, 100);
   assert.equal(await db.collection('trades').countDocuments({ mode: 'paper', status: 'filled' }), 1);
+});
+
+test('M-3: a restart with the limits_corrupt pause already in force keeps it from when it was set, naming what is corrupt now', async () => {
+  const a = await agentFor();
+  const since = new Date(Date.parse('2026-11-30T08:00:00Z'));
+  await db.collection('state').updateOne({ _id: 'agent' }, {
+    $set: { 'limits.maxDrawdownPct': null, 'pauses.limits_corrupt': { reason: 'stored runtime limits not valid: maxImpactBps; trading is paused until a limits command sets them', at: since, until: null } },
+  });
+  await lock(a);
+  await a.agent.tick(); // init, as after a restart
+  const { pauses } = await getState(db, a.config);
+  assert.deepEqual([pauses.limits_corrupt.at, pauses.limits_corrupt.until], [since, null], 'in force since it was first set');
+  assert.match(pauses.limits_corrupt.reason, /not valid: maxDrawdownPct;/);
+  assert.equal(await statusCount('limits_corrupt'), 1);
+  assert.ok(a.log.lines.some((l) => l.level === 'error' && /maxDrawdownPct null \(a number is required\)/.test(l.message)));
 });
 
 test('trade_settle: a settle that throws (a database error) is rejected settle_failed and logged; a kill queued behind it still applies, and the tick goes on', async () => {

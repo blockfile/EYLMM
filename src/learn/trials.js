@@ -15,6 +15,7 @@ const { switchesSideOn } = require('../strategy/params');
 const { getVersion, versionsWithStatus, strategyStateOf, agentRanges, checkVersionParams, BASELINE_ID } = require('../strategy/versions');
 const { scoreOf } = require('./replay/run');
 const { stateForLearner, noteVersionEvidence, trialFills, midPoints, lossLimitBlocked, liveInWindow } = require('../db/learning');
+const { corruptLimitKeys } = require('../agent/commands');
 
 const HOUR_MS = 3_600_000;
 const TRIAL_TYPES = ['strategy_propose', 'strategy_reject', 'strategy_activate', 'strategy_probation_pass', 'strategy_rollback'];
@@ -179,6 +180,10 @@ async function checkTrials({ db, config, nowMs, log = null }) {
   const s = strategyStateOf(state);
   const queued = await pendingCommands(db, { types: TRIAL_TYPES });
   const isQueued = (types, versionId = null) => queued.some((c) => types.includes(c.type) && (versionId === null || (c.body && c.body.versionId === versionId)));
+  // The comparisons (1 and 3) score with the stored limits. While one is corrupt (the agent's rule;
+  // stage 1 parked M-3) the agent does not trade and nothing is judged: a trial or a probation past
+  // its end waits, and is judged over its own hours once the operator has set the limits.
+  const limitsOk = corruptLimitKeys(state.limits, config).length === 0;
   const actions = [];
   async function queue(type, body, evidence = null) {
     const command = await insertCommand(db, { type, body, by: 'learner' });
@@ -188,7 +193,7 @@ async function checkTrials({ db, config, nowMs, log = null }) {
   // 1. A shadow trial past LEARN_SHADOW_HOURS (spec 8.4): it passes when the shadow scored at least
   // the active row's score less LEARN_SHADOW_TOLERANCE and breached no loss limit, or when neither
   // side traded. The result is kept as the version's evidence.shadow.
-  if (s.shadowId && !s.probation && s.shadowStartedAt) {
+  if (limitsOk && s.shadowId && !s.probation && s.shadowStartedAt) {
     const fromMs = timeOf(s.shadowStartedAt);
     const toMs = fromMs + L.shadowHours * HOUR_MS;
     if (nowMs >= toMs && !isQueued(['strategy_propose', 'strategy_reject'], s.shadowId)) {
@@ -242,7 +247,7 @@ async function checkTrials({ db, config, nowMs, log = null }) {
   // (rollbackTarget): when it accepts none, nothing is queued, the comparison says so (noTarget),
   // and the warning is logged once per probation; the probation goes on until the operator decides.
   const rollbackDue = state.strategy && state.strategy.rollbackDue;
-  if (s.probation && s.shadowStartedAt && !rollbackDue && nowMs >= timeOf(s.probation.until) && !isQueued(['strategy_probation_pass', 'strategy_rollback'])) {
+  if (limitsOk && s.probation && s.shadowStartedAt && !rollbackDue && nowMs >= timeOf(s.probation.until) && !isQueued(['strategy_probation_pass', 'strategy_rollback'])) {
     const fromMs = timeOf(s.shadowStartedAt);
     const untilMs = timeOf(s.probation.until);
     const previous = await getVersion(db, s.probation.previousId);

@@ -354,6 +354,30 @@ test('a shadow trial whose hours no snapshot marked (they expired while the lear
   assert.equal(a.evidence.points, 0);
 });
 
+// Hardening Task 4 (stage 1 parked M-3): the comparisons score with the stored limits; while one is
+// corrupt (or the stored limits are not an object) the agent is paused and nothing is judged.
+test('while a stored runtime limit is corrupt, checkTrials judges neither a shadow trial nor a probation; once the limits are valid it does', async () => {
+  let config = testConfig();
+  await shadowTrial(config);
+  for (const corrupt of [{ 'limits.maxDrawdownPct': 'lots' }, { limits: 'garbage' }, { limits: null }]) {
+    await patchState(db, corrupt);
+    assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 24 * HOUR }), [], JSON.stringify(corrupt));
+  }
+  assert.equal(((await getVersion(db, 'v1.1')).evidence || {}).shadow ?? null, null, 'not judged: no evidence kept');
+  assert.equal(await db.collection('commands').countDocuments(), 0);
+  await patchState(db, { limits: { ...config.limits } });
+  assert.deepEqual((await checkTrials({ db, config, nowMs: T0 + 24 * HOUR })).map((a) => [a.type, a.body]), [['strategy_propose', { versionId: 'v1.1' }]]);
+
+  await clear();
+  config = testConfig();
+  await probation(config, { paper: [100n, 80n], shadow: [100n, 110n] });
+  await patchState(db, { 'limits.maxTradesPerHour': 2.5 });
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 48 * HOUR }), []);
+  assert.equal(((await getVersion(db, 'v1.1')).evidence || {}).probation ?? null, null);
+  await patchState(db, { 'limits.maxTradesPerHour': 20 });
+  assert.deepEqual((await checkTrials({ db, config, nowMs: T0 + 48 * HOUR })).map((a) => a.type), ['strategy_rollback']);
+});
+
 test('without a state document, or with nothing on trial, there is nothing to check', async () => {
   const config = testConfig();
   assert.deepEqual(await checkTrials({ db, config, nowMs: T0 }), []);

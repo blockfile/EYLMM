@@ -135,8 +135,9 @@ test('clampLimits: a stored limit not a finite number of its kind is corrupt, an
   // 0 is a number of every kind; null is maxTradeQuote's "no cap" (here clamped to its MAX_TRADE_QUOTE).
   const zeros = Object.fromEntries(Object.keys(config.limits).map((k) => [k, 0]));
   assert.deepEqual(clampLimits({ ...zeros, maxTradeQuote: null }, config).corrupt, []);
-  // Stored limits that are not an object: every limit is corrupt, none is filled, nothing to save.
-  for (const whole of ['5', 5, [5], true]) {
+  // Stored limits that are not an object, null among them (only undefined means none yet): every
+  // limit is corrupt, none is filled, nothing to save.
+  for (const whole of ['5', 5, [5], true, null]) {
     const out = clampLimits(whole, config);
     assert.deepEqual([out.changes, out.corrupt.map((c) => c.key)], [[], Object.keys(config.limits)], String(whole));
     assert.ok(out.corrupt.every((c) => c.why === 'the stored limits are not an object'));
@@ -234,11 +235,16 @@ test('M-3: the limits_corrupt pause holds until a limits command leaves every li
   await getState(db, config);
   const at = new Date(NOW - DAY);
   const pause = { reason: 'stored runtime limits not valid: maxImpactBps, maxDrawdownPct; trading is paused until a limits command sets them', at, until: null };
-  await patchState(db, { 'limits.maxImpactBps': 'lots', 'limits.maxDrawdownPct': null, 'pauses.limits_corrupt': pause });
+  await patchState(db, { 'limits.maxImpactBps': 'lots', 'limits.maxDrawdownPct': 'see https://example.invalid', 'limits.legacy': 'x', 'pauses.limits_corrupt': pause });
   const [resume, part] = await run(config, ['resume', {}], ['limits', { maxImpactBps: 80 }]);
   assert.deepEqual([resume.status, resume.result], ['applied', { cleared: [] }]);
   assert.equal(part.status, 'applied');
+  // The result never carries a stored corrupt value (nor a stored key that is not a limit): the
+  // status event puts it on the public stream.
   assert.deepEqual(part.result, { limits: { ...config.limits, maxImpactBps: 80, maxDrawdownPct: null }, corrupt: ['maxDrawdownPct'] });
+  const events = (await eventsAfter(db, 0)).filter((e) => e.type === 'status' && e.data.command && e.data.command.id === part.id);
+  assert.equal(events.length, 1);
+  assert.doesNotMatch(JSON.stringify(events[0].data.command), /example\.invalid|legacy/);
   let state = await getState(db, config);
   assert.deepEqual([state.pauses.limits_corrupt.at, state.pauses.limits_corrupt.until], [at, null], 'still in force, from when it was set');
   assert.match(state.pauses.limits_corrupt.reason, /not valid: maxDrawdownPct;/, 'it names what is left');
@@ -246,10 +252,16 @@ test('M-3: the limits_corrupt pause holds until a limits command leaves every li
   assert.deepEqual(done.result, { limits: { ...config.limits, maxImpactBps: 80, maxDrawdownPct: 12 }, cleared: ['limits_corrupt'] });
   state = await getState(db, config);
   assert.equal(state.pauses.limits_corrupt, null);
-  assert.deepEqual(state.limits, { ...config.limits, maxImpactBps: 80, maxDrawdownPct: 12 });
+  assert.deepEqual(state.limits, { ...config.limits, maxImpactBps: 80, maxDrawdownPct: 12, legacy: 'x' });
   // With no such pause, a limits command answers as before.
   const [plain] = await run(config, ['limits', { maxTradePct: 2 }]);
   assert.deepEqual(plain.result, { limits: { ...config.limits, maxImpactBps: 80, maxDrawdownPct: 12, maxTradePct: 2 } });
+  // A limit stored corrupt with no pause in force (the agent sets the pause at its next start):
+  // shown as null and named, and no pause is made here.
+  await patchState(db, { 'limits.maxWindowMoveBps': 'lots' });
+  const [other] = await run(config, ['limits', { maxTradePct: 3 }]);
+  assert.deepEqual(other.result, { limits: { ...config.limits, maxImpactBps: 80, maxDrawdownPct: 12, maxTradePct: 3, maxWindowMoveBps: null }, corrupt: ['maxWindowMoveBps'] });
+  assert.equal((await getState(db, config)).pauses.limits_corrupt, null);
 });
 
 test('M-3: a limits command replaces stored limits that are not an object, and the pause holds until every limit is set', async () => {
