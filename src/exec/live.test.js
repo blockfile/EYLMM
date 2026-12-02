@@ -1,12 +1,12 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { MaxUint256, Wallet } = require('ethers');
+const { MaxUint256, Wallet, toQuantity } = require('ethers');
 const { ERC20, ROUTER } = require('../montra/abi');
 const { RpcError } = require('../rpc/client');
 const { createSendContext } = require('../send/context');
 const { settleSend, runStep } = require('../send/steps');
-const { buildHypeTransfer } = require('../montra/trade');
+const { GAS, buildBuy, buildHypeTransfer } = require('../montra/trade');
 const { buildAllowlist, NotAllowedError } = require('../send/allowlist');
 const { createSendsRepo } = require('../db/sends');
 const { tradeStats } = require('../db/trades');
@@ -405,11 +405,15 @@ test('a malformed transaction is refused before signing: a refused row, not pend
 // ---- trade_settle (hardening Task 3): the operator settles a stuck live trade ----
 
 // A live trade whose swap row is mined but whose receipt has no Swap log (a plain transfer stands
-// in), stored pending and stuck, as resolvePendingTrades leaves it after 10 failed reads. Its `at`
-// is an hour before its block, so a test can tell the two apart.
-async function stuckTrade({ ctx, clock, id, side = 'buy', amountInRaw = String(E18), expectedOutRaw = String(1000n * E18), minOutRaw = String(990n * E18), over = {} }) {
+// in; `build`, when given, makes the swap that is sent instead), stored pending and stuck, as
+// resolvePendingTrades leaves it after 10 failed reads. Its `at` is an hour before its block, so a
+// test can tell the two apart.
+async function stuckTrade({ ctx, clock, id, side = 'buy', amountInRaw = String(E18), expectedOutRaw = String(1000n * E18), minOutRaw = String(990n * E18), over = {}, build = null }) {
   const decisionId = (nextDecision += 1);
-  const r = await runStep(ctx, { ...swapKey(decisionId), kind: 'transfer', cap: 21000n, build: async () => buildHypeTransfer({ to: W.owner, amount: 1n }) });
+  const step = build
+    ? { kind: 'trade', cap: GAS.swapCap, build: async () => build() }
+    : { kind: 'transfer', cap: 21000n, build: async () => buildHypeTransfer({ to: W.owner, amount: 1n }) };
+  const r = await runStep(ctx, { ...swapKey(decisionId), ...step });
   const at = new Date(clock.now() - 3_600_000);
   const error = `its fill could not be read after ${STUCK_AFTER} attempts: no Swap log`;
   await db.collection('trades').insertOne({
@@ -478,6 +482,63 @@ test('trade_settle: a receipt that cannot be read books gas 0 and no block, at t
     assert.deepEqual(await db.collection('trades').findOne({ id: 9021 }), t, 'stored as returned');
   } finally {
     await db.collection('trades').deleteMany({ id: 9021 });
+  }
+});
+
+// hd-2: a lagging node's latest block can come before the swap's own block. Booked at it, the trade
+// would land before it happened, outside the windows: it is booked at the later of the two bounds.
+test('trade_settle: on a lagging node whose latest block predates the trade, it is booked at its own time plus DEADLINE_SEC, not at the stale latest', async () => {
+  const { world, clock, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  const s = await stuckTrade({ ctx, clock, id: 9063 });
+  const atMs = s.at.getTime();
+  const real = ctx.read.call.bind(ctx.read);
+  ctx.read.call = async (m, a) => {
+    if (m === 'eth_getTransactionReceipt') throw new Error('rpc down');
+    if (m === 'eth_getBlockByNumber' && a[0] === 'latest') return { ...(await real(m, a)), timestamp: toQuantity(Math.floor(atMs / 1000) - 100) };
+    return real(m, a);
+  };
+  try {
+    const done = await settleStuckTrade({ ctx, db, poolInfo, tradeId: 9063, amountOutRaw: String(995n * E18), reason: 'x', deadlineSec: 45 });
+    assert.equal(done.outcome, 'live_filled');
+    const t = done.trade;
+    assert.deepEqual([t.blockNumber, t.blockTime, t.blockTimeFrom], [null, Math.ceil(atMs / 1000) + 45, 'settle']);
+    assert.equal(t.at.getTime(), (Math.ceil(atMs / 1000) + 45) * 1000);
+    assert.ok(done.note.endsWith('it is booked at its own time plus DEADLINE_SEC, 45 s (the router mines it no later), later than the latest block\'s time'), done.note);
+  } finally {
+    await db.collection('trades').deleteMany({ id: 9063 });
+  }
+});
+
+// hd-4: DEADLINE_SEC may have changed since the swap was sent; its own deadline is in its signed
+// bytes, which the send ledger keeps through the later 'mined' write.
+test('trade_settle: the swap\'s own signed deadline bounds the time, whatever DEADLINE_SEC is now', async () => {
+  const { world, clock, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  const at = new Date(clock.now()); // the trade's own time: its swap was built and sent then
+  const deadline = Math.floor(at.getTime() / 1000) + 30;
+  const build = () => buildBuy({
+    router: poolInfo.addresses.router, key: poolInfo.key, quoteIsCurrency0: poolInfo.quoteIsCurrency0, quote: poolInfo.quote,
+    amountIn: E18, minOut: 990n * E18, recipient: trading.address, deadline: BigInt(deadline),
+  });
+  const s = await stuckTrade({ ctx, clock, id: 9064, build, over: { at } });
+  // Every block read fails, and the receipt too: only the bounds are left.
+  const real = ctx.read.call.bind(ctx.read);
+  const blind = { ...ctx, read: { ...ctx.read, call: async (m, a) => (m === 'eth_getTransactionReceipt' || m === 'eth_getBlockByNumber' ? Promise.reject(new Error('rpc down')) : real(m, a)) } };
+  const settle = () => settleStuckTrade({ ctx: blind, db, poolInfo, tradeId: 9064, amountOutRaw: String(995n * E18), reason: 'x', deadlineSec: 5 });
+  try {
+    const stuck = await db.collection('trades').findOne({ id: 9064 });
+    const signed = await settle();
+    assert.deepEqual([signed.trade.blockTime, signed.trade.blockTimeFrom], [deadline, 'settle']);
+    assert.ok(signed.note.endsWith('it is booked at its signed deadline (the router mines it no later)'), signed.note);
+    // Without its signed bytes, its own time plus DEADLINE_SEC (as it is now) is the bound.
+    await db.collection('trades').replaceOne({ id: 9064 }, stuck);
+    await db.collection('sends').updateOne({ cycle_id: `trade:${s.decisionId}`, leg: 'swap', step: 'swap' }, { $unset: { raw: '' } });
+    const own = await settle();
+    assert.deepEqual([own.trade.blockTime, own.trade.blockTimeFrom], [Math.ceil(at.getTime() / 1000) + 5, 'settle']);
+    assert.ok(own.note.endsWith('it is booked at its own time plus DEADLINE_SEC, 5 s (the router mines it no later)'), own.note);
+  } finally {
+    await db.collection('trades').deleteMany({ id: 9064 });
   }
 });
 

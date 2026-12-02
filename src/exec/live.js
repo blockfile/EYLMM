@@ -1,6 +1,6 @@
 'use strict';
-const { MaxUint256 } = require('ethers');
-const { ERC20, HOOK, POOL_MANAGER } = require('../montra/abi');
+const { MaxUint256, Transaction } = require('ethers');
+const { ERC20, HOOK, POOL_MANAGER, ROUTER } = require('../montra/abi');
 const { GAS, buildApprove, buildBuy, buildSell } = require('../montra/trade');
 const { callView, latestBlock } = require('../montra/call');
 const { runStep, findLogs, refuseZeroQuote, LegError } = require('../send/steps');
@@ -323,24 +323,43 @@ async function receiptFacts(ctx, hash) {
   return { blockNumber, blockTime, gasWei };
 }
 
+// The swap's own deadline, from its signed bytes in the send ledger: LaunchRouter refuses the swap
+// after it, so it was mined no later. null when the bytes are missing or do not decode as a swap.
+function signedDeadline(row) {
+  try {
+    if (!row || typeof row.raw !== 'string') return null;
+    const [p] = ROUTER.decodeFunctionData('swapExactIn', Transaction.from(row.raw).data);
+    const d = Number(p.deadline);
+    return Number.isSafeInteger(d) && d > 0 ? d : null;
+  } catch {
+    return null;
+  }
+}
+
 // The time a settle books its trade at when the swap's block time cannot be read (final review
-// item 1): the latest the swap can have been mined, so the integrity checks count the trade as
-// recent rather than not at all. The latest block's time (the swap was mined at or before that
-// block); when it cannot be read either, the trade's own time plus `deadlineSec`, the deadline its
-// swap was built with (DEADLINE_SEC past the block read just before it was sent: the router
-// refuses it after that). → { blockTime, how } (`how` for the note), or null when neither is known.
-async function settleTimeOf(ctx, trade, deadlineSec) {
+// item 1): never earlier than the swap can have been mined. The later of the latest block's time
+// (a lagging node's can be earlier than the swap's) and the swap's deadline bound: its signed
+// deadline, else its own time plus DEADLINE_SEC. → { blockTime, how }, or null when neither is known.
+async function settleTimeOf(ctx, trade, row, deadlineSec) {
+  let latest = null;
   try {
     const { timestamp } = await latestBlock(ctx.read);
-    if (knownTime(timestamp)) return { blockTime: timestamp, how: 'the latest block\'s time (it was mined no later)' };
+    if (knownTime(timestamp)) latest = timestamp;
   } catch {
-    // the trade's own time, below
+    latest = null;
   }
-  const atMs = trade.at instanceof Date ? trade.at.getTime() : NaN;
-  if (Number.isFinite(atMs) && atMs > 0 && Number.isSafeInteger(deadlineSec) && deadlineSec > 0) {
-    return { blockTime: Math.ceil(atMs / 1000) + deadlineSec, how: `its own time plus DEADLINE_SEC, ${deadlineSec} s (the router mines it no later)` };
+  let bound = signedDeadline(row);
+  let boundHow = bound === null ? null : 'its signed deadline';
+  if (bound === null) {
+    const atMs = trade.at instanceof Date ? trade.at.getTime() : NaN;
+    if (Number.isFinite(atMs) && atMs > 0 && Number.isSafeInteger(deadlineSec) && deadlineSec > 0) {
+      bound = Math.ceil(atMs / 1000) + deadlineSec;
+      boundHow = `its own time plus DEADLINE_SEC, ${deadlineSec} s`;
+    }
   }
-  return null;
+  if (latest !== null && (bound === null || latest >= bound)) return { blockTime: latest, how: 'the latest block\'s time (it was mined no later)' };
+  if (bound === null) return null;
+  return { blockTime: bound, how: `${boundHow} (the router mines it no later)${latest === null ? '' : ', later than the latest block\'s time'}` };
 }
 
 // trade_settle, the operator's command for a stuck live trade (its swap succeeded, but its fill
@@ -353,9 +372,10 @@ async function settleTimeOf(ctx, trade, deadlineSec) {
 // that succeeded: its ledger row is mined (as settleRefusal checked it when the command was
 // planned; a mined row never changes), and its receipt, when it can be read, says so too.
 // It is never booked without a time (final review item 1): with its block's time unknown, it is
-// booked at settleTimeOf's (`deadlineSec` is config.engine.deadlineSec), marked blockTimeFrom
-// 'settle' (the learner takes no markouts from it), and the note says so. With no time at all it
-// is refused settle_failed, and the operator sends it again.
+// booked at settleTimeOf's (from the swap's ledger row; `deadlineSec` is config.engine.deadlineSec,
+// for a row whose signed deadline cannot be read), marked blockTimeFrom 'settle' (the learner takes
+// no markouts from it), and the note says so. With no time at all it is refused settle_failed, and
+// the operator sends it again.
 // → { trade, outcome: 'live_filled', note } for the tick to book as it books resolvePendingTrades'
 // trades, or { refused: { code, message } } with nothing written: already_settled when the trade
 // is no longer pending and stuck (it settled meanwhile), swap_not_mined, settle_failed.
@@ -376,9 +396,9 @@ async function settleStuckTrade({ ctx, db, poolInfo, tradeId, amountOutRaw, reas
     ? { quoteRaw: paid, tokenRaw: got, feeRaw: null, creatorPartRaw: null }
     : { quoteRaw: got, tokenRaw: paid, feeRaw: null, creatorPartRaw: null };
   const chain = read || { blockNumber: null, blockTime: null, gasWei: 0n };
-  const estimate = knownTime(chain.blockTime) ? null : await settleTimeOf(ctx, t, deadlineSec);
+  const estimate = knownTime(chain.blockTime) ? null : await settleTimeOf(ctx, t, row, deadlineSec);
   if (!knownTime(chain.blockTime) && !estimate) {
-    return refused('settle_failed', 'cannot be given a time: its block and the latest block could not be read, nor its own time with DEADLINE_SEC, and a trade with no time would count in no integrity check; nothing was booked; send the settle again once the node answers');
+    return refused('settle_failed', 'cannot be given a time: its block and the latest block could not be read, nor its signed deadline or its own time with DEADLINE_SEC, and a trade with no time would count in no integrity check; nothing was booked; send the settle again once the node answers');
   }
   const fields = {
     ...fillFields({
