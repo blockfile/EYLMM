@@ -52,7 +52,7 @@ function feePipsOf(swap) {
   if (swap.feeRaw === undefined || swap.feeRaw === null) return null;
   const fee = BigInt(swap.feeRaw);
   const base = swap.side === 'buy' ? BigInt(swap.quoteRaw) + fee : BigInt(swap.quoteRaw);
-  if (base <= 0n) return null;
+  if (base < PIPS) return null; // under 1,000,000 raw units one pip is not resolvable: a dust swap's fee rounds to 0 and says nothing
   return Number((fee * PIPS * 2n + base) / (2n * base));
 }
 
@@ -129,8 +129,11 @@ function buildSteps({ swaps, poolMeta, fromSec, toSec, stepSec, warmupSec = WARM
       const l = liquidityOf(s);
       if (l !== null) liquidity = l;
       const f = feePipsOf(s);
-      if (f !== null) feePips = f;
       const lp = lpFeePipsOf(s);
+      if (f !== null) feePips = f;
+      // A swap with no paired fee that moves the LP fee (the first one past the LP line) moves the
+      // carried hook rate by the same amount, so the total fee stays the tier's, not above it.
+      else if (lp !== null && lp !== lpFeePips) feePips = Math.max(0, feePips - (lp - lpFeePips));
       if (lp !== null) lpFeePips = lp;
       last = s;
       i += 1;

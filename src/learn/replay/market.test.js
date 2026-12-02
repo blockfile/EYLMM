@@ -136,6 +136,30 @@ test('steps carry the last swap\'s LP fee: 0 before any is known, the tier\'s on
   assert.throws(() => buildSteps({ swaps: [swap(D, { lpFeePips: 2.5 })], poolMeta: meta(), fromSec: D, toSec: D + 60, stepSec: 15 }), /lpFeePips/);
 });
 
+test('a dust swap paired fee is not a rate (under 1,000,000 raw units one pip cannot be resolved): the step keeps the last resolvable fee', () => {
+  assert.equal(feePipsOf(swap(D, { quoteRaw: '100', feeRaw: '0' })), null);
+  assert.equal(feePipsOf(swap(D, { side: 'sell', quoteRaw: '999999', feeRaw: '1' })), null);
+  assert.equal(feePipsOf(swap(D, { side: 'sell', quoteRaw: '1000000', feeRaw: '10000' })), 10_000);
+  const real = swap(D - 20, { quoteRaw: '990000000000000000', feeRaw: '10000000000000000' }); // 10 000 pips
+  const dust = swap(D - 5, { quoteRaw: '100', feeRaw: '0' });
+  const { steps } = buildSteps({ swaps: [real, dust], poolMeta: meta(), fromSec: D, toSec: D + 15, stepSec: 15, warmupSec: 30 });
+  assert.deepEqual(steps.map((s) => [s.t - D, s.feePips]), [[-15, 10_000], [0, 10_000]]);
+});
+
+test('a swap past the LP line with no paired fee moves the hook rate by the LP change, so the total stays', () => {
+  const paired = swap(D - 20, { quoteRaw: '990000000000000000', feeRaw: '10000000000000000', lpFeePips: 0 }); // hook 10 000, LP 0
+  const unpaired = swap(D - 5, { feeRaw: null, lpFeePips: 2000 }); // the first swap past the LP line, its pairing failed
+  const { steps } = buildSteps({ swaps: [paired, unpaired], poolMeta: meta(), fromSec: D, toSec: D + 15, stepSec: 15, warmupSec: 30 });
+  assert.deepEqual(steps.map((s) => [s.t - D, s.feePips + s.lpFeePips]), [[-15, 10_000], [0, 10_000]]);
+  assert.deepEqual([steps[1].feePips, steps[1].lpFeePips], [8000, 2000]);
+  // a paired swap sets the hook rate itself; the LP fee dropping back raises the hook rate by it, never below 0
+  const back = swap(D + 5, { feeRaw: null, lpFeePips: 0 });
+  const more = buildSteps({ swaps: [paired, unpaired, back], poolMeta: meta(), fromSec: D, toSec: D + 30, stepSec: 15, warmupSec: 30 });
+  assert.equal(more.steps[2].feePips + more.steps[2].lpFeePips, 10_000);
+  const big = swap(D - 5, { feeRaw: null, lpFeePips: 30_000 });
+  assert.equal(buildSteps({ swaps: [paired, big], poolMeta: meta(), fromSec: D, toSec: D + 15, stepSec: 15, warmupSec: 30 }).steps[1].feePips, 0);
+});
+
 test('a segment with no swap before it scores from its first priced step; nothing to price with throws', () => {
   const late = swap(D + 40, { sqrtPriceX96: String(Q96) });
   const out = buildSteps({ swaps: [late], poolMeta: meta(), fromSec: D, toSec: D + 60, stepSec: 15, warmupSec: 60 });

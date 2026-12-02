@@ -75,7 +75,7 @@ function quoteOut({ sqrtPriceX96, liquidity, feePips, lpFeePips, side, amountInR
   const L = BigInt(liquidity);
   const amountIn = BigInt(amountInRaw);
   if (sqrtP < MIN_SQRT_PRICE || sqrtP >= MAX_SQRT_PRICE) throw new Error(`quoteOut: sqrtPriceX96 ${sqrtP} is outside v4's range`);
-  if (L <= 0n) throw new Error(`quoteOut: liquidity must be above 0, got ${L}`);
+  if (L <= 0n) throw refused(`quoteOut: liquidity must be above 0, got ${L}`); // a pool with no liquidity prices nothing: a refusal, as a trade past v4's price limit
   if (amountIn < 0n) throw new Error(`quoteOut: amountInRaw must be >= 0, got ${amountIn}`);
   if (!isPips(feePips)) throw new Error(`quoteOut: feePips must be a whole number from 0 to 999999, got ${feePips}`);
   if (!isPips(lpFeePips)) throw new Error(`quoteOut: lpFeePips must be a whole number from 0 to 999999, got ${lpFeePips}`);

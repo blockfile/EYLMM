@@ -261,3 +261,65 @@ test('model error prices each own paper fill from the swaps at its block and com
   assert.ok((Number(noLp - real) / Number(real)) * 1e4 > 25);
   assert.deepEqual(await modelError({ db, poolInfo, fromSec: T + 5000, toSec: T + 6000 }), { n: 0, medianBps: null, p90Bps: null });
 });
+
+// Final review items 13.10 and 13.11 (s2-45, s2-46).
+test('zero liquidity is a refusal, not an error: depthAt gives REFUSED_BPS on both sides, and modelError skips a fill at a zero-liquidity block', async (t) => {
+  const dry = { t: 0, mid: 1, sqrtPriceX96: Q96, liquidity: 0n, feePips: 2000, lpFeePips: 0, swaps: [] };
+  assert.deepEqual(depthAt(dry, meta(false), 1), [0.25, 1, 4].map((mult) => ({ mult, buyImpactBps: REFUSED_BPS, sellImpactBps: REFUSED_BPS })));
+  assert.throws(() => quoteOut({ ...dry, side: 'buy', amountInRaw: E18, poolMeta: meta(false) }), (err) => err.refused === true && /liquidity/.test(err.message));
+
+  const mongo = await startMongo();
+  t.after(() => mongo.stop());
+  const { db } = mongo;
+  const poolInfo = { poolId: POOL, quoteIsCurrency0: false, quoteDecimals: 18, tokenDecimals: 18, token: '0x01', quoteSymbol: 'Q' };
+  const T = 1_800_000_000;
+  const swap = (blockNumber, over) => ({
+    txHash: `0x${blockNumber.toString(16).padStart(64, '0')}`, logIndex: 0, blockNumber, blockTime: T + blockNumber, side: 'buy', quoteRaw: '998000000000000000', tokenRaw: '1',
+    priceAfter: 1, feeRaw: '2000000000000000', sqrtPriceX96: String(Q96), tick: 0, ...over,
+  });
+  await db.collection('swaps').insertMany([swap(100, { liquidity: '1000000000000000000000' }), swap(200, { liquidity: '0' })]);
+  const fill = (id, blockNumber) => ({ id, mode: 'paper', status: 'filled', decisionId: id, side: 'buy', blockNumber, blockTime: T + blockNumber, amountInRaw: String(E18), amountOutRaw: '990000000000000000' });
+  await db.collection('trades').insertMany([fill(1, 150), fill(2, 250)]);
+  const res = await modelError({ db, poolInfo, fromSec: T, toSec: T + 1000 });
+  assert.equal(res.n, 1, 'the fill at the dry block is skipped, the other priced');
+});
+
+test('modelError gives the same numbers with the pool flipped (quote as currency0: reciprocal sqrt prices, the same liquidity)', async (t) => {
+  const mongo = await startMongo();
+  t.after(() => mongo.stop());
+  const { db } = mongo;
+  const T = 1_800_000_000;
+  const run = async (quoteIsCurrency0) => {
+    await db.collection('swaps').deleteMany({});
+    await db.collection('trades').deleteMany({});
+    const poolInfo = { poolId: POOL, quoteIsCurrency0, quoteDecimals: 18, tokenDecimals: 18, token: '0x01', quoteSymbol: 'Q' };
+    const m = poolMetaOf(poolInfo);
+    const sqrt = (x) => String(quoteIsCurrency0 ? (Q96 * Q96) / x : x);
+    const swap = (blockNumber, x, liquidity, feeRaw, quoteRaw) => ({
+      txHash: `0x${blockNumber.toString(16).padStart(64, '0')}`, logIndex: 0, blockNumber, blockTime: T + blockNumber, side: 'buy', quoteRaw, tokenRaw: '1',
+      priceAfter: 1, feeRaw, sqrtPriceX96: sqrt(x), liquidity, tick: 0,
+    });
+    await db.collection('swaps').insertMany([
+      swap(100, Q96, '1000000000000000000000', '2000000000000000', '998000000000000000'),
+      swap(300, 2n * Q96, '2000000000000000000000', '10000000000000000', '990000000000000000'),
+    ]);
+    const states = [
+      [150, 'buy', { sqrtPriceX96: BigInt(sqrt(Q96)), liquidity: 10n ** 21n, feePips: 2000, lpFeePips: 0 }, 3],
+      [250, 'sell', { sqrtPriceX96: BigInt(sqrt(Q96)), liquidity: 10n ** 21n, feePips: 2000, lpFeePips: 0 }, -5],
+      [350, 'buy', { sqrtPriceX96: BigInt(sqrt(2n * Q96)), liquidity: 2n * 10n ** 21n, feePips: 10_000, lpFeePips: 0 }, 8],
+      [360, 'sell', { sqrtPriceX96: BigInt(sqrt(2n * Q96)), liquidity: 2n * 10n ** 21n, feePips: 10_000, lpFeePips: 0 }, -13],
+    ];
+    await db.collection('trades').insertMany(states.map(([blockNumber, side, state, bps], k) => {
+      const amountInRaw = 5n * E18;
+      const model = quoteOut({ ...state, side, amountInRaw, poolMeta: m }).amountOutRaw;
+      return { id: k + 1, mode: 'paper', status: 'filled', decisionId: k + 1, side, blockNumber, blockTime: T + blockNumber, amountInRaw: String(amountInRaw), amountOutRaw: String((model * BigInt(10_000 - bps)) / 10_000n) };
+    }));
+    return modelError({ db, poolInfo, fromSec: T, toSec: T + 1000 });
+  };
+  const normal = await run(false);
+  const flipped = await run(true);
+  assert.equal(normal.n, 4);
+  assert.equal(flipped.n, 4);
+  near(flipped.medianBps, normal.medianBps, 0.01);
+  near(flipped.p90Bps, normal.p90Bps, 0.01);
+});
