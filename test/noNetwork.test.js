@@ -2,7 +2,8 @@
 // M14 (final review): no test may reach the network. `npm test` preloads test/helpers/noNetwork.js
 // (--import), which refuses any fetch and any http or https request to a host that is not loopback
 // (mongodb-memory-server's download host excepted, should its binary ever be missing). Required here
-// too, so this file is guarded even when run on its own.
+// too, so this file is guarded even when run on its own. The refused hosts are reserved ones
+// (RFC 5737 documentation addresses and the .invalid TLD), so even a broken guard reaches no real host.
 // Read before this file loads the guard itself (N5): only the preload can have set it by now.
 const PRELOADED = globalThis[Symbol.for('elymm.test.networkGuard')] === true;
 const fs = require('fs');
@@ -23,18 +24,20 @@ test('M14: the network guard is on in every test process', () => {
 
 // N5 (final re-review): the file above loads the guard itself, so it could not tell a dropped
 // `--import`. This one reads what the preload left before anything here loaded it, and the script.
+// Outside `npm test` (a single file run by hand) there is no preload to find; the script check below
+// still catches a dropped `--import`, so only that half runs then.
 test('N5: npm test preloads the guard: it was on before this file loaded it, and the test script names it', () => {
-  assert.equal(PRELOADED, true, 'the guard was not preloaded: run the tests with npm test (node --test --import ./test/helpers/noNetwork.js)');
+  if (process.env.npm_lifecycle_event === 'test') assert.equal(PRELOADED, true, 'the guard was not preloaded: run the tests with npm test (node --test --import ./test/helpers/noNetwork.js)');
   const { scripts } = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
   assert.match(scripts.test, /--import \.\/test\/helpers\/noNetwork\.js/);
 });
 
 test('N5: raw sockets to a non-loopback host are refused too: net, tls and http2', async () => {
-  assert.throws(() => net.connect({ host: 'example.com', port: 80 }), /network guard: net connection to example\.com refused/);
-  assert.throws(() => net.createConnection(443, 'rpc.montramarkets.xyz'), /network guard/);
-  assert.throws(() => tls.connect(443, 'api.anthropic.com'), /network guard: tls connection to api\.anthropic\.com refused/);
+  assert.throws(() => net.connect({ host: '192.0.2.10', port: 80 }), /network guard: net connection to 192\.0\.2\.10 refused/);
+  assert.throws(() => net.createConnection(443, '198.51.100.20'), /network guard/);
+  assert.throws(() => tls.connect(443, 'guard-test.invalid'), /network guard: tls connection to guard-test\.invalid refused/);
   assert.throws(() => tls.connect({ host: '203.0.113.7', port: 443 }), /network guard/);
-  assert.throws(() => http2.connect('https://rpc.elysium.kinetiq.xyz'), /network guard: http2 connection to rpc\.elysium\.kinetiq\.xyz refused/);
+  assert.throws(() => http2.connect('https://rpc.guard-test.invalid'), /network guard: http2 connection to rpc\.guard-test\.invalid refused/);
   // Loopback still connects.
   const server = net.createServer((sock) => sock.end('ok'));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -53,11 +56,11 @@ test('N5: raw sockets to a non-loopback host are refused too: net, tls and http2
 });
 
 test('M14: fetch, http and https to a non-loopback host are refused before any connection', async () => {
-  await assert.rejects(globalThis.fetch('https://rpc.montramarkets.xyz', { method: 'POST', body: '{}' }), /network guard: fetch to rpc\.montramarkets\.xyz refused/);
+  await assert.rejects(globalThis.fetch('https://rpc.guard-test.invalid', { method: 'POST', body: '{}' }), /network guard: fetch to rpc\.guard-test\.invalid refused/);
   await assert.rejects(globalThis.fetch(new URL('http://203.0.113.7:8545/')), /network guard/);
-  assert.throws(() => https.request('https://api.anthropic.com/v1/messages'), /network guard: https request to api\.anthropic\.com refused/);
-  assert.throws(() => http.get({ host: 'example.com', path: '/' }), /network guard: http request to example\.com refused/);
-  assert.throws(() => https.get({ hostname: 'rpc.elysium.kinetiq.xyz' }), /network guard/);
+  assert.throws(() => https.request('https://api.guard-test.invalid/v1/messages'), /network guard: https request to api\.guard-test\.invalid refused/);
+  assert.throws(() => http.get({ host: '192.0.2.11', path: '/' }), /network guard: http request to 192\.0\.2\.11 refused/);
+  assert.throws(() => https.get({ hostname: 'rpc2.guard-test.invalid' }), /network guard/);
 });
 
 test('M14: loopback and the mongod download host are allowed', async () => {
