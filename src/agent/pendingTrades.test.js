@@ -8,6 +8,7 @@ const { getPortfolio, savePortfolio } = require('../db/portfolio');
 const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { poolInfoFixture } = require('../../test/helpers/poolFixture');
 const { liveConfig, quietLog } = require('../../test/helpers/liveWorld');
+const { failingOnce } = require('../../test/helpers/dbProxy');
 
 // hd-15, s1b-41: a live trade that step 2 or a settle moved out of pending is booked onto the live
 // row exactly once, even when its booking fails part way (a crash, an event that throws, the
@@ -43,33 +44,6 @@ function pendingTradesFor({ agentDb = db, rows = {} } = {}) {
   const p = createPendingTrades({ db: agentDb, config: liveConfig(), log, now: () => NOW_MS, ctxs: { trading: tradingCtx(rows) } });
   p.setPool(poolInfoFixture(), 0);
   return { ...p, log };
-}
-
-// The test's db, with `method` of `collection` throwing on its first call only (as test/helpers/
-// spyDb.js wraps collections); every other call goes straight through.
-function failingOnce(collection, method) {
-  let failed = false;
-  const wrap = (coll) => new Proxy(coll, {
-    get(target, prop) {
-      const v = Reflect.get(target, prop, target);
-      if (typeof v !== 'function') return v;
-      if (prop !== method) return v.bind(target);
-      return (...args) => {
-        if (!failed) {
-          failed = true;
-          return Promise.reject(new Error(`${collection}.${method} failed`));
-        }
-        return v.apply(target, args);
-      };
-    },
-  });
-  return new Proxy(db, {
-    get(target, prop) {
-      if (prop === 'collection') return (name, ...rest) => (name === collection ? wrap(target.collection(name, ...rest)) : target.collection(name, ...rest));
-      const v = Reflect.get(target, prop, target);
-      return typeof v === 'function' ? v.bind(target) : v;
-    },
-  });
 }
 
 const decision = (id) => db.collection('decisions').insertOne({ id, at: new Date(NOW_MS), mode: 'live', outcome: 'live_pending', proposal: null, checks: [], tradeId: id, error: null });
@@ -118,7 +92,7 @@ test('an event that fails does not stop the booking', async () => {
     await decision(id);
     await unbookedBuy(id);
   }
-  const p = pendingTradesFor({ agentDb: failingOnce('events', 'insertOne') });
+  const p = pendingTradesFor({ agentDb: failingOnce(db, 'events', 'insertOne') });
   await p.finishPendingTrades();
   const live = await getPortfolio(db, 'live');
   assert.deepEqual([live.bookedTradeIds, live.tokenRaw, live.today.trades], [[1, 2], String(2000n * E18), 2]);
@@ -134,7 +108,7 @@ test('a settle whose booking throws is still applied and booked later', async ()
     id: 1, mode: 'live', decisionId: 1, side: 'buy', status: 'pending', amountInRaw: String(E18), expectedOutRaw: String(1000n * E18), minOutRaw: String(990n * E18),
     impactBps: 1, txHash: HASH, at: new Date(NOW_MS - 3_600_000), stuck: true, error: 'its fill could not be read after 10 attempts: no Swap log', resolveAttempts: 10,
   });
-  const p = pendingTradesFor({ agentDb: failingOnce('portfolio', 'replaceOne'), rows: { 'trade:1': { status: 'mined', hash: HASH } } });
+  const p = pendingTradesFor({ agentDb: failingOnce(db, 'portfolio', 'replaceOne'), rows: { 'trade:1': { status: 'mined', hash: HASH } } });
   const out = await p.settleHook({ tradeId: 1, amountOutRaw: String(995n * E18), reason: 'read on the explorer' });
   assert.equal(out.reject, undefined);
   assert.deepEqual([out.result.tradeId, out.result.status, out.result.amountOutRaw], [1, 'filled', String(995n * E18)]);
@@ -162,7 +136,7 @@ test('a trade that becomes stuck while its events fail never stops the other pen
   // Trade 2's swap has no ledger row: it never went out, and is booked reverted.
   await decision(2);
   await pending(2, {});
-  const p = pendingTradesFor({ agentDb: failingOnce('events', 'insertOne'), rows: { 'trade:1': { status: 'mined', hash: HASH } } });
+  const p = pendingTradesFor({ agentDb: failingOnce(db, 'events', 'insertOne'), rows: { 'trade:1': { status: 'mined', hash: HASH } } });
   await p.finishPendingTrades();
   const one = await tradeOf(1);
   assert.deepEqual([one.status, one.resolveAttempts, one.stuck], ['pending', 10, true]);

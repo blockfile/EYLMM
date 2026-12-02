@@ -13,7 +13,7 @@ const { createSendsRepo } = require('../db/sends');
 const { newPortfolio } = require('../exec/portfolio');
 const { eventsAfter } = require('../db/events');
 const { strategyContext } = require('./strategyCommands');
-const { spyDb } = require('../../test/helpers/spyDb');
+const { spyDb } = require('../../test/helpers/dbProxy');
 const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { liveConfig, quietLog } = require('../../test/helpers/liveWorld');
 

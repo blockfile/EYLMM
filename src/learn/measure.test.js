@@ -6,7 +6,7 @@ const { insertDecision } = require('../db/decisions');
 const { insertTrade } = require('../db/trades');
 const { insertSwaps } = require('../db/swaps');
 const { midAt, markoutsFor, costBpsFor, writeTradeMeasures, measureMode, measureAll, DUE_GRACE_SEC } = require('./measure');
-const { spyDb } = require('../../test/helpers/spyDb');
+const { spyDb } = require('../../test/helpers/dbProxy');
 
 let mongo;
 let db;

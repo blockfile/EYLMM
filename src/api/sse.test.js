@@ -7,7 +7,7 @@ const { emitEvent } = require('../db/events');
 const { getState, patchState } = require('../db/state');
 const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { listen, readSse } = require('../../test/helpers/http');
-const { spyDb } = require('../../test/helpers/spyDb');
+const { spyDb } = require('../../test/helpers/dbProxy');
 const { POOL, PROPOSAL, EFFECTIVE, snapshot, NOW } = require('../../test/helpers/apiSeed');
 const { liveConfig } = require('../../test/helpers/liveWorld');
 
