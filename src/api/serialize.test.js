@@ -154,6 +154,16 @@ test('item 6.2: safeError strips the host from undici attempted address, ECONNRE
   }
 });
 
+// L39 / M1: undici's real Connect Timeout messages (Node's bundled undici, lib/core/connect.js):
+// one address, or the addresses autoSelectFamily tried, each followed by ", timeout: …ms".
+test('L39: safeError strips the hosts from both real undici attempted-address forms', () => {
+  const one = 'Connect Timeout Error (attempted address: node.example:443, timeout: 10000ms)';
+  const many = 'Connect Timeout Error (attempted addresses: node-a.example:443, 203.0.113.7:443, timeout: 10000ms)';
+  assert.equal(safeError(one), 'Connect Timeout Error (attempted address: [host])');
+  assert.equal(safeError(many), 'Connect Timeout Error (attempted address: [host])');
+  for (const m of [one, many, `${one}; then ${many}`]) assert.doesNotMatch(safeError(m), /node(-a)?\.example|203\.0\.113/);
+});
+
 test('item 6.5: an unknown event type carries no data', () => {
   const ev = eventView({ seq: 1, type: 'mystery', data: { secret: 'x' } }, { config: liveConfig(), pool: POOL, nowMs: NOW });
   assert.deepEqual(ev.data, {});
