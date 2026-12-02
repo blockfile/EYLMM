@@ -143,7 +143,7 @@ async function decide({ db, config, poolInfo, read, readAt, effective, strategy,
   // version's shadow trades), its own row and pause, the operator's limits, the pool's recorded
   // volume and the shadow version's state table. What its loss checks trip is kept on its row.
   const checks = await checkProposal({
-    db, config, poolInfo, mode: SHADOW, versionId, read, readAt, nowMs, now, proposal, limits, state: shadowStateOf(row), effective,
+    db, config, poolInfo, mode: SHADOW, versionId, read, readAt, now, proposal, limits, state: shadowStateOf(row), effective,
     capitalQuote: val.capitalQuote, portfolio: row, balances, stateTable: strategy.table,
   });
   const checked = keepEffects(row, checks.effects || [], nowMs);

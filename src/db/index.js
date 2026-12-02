@@ -31,6 +31,10 @@ async function ensureIndexes(db) {
     c('trades').createIndex({ id: 1 }, { unique: true }),
     c('trades').createIndex({ mode: 1, status: 1 }), // hasPendingTrade, tradeStats, resolvePendingTrades
     c('trades').createIndex({ mode: 1, blockTime: -1 }), // tradeStats' windows and last trade
+    // tradeStats' last-side lookups (lastOf), in their own sort: lastBuyAt and lastSellAt by side,
+    // lastTradeAt over every side. A shadow's versionId is a small residual filter.
+    c('trades').createIndex({ mode: 1, side: 1, status: 1, blockTime: -1, id: -1 }),
+    c('trades').createIndex({ mode: 1, status: 1, blockTime: -1, id: -1 }),
     c('trades').createIndex({ mode: 1, markouts: 1 }), // stage 2 spec 12: the learner's trades still to measure
     // One trade per decision (insertTradeOnce). Partial: a trade without a decision id (null or
     // absent) is not constrained; `$type: 'number'` because `$exists` would also match a null.

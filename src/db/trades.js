@@ -50,13 +50,17 @@ async function tradesPage(db, { mode = null, limit = 50, before = null } = {}) {
   return db.collection('trades').find(pageFilter({ mode, before }, 'trade')).sort({ id: -1 }).limit(pageSize(limit)).toArray();
 }
 
-// A block time MongoDB can range over: a finite number (no null, NaN, ±Infinity, text or Date).
-const FINITE = { $gt: -Infinity, $lt: Infinity };
-// A block time that is not one, as clauses the { mode, blockTime } index bounds (a $nor of FINITE
-// would read every trade of the mode on each tick): null or missing, the doubles that are not
-// finite, and the other kinds a document could hold instead (booleans, text, dates, objects).
+// A block time that is a time: seconds, finite and over 0 (a node's 0 is 1970: no time), as live.js
+// knownTime reads it; and the same as a range MongoDB can query (no null, NaN, ±Infinity, text or
+// Date, and nothing at or under 0).
+const known = (sec) => Number.isFinite(sec) && sec > 0;
+const TIMED = { $gt: 0, $lt: Infinity };
+// A block time that is not one, as clauses the { mode, blockTime } index bounds (a $nor of TIMED
+// would read every trade of the mode on each tick): null or missing, 0 or less, the doubles that
+// are not finite, and the other kinds a document could hold instead (booleans, text, dates, objects).
 const UNTIMED = [
   { blockTime: { $in: [null, NaN, Infinity, -Infinity, true, false] } },
+  { blockTime: { $lte: 0 } },
   { blockTime: { $gte: '' } },
   { blockTime: { $gte: new Date(-8.64e15) } },
   { blockTime: { $gte: {} } },
@@ -64,20 +68,21 @@ const UNTIMED = [
 
 // The inputs of the integrity checks, on the chain's clock (blockTimeNow). A pending trade may
 // land at any moment, so it counts as landing now. A reverted trade moved nothing: it counts only
-// as an attempt (tradesLastHour, lastTradeAt). nowMs is accepted for the skeleton's signature.
+// as an attempt (tradesLastHour, lastTradeAt).
 // Only trades of `mode` count, so the paper and live checks never see a shadow trade (stage 2 spec
 // 4.2); the shadow passes its `versionId` as well, and counts only that version's trades.
-// A filled trade whose blockTime is not a finite number (one an operator settle booked before it
-// always gave one a time; final review item 1) counts by its own `at`, and as landing now when that
-// is not a time either: unknown means now, as for a pending trade. It would otherwise drop out of
-// every window (no range matches null) and of the last-side lookups (null sorts last).
-async function tradeStats(db, { mode, versionId = null, nowMs, blockTimeNow, quoteDecimals }) {
+// A filled or reverted trade whose blockTime is not a time (not a finite number over 0: one an
+// operator settle booked before it always gave one a time, final review item 1; a refused or
+// dropped swap; a legacy 0) counts by its own `at`, and as landing now when that is not a time
+// either: unknown means now, as for a pending trade. It would otherwise drop out of every window
+// (no range matches null, and 0 is 1970) and of the last-side lookups (null sorts last).
+async function tradeStats(db, { mode, versionId = null, blockTimeNow, quoteDecimals }) {
   const col = db.collection('trades');
   const scope = versionId === null || versionId === undefined ? { mode } : { mode, versionId };
   const at = (sec) => new Date(sec * 1000);
   const timeOf = (t) => {
     if (t.status === 'pending') return blockTimeNow;
-    if (Number.isFinite(t.blockTime)) return t.blockTime;
+    if (known(t.blockTime)) return t.blockTime;
     const ms = t.at instanceof Date ? t.at.getTime() : NaN;
     return Number.isFinite(ms) ? ms / 1000 : blockTimeNow;
   };
@@ -87,16 +92,21 @@ async function tradeStats(db, { mode, versionId = null, nowMs, blockTimeNow, quo
     return toNum(t.side === 'buy' ? big(t.amountInRaw) : big(t.expectedOutRaw), quoteDecimals);
   };
 
-  // Every untimed filled trade comes too, whatever its `at`: it may still be the last of its side.
+  // Every untimed filled or reverted trade comes too, whatever its `at`: it may still be the last
+  // of its side, or the last trade.
   const recent = await col.find({
     ...scope,
-    $or: [{ status: 'pending' }, { blockTime: { $gt: blockTimeNow - 86400, $lt: Infinity } }, ...UNTIMED.map((c) => ({ status: 'filled', ...c }))],
+    $or: [
+      { status: 'pending' },
+      { blockTime: { $gt: blockTimeNow - 86400, $lt: Infinity } },
+      ...UNTIMED.map((c) => ({ status: { $in: ['filled', 'reverted'] }, ...c })),
+    ],
   }).toArray();
-  const untimed = recent.filter((t) => t.status === 'filled' && !Number.isFinite(t.blockTime));
+  const untimed = recent.filter((t) => t.status !== 'pending' && !known(t.blockTime));
   async function lastOf(filter, settled) {
     if (await col.findOne({ ...scope, ...filter, status: 'pending' })) return at(blockTimeNow);
-    const t = await col.findOne({ ...scope, ...filter, status: { $in: settled }, blockTime: FINITE }, { sort: { blockTime: -1, id: -1 } });
-    const times = untimed.filter((u) => filter.side === undefined || u.side === filter.side).map(timeOf);
+    const t = await col.findOne({ ...scope, ...filter, status: { $in: settled }, blockTime: TIMED }, { sort: { blockTime: -1, id: -1 } });
+    const times = untimed.filter((u) => settled.includes(u.status) && (filter.side === undefined || u.side === filter.side)).map(timeOf);
     if (t) times.push(t.blockTime);
     return times.length ? at(Math.max(...times)) : null;
   }

@@ -647,7 +647,7 @@ test('trade_settle: a buy settled with its receipt unread is the last buy at onc
   };
   try {
     await settleStuckTrade({ ctx, db, poolInfo, tradeId: 9051, amountOutRaw: String(995n * E18), reason: 'x', deadlineSec: 60 });
-    const stats = await tradeStats(db, { mode: 'live', versionId, nowMs: clock.now(), blockTimeNow: nowSec(), quoteDecimals: 18 });
+    const stats = await tradeStats(db, { mode: 'live', versionId, blockTimeNow: nowSec(), quoteDecimals: 18 });
     assert.deepEqual(stats.lastBuyAt, new Date(nowSec() * 1000), 'the settled buy, not the one two hours ago');
     assert.deepEqual([stats.tradesLastHour, stats.ourVol60mQuote, stats.netBuy24hQuote], [1, 1, 3]);
     const sell = (blockTime) => oppositeSideGap(riskCtx({ proposal: { action: 'sell' }, poolRead: { blockTime }, lastBuyAt: stats.lastBuyAt }));

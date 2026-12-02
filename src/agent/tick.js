@@ -341,7 +341,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // Every check (spec 5.2) on this mode's whole history (every version's trades), the agent's
     // pauses, this row, and the active version's state table.
     const checks = await checkProposal({
-      db, config, poolInfo, mode, read, readAt: m.readAt, nowMs, now, proposal, limits: runtimeLimitsOf(state), state, effective,
+      db, config, poolInfo, mode, read, readAt: m.readAt, now, proposal, limits: runtimeLimitsOf(state), state, effective,
       capitalQuote: val.capitalQuote, portfolio, balances, stateTable: strategy.view.table,
     });
     await applyEffects(checks.effects || [], { mode, nowMs });

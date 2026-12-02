@@ -19,7 +19,7 @@ const q = (n) => (BigInt(n) * E18).toString();
 // Each trade its own decision by default: trades.decisionId is unique (one trade per decision).
 let nextDecision = 1000;
 const trade = (o) => ({ mode: 'paper', decisionId: (nextDecision += 1), side: 'buy', status: 'filled', blockNumber: 1, blockTime: NOW - 10, amountInRaw: q(1), amountOutRaw: '0', quoteRaw: q(1), tokenRaw: '0', price: 1, expectedOutRaw: '0', minOutRaw: '0', slippageBps: 0, impactBps: 0, feeRaw: '0', gasWei: '0', txHash: null, at: new Date(), ...o });
-const stats = () => tradeStats(db, { mode: 'paper', nowMs: NOW * 1000, blockTimeNow: NOW, quoteDecimals: 18 });
+const stats = () => tradeStats(db, { mode: 'paper', blockTimeNow: NOW, quoteDecimals: 18 });
 
 test('insertTrade assigns ids; tradesPage is newest first, by mode, with before', async () => {
   const a = await insertTrade(db, trade({ amountInRaw: 5n }));
@@ -71,7 +71,8 @@ test('a pending sell counts as a sell now but never lowers net buying', async ()
 // Final review item 1: a filled trade booked with no block time (an operator settle that could not
 // read it, before the settle always gave one) dropped out of every window and gap: the recent query
 // never matches null, and the last-side sort puts null last. It counts by its own `at`, and as now
-// when that is not a time either. A reverted one moved nothing, and stays uncounted as before.
+// when that is not a time either. A reverted one moved nothing: it counts only as an attempt
+// (in the hour, and as the last trade), by its `at` too (hd-3b).
 test('a filled trade with no block time counts by its at: the last buy, in the hour, in net buying; unknown at too, as now', async () => {
   const atSec = (sec) => new Date(sec * 1000);
   await insertTrade(db, trade({ blockTime: NOW - 4000, quoteRaw: q(10) }));
@@ -82,8 +83,8 @@ test('a filled trade with no block time counts by its at: the last buy, in the h
   assert.deepEqual(s, {
     lastBuyAt: atSec(NOW - 100),
     lastSellAt: atSec(NOW - 2000),
-    lastTradeAt: atSec(NOW - 100),
-    tradesLastHour: 2,
+    lastTradeAt: atSec(NOW - 50),
+    tradesLastHour: 3,
     ourImpact60mBps: 7,
     ourVol60mQuote: 7,
     netBuy24hQuote: 9,
@@ -93,20 +94,61 @@ test('a filled trade with no block time counts by its at: the last buy, in the h
   // with no at that is a time counts as now.
   await insertTrade(db, trade({ side: 'sell', blockTime: Number.NaN, at: atSec(NOW - 30), quoteRaw: q(2) }));
   s = await stats();
-  assert.deepEqual([s.lastSellAt, s.lastTradeAt, s.tradesLastHour, s.netBuy24hQuote], [atSec(NOW - 30), atSec(NOW - 30), 3, 7]);
+  assert.deepEqual([s.lastSellAt, s.lastTradeAt, s.tradesLastHour, s.netBuy24hQuote], [atSec(NOW - 30), atSec(NOW - 30), 4, 7]);
   await insertTrade(db, trade({ side: 'sell', blockTime: 'soon', at: null, quoteRaw: q(1) }));
   s = await stats();
-  assert.deepEqual([s.lastSellAt, s.lastTradeAt, s.tradesLastHour, s.netBuy24hQuote], [atSec(NOW), atSec(NOW), 4, 6]);
+  assert.deepEqual([s.lastSellAt, s.lastTradeAt, s.tradesLastHour, s.netBuy24hQuote], [atSec(NOW), atSec(NOW), 5, 6]);
   // Nor is Infinity, a date, a boolean or an object.
   for (const [i, blockTime] of [Infinity, new Date(5), true, { n: 1 }].entries()) await insertTrade(db, trade({ blockTime, at: atSec(NOW - 40 - i), quoteRaw: q(1) }));
   s = await stats();
-  assert.deepEqual([s.lastBuyAt, s.tradesLastHour, s.netBuy24hQuote], [atSec(NOW - 40), 8, 10]);
+  assert.deepEqual([s.lastBuyAt, s.tradesLastHour, s.netBuy24hQuote], [atSec(NOW - 40), 9, 10]);
 
   // One older than the day by its at is still the last sell, and in no window.
   await db.collection('trades').deleteMany({});
   await insertTrade(db, trade({ side: 'sell', blockTime: null, at: atSec(NOW - 90000), quoteRaw: q(8) }));
   s = await stats();
   assert.deepEqual([s.lastSellAt, s.lastTradeAt, s.tradesLastHour, s.netBuy24hQuote], [atSec(NOW - 90000), atSec(NOW - 90000), 0, 0]);
+
+  // A blockTime of 0 or less is no time either (a node's 0 is 1970): each counts by its at (hd-3a).
+  await db.collection('trades').deleteMany({});
+  for (const blockTime of [0, -5]) await insertTrade(db, trade({ blockTime, at: atSec(NOW - 120), quoteRaw: q(2) }));
+  s = await stats();
+  assert.deepEqual([s.lastBuyAt, s.lastTradeAt, s.tradesLastHour, s.netBuy24hQuote], [atSec(NOW - 120), atSec(NOW - 120), 2, 4]);
+});
+
+// hd-3b: a reverted trade with no block (a refused or dropped swap, booked from its ledger row) is
+// still an attempt: it counts in the hour and as the last trade, by its own at, and nowhere else.
+test('a reverted trade with no block time counts as an attempt by its at: in the hour and as the last trade, not in net buying or the last side', async () => {
+  const atSec = (sec) => new Date(sec * 1000);
+  await insertTrade(db, trade({ blockTime: NOW - 4000, quoteRaw: q(10) }));
+  await insertTrade(db, trade({ side: 'sell', blockTime: NOW - 2000, quoteRaw: q(4) }));
+  const before = await stats();
+  await insertTrade(db, trade({ status: 'reverted', blockTime: null, blockNumber: null, at: atSec(NOW - 300), quoteRaw: '0', amountInRaw: q(5), impactBps: 9 }));
+  assert.deepEqual(await stats(), { ...before, lastTradeAt: atSec(NOW - 300), tradesLastHour: before.tradesLastHour + 1 });
+});
+
+// s1b-8: the windows are open at their far end: a trade exactly 3,600 s (86,400 s) old is out of
+// the hour (the day), and one a second younger is in.
+test('a trade exactly an hour old is out of the hour, and one exactly a day old out of the day; a second younger, each is in', async () => {
+  await insertTrade(db, trade({ blockTime: NOW - 3600, quoteRaw: q(1), impactBps: 1 }));
+  await insertTrade(db, trade({ blockTime: NOW - 3599, quoteRaw: q(2), impactBps: 2 }));
+  await insertTrade(db, trade({ blockTime: NOW - 86400, quoteRaw: q(4) }));
+  await insertTrade(db, trade({ blockTime: NOW - 86399, quoteRaw: q(8) }));
+  const s = await stats();
+  assert.deepEqual([s.tradesLastHour, s.ourImpact60mBps, s.ourVol60mQuote, s.netBuy24hQuote], [1, 2, 2, 11]);
+});
+
+// hd-3c: the last-side lookups are served by an index in their own sort order, so each reads a
+// handful of trades however many there are (the ledger measured 4,293 of 5,000 keys per lookup).
+test('the last-buy, last-sell and last-trade lookups examine a handful of trades, not all of them', async () => {
+  const col = db.collection('trades');
+  await col.insertMany(Array.from({ length: 600 }, (_, i) => ({ ...trade({ side: i % 2 ? 'sell' : 'buy', blockTime: NOW - 600 + i }), id: 50000 + i })));
+  for (const [side, settled] of [[{ side: 'buy' }, ['filled']], [{ side: 'sell' }, ['filled']], [{}, ['filled', 'reverted']]]) {
+    const plan = await col.find({ mode: 'paper', ...side, status: { $in: settled }, blockTime: { $gt: 0, $lt: Infinity } })
+      .sort({ blockTime: -1, id: -1 }).limit(1).explain('executionStats');
+    const examined = plan.executionStats.totalDocsExamined;
+    assert.ok(examined <= 5, `${JSON.stringify(side)}: ${examined} trades examined`);
+  }
 });
 
 test('no trades yet gives nulls and zeros', async () => {
@@ -169,7 +211,7 @@ test('tradeStats counts only its own mode, and with a versionId only that versio
     lastBuyAt: new Date((NOW - 200) * 1000), lastSellAt: null, lastTradeAt: new Date((NOW - 200) * 1000),
     tradesLastHour: 1, ourImpact60mBps: 1, ourVol60mQuote: 2, netBuy24hQuote: 2,
   });
-  const shadow = await tradeStats(db, { mode: 'shadow', versionId: 'v1.1', nowMs: NOW * 1000, blockTimeNow: NOW, quoteDecimals: 18 });
+  const shadow = await tradeStats(db, { mode: 'shadow', versionId: 'v1.1', blockTimeNow: NOW, quoteDecimals: 18 });
   assert.deepEqual(shadow, {
     lastBuyAt: null, lastSellAt: new Date((NOW - 100) * 1000), lastTradeAt: new Date((NOW - 100) * 1000),
     tradesLastHour: 1, ourImpact60mBps: 5, ourVol60mQuote: 3, netBuy24hQuote: -3,

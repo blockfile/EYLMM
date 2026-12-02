@@ -26,9 +26,9 @@ function paperBalances(row, { poolInfo, config }) {
 // is the table of the version that made the proposal. stale_data measures from the successful pool
 // read (readAt) to now(), read here at check time (final review item 14). → runChecks' result.
 async function checkProposal({
-  db, config, poolInfo, mode, versionId = null, read, readAt, nowMs, now, proposal, limits, state, effective, capitalQuote, portfolio, balances, stateTable,
+  db, config, poolInfo, mode, versionId = null, read, readAt, now, proposal, limits, state, effective, capitalQuote, portfolio, balances, stateTable,
 }) {
-  const stats = await tradeStats(db, { mode, versionId, nowMs, blockTimeNow: read.blockTime, quoteDecimals: poolInfo.quoteDecimals });
+  const stats = await tradeStats(db, { mode, versionId, blockTimeNow: read.blockTime, quoteDecimals: poolInfo.quoteDecimals });
   const vol = await poolVolumeSince(db, read.blockTime - 3600);
   return runChecks({
     now: now(), poolRead: read, snapshotAt: new Date(readAt), proposal, limits, state, effective,
