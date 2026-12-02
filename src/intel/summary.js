@@ -1,6 +1,6 @@
 'use strict';
 const { shortHash } = require('../market/price');
-const { STATE_ORDER } = require('./merge');
+const { STATE_ORDER } = require('../engine/states');
 
 // Spec section 4 "Input": a compact, JSON-safe market summary with no full addresses.
 const MAX_SWAPS = 20;

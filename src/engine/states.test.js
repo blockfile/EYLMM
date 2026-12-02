@@ -1,8 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { STATE_TABLE, rowFor } = require('./states');
-const { STATE_ORDER } = require('../intel/merge');
+const { STATE_TABLE, STATE_ORDER, rowFor } = require('./states');
 
 test('the multipliers are the spec 5.1 table', () => {
   assert.deepEqual(STATE_TABLE.calm, { thresholdMult: 1, sizeMult: 1, allowBuys: true, allowSells: true });
@@ -10,6 +9,11 @@ test('the multipliers are the spec 5.1 table', () => {
   assert.deepEqual(STATE_TABLE.trending_down, { thresholdMult: 1.5, sizeMult: 0.5, allowBuys: false, allowSells: true });
   assert.deepEqual(STATE_TABLE.thin, { thresholdMult: 1.5, sizeMult: 0.5, allowBuys: true, allowSells: true });
   assert.deepEqual(STATE_TABLE.volatile, { thresholdMult: 2, sizeMult: 0.5, allowBuys: true, allowSells: true });
+});
+
+test('the order runs from most to least careful', () => {
+  assert.deepEqual([...STATE_ORDER], ['manipulated', 'unknown', 'volatile', 'thin', 'trending_down', 'trending_up', 'calm']);
+  assert.ok(Object.isFrozen(STATE_ORDER));
 });
 
 test('manipulated and unknown never trade', () => {

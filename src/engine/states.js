@@ -14,6 +14,9 @@ const STATE_TABLE = Object.freeze({
   unknown: row(null, 0, false, false),
 });
 
+// Most careful first: the order the rules, the merge, the summary and the track record all rank by.
+const STATE_ORDER = Object.freeze(['manipulated', 'unknown', 'volatile', 'thin', 'trending_down', 'trending_up', 'calm']);
+
 const NEVER_TRADE = Object.freeze(['manipulated', 'unknown']);
 const has = (o, k) => o !== null && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, k);
 
@@ -27,4 +30,4 @@ function rowFor(state, table = STATE_TABLE) {
   return has(rows, state) ? rows[state] : STATE_TABLE.unknown;
 }
 
-module.exports = { STATE_TABLE, rowFor };
+module.exports = { STATE_TABLE, STATE_ORDER, rowFor };

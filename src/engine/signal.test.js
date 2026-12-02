@@ -3,7 +3,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { decideSignal } = require('./signal');
 const { STATE_TABLE } = require('./states');
-const { NEUTRAL_SUGGEST, STATE_ORDER } = require('../intel/merge');
+const { NEUTRAL_SUGGEST } = require('../intel/merge');
+const { STATE_ORDER } = require('./states');
 const { loadConfig } = require('../config');
 const { baselineParams, strategyOf } = require('../strategy/params');
 

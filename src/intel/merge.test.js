@@ -1,18 +1,13 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { STATE_ORDER, NEUTRAL_SUGGEST, clampSuggest, mergeStates } = require('./merge');
+const { NEUTRAL_SUGGEST, clampSuggest, mergeStates } = require('./merge');
 
 const IC = { minConfidence: 0.5, everyMin: 10 };
 const NOW = Date.UTC(2026, 11, 1, 12, 0);
 const read = (parsed, { id = 7, ageMin = 1 } = {}) => ({ id, at: new Date(NOW - ageMin * 60000), parsed });
 const claude = (o = {}) => ({ state: 'calm', confidence: 0.8, reasons: ['flow is two-way'], risk_flags: [], suggest: { ...NEUTRAL_SUGGEST }, ...o });
 const rules = (state, reasons = [`rules say ${state}`]) => ({ state, reasons });
-
-test('the order runs from most to least careful', () => {
-  assert.deepEqual([...STATE_ORDER], ['manipulated', 'unknown', 'volatile', 'thin', 'trending_down', 'trending_up', 'calm']);
-  assert.ok(Object.isFrozen(STATE_ORDER));
-});
 
 test('clampSuggest holds every field inside its clamp', () => {
   assert.deepEqual(clampSuggest({ threshold_mult: 0.2, size_mult: 4, allow_buys: true, allow_sells: false, pause_minutes: 500 }),

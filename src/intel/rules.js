@@ -1,5 +1,5 @@
 'use strict';
-const { STATE_ORDER } = require('./merge');
+const { STATE_ORDER } = require('../engine/states');
 
 // Spec section 4, rule 1. Runs every tick; pure.
 // Returns undefined when there is no 1x probe to read, NaN when the probe value is not finite.

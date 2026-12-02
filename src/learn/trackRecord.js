@@ -1,7 +1,7 @@
 'use strict';
 const { computeMetrics } = require('../market/metrics');
 const { toNum } = require('../market/price');
-const { STATE_ORDER } = require('../intel/merge');
+const { STATE_ORDER } = require('../engine/states');
 
 // Spec section 6, "Claude's track record": for each of Claude's market reads, what followed over
 // the next 30 minutes. Read-only: it reads `intel`, `snapshots` and `trades` and writes nothing.

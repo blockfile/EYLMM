@@ -1,8 +1,8 @@
 'use strict';
+const { STATE_ORDER } = require('../engine/states');
 
 // Spec section 4, rules 2 and 3: the effective state is the more careful of rules and Claude,
 // and Claude's suggest is clamped so it can only make the engine more careful.
-const STATE_ORDER = Object.freeze(['manipulated', 'unknown', 'volatile', 'thin', 'trending_down', 'trending_up', 'calm']);
 const NEUTRAL_SUGGEST = Object.freeze({ threshold_mult: 1, size_mult: 1, allow_buys: true, allow_sells: true, pause_minutes: 0 });
 
 const norm = (s) => (STATE_ORDER.includes(s) ? s : 'unknown');
@@ -48,4 +48,4 @@ function mergeStates({ rules, intel = null, nowMs, intelConfig }) {
   };
 }
 
-module.exports = { STATE_ORDER, NEUTRAL_SUGGEST, clampSuggest, mergeStates };
+module.exports = { NEUTRAL_SUGGEST, clampSuggest, mergeStates };
