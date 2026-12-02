@@ -8,6 +8,7 @@ const { getState, patchState } = require('../db/state');
 const { ensureIndexes } = require('../db/index');
 const { startMongo } = require('../../test/helpers/mongo');
 const { listen, readSse } = require('../../test/helpers/http');
+const { spyDb } = require('../../test/helpers/spyDb');
 const { POOL, PROPOSAL, EFFECTIVE, snapshot, NOW } = require('../../test/helpers/apiSeed');
 const { liveConfig } = require('../../test/helpers/liveWorld');
 
@@ -120,7 +121,7 @@ test('a client that leaves during set-up leaves no timer running; a normal one c
   let release;
   const slow = new Promise((r) => { release = r; });
   const app = express();
-  app.get('/slow', sseHandler({ db, config, now: () => NOW, pollMs: 20, keepAliveMs: 50, timers, latest: () => slow }));
+  app.get('/slow', sseHandler({ db, config, now: () => NOW, pollMs: 20, keepAliveMs: 50, timers, latestWindow: () => slow }));
   app.get('/ok', sseHandler({ db, config, now: () => NOW, pollMs: 20, keepAliveMs: 50, timers }));
   const srv = await listen(app);
   try {
@@ -130,7 +131,7 @@ test('a client that leaves during set-up leaves no timer running; a normal one c
     ac.abort();
     await pending;
     await sleep(60);
-    release(0);
+    release([]);
     await sleep(120);
     assert.equal(timers.active, 0, 'no interval started or left over after an abort during set-up');
     await readSse(`${srv.base}/ok`, { until: (f, raw) => raw.length > 0 });
@@ -317,6 +318,12 @@ test('backpressure: undrained past the timeout the client is closed; a drain can
   assert.equal(timers.pendingTimeouts(), 0, 'a drain cancels the timeout');
   timers.fireTimeouts();
   assert.equal(drained.destroyed, false);
+  await rawEvent(base + 2); // after the drain the stream goes on, and a refused write arms one new timeout
+  const pollOnly = () => timers.intervals.filter((h) => h.on)[0].fn(); // not the keep-alive, which would fill the buffer first
+  await until(() => { pollOnly(); return eventIds(drained).length === 2; });
+  assert.deepEqual(eventIds(drained), [base + 1, base + 2]);
+  assert.equal(timers.pendingTimeouts(), 1, 'the next refused write arms exactly one new timeout');
+  assert.equal(drained.destroyed, false);
   drained.destroy();
 
   const leaving = fakeRes({ writeOk: (n) => n < 2 });
@@ -351,5 +358,43 @@ test('a Last-Event-ID newer than the newest event is treated as the newest, not 
   await rawEvent(base + 2);
   await until(() => { timers.tick(); return eventIds(res).length === 1; });
   assert.deepEqual(eventIds(res), [base + 2]);
+  res.destroy();
+});
+
+// Item 6.10: a new client's set-up is one `events` read, and the late watch runs once per poll.
+const writesWithReadMark = (spy) => {
+  const res = fakeRes();
+  const write = res.write;
+  res.write = (chunk) => { if (chunk.startsWith('retry:') && res.readsAtOpen === undefined) res.readsAtOpen = spy.readsOf('events').length; return write(chunk); };
+  return res;
+};
+
+test('a new client set-up reads events once, for its start and its late-watch window together', async () => {
+  const base = 200000;
+  await rawEvent(base);
+  const spy = spyDb(db);
+  const res = writesWithReadMark(spy);
+  await sseHandler({ db: spy.db, config, now: () => NOW, pollMs: 10, keepAliveMs: 10, timers: manualTimers(), gapMs: 60_000, lateMs: 60_000 })(fakeReq(), res, () => {});
+  assert.equal(res.readsAtOpen, 1, 'one events read before the stream opened');
+  res.destroy();
+});
+
+test('the late-window read runs once per poll, not once per batch', async () => {
+  const base = 300000;
+  await rawEvent(base);
+  const spy = spyDb(db);
+  const timers = manualTimers();
+  const res = fakeRes();
+  await sseHandler({ db: spy.db, config, now: () => NOW, pollMs: 10, keepAliveMs: 10, timers, gapMs: 60_000, lateMs: 60_000 })(fakeReq(), res, () => {});
+  await sleep(50); // the first poll (nothing to send) is done
+  const mark = spy.readsOf('events').length;
+  await db.collection('events').insertMany(Array.from({ length: 250 }, (_, i) => ({ seq: base + 1 + i, type: 'tick', data: snapshot(1000), at: new Date() })));
+  timers.tick(); // one poll reads all three batches
+  await until(() => eventIds(res).length === 250, 5000);
+  const reads = spy.readsOf('events').slice(mark);
+  const batches = reads.filter((c) => c.op === 'find' && c.args[0].seq && c.args[0].seq.$gt !== undefined && c.args[0].seq.$lte === undefined).length;
+  const lateReads = reads.filter((c) => c.op === 'find' && c.args[0].seq && c.args[0].seq.$lte !== undefined).length;
+  assert.equal(batches, 3, 'one poll, three full-or-partial batches');
+  assert.equal(lateReads, 1, 'the late window is read once for that poll');
   res.destroy();
 });

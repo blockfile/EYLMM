@@ -21,6 +21,9 @@ async function latestSeq(db) {
   return last ? last.seq : 0;
 }
 
+// A new client's start and its late-watch window in one read: the newest REORDER_WINDOW seqs, newest first.
+const latestWindow = async (db) => db.collection('events').find({}, { projection: { seq: 1 } }).sort({ seq: -1 }).limit(REORDER_WINDOW).toArray();
+
 // emitEvent takes its seq before inserting, and the agent has two concurrent emitters, so seq N+1
 // can be visible before N. The tailer therefore delivers only a gapless run: at a gap it holds the
 // cursor and waits up to gapMs, measured from when that gap was first seen, for the missing seq
@@ -36,7 +39,7 @@ async function latestSeq(db) {
 const RETRY_AFTER_SEC = 10;
 function sseHandler({
   db, config, now = Date.now, pollMs = 1000, keepAliveMs = 15_000, gapMs = 5000, gapClock = Date.now,
-  log = null, latest = latestSeq, timers = { setInterval, clearInterval, setTimeout, clearTimeout },
+  log = null, latestWindow: readWindow = latestWindow, timers = { setInterval, clearInterval, setTimeout, clearTimeout },
   maxPerIp = config.api.sseMaxPerIp, maxStreams = config.api.sseMaxStreams,
   drainTimeoutMs = 30_000, lateMs = gapMs,
 }) {
@@ -97,18 +100,16 @@ function sseHandler({
     try {
       last = parseSeq(req.get('last-event-id') ?? req.query.lastEventId);
       if (last === null) {
-        last = await latest(db);
-        fresh = true;
-        // Snapshot the window right with latest(), before anything is sent: a lower seq that becomes
+        // One read gives the start and the window, before anything is sent: a lower seq that becomes
         // visible after this read is late and gets sent; one visible before it is simply there.
+        const rows = await readWindow(db);
+        last = rows.length ? rows[0].seq : 0;
+        fresh = true;
         lateUntil = gapClock() + lateMs;
-        try {
-          const rows = await db.collection('events').find({ seq: { $gt: last - REORDER_WINDOW, $lte: last } }, { projection: { seq: 1 } }).toArray();
-          lateSeen = new Set(rows.map((r) => r.seq));
-        } catch { lateSeen = null; } // cannot tell: no late watch
+        lateSeen = new Set(rows.map((r) => r.seq));
       } else {
         // An id newer than the newest event (a counter reset, a typo) is the newest, not silence.
-        try { const newest = await latest(db); if (last > newest) last = newest; } catch { /* keep the id; the poll retries reads */ }
+        try { const newest = await latestSeq(db); if (last > newest) last = newest; } catch { /* keep the id; the poll retries reads */ }
       }
     } catch (err) {
       return next(err);
@@ -133,14 +134,17 @@ function sseHandler({
         return null;
       }
     };
+    const poolOf = async () => {
+      const s = await db.collection('state').findOne({ _id: 'agent' }, { projection: { info: 1 } });
+      return s && s.info ? s.info.pool : null;
+    };
     async function sendLate() {
       if (!lateSeen) return;
       if (gapClock() > lateUntil) { lateSeen = null; return; }
       const rows = await db.collection('events').find({ seq: { $gt: startSeq - REORDER_WINDOW, $lte: startSeq } }, { projection: { _id: 0 } }).sort({ seq: 1 }).toArray();
       const fresher = rows.filter((ev) => !lateSeen.has(ev.seq));
       if (!fresher.length) return;
-      const state = await db.collection('state').findOne({ _id: 'agent' }, { projection: { info: 1 } });
-      const pool = state && state.info ? state.info.pool : null;
+      const pool = await poolOf();
       for (const ev of fresher) {
         if (closed || paused) return;
         lateSeen.add(ev.seq);
@@ -156,15 +160,16 @@ function sseHandler({
       if (closed || busy || paused) return;
       busy = true;
       try {
+        let first = true;
         for (;;) {
           if (paused) break;
           const events = await eventsAfter(db, last, BATCH);
-          // After the read above, before its events go out: a lower seq visible by now goes first.
-          await sendLate();
+          // After the first read, before its events go out: a lower seq visible by now goes first.
+          // Once per poll: a long catch-up does not re-read the window for every batch.
+          if (first) { first = false; await sendLate(); }
           if (paused) break;
           if (!events.length || closed) break;
-          const state = await db.collection('state').findOne({ _id: 'agent' }, { projection: { info: 1 } });
-          const pool = state && state.info ? state.info.pool : null;
+          const pool = await poolOf();
           let held = false;
           for (const ev of events) {
             if (closed || paused) return;
