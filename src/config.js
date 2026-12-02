@@ -100,7 +100,8 @@ function reader(env) {
     },
     oneOf(name, d, options) {
       const v = (raw(name) ?? d).toLowerCase();
-      if (!options.includes(v)) fail(name, `must be one of ${options.join(' | ')}, got "${env[name]}"`);
+      const shown = v.length > 40 ? `${v.slice(0, 40)}...` : v;
+      if (!options.includes(v)) fail(name, `must be one of ${options.join(' | ')}, got "${shown}"`);
       return v;
     },
     // Express `trust proxy`, strictly: 'loopback' (the default, blank too: a proxy on this host),

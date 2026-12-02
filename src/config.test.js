@@ -345,3 +345,8 @@ test('API_TRUST_PROXY: loopback by default, and strictly one of false, true, a h
     throwsFor({ API_TRUST_PROXY: bad }, /API_TRUST_PROXY/);
   }
 });
+
+test('item 6.4: a bad FUNDING_MODE echoes the trimmed lowercased value, cut to 40 characters', () => {
+  throwsFor({ FUNDING_MODE: '  Bogus  ' }, /got "bogus"$/);
+  throwsFor({ FUNDING_MODE: 'x'.repeat(200) }, new RegExp(`got "${'x'.repeat(40)}\.\.\."$`));
+});
