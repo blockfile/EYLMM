@@ -36,7 +36,7 @@ async function latestSeq(db) {
 const RETRY_AFTER_SEC = 10;
 function sseHandler({
   db, config, now = Date.now, pollMs = 1000, keepAliveMs = 15_000, gapMs = 5000, gapClock = Date.now,
-  log = null, latest = latestSeq, timers = { setInterval, clearInterval },
+  log = null, latest = latestSeq, timers = { setInterval, clearInterval, setTimeout, clearTimeout },
   maxPerIp = config.api.sseMaxPerIp, maxStreams = config.api.sseMaxStreams,
   drainTimeoutMs = 30_000, lateMs = gapMs,
 }) {
@@ -63,12 +63,14 @@ function sseHandler({
     let closed = false;
     let pollTimer = null;
     let aliveTimer = null;
+    const setT = timers.setTimeout || setTimeout;
+    const clearT = timers.clearTimeout || clearTimeout;
     let drainTimer = null;
     let paused = false;
     const stop = () => {
       closed = true;
       release();
-      if (drainTimer) clearTimeout(drainTimer);
+      if (drainTimer) clearT(drainTimer);
       drainTimer = null;
       if (pollTimer) timers.clearInterval(pollTimer);
       if (aliveTimer) timers.clearInterval(aliveTimer);
@@ -78,23 +80,32 @@ function sseHandler({
     res.on('close', stop);
     res.on('drain', () => {
       paused = false;
-      if (drainTimer) clearTimeout(drainTimer);
+      if (drainTimer) clearT(drainTimer);
       drainTimer = null;
     });
     const send = (chunk) => {
       if (closed) return;
       if (res.write(chunk) !== false || paused) return;
       paused = true;
-      drainTimer = setTimeout(() => { if (!closed) res.destroy(); }, drainTimeoutMs);
+      drainTimer = setT(() => { if (!closed) res.destroy(); }, drainTimeoutMs);
     };
 
     let last;
+    let lateSeen = null; // the seqs present in the window at connect; one that appears later is late
+    let lateUntil = 0;
     let fresh = false; // a new client: no Last-Event-ID
     try {
       last = parseSeq(req.get('last-event-id') ?? req.query.lastEventId);
       if (last === null) {
         last = await latest(db);
         fresh = true;
+        // Snapshot the window right with latest(), before anything is sent: a lower seq that becomes
+        // visible after this read is late and gets sent; one visible before it is simply there.
+        lateUntil = gapClock() + lateMs;
+        try {
+          const rows = await db.collection('events').find({ seq: { $gt: last - REORDER_WINDOW, $lte: last } }, { projection: { seq: 1 } }).toArray();
+          lateSeen = new Set(rows.map((r) => r.seq));
+        } catch { lateSeen = null; } // cannot tell: no late watch
       } else {
         // An id newer than the newest event (a counter reset, a typo) is the newest, not silence.
         try { const newest = await latest(db); if (last > newest) last = newest; } catch { /* keep the id; the poll retries reads */ }
@@ -113,16 +124,6 @@ function sseHandler({
     send('retry: 3000\n\n');
 
     const startSeq = last;
-    let lateSeen = null; // the seqs present in the window at connect; one that appears later is late
-    let lateUntil = 0;
-    if (fresh) {
-      lateUntil = gapClock() + lateMs;
-      try {
-        const rows = await db.collection('events').find({ seq: { $gt: startSeq - REORDER_WINDOW, $lte: startSeq } }, { projection: { seq: 1 } }).toArray();
-        lateSeen = new Set(rows.map((r) => r.seq));
-      } catch { lateSeen = null; } // cannot tell: no late watch
-      if (closed || res.destroyed) { stop(); return undefined; }
-    }
     const render = (ev, pool) => {
       try {
         return frame(eventView(ev, { config, pool, nowMs: now() }));
@@ -155,10 +156,12 @@ function sseHandler({
       if (closed || busy || paused) return;
       busy = true;
       try {
-        await sendLate();
         for (;;) {
           if (paused) break;
           const events = await eventsAfter(db, last, BATCH);
+          // After the read above, before its events go out: a lower seq visible by now goes first.
+          await sendLate();
+          if (paused) break;
           if (!events.length || closed) break;
           const state = await db.collection('state').findOne({ _id: 'agent' }, { projection: { info: 1 } });
           const pool = state && state.info ? state.info.pool : null;
