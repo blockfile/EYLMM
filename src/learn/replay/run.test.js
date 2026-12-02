@@ -187,6 +187,40 @@ test('our own impact is carried into the next fill of the same side, decaying li
   close(Number(BigInt(carried[1].amountOutRaw)) / Number(BigInt(plain[1].amountOutRaw)), expected, 1e-6);
 });
 
+// Final review item 13.13 (s2-52): what the impact carry does not reach.
+test('our own impact is carried only to the same side and only within LEARN_IMPACT_DECAY_MIN: a sell after a buy and a buy after the decay take none', () => {
+  // A dip (buys), a rally (sells): a sell decided after the buys carries none of theirs.
+  const mids = midsOf(120, (i) => (i < 20 ? 0.001 : i < 30 ? 0.00097 : 0.00104));
+  const steps = stepsFrom(mids);
+  // 30 minutes of decay, longer than the 10 minute gap between opposite sides, so a buy's impact is still in force at the sell.
+  const withCarry = fillsOf(replay(steps, { cfg: { ...config, learn: { ...config.learn, impactDecayMin: 30 } } }));
+  const firstSell = withCarry.findIndex((f) => f.side === 'sell');
+  assert.ok(firstSell > 0, 'a sell comes after buys');
+  assert.ok(withCarry.slice(0, firstSell).every((f) => f.side === 'buy'));
+  const sell = withCarry[firstSell];
+  const at = steps.find((st) => st.t === sell.blockTime);
+  const bare = quoteOut({ sqrtPriceX96: at.sqrtPriceX96, liquidity: at.liquidity, feePips: at.feePips, lpFeePips: at.lpFeePips, side: 'sell', amountInRaw: BigInt(sell.amountInRaw), poolMeta: POOL_META });
+  assert.equal(sell.amountOutRaw, bare.amountOutRaw.toString(), 'a sell takes no carried impact from the buys before it');
+
+  // A decay of one minute: every buy is more than a minute after the one before, so none carries.
+  const dip = stepsFrom(stepMids(80, 20, 0.97));
+  const short = { ...config, learn: { ...config.learn, impactDecayMin: 1 } };
+  const decayed = fillsOf(replay(dip, { cfg: short }));
+  const plain = fillsOf(replay(dip, { cfg: { ...config, learn: { ...config.learn, impactDecayMin: 0 } } }));
+  assert.ok(decayed.length >= 2 && decayed.every((f) => f.side === 'buy'));
+  assert.ok(decayed[1].blockTime - decayed[0].blockTime >= 60, 'the next buy is past the decay');
+  assert.deepEqual(decayed.map((f) => f.amountOutRaw), plain.map((f) => f.amountOutRaw), 'a buy after the decay takes none');
+});
+
+test('an unreadable step on a depth-probe turn uses that turn: the next probe is DEPTH_EVERY_TICKS steps after it, as the agent tick counter does', () => {
+  // Thin liquidity from step 4 on; step 4 (a probe turn at every 4) cannot be read. Its turn is used, so
+  // the last probe (calm, step 0) holds through steps 5-7 and the next probe at step 8 reads thin.
+  const steps = stepsFrom(midsOf(12, () => 0.001));
+  for (let i = 4; i < 12; i += 1) steps[i] = { ...steps[i], liquidity: i === 4 ? null : 10n ** 21n };
+  const r = replay(steps, { cfg: liveConfig({ DEPTH_EVERY_TICKS: '4' }), params: withParam(BASE, 'targetTokenPct', 0), startTokenPct: 0 });
+  assert.deepEqual(r.trace.map((e) => e.rulesState), ['calm', 'calm', 'calm', 'calm', 'calm', 'calm', 'calm', 'thin', 'thin', 'thin', 'thin'], 'no step 4 in the trace; thin only from step 8');
+});
+
 test('the pool\'s LP fee counts: the engine\'s cost floor is the hook\'s fee plus the LP fee, and a fill pays both', () => {
   // A 3 % dip. With the hook's 0.2 % alone the band is 0.9 %; an LP fee of 1.2 % on top widens it
   // to 3.3 %, past the dip.
