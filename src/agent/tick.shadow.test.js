@@ -592,3 +592,40 @@ test('a rollback left due by a crash is applied when the agent starts, before th
   const pass = await db.collection('commands').findOne({ type: 'strategy_probation_pass' });
   assert.deepEqual([pass.status, pass.result.code], ['rejected', 'no_probation']);
 });
+
+// Final-fix follow-up (C1's shadow twin): the shadow's fill was inserted, applied to the row in
+// memory, and the row saved only at the end of runShadow, so a throw in between (its decision's
+// update, here) lost the fill from the shadow row for good. It is now written `booked: false`,
+// booked onto the shadow row once, saved, then marked booked; the next tick books what a throw left.
+test('a shadow fill whose decision update throws is booked onto the shadow row by the next tick, once; a second pass books nothing, and the paper row is untouched', async () => {
+  const a = await agentFor();
+  const v = await startShadow(a);
+  // The shadow's own decision update ($set of its tradeId alone) fails once, on the dip's tick.
+  const restore = failOnce('decisions', 'updateOne', (filter, update) => Boolean(update && update.$set && Object.keys(update.$set).length === 1 && 'tradeId' in update.$set));
+  try {
+    await dipAndTick(a);
+  } finally {
+    restore();
+  }
+  const st = await db.collection('trades').findOne({ mode: 'shadow' });
+  assert.deepEqual([st.versionId, st.status], [v._id, 'filled']);
+  assert.ok(a.log.lines.some((l) => l.level === 'warn' && /injected: decisions\.updateOne failed/.test(l.message)), 'the shadow step failed and was logged');
+  const paperBefore = await getPortfolio(db, 'paper');
+
+  a.clock.advance(5000);
+  await a.agent.tick();
+  const row = await getPortfolio(db, 'shadow');
+  assert.equal(BigInt(row.quoteRaw), 1000n * E18 - BigInt(st.quoteRaw) - BigInt(st.gasWei), 'the buy and its gas, once');
+  assert.equal(BigInt(row.tokenRaw), BigInt(st.tokenRaw));
+  assert.deepEqual([row.today.trades, row.bookedTradeIds], [1, [st.id]]);
+  assert.equal((await db.collection('trades').findOne({ id: st.id })).booked, true);
+  assert.equal((await db.collection('decisions').findOne({ id: st.decisionId })).tradeId, st.id);
+
+  a.clock.advance(5000);
+  await a.agent.tick();
+  const again = await getPortfolio(db, 'shadow');
+  assert.deepEqual([again.quoteRaw, again.tokenRaw, again.today.trades, again.bookedTradeIds], [row.quoteRaw, row.tokenRaw, 1, [st.id]], 'a second pass books nothing');
+  const paper = await getPortfolio(db, 'paper');
+  assert.ok(!(paper.bookedTradeIds || []).includes(st.id), 'the paper row never books a shadow trade');
+  assert.equal(paper.today.trades, paperBefore.today.trades);
+});

@@ -1,5 +1,5 @@
 'use strict';
-const { newPortfolio, applyFill, utcDay } = require('../exec/portfolio');
+const { newPortfolio, applyFill, utcDay, bookTradeOnce } = require('../exec/portfolio');
 const { resolvePendingTrades, settleStuckTrade, STUCK_AFTER } = require('../exec/live');
 const { toNum } = require('../market/price');
 const { emitEvent } = require('../db/events');
@@ -12,7 +12,6 @@ const { emitStatus } = require('./commands');
 // trade_settle, and step 12's own fills, paper and live (C1), each booked once (the decision's
 // outcome, the fill on its row, with the self-rebate when live, their events).
 
-const BOOKED_KEEP = 50; // each row remembers the ids of the trades it booked last
 
 const { strip } = require('./strip');
 
@@ -66,10 +65,7 @@ function createPendingTrades({ db, config, log, now, ctxs }) {
   // in the same write as the booking, so a trade booked before a crash is never booked twice. A live
   // fill books its self-rebate too (bookLive); a paper one pays no real fee to the pool.
   function bookOnce(mode, p, trade) {
-    const ids = Array.isArray(p.bookedTradeIds) ? p.bookedTradeIds : [];
-    if (ids.includes(trade.id)) return p;
-    const out = mode === 'live' ? bookLive(p, trade) : applyFill(p, trade, { poolInfo });
-    return { ...out, bookedTradeIds: [...ids, trade.id].slice(-BOOKED_KEEP) };
+    return bookTradeOnce(p, trade, (row) => (mode === 'live' ? bookLive(row, trade) : applyFill(row, trade, { poolInfo })));
   }
 
   // Finished trades of `mode` ({ trade, outcome, note, recovered }: resolvePendingTrades', the

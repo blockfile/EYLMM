@@ -103,4 +103,15 @@ function rollDay(portfolio, { day, capitalQuote }) {
   return { portfolio: p, closedDay };
 }
 
-module.exports = { newPortfolio, applyFill, valuation, rollDay, utcDay };
+// A trade booked onto a row once (cleanup hd-15, final review C1): `book(p)` applies it, and the row
+// keeps the ids of the trades it booked last (bookedTradeIds) in the same object, so one save writes
+// both. A trade the row already holds is not booked again. → the row (the same object when it
+// already held the trade).
+const BOOKED_KEEP = 50;
+function bookTradeOnce(p, trade, book) {
+  const ids = Array.isArray(p.bookedTradeIds) ? p.bookedTradeIds : [];
+  if (ids.includes(trade.id)) return p;
+  return { ...book(p), bookedTradeIds: [...ids, trade.id].slice(-BOOKED_KEEP) };
+}
+
+module.exports = { newPortfolio, applyFill, valuation, rollDay, utcDay, bookTradeOnce };
