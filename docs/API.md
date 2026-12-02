@@ -67,13 +67,18 @@ Some errors add fields. `above_ceiling` adds `limit` and `ceiling`, and `below_f
 | --- | --- | --- |
 | 400 | `bad_request` | A query parameter or body is malformed, `window` is not one of its listed values, a `before` cursor is not in the exact form this route gives, or a limit name is unknown. `message` says which. |
 | 400 | `bad_json` | The body is not valid JSON. |
+| 400 | `invalid_amount` | A settle's `amountOutRaw` is not a whole number over 0 written as a decimal string (`POST /api/operator/trades/:id/settle`). |
 | 401 | `unauthorized` | An operator route with a missing or wrong `x-api-key`. |
 | 404 | `not_found` | No such route, or no such strategy version (`GET /api/strategy/versions/:id`, or an operator strategy route naming a version that does not exist). |
+| 404 | `unknown_trade` | A settle names no trade. |
 | 409 | `not_allowed_by_env` | An operator command the deployment forbids, such as live swaps when `LIVE_SWAPS_ALLOWED` is not true. |
 | 409 | `no_rollback_target` | A rollback with no `toId` when no other version was active before. |
+| 409 | `not_stuck` | A settle names a trade that is not live, or is pending but not stuck. |
+| 409 | `already_settled` | A settle names a trade that is no longer pending. |
 | 413 | `too_large` | A body over 16 kB. |
 | 422 | `above_ceiling` | A limit above its hard ceiling (`PUT /api/operator/limits`). |
 | 422 | `below_floor` | A gap limit below its floor (`PUT /api/operator/limits`). |
+| 422 | `invalid_amount` | A settle's `amountOutRaw` is under the trade's `minOutRaw`, or over 10 times its `expectedOutRaw`. |
 | 429 | `rate_limited` | Too many public requests from one address in a minute. Wait for the `retry-after` header (seconds). |
 | 429 | `too_many_streams` | `GET /api/stream` only: this address already has `SSE_MAX_PER_IP` streams open (default 5), or the server has `SSE_MAX_STREAMS` (default 200). Close a stream, or wait for the `retry-after` header (seconds). |
 | 500 | `internal` | Something went wrong on the server. The message never says what. |
@@ -600,7 +605,7 @@ What the agent decided, newest first, paged by `id`. `mode` (`paper`, `live` or 
   - `"blocked"`: a risk check said no, and `checks` shows which;
   - `"paper_filled"`, `"paper_reverted"`;
   - `"live_filled"`, `"live_reverted"`;
-  - `"live_pending"`: sent, with the result not seen yet; it becomes filled or reverted on a later tick;
+  - `"live_pending"`: sent, with the result not seen yet; it becomes filled or reverted on a later tick. A stuck trade the operator settles ([`POST /api/operator/trades/:id/settle`](#post-apioperatortradesidsettle)) becomes `"live_filled"`, and `error` then says so: `"settled by the operator; gas from its receipt"`, or `"settled by the operator; its receipt could not be read, so gas is booked as 0"`;
   - `"shadow_filled"`, `"shadow_reverted"`: the shadow trial's paper fills (`mode` `"shadow"` only);
   - `"error"`: see `error`.
 - `proposal`:
@@ -665,12 +670,12 @@ Fills and reverts, newest first, paged by `id`. `mode` (`paper`, `live` or `shad
 ```
 
 - `status`: `"filled"`, `"reverted"`, or `"pending"` (live: sent, with no receipt seen yet).
-- `stuck` and `error`: a live trade still `"pending"` whose fill could not be read after 10 tries (for example a receipt without its `Swap` log) is marked `stuck: true`, and `error` says why. It stays pending, and no new trade is made until it settles: look up its `txHash`. A `status` event with `reason` `"trade_stuck"` comes with it. Every other trade has `stuck: false` and `error: null`.
+- `stuck` and `error`: a live trade still `"pending"` whose fill could not be read after 10 tries (for example a receipt without its `Swap` log) is marked `stuck: true`, and `error` says why. It stays pending, and no new trade is made until it settles. A `status` event with `reason` `"trade_stuck"` comes with it. Look up its `txHash` on the explorer: when the swap succeeded, settle the trade with what the wallet received ([`POST /api/operator/trades/:id/settle`](#post-apioperatortradesidsettle)), and it is `"filled"` after the agent's next tick. Every other trade has `stuck: false` and `error: null`.
 - `amountIn` and `amountOut`: what was paid and received. `quote` and `token` are the same two amounts by asset.
 - `price`: quote per token, fee included.
 - `expectedOut` and `slippageBps`: what the decision expected, and how far short the fill fell (negative is better).
-- `fee`: Montra's fee, in the quote.
-- `gasWei` and `gasHype`: the gas paid. A paper trade books what the same swap would cost.
+- `fee`: Montra's fee, in the quote. It is `null` on a trade the operator settled: the operator gives only what the wallet received.
+- `gasWei` and `gasHype`: the gas paid. A paper trade books what the same swap would cost. A trade the operator settled books its receipt's gas, or `"0"` when the receipt could not be read (its `blockNumber` and `blockTime` are then `null`).
 - `txHash`: the Elysium transaction of a live trade. It is `null` on paper.
 - `versionId`: the strategy version that made the decision. `null` on a trade from before versions existed.
 - `markouts`: how the pool's price moved after the fill, in bps, positive when good for us: `m1`, `m5` and `m30` are 1, 5 and 30 minutes later. The learner writes them in its next cycle (every `LEARN_EVERY_HOURS`, default 24) once all three are due; `null` until then. They stay `null` for good when they could not be computed by the time the trade is older than `LEARN_WINDOW_DAYS` plus a day (no swap recorded at or before one of the three times).
@@ -1784,7 +1789,7 @@ These routes need `x-api-key: <OPERATOR_API_KEY>`.
 - The deployment's key is at least 24 characters: a shorter one stops the server and the agent at start.
 
 **How a command works:**
-1. The server checks the request at once: body shape, ceilings, and what the deployment allows. A bad request gets a 4xx and is not stored.
+1. The server checks the request at once: body shape, ceilings, what the deployment allows, and the version or trade it names. A bad request gets a 4xx and is not stored.
 2. A good one is stored and answers `202`:
 
    ```json
@@ -1937,6 +1942,28 @@ Body `{ "toId": "v1.1", "reason": "…" }`. Both fields are optional. It makes a
 ### `POST /api/operator/learning/run`
 
 Body `{}`. It asks the learner for a cycle. The learner checks every minute and starts it then, or once a cycle it is already running ends. It then marks the command `applied`, with the new cycle's id in `result.cycleId`. Without a running learner the command stays `pending`: the agent never applies it. It answers `202` with a command like the others.
+
+### `POST /api/operator/trades/:id/settle`
+
+Body `{ "amountOutRaw": "41936425014203082236311", "reason": "…" }`. It settles a stuck live trade (`GET /api/trades?mode=live` → `stuck: true`), which otherwise blocks trading for good. `:id` is the trade's `id`.
+- **First look it up.** Find the trade's `txHash` on the explorer, check that the swap succeeded, and read what the trading wallet received: the token for a buy, the quote for a sell.
+- `amountOutRaw` is that amount in the asset's smallest unit (as the trade's `amountOutRaw` is shown), written as a decimal string.
+- `reason` is 1 to 200 characters, as for kill.
+- It answers `202` with a command. Then the agent books the trade as filled on its next tick, in any mode, exactly as it books a fill read from a receipt (an agent started without its trading key leaves the command `pending` until it has one):
+  - the trade pays its recorded `amountIn` and receives `amountOutRaw`;
+  - the live portfolio, the decision (`outcome` `"live_filled"`), and a `decision` and a `trade` event;
+  - the gas comes from the receipt when it can be read. When it can't, the gas is booked as 0 and the decision's `error` says so;
+  - the fee is not known, so the trade's `fee` is `null` and the portfolio's `feesQuote` does not count it.
+- The command's `result` is `{ "tradeId", "status": "filled", "amountOutRaw", "gasWei", "note" }`, where `note` is what the decision's `error` says.
+- It answers at once, and stores nothing, when it can't settle:
+  - `404 unknown_trade`: there is no such trade;
+  - `409 not_stuck`: the trade is not live, or it is pending but not yet stuck (the agent is still reading its fill);
+  - `409 already_settled`: the trade is no longer pending;
+  - `400 invalid_amount`: `amountOutRaw` is not a whole number over 0 written as a decimal string;
+  - `422 invalid_amount`: `amountOutRaw` is under the trade's `minOut` (the swap succeeded, so the router held it to at least that), or over 10 times its `expectedOut` (a typo);
+  - `400 bad_request`: no `reason`, another field, or a `tradeId` in the body (the path names the trade).
+- The agent checks it all again when it applies the command. A trade that settled in between (its receipt read after all, or another settle) is rejected `already_settled`, and nothing is booked twice.
+- Settle only a swap that succeeded. A reverted swap received nothing, and the agent books it as reverted from its receipt.
 
 ### `GET /api/operator/commands?limit=&before=`
 

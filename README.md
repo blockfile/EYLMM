@@ -161,7 +161,10 @@ All of this is in `docs/API.md`:
 - **Resume re-baselines.** A confirmed `resume` that clears a kill or a daily-loss pause moves the drawdown peak, or the day's starting capital, to the current capital, so the limit does not trip again on the same numbers. Each confirmed resume after a kill therefore allows a further `MAX_DRAWDOWN_PCT`. The command's result records it (`rebaselined`).
 - **Montra's bar.** When Montra bars the account after repeated dropped sends, the agent pauses itself for an hour.
 - **The fee recipient never trades.** With live swaps allowed, the agent refuses to start while the pool's fee recipient (`LaunchHook.recipientOf`) is the trading wallet. It reads the recipient again at least every 10 minutes, and kills itself if it becomes the trading wallet.
-- **A stuck live trade.** A live trade whose fill still cannot be read after 10 tries is marked `stuck` (`GET /api/trades` shows `stuck` and `error`), and a `status` event says so (`reason` `trade_stuck`). It stays pending, so trading stays blocked until it settles. Look up its `txHash`.
+- **A stuck live trade.** A live trade whose fill still cannot be read after 10 tries is marked `stuck` (`GET /api/trades` shows `stuck` and `error`), and a `status` event says so (`reason` `trade_stuck`). It stays pending, so trading stays blocked until it settles.
+  - **Settle it.** Look up its `txHash` on the explorer. If the swap succeeded, read what the trading wallet received (the token for a buy, the quote for a sell) and send `POST /api/operator/trades/<id>/settle` with `{"amountOutRaw": "<that amount, in the smallest unit>", "reason": "..."}`.
+  - The agent books it as filled on its next tick, as it books a fill read from a receipt: the trade's recorded amount in, your amount out, and the receipt's gas (0 when the receipt can't be read, and the decision says so). The fee isn't known, so it is left out.
+  - The server refuses a trade that isn't stuck (`not_stuck`), one already settled (`already_settled`), and an amount under the trade's `minOutRaw` or over 10 times its `expectedOutRaw` (`invalid_amount`).
 
 ## Learning
 

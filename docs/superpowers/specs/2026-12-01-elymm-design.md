@@ -422,6 +422,7 @@ No `updateRecipient`, fee lowering, `rotate`, or any other contract or call is e
 | `PUT /api/operator/limits` | partial limits | validated against ceilings |
 | `POST /api/operator/intel/run` | `{}` | a Claude read on the next tick |
 | `POST /api/operator/funding/run` | `{}` | a funding cycle on the next tick |
+| `POST /api/operator/trades/:id/settle` | `{ "amountOutRaw": "...", "reason": "..." }` | settle a stuck live trade as filled (section 10) |
 | `GET /api/operator/commands` | | command history: who (key fingerprint), what, when, result |
 
 **Replies and validation:**
@@ -467,6 +468,10 @@ Indexes are created at startup.
   - re-read balances;
   - leave pause and kill as stored.
 - **A pending live trade whose fill cannot be read** (a receipt without its `Swap` log, a node error) never stops the tick. It stays pending, so no trade is made behind it, and its attempts are counted on the trade. After 10 failed attempts it is marked `stuck: true` with an `error`, and a `status` event follows (`reason: "trade_stuck"`).
+  - **The operator settles it** (`trade_settle`, `POST /api/operator/trades/:id/settle`; hardening, stage 2.1). They look up its `txHash` on the explorer and give what the wallet received (`amountOutRaw`) and a `reason`.
+  - The server and the agent both check it. The trade must be live, pending and stuck (else `unknown_trade`, `not_stuck`, `already_settled`), and the amount at least its `minOutRaw` (the swap succeeded, so the router enforced it) and at most 10 × its `expectedOutRaw` (a typo guard; else `invalid_amount`).
+  - The agent books it as filled through the same code as a fill read from its receipt: the recorded `amountInRaw`, the given `amountOutRaw`, the inventory, P&L, decision outcome (`live_filled`) and events. The gas is the receipt's when it can be read, else 0, and the decision's note says which. The fee is not known (`feeRaw: null`).
+  - The trade gets `settledBy: "operator"` and `settleReason`. Only from pending: a trade settled in between is left as it is, and the command is rejected `already_settled`.
 - **Lock lost.** If the lease can't be renewed, the agent stops trading at once and exits non-zero. pm2 restarts it.
 - **Restart after a hard crash.** The dead agent's lease is still stored. On start, the agent waits until it has been over for 5 s, looking again every 5 s, and then takes the lock. If another agent keeps renewing it for two leases (120 s), it gives up with a clear error.
 - **Logs.** One line per tick at debug level; decisions, trades, refusals and errors at info and above. No key material is ever logged.

@@ -1,8 +1,9 @@
 'use strict';
 const express = require('express');
 const { insertCommand, listCommands } = require('../db/commands');
-const { validateCommand, rollbackTargetOf } = require('../agent/commands');
+const { validateCommand, rollbackTargetOf, settleRefusal } = require('../agent/commands');
 const { STATE_ID } = require('../db/state');
+const { getTrade } = require('../db/trades');
 const { getVersion, versionsWithStatus, strategyStateOf } = require('../strategy/versions');
 const { requireOperator } = require('./auth');
 const { HttpError, pageArgs, page, wrap } = require('./public');
@@ -13,15 +14,17 @@ const { commandView } = require('./serialize');
 // that the agent applies on its next tick. This router writes nothing else.
 // A strategy route also checks that the version it names exists (404): whether it is in the right
 // status is the agent's to say, with the rest of its state, as for `resume`. A rollback that names
-// no target gets one here (final review item 7), from the state as the operator sees it.
+// no target gets one here (final review item 7), from the state as the operator sees it. A settle
+// is checked against its trade here (settleRefusal), and again by the agent.
 function operatorRouter({ db, config }) {
   const r = express.Router();
   r.use(requireOperator(config));
 
+  // `bodyOf(req)` is the command's body (the request's, unless the path adds to it);
   // `resolve(body)` completes a validated body from the stored data (it may answer 4xx);
   // `versionOf(body)` names the version a command is about, when it has one.
-  const submit = (type, { versionOf = null, resolve = null } = {}) => wrap(async (req, res) => {
-    const v = validateCommand(type, req.body, config);
+  const submit = (type, { versionOf = null, resolve = null, bodyOf = (req) => req.body } = {}) => wrap(async (req, res) => {
+    const v = validateCommand(type, bodyOf(req), config);
     if (!v.ok) {
       const { ok, status, code, message, ...extra } = v;
       throw new HttpError(status, code, message, extra);
@@ -45,6 +48,26 @@ function operatorRouter({ db, config }) {
   r.post('/strategy/reject', submit('strategy_reject', { versionOf: (b) => b.versionId }));
   r.post('/strategy/rollback', submit('strategy_rollback', { versionOf: (b) => b.toId, resolve: rollbackTarget }));
   r.post('/learning/run', submit('learning_run'));
+  // Hardening Task 3: settle a stuck live trade with what its wallet received.
+  r.post('/trades/:id/settle', submit('trade_settle', { bodyOf: settleBody, resolve: stuckTrade }));
+
+  // The path names the trade, never the body. A path id that is not a trade id names no trade (404).
+  function settleBody(req) {
+    const b = req.body;
+    if (!b || typeof b !== 'object' || Array.isArray(b)) return b; // validateCommand answers it
+    if (Object.hasOwn(b, 'tradeId')) throw new HttpError(400, 'bad_request', 'tradeId: the path names the trade, not the body');
+    const id = /^[1-9][0-9]{0,15}$/.test(req.params.id) ? Number(req.params.id) : null;
+    if (!Number.isSafeInteger(id)) throw new HttpError(404, 'unknown_trade', 'there is no such trade');
+    return { ...b, tradeId: id };
+  }
+
+  // The trade must be a live one still pending and marked stuck, and the amount within its bounds
+  // (settleRefusal, as the agent checks it). Read only.
+  async function stuckTrade(body) {
+    const why = settleRefusal(await getTrade(db, body.tradeId), body);
+    if (why) throw new HttpError(why.status, why.code, why.message);
+    return body;
+  }
 
   // A rollback with no toId (final review item 7): its target is resolved now, as the operator sees
   // the state, and stored as toId (the probation's previous version, else the version retired

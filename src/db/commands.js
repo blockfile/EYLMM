@@ -3,11 +3,13 @@ const { nextSeq } = require('./counters');
 
 // Commands (spec 1, 8; stage 2 spec 4.1): the server and the learner insert them; the agent applies
 // each on its next tick and finishes it applied or rejected. learning_run is the learner's own: the
-// agent leaves it pending, and the learner finishes it.
+// agent leaves it pending, and the learner finishes it. trade_settle settles a stuck live trade
+// (hardening Task 3).
 const COMMAND_TYPES = [
   'pause', 'resume', 'kill', 'live', 'limits', 'intel_run', 'funding_run',
   'strategy_shadow', 'strategy_propose', 'strategy_activate', 'strategy_reject', 'strategy_probation_pass', 'strategy_rollback',
   'learning_run',
+  'trade_settle',
 ];
 const FINAL = ['applied', 'rejected'];
 const NO_ID = { projection: { _id: 0 } };

@@ -993,3 +993,107 @@ test('Claude\'s input carries the latest finished cycle\'s track record: numbers
   assert.equal('trackRecord' in second, false, 'no learning cycle: the stage 1 input');
   assert.equal(client.calls[1].messages[0].content.includes('trackRecord'), false);
 });
+
+// ---- trade_settle (hardening Task 3): the operator settles a stuck live trade ----
+
+const SETTLE_REASON = 'read on the explorer';
+const eventsOf = async (type, id) => (await db.collection('events').find({ type }).sort({ seq: 1 }).toArray()).map((e) => e.data).filter((d) => d.id === id);
+
+// A live buy of 1 HYPE that a previous run made: its swap is mined and its receipt reads as a fill,
+// but the trade was left pending and marked stuck (as after 10 failed reads). The live row holds
+// the wallet as it was before the buy. With `settle`, the operator's trade_settle is queued with
+// what the buy really received. Then one tick, and what it booked.
+async function stuckBuyTicked({ settle }) {
+  await db.dropDatabase();
+  await ensureIndexes(db);
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner }, switches: { swaps: true, funding: false } });
+  a.world.setHype(trading.address, 1000n * E18);
+  await savePortfolio(db, 'live', newPortfolio({ startQuoteRaw: 1000n * E18, day: '2026-12-01' }));
+  const decision = await insertDecision(db, { at: new Date(a.clock.now()), mode: 'live', outcome: 'live_pending', proposal: null, checks: [], tradeId: null, error: null });
+  const expected = a.world.outFor('buy', E18);
+  const proposal = { action: 'buy', amountInRaw: E18, expectedOutRaw: expected, minOutRaw: (expected * 99n) / 100n, impactBps: 1 };
+  const fill = await liveSwap({ ctx: earlierContext(a), db, poolInfo: a.world.poolInfo(), proposal, decisionId: decision.id, config: a.config });
+  assert.equal(fill.status, 'filled', 'the receipt reads as a fill');
+  const t = await insertTrade(db, {
+    mode: 'live', decisionId: decision.id, side: 'buy', status: 'pending', amountInRaw: String(E18), expectedOutRaw: String(expected), minOutRaw: String(proposal.minOutRaw),
+    impactBps: 1, txHash: fill.txHash, at: new Date(a.clock.now()), stuck: true, error: 'its fill could not be read after 10 attempts: rpc down', resolveAttempts: 10,
+  });
+  await db.collection('decisions').updateOne({ id: decision.id }, { $set: { tradeId: t.id } });
+  if (settle) await insertCommand(db, { type: 'trade_settle', body: { tradeId: t.id, amountOutRaw: fill.amountOutRaw, reason: SETTLE_REASON }, by: 'ab12cd34' });
+  await lock(a);
+  await a.agent.tick();
+  return {
+    fill,
+    trade: await db.collection('trades').findOne({ id: t.id }, { projection: { _id: 0 } }),
+    portfolio: await getPortfolio(db, 'live'),
+    decision: await db.collection('decisions').findOne({ id: decision.id }, { projection: { _id: 0 } }),
+    tradeEvents: await eventsOf('trade', t.id),
+    decisionEvents: await eventsOf('decision', decision.id),
+    commands: await listCommands(db, { limit: 10 }),
+  };
+}
+
+test('trade_settle: the operator\'s settle books a stuck trade as its receipt would have: the trade, the live row, the decision and their events', async () => {
+  const read = await stuckBuyTicked({ settle: false }); // step 2 reads the fill from its receipt
+  const settled = await stuckBuyTicked({ settle: true }); // step 1 settles it from the operator's amount
+  const { feeRaw, creatorPartRaw, settledBy, settleReason, ...booked } = settled.trade;
+  const { feeRaw: readFee, creatorPartRaw: readCreator, ...readBooked } = read.trade;
+  assert.equal(readBooked.status, 'filled');
+  assert.deepEqual(booked, readBooked, 'every field a fill books: amounts, price, slippage, gas, block and time');
+  assert.deepEqual([feeRaw, creatorPartRaw, settledBy, settleReason], [null, null, 'operator', SETTLE_REASON]);
+  assert.equal(readFee, read.fill.feeRaw);
+  // The live row: the same inventory, cost basis, P&L, gas and trade count. Only the fee is not known
+  // (and savePortfolio stamps updatedAt from the wall clock).
+  const withoutFees = ({ _id, updatedAt, feesQuote, today: { feesQuote: todayFees, ...today }, ...rest }) => ({ ...rest, today });
+  assert.deepEqual(withoutFees(settled.portfolio), withoutFees(read.portfolio));
+  assert.equal(settled.portfolio.today.trades, 1);
+  assert.deepEqual([settled.portfolio.feesQuote, read.portfolio.feesQuote > 0], [0, true]);
+  // The decision has the same outcome; its note says the operator settled it.
+  assert.deepEqual([read.decision.outcome, read.decision.error], ['live_filled', null]);
+  assert.equal(settled.decision.outcome, 'live_filled');
+  assert.equal(settled.decision.error, 'settled by the operator; gas from its receipt');
+  // One decision event and one trade event each, as the trade settles.
+  for (const x of [read, settled]) {
+    assert.deepEqual(x.decisionEvents.map((d) => d.outcome), ['live_filled']);
+    assert.deepEqual(x.tradeEvents.map((d) => [d.status, d.stuck]), [['filled', undefined]]);
+  }
+  const [cmd] = settled.commands;
+  assert.deepEqual([cmd.type, cmd.status], ['trade_settle', 'applied']);
+  assert.deepEqual(cmd.result, { tradeId: settled.trade.id, status: 'filled', amountOutRaw: settled.fill.amountOutRaw, gasWei: settled.trade.gasWei, note: settled.decision.error });
+});
+
+test('trade_settle books a stuck trade once, with live swaps switched off too: a second settle is already_settled, nothing is left pending, and the live row counts one trade', async () => {
+  // Swaps off (mode paper), as an operator may leave them while a trade is stuck: step 2 does not
+  // run, and the settle still books the live row.
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner }, switches: { swaps: false, funding: false } });
+  a.world.setHype(trading.address, 1000n * E18);
+  // A previous run's swap row is mined, but its receipt has no Swap log (here: a plain transfer).
+  const decision = await insertDecision(db, { at: new Date(a.clock.now()), mode: 'live', outcome: 'live_pending', proposal: null, checks: [], tradeId: null, error: null });
+  const r = await runStep(earlierContext(a), { cycleId: `trade:${decision.id}`, leg: 'swap', step: 'swap', kind: 'transfer', cap: 21000n, build: async () => buildHypeTransfer({ to: W.owner, amount: 1n }) });
+  const t = await insertTrade(db, {
+    mode: 'live', decisionId: decision.id, side: 'buy', status: 'pending', amountInRaw: String(E18), expectedOutRaw: String(1000n * E18), minOutRaw: String(990n * E18),
+    impactBps: 1, txHash: r.hash, at: new Date(a.clock.now()), stuck: true, error: 'its fill could not be read after 10 attempts: no Swap log', resolveAttempts: 10,
+  });
+  const body = { tradeId: t.id, amountOutRaw: String(995n * E18), reason: SETTLE_REASON };
+  await insertCommand(db, { type: 'trade_settle', body, by: 'ab12cd34' });
+  await insertCommand(db, { type: 'trade_settle', body, by: 'ab12cd34' });
+  await lock(a);
+  await a.agent.tick();
+  const codesNow = async () => (await listCommands(db, { limit: 10 })).reverse().map((c) => [c.status, c.status === 'rejected' ? c.result.code : null]);
+  assert.deepEqual(await codesNow(), [['applied', null], ['rejected', 'already_settled']]);
+  const row = await db.collection('trades').findOne({ id: t.id });
+  assert.deepEqual([row.status, row.amountOutRaw, row.settledBy, row.stuck], ['filled', String(995n * E18), 'operator', undefined]);
+  assert.equal(await db.collection('trades').countDocuments({ mode: 'live', status: 'pending' }), 0, 'nothing pending: trading is no longer blocked behind it');
+  const live = await getPortfolio(db, 'live');
+  assert.deepEqual([live.today.trades, live.tokenRaw, live.gasWei], [1, String(995n * E18), String(60_000n * 500_000_000n)], 'booked on a new live row: the token received and the receipt\'s gas');
+  assert.equal((await db.collection('decisions').findOne({ id: decision.id })).outcome, 'live_filled');
+  assert.ok(a.log.lines.some((l) => l.level === 'info' && new RegExp(`live trade #${t.id} .*settled by the operator`).test(l.message)));
+  // A third on a later tick is refused the same way and books nothing more.
+  await insertCommand(db, { type: 'trade_settle', body, by: 'ab12cd34' });
+  a.clock.advance(5000);
+  await lock(a);
+  await a.agent.tick();
+  assert.deepEqual((await codesNow()).slice(2), [['rejected', 'already_settled']]);
+  assert.equal((await getPortfolio(db, 'live')).today.trades, 1);
+  assert.equal((await eventsOf('trade', t.id)).length, 1, 'one trade event: settled once');
+});

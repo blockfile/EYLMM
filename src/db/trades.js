@@ -36,6 +36,11 @@ async function insertTradeOnce(db, trade) {
   return updated ? { trade: updated, changed: true } : { trade: await col.findOne({ id: prior.id }), changed: false };
 }
 
+// One trade by its id, or null.
+function getTrade(db, id) {
+  return db.collection('trades').findOne({ id }, { projection: { _id: 0 } });
+}
+
 // Whether a trade of this mode is still pending (sent, its fill not yet booked).
 async function hasPendingTrade(db, mode) {
   return Boolean(await db.collection('trades').findOne({ mode, status: 'pending' }, { projection: { _id: 1 } }));
@@ -94,4 +99,4 @@ async function tradeStats(db, { mode, versionId = null, nowMs, blockTimeNow, quo
   };
 }
 
-module.exports = { insertTrade, insertTradeOnce, hasPendingTrade, tradesPage, tradeStats };
+module.exports = { insertTrade, insertTradeOnce, getTrade, hasPendingTrade, tradesPage, tradeStats };

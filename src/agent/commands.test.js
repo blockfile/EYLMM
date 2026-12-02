@@ -7,6 +7,7 @@ const { ensureBaseline } = require('../strategy/versions');
 const { baselineParams, withParam } = require('../strategy/params');
 const { getState, patchState } = require('../db/state');
 const { savePortfolio } = require('../db/portfolio');
+const { insertTrade } = require('../db/trades');
 const { newPortfolio } = require('../exec/portfolio');
 const { eventsAfter } = require('../db/events');
 const { ensureIndexes } = require('../db/index');
@@ -886,4 +887,108 @@ test('an activation from any sender but the operator gets the learner\'s gates, 
   await patchState(db, { 'switches.learning': true });
   assert.equal((await runAs('someone', on, ['strategy_activate', { versionId: 'v1.1' }]))[0].status, 'applied');
   assert.deepEqual((await learningEvents()).map((e) => e.detail.by), ['unknown']);
+});
+
+// ---- trade_settle (hardening Task 3): the operator settles a stuck live trade ----
+
+// A live buy paying 1000 for an expected 5000 (at least 4900), still pending; STUCK marks it stuck.
+const TRADE = { mode: 'live', side: 'buy', status: 'pending', amountInRaw: '1000', expectedOutRaw: '5000', minOutRaw: '4900', impactBps: 1, txHash: `0x${'ab'.repeat(32)}` };
+const STUCK = { stuck: true, error: 'its fill could not be read after 10 attempts: no Swap log', resolveAttempts: 10 };
+const putTrade = (over = {}) => insertTrade(db, { decisionId: null, at: new Date(NOW), ...TRADE, ...over });
+const settleBody = (tradeId, amountOutRaw = '5000') => ({ tradeId, amountOutRaw, reason: 'read on the explorer' });
+
+// Each trade_settle in `bodies` from `by`, applied with a settleTrade that records what it is given
+// and answers `answer(body)`.
+async function settleAs(by, config, bodies, answer = (b) => ({ tradeId: b.tradeId, status: 'filled' })) {
+  await getState(db, config);
+  for (const body of bodies) await insertCommand(db, { type: 'trade_settle', body, by });
+  const calls = [];
+  const settleTrade = async (body) => { calls.push(body); return answer(body); };
+  return { done: await applyCommands({ db, config, nowMs: NOW, settleTrade }), calls };
+}
+
+test('validateCommand trade_settle: a trade id, the amount received as a decimal string over 0, and a reason', () => {
+  const config = liveConfig();
+  const ok = { tradeId: 7, amountOutRaw: '0012345', reason: '  read on the explorer ' };
+  assert.deepEqual(validateCommand('trade_settle', ok, config), { ok: true, body: { tradeId: 7, amountOutRaw: '12345', reason: 'read on the explorer' } });
+  for (const amountOutRaw of [undefined, null, 12345, '0', '000', '-5', '1.5', '1e3', ' 12', '0x10', '']) {
+    const r = validateCommand('trade_settle', { ...ok, amountOutRaw }, config);
+    assert.deepEqual([r.ok, r.status, r.code], [false, 400, 'invalid_amount'], String(amountOutRaw));
+  }
+  for (const tradeId of [undefined, null, 0, -1, 1.5, '7', 2 ** 53]) {
+    assert.equal(validateCommand('trade_settle', { ...ok, tradeId }, config).code, 'bad_request', String(tradeId));
+  }
+  assert.equal(validateCommand('trade_settle', { tradeId: 7, amountOutRaw: '1' }, config).code, 'bad_request', 'reason is required, as for kill');
+  assert.equal(validateCommand('trade_settle', { ...ok, reason: '  ' }, config).code, 'bad_request');
+  assert.equal(validateCommand('trade_settle', { ...ok, reason: 'x'.repeat(201) }, config).code, 'bad_request');
+  assert.equal(validateCommand('trade_settle', { ...ok, gasWei: '1' }, config).code, 'bad_request');
+});
+
+test('trade_settle is refused at the agent for an unknown trade, one not stuck, one already settled, and an amount past its bounds; nothing is settled', async () => {
+  const config = liveConfig();
+  const stuck = await putTrade(STUCK);
+  const pendingOnly = await putTrade();
+  const paper = await putTrade({ mode: 'paper', status: 'filled' });
+  const filled = await putTrade({ status: 'filled' });
+  const before = await db.collection('trades').find().sort({ id: 1 }).toArray();
+  const { done, calls } = await settleAs('ab12cd34', config, [
+    settleBody(999),
+    settleBody(paper.id),
+    settleBody(pendingOnly.id),
+    settleBody(filled.id),
+    settleBody(stuck.id, '4899'), // under minOutRaw: the router would have reverted it
+    settleBody(stuck.id, '50001'), // over 10 × expectedOutRaw: a typo
+  ]);
+  assert.deepEqual(codes(done), [
+    ['rejected', 'unknown_trade'], ['rejected', 'not_stuck'], ['rejected', 'not_stuck'],
+    ['rejected', 'already_settled'], ['rejected', 'invalid_amount'], ['rejected', 'invalid_amount'],
+  ]);
+  assert.match(done[4].result.message, /minOutRaw 4900/);
+  assert.match(done[5].result.message, /10 times/);
+  assert.deepEqual(calls, [], 'settleTrade was never asked');
+  assert.deepEqual(await db.collection('trades').find().sort({ id: 1 }).toArray(), before);
+  // Both bounds are inclusive.
+  const edges = await settleAs('ab12cd34', config, [settleBody(stuck.id, '4900'), settleBody(stuck.id, '50000')]);
+  assert.deepEqual(edges.done.map((c) => c.status), ['applied', 'applied']);
+});
+
+test('trade_settle is the operator\'s: the learner, the agent and an unknown sender are refused operator_only, and nothing is settled', async () => {
+  const config = liveConfig();
+  const t = await putTrade(STUCK);
+  for (const by of ['learner', 'agent', null, 'someone', 'AB12CD34']) {
+    const { done, calls } = await settleAs(by, config, [settleBody(t.id)]);
+    assert.deepEqual(codes(done), [['rejected', 'operator_only']], String(by));
+    assert.deepEqual(calls, [], String(by));
+  }
+  assert.equal((await db.collection('trades').findOne({ id: t.id })).status, 'pending');
+});
+
+test('trade_settle hands the stuck trade to settleTrade and records its result; a trade settled meanwhile is already_settled', async () => {
+  const config = liveConfig();
+  const t = await putTrade(STUCK);
+  const before = await getState(db, config);
+  const result = { tradeId: t.id, status: 'filled', amountOutRaw: '5000', gasWei: '0', note: 'settled by the operator' };
+  const first = await settleAs('ab12cd34', config, [settleBody(t.id)], () => result);
+  assert.deepEqual(first.calls, [settleBody(t.id)]);
+  assert.deepEqual(first.done, [{ id: 1, type: 'trade_settle', status: 'applied', result }]);
+  const [status] = (await eventsAfter(db, 0)).filter((e) => e.type === 'status');
+  assert.deepEqual(status.data.command, { id: 1, type: 'trade_settle', status: 'applied', result });
+  // Still pending and stuck when planned, but settled (by its receipt, or another command) before
+  // settleTrade wrote it: settleTrade finds nothing pending and answers null.
+  const second = await settleAs('ab12cd34', config, [settleBody(t.id)], () => null);
+  assert.deepEqual(codes(second.done), [['rejected', 'already_settled']]);
+  assert.deepEqual(await getState(db, config), before, 'trade_settle never writes the state');
+});
+
+test('without a settleTrade (no chain reads to settle with), a trade_settle the agent would apply stays pending, and the commands around it apply', async () => {
+  const config = liveConfig();
+  const t = await putTrade(STUCK);
+  await getState(db, config);
+  await insertCommand(db, { type: 'pause', body: { reason: 'x' }, by: 'ab12cd34' });
+  await insertCommand(db, { type: 'trade_settle', body: settleBody(t.id), by: 'ab12cd34' });
+  await insertCommand(db, { type: 'trade_settle', body: settleBody(t.id), by: 'learner' });
+  await insertCommand(db, { type: 'resume', body: {}, by: 'ab12cd34' });
+  const done = await applyCommands({ db, config, nowMs: NOW });
+  assert.deepEqual(done.map((c) => [c.id, c.type, c.status]), [[1, 'pause', 'applied'], [3, 'trade_settle', 'rejected'], [4, 'resume', 'applied']]);
+  assert.deepEqual((await pendingCommands(db)).map((c) => c.id), [2]);
 });

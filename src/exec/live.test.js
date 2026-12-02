@@ -9,7 +9,7 @@ const { settleSend, runStep } = require('../send/steps');
 const { buildHypeTransfer } = require('../montra/trade');
 const { buildAllowlist, NotAllowedError } = require('../send/allowlist');
 const { createSendsRepo } = require('../db/sends');
-const { liveSwap, resolvePendingTrades, BarredError, STUCK_AFTER } = require('./live');
+const { liveSwap, resolvePendingTrades, settleStuckTrade, BarredError, STUCK_AFTER } = require('./live');
 const { startMongo } = require('../../test/helpers/mongo');
 const { fakeClock } = require('../../test/helpers/clock');
 const { W, TRADING_KEY, liveWorld, liveConfig } = require('../../test/helpers/liveWorld');
@@ -290,4 +290,93 @@ test('a malformed transaction is refused before signing: a refused row, not pend
   await assert.rejects(liveSwap({ ctx, db, poolInfo, proposal: proposal(world, 'buy', E18), decisionId, config }), NotAllowedError);
   assert.equal(world.attempts.length, 0);
   assert.equal((await ctx.repo.findSend(swapKey(decisionId))).status, 'refused');
+});
+
+// ---- trade_settle (hardening Task 3): the operator settles a stuck live trade ----
+
+// A live trade whose swap row is mined but whose receipt has no Swap log (a plain transfer stands
+// in), stored pending and stuck, as resolvePendingTrades leaves it after 10 failed reads. Its `at`
+// is an hour before its block, so a test can tell the two apart.
+async function stuckTrade({ ctx, clock, id, side = 'buy', amountInRaw = String(E18), expectedOutRaw = String(1000n * E18), minOutRaw = String(990n * E18), over = {} }) {
+  const decisionId = (nextDecision += 1);
+  const r = await runStep(ctx, { ...swapKey(decisionId), kind: 'transfer', cap: 21000n, build: async () => buildHypeTransfer({ to: W.owner, amount: 1n }) });
+  const at = new Date(clock.now() - 3_600_000);
+  const error = `its fill could not be read after ${STUCK_AFTER} attempts: no Swap log`;
+  await db.collection('trades').insertOne({
+    id, mode: 'live', decisionId, side, status: 'pending', amountInRaw, expectedOutRaw, minOutRaw, impactBps: 1.5, txHash: r.hash, at,
+    resolveAttempts: STUCK_AFTER, resolveError: 'no Swap log', stuck: true, error, ...over,
+  });
+  return { decisionId, hash: r.hash, at };
+}
+
+test('trade_settle: a stuck trade is booked filled with the operator\'s amount out and its recorded amount in; gas, block and time come from its receipt', async () => {
+  const { world, clock, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  const s = await stuckTrade({ ctx, clock, id: 9020 });
+  try {
+    const done = await settleStuckTrade({ ctx, db, poolInfo, tradeId: 9020, amountOutRaw: String(995n * E18), reason: 'read on the explorer' });
+    assert.equal(done.outcome, 'live_filled');
+    assert.match(done.note, /settled by the operator/);
+    assert.match(done.note, /gas from its receipt/);
+    const block = Number(BigInt((await world.rpc.call('eth_getTransactionReceipt', [s.hash])).blockNumber));
+    const t = done.trade;
+    assert.equal(t.status, 'filled');
+    assert.deepEqual([t.amountInRaw, t.amountOutRaw], [String(E18), String(995n * E18)]);
+    assert.deepEqual([t.quoteRaw, t.tokenRaw], [String(E18), String(995n * E18)], 'a buy pays the quote and receives the token');
+    assert.ok(Math.abs(t.price - 1 / 995) < 1e-15, `price ${t.price}`);
+    assert.equal(t.slippageBps, 50, '995 of an expected 1000');
+    assert.deepEqual([t.expectedOutRaw, t.minOutRaw, t.impactBps], [String(1000n * E18), String(990n * E18), 1.5]);
+    assert.equal(t.gasWei, String(60_000n * 500_000_000n));
+    assert.deepEqual([t.blockNumber, t.blockTime], [block, world.timeOf(block)]);
+    assert.equal(t.at.getTime(), t.blockTime * 1000);
+    assert.equal(t.txHash, s.hash);
+    assert.deepEqual([t.feeRaw, t.creatorPartRaw], [null, null], 'the fee is not known: the operator reads only what the wallet received');
+    assert.deepEqual([t.settledBy, t.settleReason], ['operator', 'read on the explorer']);
+    assert.deepEqual([t.stuck, t.error, t.resolveAttempts], [undefined, undefined, STUCK_AFTER], 'no longer stuck; its attempts stay as history');
+    assert.deepEqual(await db.collection('trades').findOne({ id: 9020 }), t, 'stored as returned');
+  } finally {
+    await db.collection('trades').deleteMany({ id: 9020 });
+  }
+});
+
+test('trade_settle: a receipt that cannot be read books gas 0 and the note says so; the trade keeps its time and has no block', async () => {
+  const { world, clock, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  const s = await stuckTrade({ ctx, clock, id: 9021, side: 'sell', amountInRaw: String(1000n * E18), expectedOutRaw: String(E18), minOutRaw: String((99n * E18) / 100n) });
+  const real = ctx.read.call.bind(ctx.read);
+  ctx.read.call = async (m, a) => {
+    if (m === 'eth_getTransactionReceipt') throw new Error('rpc down');
+    return real(m, a);
+  };
+  try {
+    const done = await settleStuckTrade({ ctx, db, poolInfo, tradeId: 9021, amountOutRaw: String(E18), reason: 'read on the explorer' });
+    assert.equal(done.outcome, 'live_filled');
+    assert.match(done.note, /its receipt could not be read, so gas is booked as 0/);
+    const t = done.trade;
+    assert.deepEqual([t.status, t.gasWei, t.blockNumber, t.blockTime], ['filled', '0', null, null]);
+    assert.equal(t.at.getTime(), s.at.getTime(), 'no block time to take');
+    assert.deepEqual([t.quoteRaw, t.tokenRaw], [String(E18), String(1000n * E18)], 'a sell pays the token and receives the quote');
+    assert.equal(t.slippageBps, 0);
+    assert.equal(t.txHash, s.hash);
+    assert.equal((await db.collection('trades').findOne({ id: 9021 })).gasWei, '0');
+  } finally {
+    await db.collection('trades').deleteMany({ id: 9021 });
+  }
+});
+
+test('trade_settle: only a trade still pending and stuck is settled; one settled meanwhile, or one not stuck, is left as it is', async () => {
+  const { world, clock, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  await stuckTrade({ ctx, clock, id: 9022 });
+  await db.collection('trades').updateOne({ id: 9022 }, { $set: { status: 'reverted' }, $unset: { stuck: '', error: '' } }); // settled by its receipt meanwhile
+  await stuckTrade({ ctx, clock, id: 9023, over: { stuck: false } });
+  try {
+    for (const id of [9022, 9023]) {
+      const before = await db.collection('trades').findOne({ id });
+      assert.equal(await settleStuckTrade({ ctx, db, poolInfo, tradeId: id, amountOutRaw: String(995n * E18), reason: 'x' }), null, String(id));
+      assert.deepEqual(await db.collection('trades').findOne({ id }), before, String(id));
+    }
+  } finally {
+    await db.collection('trades').deleteMany({ id: { $in: [9022, 9023] } });
+  }
 });

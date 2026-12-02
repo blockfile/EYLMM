@@ -21,7 +21,7 @@ const { decideSignal } = require('../engine/signal');
 const { buildProposal } = require('../engine/propose');
 const { newPortfolio, applyFill, valuation, rollDay, utcDay } = require('../exec/portfolio');
 const { paperFill } = require('../exec/paper');
-const { liveSwap, resolvePendingTrades, BarredError, STUCK_AFTER } = require('../exec/live');
+const { liveSwap, resolvePendingTrades, settleStuckTrade, BarredError, STUCK_AFTER } = require('../exec/live');
 const { runFunding, fundingDue, checkFundingSetup } = require('../funding/claim');
 const { topUpGas, gasRouteFor } = require('../funding/gas');
 const { nextSeq } = require('../db/counters');
@@ -486,10 +486,12 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   }
 
   // Step 2's second half: live trades whose swap has settled are booked, each once: resolvePendingTrades
-  // returns a trade only on its move from pending, and nothing else books it. Without a stored live
-  // row yet, one is started here; step 9 then sets its balances from the wallet.
+  // returns a trade only on its move from pending, as the operator's settle does (settleTrade), and
+  // nothing else books it. Without a stored live row yet, bookFinished starts one; step 9 then sets
+  // its balances from the wallet.
   // A trade whose fill cannot be read is left pending (trading stays blocked behind it) and warned
   // about until it is marked stuck; then one status event (reason trade_stuck) and a trade event.
+  // The operator then settles it with trade_settle.
   async function pendingTradeFailed({ trade, err, attempts, stuck }) {
     const what = `pending live trade #${trade.id} (decision #${trade.decisionId})`;
     if (stuck) {
@@ -503,8 +505,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     }
   }
 
-  async function finishPendingTrades() {
-    const done = await resolvePendingTrades({ ctx: ctxs.trading, db, poolInfo, onError: pendingTradeFailed });
+  // Finished live trades ({ trade, outcome, note }: resolvePendingTrades', or the operator's
+  // settle), each booked once: the decision's outcome, the fill on the live row, their events.
+  async function bookFinished(done) {
     if (!done.length) return;
     let p = strip(await getPortfolio(db, 'live')) || newPortfolio({ startQuoteRaw: 0n, day: utcDay(now()) });
     for (const { trade, outcome, note } of done) {
@@ -515,6 +518,25 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     }
     await savePortfolio(db, 'live', p);
   }
+
+  async function finishPendingTrades() {
+    await bookFinished(await resolvePendingTrades({ ctx: ctxs.trading, db, poolInfo, onError: pendingTradeFailed }));
+  }
+
+  // trade_settle (applyCommands, hardening Task 3): a stuck live trade, filled with what the
+  // operator read its wallet received (settleStuckTrade), and booked as a fill read from its receipt
+  // is. It reads the chain through the trading context, as resolvePendingTrades does, so with no
+  // trading key there is no settleTrade and the command waits. → the command's result, or null when
+  // the trade settled meanwhile (nothing is booked).
+  async function settleTrade({ tradeId, amountOutRaw, reason }) {
+    const done = await settleStuckTrade({ ctx: ctxs.trading, db, poolInfo, tradeId, amountOutRaw, reason });
+    if (!done) return null;
+    await bookFinished([done]);
+    const { trade, note } = done;
+    log.info(`live trade #${trade.id} (decision #${trade.decisionId}) ${note}`);
+    return { tradeId: trade.id, status: trade.status, amountOutRaw: trade.amountOutRaw, gasWei: trade.gasWei, note };
+  }
+  const settleHook = ctxs.trading ? settleTrade : null;
 
   // A wait, block or error is written when it differs from the last one (another strategy version
   // counts as different), or every REPEAT_MS.
@@ -895,7 +917,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     await rollbackIfDue({ nowMs });
 
     // 1. Operator commands.
-    await applyCommands({ db, config, nowMs });
+    await applyCommands({ db, config, nowMs, settleTrade: settleHook });
     await watchRecipient(nowMs);
     let state = await getState(db, config);
     const mode = modeOf({ config, state, tradingAddress });
@@ -1014,7 +1036,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       await rollbackIfDue({ nowMs: now() });
       // Commands queued while the agent was down (a kill, a switch turned off) are in force before
       // anything is settled. Then the same rule as step 2: re-send only under a switch fully on.
-      await applyCommands({ db, config, nowMs: now() });
+      await applyCommands({ db, config, nowMs: now(), settleTrade: settleHook });
       await recover({ db, ctxs, log, mayResend: mayResendFor(await getState(db, config)) });
       await patchState(db, { startedAt: new Date(now()) });
       await emitStatus(db, config, { reason: 'started' });

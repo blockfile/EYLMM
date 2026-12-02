@@ -4,6 +4,7 @@ const { getState, patchState } = require('../db/state');
 const { emitEvent } = require('../db/events');
 const { latestSnapshot } = require('../db/market');
 const { getPortfolio } = require('../db/portfolio');
+const { getTrade } = require('../db/trades');
 const { getVersions, versionsWithStatus, setVersionStatus, strategyStateOf, rangesAround, checkVersionParams, BASELINE_ID } = require('../strategy/versions');
 const { switchesSideOn } = require('../strategy/params');
 
@@ -89,6 +90,8 @@ function clampLimits(stored, config) {
 
 const bad = (message) => ({ ok: false, status: 400, code: 'bad_request', message });
 const notAllowed = (message) => ({ ok: false, status: 409, code: 'not_allowed_by_env', message });
+const RAW = /^[0-9]+$/;
+const rawOf = (x) => (typeof x === 'string' && RAW.test(x) ? BigInt(x) : null);
 const onlyKeys = (body, keys) => Object.keys(body).find((k) => !keys.includes(k));
 const isVersionId = (x) => typeof x === 'string' && VERSION_ID.test(x);
 const needVersionId = (key) => bad(`${key}: a version id like "v1.3" is required`);
@@ -221,9 +224,48 @@ function validateCommand(type, body, config) {
       if (extra) return bad(`unknown field "${extra}"`);
       return { ok: true, body: {} };
     }
+    // The operator's settle of a stuck live trade (settleRefusal checks it against the trade): what
+    // the wallet received, in the output token's smallest unit, as read on the explorer.
+    case 'trade_settle': {
+      const extra = onlyKeys(b, ['tradeId', 'amountOutRaw', 'reason']);
+      if (extra) return bad(`unknown field "${extra}"`);
+      if (!Number.isSafeInteger(b.tradeId) || b.tradeId < 1) return bad('tradeId: a trade id, a whole number, is required');
+      const out = rawOf(b.amountOutRaw);
+      if (out === null || out === 0n) {
+        return { ok: false, status: 400, code: 'invalid_amount', message: 'amountOutRaw: what the wallet received, in the smallest unit, as a decimal string over 0, is required' };
+      }
+      const why = reasonError(b.reason);
+      if (why) return bad(why);
+      return { ok: true, body: { tradeId: b.tradeId, amountOutRaw: String(out), reason: b.reason.trim() } };
+    }
     default:
       return bad(`unknown command "${type}"`);
   }
+}
+
+// A trade_settle against the trade it names, as stored (`trade` null when there is none): the
+// server checks it when it takes the command, and the agent again when it applies it. Only a live
+// trade still pending and marked stuck is settled. Its swap succeeded, so the router held it to
+// minOutRaw, and an amount over 10 × expectedOutRaw is taken for a typo. A trade whose amounts
+// cannot be read is refused. `body` is validateCommand's. → { status, code, message }, or null.
+function settleRefusal(trade, body) {
+  const id = body.tradeId;
+  if (!trade) return { status: 404, code: 'unknown_trade', message: `there is no trade #${id}` };
+  if (trade.mode !== 'live') return { status: 409, code: 'not_stuck', message: `trade #${id} is a ${trade.mode} trade: only a stuck live trade is settled` };
+  if (trade.status !== 'pending') return { status: 409, code: 'already_settled', message: `trade #${id} is already ${trade.status}: there is nothing to settle` };
+  if (!trade.stuck) return { status: 409, code: 'not_stuck', message: `trade #${id} is pending but not stuck: the agent is still reading its fill` };
+  const [paid, min, expected] = [rawOf(trade.amountInRaw), rawOf(trade.minOutRaw), rawOf(trade.expectedOutRaw)];
+  if (paid === null || min === null || expected === null) {
+    return { status: 422, code: 'invalid_amount', message: `trade #${id} has no amountInRaw, minOutRaw and expectedOutRaw to settle it with` };
+  }
+  const out = BigInt(body.amountOutRaw);
+  if (out < min) {
+    return { status: 422, code: 'invalid_amount', message: `amountOutRaw ${out} is under the trade's minOutRaw ${min}: its swap succeeded, so the router held it to at least that` };
+  }
+  if (out > 10n * expected) {
+    return { status: 422, code: 'invalid_amount', message: `amountOutRaw ${out} is over 10 times the trade's expectedOutRaw ${expected}: check it for a typo` };
+  }
+  return null;
 }
 
 // A pause in force: set, and with no end or an end still ahead (the rule activePauses uses).
@@ -424,8 +466,9 @@ function planStrategy(type, body, { by, state, config, nowMs, versions }) {
 // What one command does to the state: { patch, result } or { reject: { code, message } }. A
 // strategy command needs `versions` (strategyContext), and its plan also has `writes` (version
 // status changes) and `learning` (its event). `portfolioModes` lists the portfolio rows there are
-// ('paper', 'live'): a resume re-baselines those.
-function planCommand(cmd, { state, config, nowMs, portfolioModes = [], versions = null }) {
+// ('paper', 'live'): a resume re-baselines those. A trade_settle needs the `trade` it names, and its
+// plan has `settle` (the body) for applyCommands' settleTrade, which gives its result.
+function planCommand(cmd, { state, config, nowMs, portfolioModes = [], versions = null, trade = null }) {
   const v = validateCommand(cmd.type, cmd.body, config);
   if (!v.ok) return { reject: { code: v.code, message: v.message } };
   if (STRATEGY_TYPES.includes(cmd.type)) {
@@ -492,6 +535,11 @@ function planCommand(cmd, { state, config, nowMs, portfolioModes = [], versions 
       return { patch: { fundingRequested: true }, result: { requested: true } };
     case 'learning_run':
       return { reject: { code: 'learner_only', message: 'learning_run is the learner\'s: the agent never applies it' } };
+    case 'trade_settle': {
+      const why = settleRefusal(trade, v.body);
+      if (why) return refuse(why.code, why.message);
+      return { patch: {}, settle: v.body, result: null };
+    }
     default:
       return { reject: { code: 'bad_request', message: `unknown command "${cmd.type}"` } };
   }
@@ -507,6 +555,13 @@ async function strategyContext(db, body, state) {
   const [versions, waiting] = await Promise.all([getVersions(db, [...new Set(ids)]), versionsWithStatus(db, ['proposed', 'retired'])]);
   for (const x of waiting) if (!versions.has(x._id)) versions.set(x._id, x);
   return versions;
+}
+
+// The trade a trade_settle names, for planCommand. The stored body is not trusted as a query: it is
+// read only for a whole-number id (validateCommand refuses any other).
+function settleContext(db, body) {
+  const id = body && typeof body === 'object' ? body.tradeId : null;
+  return Number.isSafeInteger(id) ? getTrade(db, id) : null;
 }
 
 // A plan's writes: the state first, since it decides what the agent trades; then the versions.
@@ -536,7 +591,11 @@ async function emitLearning(db, { reason, versionId = null, cycleId = null, deta
 // short by a crash, and gets the same writes again instead of a new plan made from half-written
 // documents, unless state.strategy has moved on since (replayOf). A plan that cannot be saved
 // means the command is no longer pending: nothing is written.
-async function applyCommands({ db, config, nowMs }) {
+// A trade_settle that passes its checks is settled and booked by `settleTrade(body)` (the tick's:
+// it reads the chain and books the fill as a fill read from its receipt is booked), which answers
+// the command's result, or null when the trade settled meanwhile (rejected already_settled).
+// Without a settleTrade such a command stays pending.
+async function applyCommands({ db, config, nowMs, settleTrade = null }) {
   const done = [];
   const pending = await pendingCommands(db, { excludeTypes: LEARNER_TYPES });
   if (!pending.length) return done;
@@ -547,8 +606,14 @@ async function applyCommands({ db, config, nowMs }) {
     let out = cmd.plan ? replayOf(cmd, cmd.plan, state) : null;
     if (!out) {
       const versions = STRATEGY_TYPES.includes(cmd.type) ? await strategyContext(db, cmd.body, state) : null;
-      out = planCommand(cmd, { state, config, nowMs, portfolioModes, versions });
+      const trade = cmd.type === 'trade_settle' ? await settleContext(db, cmd.body) : null;
+      out = planCommand(cmd, { state, config, nowMs, portfolioModes, versions, trade });
       if (!out.reject && out.writes && !(await setCommandPlan(db, cmd.id, out))) continue;
+    }
+    if (!out.reject && out.settle) {
+      if (!settleTrade) continue;
+      const result = await settleTrade(out.settle);
+      out = result ? { ...out, result } : refuse('already_settled', `trade #${out.settle.tradeId} settled meanwhile: nothing was booked`);
     }
     let status = 'rejected';
     let result = out.reject;
@@ -582,6 +647,6 @@ async function applyRollback({ db, config, nowMs, reason = null, by = 'agent', t
 }
 
 module.exports = {
-  applyCommands, validateCommand, planCommand, limitBounds, clampLimits, modeOf, fundingLive, emitStatus, emitLearning, applyRollback, rollbackTargetOf,
+  applyCommands, validateCommand, planCommand, settleRefusal, limitBounds, clampLimits, modeOf, fundingLive, emitStatus, emitLearning, applyRollback, rollbackTargetOf,
   CONFIRM_KILL, STRATEGY_TYPES, LEARNER_TYPES, LEARNING_REASONS,
 };
