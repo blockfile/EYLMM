@@ -42,13 +42,17 @@ function usablePrice(x) {
 // Why a post due cannot land on this read, or null (Plan ruling 8, Task 10 amendment). It needs a
 // base fee that is a positive bigint (gas is never booked as 0), and every swap up to its landing
 // time recorded, since the landing price is the last of them. Step 4's cursor (`ingestCursor`, the
-// last block whose swaps are all recorded) is the only proof: it has reached the read's block, or one
-// of `swaps` (the walk's, which stop at that cursor) is after the landing time (ingest records whole
+// last block whose swaps are all recorded) is the only proof: it has reached the read's block; or it
+// is one block short of it (as step 4 always is: the cleanup's M12 reads the head block again on the
+// next tick) and the read's block, the only one not recorded, is after the landing time; or one of
+// `swaps` (the walk's, which stop at that cursor) is after the landing time (ingest records whole
 // blocks, in order, up to its cursor). Without a cursor nothing is proven.
 function landingWait({ post, read, ingestCursor, swaps }) {
   const fee = read.baseFeePerGas;
   if (typeof fee !== 'bigint' || fee <= 0n) return `the read has no usable base fee (${String(fee)})`;
-  const caughtUp = Number.isInteger(ingestCursor) && (ingestCursor >= read.blockNumber || swaps.some((x) => x.blockTime > post.landsAt));
+  const caughtUp = Number.isInteger(ingestCursor) && (ingestCursor >= read.blockNumber
+    || (ingestCursor === read.blockNumber - 1 && read.blockTime > post.landsAt)
+    || swaps.some((x) => x.blockTime > post.landsAt));
   if (!caughtUp) return `step 4 has not recorded every swap up to its landing time (swaps recorded to block ${String(ingestCursor)}, the read is at ${read.blockNumber})`;
   return null;
 }

@@ -233,17 +233,39 @@ test('a post due waits until step 4 has recorded every swap up to its landing ti
   await repo.insertBands(db, [BID]);
   await repo.insertPost(db, post());
   await insertSwaps(db, [swap(100, 0), swap(102, 0)]);
-  for (const ingestCursor of [undefined, null, 102, 104, 104.5]) {
+  for (const ingestCursor of [undefined, null, 102, 103, 104.5]) {
     const out = await value({ ingestCursor });
     assert.deepEqual(bandsOf(out.portfolio).booked, [], `step 4 at ${ingestCursor}: the swaps up to T + 3 may not all be recorded`);
     assert.equal((await repo.getPost(db, 5)).status, 'pending');
   }
-  // Step 4 is still short of the read's block, but a recorded swap after the landing time shows it
-  // has passed it (swaps are recorded in block order).
+  // Step 4 one block short of the read's, but the read's block is at the landing second: its swaps
+  // may be at the landing time, so nothing is proven.
+  const atLanding = await value({ ingestCursor: 104, read: read({ blockTime: T + 3 }) });
+  assert.deepEqual(bandsOf(atLanding.portfolio).booked, [], 'the read\'s block is at the landing second');
+  // Step 4 two blocks short of the read's, but a recorded swap after the landing time shows it has
+  // passed it (swaps are recorded in block order).
   await insertSwaps(db, [swap(104, 0, { sqrtPriceX96: s(105700).toString() })]);
-  const out = await value({ ingestCursor: 104 });
+  const out = await value({ ingestCursor: 104, read: read({ blockNumber: 106, blockTime: T + 6 }) });
   assert.deepEqual(bandsOf(out.portfolio).booked, [{ id: 5, status: 'landed', revert: null, gasWei: GAS_260K }], 'at swap 102\'s price');
   assert.equal((await repo.getPost(db, 5)).status, 'landed');
+});
+
+// The cleanup's final review M12 (merged from feat/stage-2): step 4's cursor never passes the block
+// before the pool read's, so it is always one short of the read's block, and that block's swaps are
+// read again on the next tick. Its swaps are all at the read's block time: when that is after the
+// landing time, every swap up to the landing time is recorded. Without this a quiet pool's post
+// would never land.
+test('step 4 one block short of the read\'s block proves the landing once the read\'s block is after the landing time: a quiet pool lands its posts (cleanup M12)', async () => {
+  await repo.insertBands(db, [BID]);
+  await repo.insertPost(db, post());
+  // Swap 105 is stored but past step 4's cursor (the head block, read again on the next tick).
+  await insertSwaps(db, [swap(100, 0), swap(102, 0), swap(105, 0)]);
+  const out = await value({ ingestCursor: 104 }); // the read is block 105 at T + 5, the landing at T + 3
+  assert.deepEqual(bandsOf(out.portfolio).booked, [{ id: 5, status: 'landed', revert: null, gasWei: GAS_260K }], 'at swap 102\'s price');
+  assert.equal((await repo.getPost(db, 5)).status, 'landed');
+  assert.deepEqual(bandsOf(out.portfolio).feeCursor, { blockNumber: 102, logIndex: 0 }, 'swap 105 waits for step 4');
+  const next = await value({ portfolio: out.portfolio, read: read({ blockNumber: 106, blockTime: T + 6 }), ingestCursor: 105 });
+  assert.deepEqual(bandsOf(next.portfolio).feeCursor, { blockNumber: 105, logIndex: 0 }, 'walked on the next tick, after the landing');
 });
 
 test('a swap in the landing second comes before the landing: its price is the landing price', async () => {
