@@ -7,7 +7,7 @@ The API never trades and never signs anything. Three processes share one MongoDB
 - `server.js` serves this API;
 - `learner.js` measures results, tries changes to the strategy on recorded markets and proposes a better version. It holds no key and never sends. This API shows what it does (`/api/strategy`, `/api/learning`, `/api/performance`) and takes the operator's decision on a proposal.
 
-An operator command is stored, and the agent applies it on its next tick, about 5 seconds later. A command posted a moment after another waits up to 2 seconds for it when the earlier one is not visible yet, so commands are applied in the order they were made. A request for a learning cycle is the learner's: it starts within about a minute, or once a cycle the learner is already running ends.
+An operator command is stored, and the agent applies it on its next tick, about 5 seconds later. A command posted a moment after another waits up to 2 seconds for it when the earlier one is not visible yet, so commands are applied in the order they were made. The 2 seconds are measured from the command's `at`, stamped by the server's clock, against the agent's clock: the hold is 2 seconds plus however far the two clocks differ (keep both machines on NTP). A request for a learning cycle is the learner's: it starts within about a minute, or once a cycle the learner is already running ends.
 
 - **Base URL.** Wherever `server.js` runs (default port `3200`), usually behind nginx. Every path below starts with `/api`.
 - **Format.** JSON in and out (`content-type: application/json`), UTF-8.
