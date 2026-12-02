@@ -1,7 +1,7 @@
 'use strict';
 const sdk = require('@anthropic-ai/sdk');
 const { INTEL_SCHEMA, validateIntel } = require('./schema');
-const { costOf, spentToday } = require('./budget');
+const { costOf, timeoutCostUsd, spentToday } = require('./budget');
 const { insertIntel, latestIntel, intelView } = require('../db/intel');
 const { emitEvent } = require('../db/events');
 
@@ -86,7 +86,9 @@ async function callWithTimeout(client, request, ms) {
     if (first.error) throw first.error;
     return first.value;
   }
-  await Promise.race([settled, new Promise((r) => setTimeout(r, Math.min(2000, ms)))]);
+  let grace;
+  await Promise.race([settled, new Promise((r) => { grace = setTimeout(r, Math.min(2000, ms)); })]);
+  clearTimeout(grace);
   throw new IntelTimeoutError(ms);
 }
 
@@ -148,9 +150,13 @@ function createIntel({ client, db, config, now = Date.now, log }) {
   let current = null; // the in-flight promise
   let lastAt = null; // ms of the last attempt's start
   let seeded = false; // whether lastAt has been checked against the newest stored read
+  // Spend booked for attempts whose insert has not landed (it threw), so the budget still counts it.
+  const unsaved = { day: null, usd: 0 };
+  const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
 
   async function record(doc) {
     const saved = await insertIntel(db, doc);
+    unsaved.usd = Math.max(0, unsaved.usd - (doc.costUsd || 0)); // in the db now, so spentToday counts it
     await emitEvent(db, 'intel', intelView(saved));
     if (saved.error) log.warn(`intel #${saved.id} (${saved.trigger}) failed: ${saved.error}`);
     else log.info(`intel #${saved.id} (${saved.trigger}): ${saved.parsed.state} at ${saved.parsed.confidence}`);
@@ -168,7 +174,7 @@ function createIntel({ client, db, config, now = Date.now, log }) {
       }
     }
     const base = { at: new Date(nowMs), model: ic.model, input: { rulesState, summary: summaryInput }, trigger };
-    const spent = await spentToday(db, nowMs);
+    const spent = await spentToday(db, nowMs) + (unsaved.day === dayOf(nowMs) ? unsaved.usd : 0);
     if (spent >= ic.dailyBudgetUsd) {
       return record({ ...base, output: null, parsed: null, error: `budget_spent: ${spent.toFixed(4)} of ${ic.dailyBudgetUsd} USD today`, usage: null, costUsd: 0, latencyMs: 0 });
     }
@@ -184,7 +190,13 @@ function createIntel({ client, db, config, now = Date.now, log }) {
     const latencyMs = now() - started;
     const usage = res ? pickUsage(res.usage) : null;
     const reply = res ? readReply(res) : { output: null, parsed: null, error };
-    return record({ ...base, output: reply.output, parsed: reply.parsed, error: reply.error, usage, costUsd: costOf(usage, ic), latencyMs });
+    // A timeout books its upper bound (the API may still bill the aborted call); any other failure keeps its usage-based cost.
+    const costUsd = !res && error === 'timeout' ? timeoutCostUsd(request, ic) : costOf(usage, ic);
+    // Book the spend before the insert and the event, so a throw in either cannot lose it.
+    const day = dayOf(nowMs);
+    if (unsaved.day !== day) { unsaved.day = day; unsaved.usd = 0; }
+    unsaved.usd += costUsd;
+    return record({ ...base, output: reply.output, parsed: reply.parsed, error: reply.error, usage, costUsd, latencyMs });
   }
 
   function maybeRead({ trigger, summaryInput, rulesState, nowMs }) {

@@ -1,7 +1,7 @@
 'use strict';
 const { PARAMS, applyChanges } = require('../strategy/params');
 const { getVersions } = require('../strategy/versions');
-const { costOf } = require('../intel/budget');
+const { costOf, timeoutCostUsd } = require('../intel/budget');
 const { callWithTimeout, describeError, pickUsage, readJsonReply } = require('../intel/claude');
 const { RESEARCH_SCHEMA, EXPLAIN_SCHEMA, validateResearch, validateExplain, MAX_DIAGNOSIS, MAX_CANDIDATES, MAX_EXPLAIN_WORDS } = require('./schema');
 
@@ -63,19 +63,6 @@ const toJson = (data) => scrub(JSON.stringify(data, (k, v) => (typeof v === 'big
 
 const finite = (x) => typeof x === 'number' && Number.isFinite(x);
 const fmt = (x) => (finite(x) ? String(Number(x.toFixed(4))) : String(x));
-
-// What a timed-out call may still cost (final review item 5). Aborting stops our wait, not the
-// API's work: the call may be processed and billed in full, and a failed cycle is retried every
-// hour, so a timeout counts against LEARN_DAILY_BUDGET_USD at an upper bound. Input: one token per
-// UTF-8 byte of the system prompt, the message and the output schema (a token is at least one
-// byte), at the full input price; output: the call's max_tokens (thinking included) at the output price.
-const bytesOf = (x) => Buffer.byteLength(typeof x === 'string' ? x : JSON.stringify(x), 'utf8');
-function timeoutCostUsd(request, intelConfig) {
-  const inputTokens = request.system.reduce((n, b) => n + bytesOf(b.text), 0)
-    + request.messages.reduce((n, m) => n + bytesOf(m.content), 0)
-    + bytesOf(request.output_config);
-  return costOf({ input_tokens: inputTokens, output_tokens: request.max_tokens }, intelConfig);
-}
 
 async function learnSpentToday(db, nowMs) {
   const d = new Date(nowMs);

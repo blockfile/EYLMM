@@ -96,6 +96,8 @@ Under pm2, run each as its own app (three: the agent, the server and the learner
 
 Without `ANTHROPIC_API_KEY`, the agent reads the market by rules alone and says so in `GET /api/status`. The learner then searches by numbers alone and explains a winner from a fixed template.
 
+**A market read that times out still counts against its budget.** Aborting stops the agent's wait, not Anthropic's work, so a timed-out read books an upper-bound cost against `INTEL_DAILY_BUDGET_USD`: every byte of its input as a token at the input price, plus its whole `max_tokens` at the output price. Any other failure books what it used. The spend is booked even if saving the read fails.
+
 Without `OPERATOR_API_KEY`, the operator routes answer 503. When it is set, it must be at least 24 characters, or both processes refuse to start (the error names the variable, never the key).
 
 The event stream (`GET /api/stream`) is capped, because each open stream polls MongoDB once a second. One client address may hold `SSE_MAX_PER_IP` streams (default 5), and the server `SSE_MAX_STREAMS` in all (default 200). One more is answered `429 too_many_streams`.

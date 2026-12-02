@@ -7,7 +7,7 @@ const { fakeClock } = require('../../test/helpers/clock');
 const { createIntel, buildRequest, SYSTEM_PROMPT } = require('./claude');
 const { buildSummary } = require('./summary');
 const { INTEL_SCHEMA } = require('./schema');
-const { costOf } = require('./budget');
+const { costOf, spentToday, timeoutCostUsd } = require('./budget');
 
 const INTEL = { model: 'claude-opus-5-5', everyMin: 10, minGapSec: 120, minConfidence: 0.5, timeoutMs: 1000, dailyBudgetUsd: 10, priceInPerMtok: 4, priceOutPerMtok: 20, volHigh: 0.03, thinImpactBps: 100, trendPct: 10 };
 const T0 = Date.UTC(2026, 11, 1, 12, 0);
@@ -137,6 +137,59 @@ test('no reply within INTEL_TIMEOUT_MS is recorded as a timeout', async () => {
   assert.equal(intel.inFlight(), false);
 });
 
+test('a timed-out read books the upper-bound cost, the same formula as the learner, against the daily budget', async () => {
+  const a = args({ trigger: 'operator' });
+  const { intel } = setup([hang, okReply()], { timeoutMs: 30, dailyBudgetUsd: 0.2 });
+  const doc = await mustRead(intel, a);
+  assert.equal(doc.error, 'timeout');
+  const expected = timeoutCostUsd(buildRequest(config(), a), INTEL);
+  assert.ok(expected > 0.3, 'max_tokens at the output price dominates');
+  assert.equal(doc.costUsd, expected);
+  assert.equal(await spentToday(db, T0), expected);
+  const next = await mustRead(intel, args({ trigger: 'operator', nowMs: T0 + 1000 }));
+  assert.match(next.error, /^budget_spent/);
+});
+
+test('a refusal and an HTTP error book what they did before', async () => {
+  const { intel } = setup([Object.assign(new Error('overloaded'), { status: 529 }), okReply(CALM_READ, { stop_reason: 'refusal' })]);
+  const err = await mustRead(intel, args({ trigger: 'operator' }));
+  assert.equal(err.costUsd, 0);
+  const refusal = await mustRead(intel, args({ trigger: 'operator', nowMs: T0 + 1000 }));
+  assert.equal(refusal.error, 'refusal');
+  assert.equal(refusal.costUsd, costOf(USAGE, INTEL));
+});
+
+test('the spend is booked even when the intel insert throws', async () => {
+  let failInsert = true;
+  const flaky = new Proxy(db, {
+    get(target, prop) {
+      if (prop === 'collection') {
+        return (name) => {
+          const c = target.collection(name);
+          if (name !== 'intel') return c;
+          return new Proxy(c, {
+            get(t, p) {
+              if (p === 'insertOne' && failInsert) return async () => { throw new Error('db down'); };
+              const v = Reflect.get(t, p, t);
+              return typeof v === 'function' ? v.bind(t) : v;
+            },
+          });
+        };
+      }
+      const v = Reflect.get(target, prop, target);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+  const client = fakeAnthropic([hang, okReply()]);
+  const intel = createIntel({ client, db: flaky, config: config({ timeoutMs: 30, dailyBudgetUsd: 0.2 }), now: fakeClock(T0).now, log: silent });
+  assert.equal(await intel.maybeRead(args({ trigger: 'operator' })), null, 'the failed record resolves null');
+  assert.equal(await db.collection('intel').countDocuments(), 0);
+  failInsert = false;
+  const next = await mustRead(intel, args({ trigger: 'operator', nowMs: T0 + 1000 }));
+  assert.match(next.error, /^budget_spent/);
+  assert.equal(client.calls.length, 1, 'the second read never reached the API');
+});
+
 test('a refusal is recorded as an error', async () => {
   const { intel } = setup([okReply(CALM_READ, { stop_reason: 'refusal' })]);
   assert.equal((await mustRead(intel, args())).error, 'refusal');
@@ -186,7 +239,7 @@ test('every attempt is recorded in intel and emits an intel event', async () => 
     hang,
     okReply({ ...CALM_READ, confidence: 2 }),
     okReply(),
-  ], { timeoutMs: 30, dailyBudgetUsd: 0.03 });
+  ], { timeoutMs: 30, dailyBudgetUsd: 0.37 }); // the timeout books about 0.347, each answered read 0.0168
   const errors = [];
   for (let i = 0; i < 5; i += 1) errors.push((await mustRead(intel, args({ trigger: 'operator', nowMs: T0 + i }))).error);
   assert.match(errors[0], /bad gateway/);
