@@ -78,6 +78,9 @@ Later tasks and the reviewers rely on these names. Append them to `.superpowers/
 | `rollbackDueOf` | Task 12 | One copy, in `src/agent/commandShared.js`. |
 | `strip(doc)` | Task 12 | One copy, in new `src/agent/strip.js`. |
 | `cursorOf(before, what)` | Task 15 | `src/db/decisions.js`: `null`, or a whole number ≥ 1; throws otherwise. |
+| `explainRefusal` codes | Task 17 | No new action. The sequencer's `nonce-low`/`nonce-high` (`use-next`, `next` from `state:`), `fee-low` (`raise-fee`), `funds`, `gas-low` and `already-known` (`reconcile`); `provider-limit` (`wait`); `public-rpc`/`read-only`/`no-send-method` (`off`). |
+| `LOG_LIMIT`, `isRateLimit` | Task 17 | `src/rpc/client.js`: a `-32005` without `data.montra` whose message names a log limit is not a rate limit; an `eth_getLogs` answered `-32005` without `data.montra` is not retried (`scanLogs` halves it). |
+| `runCheck({ config, rpc, sendRpc })` | Task 17 | `scripts/check.js`: both RPCs must answer chain 99901. |
 
 ## Task order
 
@@ -99,6 +102,9 @@ Later tasks and the reviewers rely on these names. Append them to `.superpowers/
 | 14 | Corpus collection and the swap-liquidity fill | 10 | `src/learn/corpus.js`, `src/learn/rpc.js`, `src/db/swaps.js` |
 | 15 | Configuration and database repositories | 7 | `src/db/*.js`, `src/wallets.test.js`, `test/envExample.test.js` |
 | 16 | Test hygiene and README corrections | 7 | `test/helpers/mongo.js`, the `*.test.js` files, `src/agent/tick.test.js`, README |
+| 17 | Montra RPC changes (docs of 2026-12-03) | 10 | `src/montra/errors.js`, `src/rpc/client.js`, `src/learn/rpc.js`, `scripts/check.js`, `.env.example`, README, the specs |
+
+Task 17 is not from the triage. It follows Montra's docs of 2026-12-03, which rewrote the RPC page, and it runs last, after Task 16.
 
 ---
 
@@ -1437,6 +1443,394 @@ Last, so the tests every earlier task added are moved with the rest.
 
 ---
 
+### Task 17: Montra RPC changes (docs of 2026-12-03)
+
+Not from the triage, so it has no IDs (Appendix C). Montra rewrote its RPC page between the snapshot ELYMM was built on (2026-11-27) and 2026-12-03. A summary of the whole change, beyond ELYMM, is in `.superpowers/montra-docs-change-2026-12-03.md`.
+
+**What changed:**
+- **Sends.** They go straight to Elysium's sequencer. "Nothing is run, judged or budgeted on the way", and nothing goes through the HyperEVM inbox (new 2497, 2501, 2507). Any Elysium RPC reads and sends (new 2527).
+- **Answers.** A sequencer refusal comes back in the sequencer's own words (new 2507). The RPC says when "nothing was sent" and when the sequencer "may have" taken a send. After five "may have" answers in a row, it refuses new sends for 30 s (new 2509). None of these answers has a documented shape.
+- **Removed:** the refusal table with its `data.montra` codes (old 2216-2257), the lanes (old 2206-2214) and the per-account and per-connection send limits (old 2193-2199).
+- **New send limits:** one Sends row (new 2520). The read, batch and log limits are unchanged (new 2517-2519 = old 2190-2192).
+
+**Runs last.** Task 10.12 moved `ingestSwaps` onto `scanLogs`, Task 14 changed `src/learn/corpus.js` and added tests to `src/learn/rpc.test.js`, and Task 16.5 rewrote the README's `eth_getLogs` line. Build on those changes and don't revert them.
+
+**Citations:**
+- In this task:
+  - `new NNNN` is a line of `D:\projects\EYLMM\.superpowers\montra-docs-2026-12-03.txt`, downloaded on 2026-12-03. It is outside git.
+  - `old NNNN` is a line of `D:\projects\montra\docs\montra\llms-full.txt`, the 2026-11-27 snapshot. Every bare `docs NNNN` in the repo means that file.
+- In code and docs:
+  - Write `docs 2026-12-03 NNNN` for the new file.
+  - Every citation into the old "The Montra RPC" page (old 2140-2303) moves to the new file, because that page was rewritten. Citations into other pages stay as they are.
+  - The old page's lines whose text survived: old 2160 = new 2505, old 2190-2192 = new 2517-2519, old 2200 = new 2521, old 2302 = new 2557.
+- Code line numbers are as of f475ded. If they have moved, search for the quoted text.
+
+**Files:**
+- Modify:
+  - `src/montra/errors.js` (header 4-5, `explainRefusalUnsafe` 83-131);
+  - `src/rpc/client.js` (header 3-6, `isRateLimit` 25-38, `backoffMs` 40-44, `post` 57-60, `call` 77);
+  - `src/learn/rpc.js` (header 6-14, `scanLogs` 63-101);
+  - `scripts/check.js` (`runCheck` 18-50, `main` 61-67).
+- Comments only:
+  - `src/send/sender.js` (57-59, 109), `src/send/nonces.js` (3-5), `src/send/scheduler.js` (3-7), `src/send/steps.js` (58);
+  - `src/market/pool.js` (45), `src/market/ingest.js` (`MAX_BLOCKS`, `BATCH`), `src/learn/corpus.js` (35);
+  - `src/exec/live.js` (11-12, 144, 156), `src/funding/claim.js` (131-132, 270), `src/config.js` (10).
+- Tests: `src/montra/errors.test.js`, `src/send/sender.test.js`, `src/rpc/client.test.js`, `src/learn/rpc.test.js`, `scripts/check.test.js`.
+- Docs:
+  - `.env.example` (9-11, 141-142, 197);
+  - README (Setup, `npm run check` :75, "Montra's bar" :179, the learner's RPC note :236-237);
+  - `docs/API.md` (`"barred"` :186, :1489);
+  - stage 1 spec (:15, :24, :38, :286-290, :312, §10 :477-479);
+  - stage 2 spec (:172, :405, §16);
+  - stage 3 spec (a dated note under **Status.**).
+- **Encoding.** `src/montra/errors.js` is not valid UTF-8, so the Edit tool refuses it.
+  - Line 58 holds a lone `0xA7` byte, a Windows-1252 `§`. Lines 4-5 are UTF-8, and the file uses CRLF line endings.
+  - Step 1 replaces that one byte, in a commit of its own, and changes nothing else. It is the one neighbouring change this task needs.
+
+**Items:**
+
+**17.1 The sequencer's own refusals are read as "nothing sent"** (safety, liveness)
+- **The docs.** A send is handed to the sequencer as signed, and the RPC "answers with what it says, the hash or its error" (new 2507). Where the sequencer "plainly didn't take a send, the RPC says nothing was sent" (new 2509). The `data.montra` codes that carried `next`, `need` and `balance` (old 2230-2235) are gone.
+- **The problem.**
+  - `explainRefusalUnsafe` (`errors.js:83-131`) reads a refusal only by its `data.montra` code. Any other error that is neither a revert nor a bare `-32003` comes back `unknown` (:130), which the sender reads as maybe sent (`sender.js:140`). So the sequencer's `-32000 "nonce too low: address 0x…, tx: 0 state: 3"` counts as "may have been sent".
+  - The concrete failure starts when the nonce tracker is behind the chain: for example, the operator sent one transaction from the trading wallet. The tracker is seeded once and moves only on a receipt or on `unconfirmed` (`nonces.js`). Then:
+    1. The send is held as maybe sent.
+    2. Each tick re-sends the same bytes (`steps.js:105-106`) and gets the same answer.
+    3. After 60 s the two-phase rule confirms a drop (`steps.js:69-84`).
+    4. The step is rebuilt at `nonces.next`, which is the same stale nonce (`sender.js:192`), and the loop starts again.
+  - Trading stays blocked for good.
+  - A fresh send under the base fee, or with too little HYPE, is held the same way: it is never read as a refusal, and never re-signed with a fee that would work.
+- **The fix.** All of it is in `errors.js`. The sender's existing `use-next`, `raise-fee`, `funds`, `permanent` and `reconcile` paths do the rest, and so does its `maybeSent` gate: no different bytes after a maybe-sent attempt (`sender.js:164-171`). Add, after the `switch`'s `PERMANENT` default (:120) and before `decodeRevert` (:122):
+
+  ```js
+  // The sequencer's own refusals, passed on in its words (docs 2026-12-03 2507): geth's messages, the five
+  // Montra's site reads the same way for a wallet on another RPC, plus "already known". Each says the
+  // sequencer did not take the bytes ("already known": it has them). Read only for code -32000, with no
+  // data.montra, and only at the start of the message, so an answer that quotes one stays unknown.
+  const SEQUENCER = [
+    [/^nonce too (low|high)\b/i, (m, msg) => {
+      const code = `nonce-${m[1].toLowerCase()}`;
+      const next = usableNonce((/\bstate:\s*(\d+)/i.exec(msg) || [])[1]);
+      return next === undefined ? NO_NONCE(code) : { action: 'use-next', code, next, message: `The sequencer refused the nonce (${code}); re-signing at ${next}.` };
+    }],
+    [/^max fee per gas less than block base fee\b/i, (m, msg) => {
+      const base = parseUint((/\bbaseFee:\s*(\d+)/i.exec(msg) || [])[1]);
+      // Twice the base fee: the sender's own rule (send/fees.js feeFieldsFromBase).
+      return base ? { action: 'raise-fee', code: 'fee-low', need: 2n * base, message: 'The fee cap is under the base fee; raising it.' }
+        : { action: 'permanent', code: 'fee-low', message: 'The sequencer refused the fee cap without a usable base fee; check the fee settings before retrying.' };
+    }],
+    [/^insufficient funds for gas \* price \+ value\b/i, () => ({ action: 'funds', code: 'funds', message: 'The wallet cannot pay for this transaction; top it up.' })],
+    [/^intrinsic gas too low\b/i, () => ({ action: 'permanent', code: 'gas-low', message: 'The sequencer refused the gas limit (gas-low); fix the gas limit for this transaction.' })],
+    [/^already known\b/i, () => ({ action: 'reconcile', code: 'already-known', message: 'The sequencer already has these bytes; waiting for them to land.' })],
+  ];
+  // in explainRefusalUnsafe:
+  if (code === undefined && err && err.code === -32000) {
+    const msg = String(err.message || '').trim();
+    for (const [re, read] of SEQUENCER) { const m = re.exec(msg); if (m) return read(m, msg); }
+  }
+  ```
+  - `NO_NONCE`'s message keeps "without a usable next nonce", which a test pins. Change its "Montra refused" to "The RPC refused".
+  - Keep Montra's 2026-11-27 codes as they are: they are harmless, and an RPC may still answer them.
+- **Test (RED first).**
+  - `errors.test.js`, new test "the sequencer's own refusals (-32000, no data.montra) are read by their message". Each case below is `unknown` today.
+
+    | Message (`code: -32000`) | Expected |
+    | --- | --- |
+    | `nonce too low: address 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A, tx: 0 state: 3` | `{ action: 'use-next', code: 'nonce-low', next: 3 }` |
+    | `nonce too high: address 0x…, tx: 9 state: 7` | `use-next` with `next: 7` |
+    | `nonce too low` | `permanent`, message matching `/without a usable next nonce/` |
+    | `max fee per gas less than block base fee: address 0x…, maxFeePerGas: 1000000000, baseFee: 1500000000` | `{ action: 'raise-fee', need: 3_000_000_000n }` |
+    | `insufficient funds for gas * price + value: address 0x… have 0 want 21000000000000` | `funds` |
+    | `intrinsic gas too low: have 20000, want 21000` | `permanent`, `code: 'gas-low'` |
+    | `already known` | `reconcile` |
+  - `sender.test.js`, three new tests:
+    - "a fresh send refused 'nonce too low … state: 3' re-signs at nonce 3 and lands". The `sendHandler` throws that error on the first call and returns the hash after. Expect `sent.length === 2`, `Transaction.from(sent[1]).nonce === 3` and `out.nonce === 3`. Today the send rejects with `action: 'unknown'`.
+    - "a fresh send under the base fee re-signs at twice the base fee in the message". The fee-cap message above, then a hash. Expect `Transaction.from(sent[1]).maxFeePerGas === 3_000_000_000n` at nonce 0.
+    - "a resend refused 'nonce too low … state: 3' is never re-signed". Call `sender.resend({ address, raw: '0x02', hash: '0xh', nonce: 0 })` with `lookup: () => null`. It rejects with `action: 'unconfirmed'` and `maybeSent: true`, and `sent.length === 1`. This pins the existing gate under the new shape.
+- **Docs.** In the stage 1 spec §5.3's "Sending" list (:288), change "`explainRefusal` for RPC refusal codes" to say what is read now: Montra's 2026-11-27 codes, the sequencer's own refusals (docs 2026-12-03 2507), and anything else as maybe sent.
+
+**17.2 An RPC that no longer sends is "nothing sent", and the error says which RPC to use** (robustness)
+- **The docs.** Any Elysium RPC sends (new 2527). The site gives wallets Elysium's own public RPC (new 106, 136).
+- **From Montra's live site, not the docs (2026-12-03).**
+  - Its send-error parser knows the `data.montra` codes `read-only` and `public-rpc`, worded "this RPC no longer sends transactions" and "no longer serves wallets".
+  - It treats a `-32601` for `eth_sendRawTransaction` as an RPC that doesn't send.
+  - Its notices to wallets come in three stages: `open`, `sunset` (Montra's RPC "no longer sends transactions") and `closed` ("no longer serves wallets").
+- **The problem.** These answers fall through to `unknown` (`errors.js:130`). The send is held as maybe sent and re-sent every tick for good, and the operator's only clue is the message.
+- **The fix.** Add, before the `switch`:
+
+  ```js
+  // The send RPC will not send at all: Montra's site knows 'read-only' and 'public-rpc', and -32601 for a
+  // method an RPC does not serve. Nothing was sent, and nothing will be through this RPC.
+  const NO_SENDS = /^this RPC (is read-only|no longer (sends transactions|serves wallets))/i;
+  if (code === 'read-only' || code === 'public-rpc' || (err && err.code === -32601) || (code === undefined && NO_SENDS.test(String((err && err.message) || '')))) {
+    return { action: 'off', code: code || (err.code === -32601 ? 'no-send-method' : /read-only/i.test(err.message) ? 'read-only' : 'public-rpc'),
+      message: 'The send RPC does not send transactions; nothing was sent. Point MONTRA_RPC_URL at another Elysium RPC (Elysium\'s own: https://rpc.elysium.kinetiq.xyz) and restart the agent.' };
+  }
+  ```
+  - Reword the bare `-32003` message at :128: "The send RPC answered -32003 with no code (Montra's 2026-11-27 docs: sending switched off); nothing was sent." Keep its action.
+- **Test (RED first).**
+  - `errors.test.js`, new test "an RPC that does not send (read-only, public-rpc, -32601, or its own words) is off: nothing was sent". Expect `action: 'off'` and a message matching `/MONTRA_RPC_URL/` for each of:
+    - `refusal({ montra: 'public-rpc' })`;
+    - `refusal({ montra: 'read-only' })`;
+    - `new RpcError({ code: -32601, message: 'the method eth_sendRawTransaction does not exist/is not available' })`;
+    - `new RpcError({ code: -32000, message: 'this RPC no longer sends transactions' })`.
+
+    All four are `unknown` today.
+  - `sender.test.js`: a first send answered `refuse({ montra: 'public-rpc' })` rejects with `action: 'off'` and `maybeSent: false`. Today `maybeSent` is true.
+- **Docs.** 17.8's README paragraph says what this answer means.
+
+**17.3 Every other answer stays "may have been sent", including the 30-second hold** (safety: tests and comments)
+- **The docs.** "Where it may have (no answer in time, a connection cut mid-answer), it says so, and the transaction may still land: read its receipt, or your nonce, before you send again. After five such answers running, new sends are refused, nothing sent, for 30 seconds" (new 2509). Neither answer's shape is documented.
+- **ELYMM today, already safe.**
+  - **"May have."** An answer ELYMM doesn't recognise is `unknown` (`errors.js:130`). The sender marks it maybe sent and never signs different bytes after it (`sender.js:140, 164-171, 183`). A later `resend()` reads the receipt before it sends (`sender.js:215-216`), and the drop rule reads the nonce (`steps.js:73`). That is what the docs ask for.
+  - **The 30 s hold, sent as `-32005` `{ montra: 'limit', retryAfter }`.** It is a `wait` (`errors.js:88`), and the identical bytes go out after it.
+  - **The hold in any other shape.** It is maybe sent: the step stays held, and the next tick re-sends the same bytes. Each attempt takes a scheduler slot, so the agent makes at most `SEND_PER_MIN` attempts a minute.
+  - **A send that would revert.** The Montra RPC no longer runs a send first: old 2162's "a revert is told now" is gone. ELYMM still estimates every live send before signing (`steps.js:21-31`), so a send that would revert is refused there. One that starts to revert after the estimate is mined, and is booked reverted, as before.
+- **The fix.**
+  - No code change. Don't guess at Montra's "nothing was sent" or "may have" codes. The `/health` counters `notTaken`, `unsure` and `held` suggest names, but reading "may have" as "nothing sent" can leave a landed swap unbooked (see For the owner).
+  - Comment at `errors.js:124-130`: `unknown` means "may have been sent" (docs 2026-12-03 2509).
+- **Tests (pins).** These pass today. If one fails, fix the bug here.
+  - `errors.test.js`, "an answer that may have been taken stays unknown, whatever it is called". Each of these is `unknown`:
+    - `refusal({ montra: 'unsure' })`;
+    - `refusal({ montra: 'not-taken' })`;
+    - `new RpcError({ code: -32005, message: 'sends are refused for 30 s after five unsure answers' })`;
+    - `new RpcError({ code: -32000, message: 'no answer in time; last error: nonce too low: address 0x…, tx: 0 state: 3' })`.
+  - `sender.test.js`, "the 30 s hold as a limit waits retryAfter and sends the identical bytes". The first call throws `refuse({ montra: 'limit', scope: 'all-minute', retryAfter: 30 })`. Expect `sleeps` to include 30,000 and `sent[1] === sent[0]`.
+  - `sender.test.js`, "a may-have answer is never followed by different bytes". The answer `refuse({ montra: 'unsure' })` rejects with `action: 'unknown'` and `maybeSent: true`, and `sent.length === 1`.
+- **Docs.** Stage 1 spec §10 "Sends": a maybe-sent failure is what Montra calls "may have" (docs 2026-12-03 2509). Its 30 s hold is waited out when it says when, and is otherwise settled like any maybe-sent send.
+
+**17.4 Rate limits: the 429 body, a ceiling on `retry-after`, and a provider's limit on a send** (robustness)
+- **The docs.**
+  - "Past a budget a request answers HTTP 429 with retry-after in seconds and a JSON-RPC error of code -32005, its data naming montra: "limit", a scope and retryAfter; there are no other rate-limit headers" (new 2523).
+  - Every budget is now a minute's (new 2517-2520). The per-day send budgets (old 2194-2197) are gone, and with them any `retryAfter` of hours.
+  - Any Elysium RPC sends (new 2527), so `MONTRA_RPC_URL` may be a provider's node. Elysium's public RPC is a Conduit node that answers `-32017 "Rate Limit Exceeded…"` (`D:\projects\montra\research\launcher\trading-and-sending.md:346`).
+- **The problems.**
+  - `post` (`client.js:57-60`) builds the 429 error from the header alone and drops the body, so `scope` and Montra's words never reach the log.
+  - `backoffMs` (:40-44) waits `retryAfter × 1000` with no ceiling. A `retry-after: 3600` would stall a read, and the tick waiting on it, for an hour, up to five times over.
+  - `explainRefusal` reads HTTP 429 and `montra: 'limit'` as `wait` (`errors.js:87-88`). But a send answered `-32017` or `-32007`, a provider's limit that `isRateLimit` already knows for reads (`client.js:29-34`), comes back `unknown`. It is held as maybe sent, though nothing was sent.
+- **The fix.**
+  - **`post`.** On a 429:
+    1. Read the body (`await res.json().catch(() => null)`). Let `bodyData` be `body.error.data` when that is an object.
+    2. Throw `new RpcError({ code: 429, message: (body && body.error && body.error.message) || 'rate limited (HTTP 429)', data: { ...bodyData, retryAfter: <the header's, else bodyData.retryAfter> } })`.
+
+    The code stays 429, so `isRateLimit` and `explainRefusal` read it as before.
+  - **`backoffMs`.** `return Math.min(60_000, ra * 1000);`, with the comment: every budget is a minute's (docs 2026-12-03 2517-2520).
+  - **`explainRefusalUnsafe`,** after the 429 line: `if (err && (err.code === -32017 || err.code === -32007)) return { action: 'wait', code: 'provider-limit', retryAfterSec: Number(d.retryAfter) || 2, message: 'The send RPC is rate-limiting this server; nothing was sent.' };`. Match codes only: the message-based `PROVIDER_LIMIT` stays a rule for reads.
+- **Tests (RED first).**
+  - `client.test.js`, "an HTTP 429 keeps the body's message, scope and retryAfter". Answer `{ status: 429, headers: { 'retry-after': '3' }, json: { jsonrpc: '2.0', id: 1, error: { code: -32005, message: 'too many requests from your connection this minute', data: { montra: 'limit', scope: 'client-minute', retryAfter: 3 } } } }` with `maxReadRetries: 0`. Expect a rejection with `code === 429`, `data.scope === 'client-minute'`, `data.retryAfter === 3`, and a message matching `/too many requests/`. Today `data.scope` is undefined.
+  - `client.test.js`, "a read's retry-after over 60 s waits 60 s". A 429 with `retry-after: 3600`, then a result. The fake clock advances exactly 60,000 ms; today it advances 3,600,000.
+  - `errors.test.js`: `new RpcError({ code: -32017, message: 'Rate Limit Exceeded. Please get an api key at https://app.conduit.xyz/nodes' })` and `new RpcError({ code: -32007, message: '50/second request limit reached' })` each give `wait`. Both are `unknown` today.
+  - `sender.test.js`: a first send answered `-32017`, then a hash. Expect the identical bytes sent twice, a 2,000 ms sleep between them, and the send to resolve.
+- **Docs.** Stage 1 spec §10 "Reads" (:477): a read waits a 429's `retry-after`, at most 60 s. A send answered with a rate limit, Montra's or a provider's, waits and sends the same bytes again.
+
+**17.5 Log queries: a `-32005` that names a log limit is not retried, and a range the node is too slow for is halved** (robustness)
+- **The docs.** The log limits are unchanged: 10,000 blocks a query, or 100,000 when it names a contract and an indexed topic, and 10,000 logs an answer (new 2519 = old 2192). The sentence about a per-call `-32005` (old 2204) is gone.
+- **Measured, read-only, on 2026-12-03.**
+  - **Over the range limit.** The answer is HTTP 200 with `{ code: -32005, message: 'query exceeds max block range 10000: ask for 10000 blocks at a time, or name a contract and an indexed topic to ask for up to 100000' }` and no `data`; the same at 100,000. Exactly 10,000 blocks, counted inclusively, is accepted; 10,001 is refused.
+  - **Busy.** Two indexed queries of 100,000 blocks, on the registry address with an indexed topic, were both answered `{ code: -32005, message: 'this RPC is busy; try again in a second' }` after about 4.4 s. A 10,000-block query got the same answer once.
+  - **Montra's own site** does not retry a `-32005` whose message matches `/block range|more than \d+ results|answer is too large/`.
+- **The problems.**
+  - `isRateLimit` (`client.js:35-37`) reads every `-32005` without `data.montra` as busy. A log-limit answer is retried five times (about 31 s of back-off) before the caller sees it.
+  - `scanLogs` (`learn/rpc.js:85-90`) splits a range only on a too-many-logs message. A busy answer that outlasts the client's retries throws, and the learner's collect step fails for that cycle.
+  - Since Task 10.12, the agent's `ingestSwaps` reads through `scanLogs` too, in 100,000-block windows (`MAX_BLOCKS_INDEXED`). So a catch-up after downtime meets the same answer: each too-long range then costs about a minute (six tries of about 4.4 s plus 31 s of back-off), longer than the agent's 60 s lease.
+- **The fix.**
+  - **`client.js`.** Add `const LOG_LIMIT = /exceeds max block range|more than [\d,]+ results|answer is too large/i;` and export it. In `isRateLimit`, a `-32005` without `montra` becomes `return montra === undefined ? !LOG_LIMIT.test(err.message || '') : RATE_LIMIT_CODES.has(montra);`.
+  - **`client.js` `call` (:77).** Don't retry an `eth_getLogs` answered `-32005` without `data.montra`: add `&& !(method === 'eth_getLogs' && err.code === -32005 && !(err.data && err.data.montra))` to `retry`. Its caller, `scanLogs`, halves the range instead: a node too slow for a range stays too slow for it. A rate limit (429, or `montra: 'limit'`) is still retried. Do this only if every `eth_getLogs` goes through `scanLogs` (Task 10.12). If one doesn't, leave this retry as it is and say so.
+  - **`scanLogs`.** Also split a range whose error is `-32005` without `data.montra`. From then on, read fresh ranges at the halved size: a `window` that starts at `maxBlocks`, becomes `Math.max(1, Math.floor(size / 2))` on each such split, and never grows within one call.
+    - A single block answered that way still throws.
+    - A `-32005` with `data.montra`, a real rate limit, still throws.
+    - The too-many-logs split stays as it is and does not shrink the window.
+- **Tests (RED first).**
+  - `client.test.js`, "a -32005 that names a log limit is not retried". One `eth_call` answered with the measured over-range message rejects after one fetch; today it takes six.
+  - `client.test.js`, "an eth_getLogs answered busy is left to scanLogs". One fetch, then a rejection with `-32005`. The existing "a single read answered -32005 with no data is retried" (`eth_call`) still passes.
+  - `rpc.test.js`: `logsNode` gains `busyOver`. A query over more than `busyOver` blocks throws `new RpcError({ code: -32005, message: 'this RPC is busy; try again in a second' })`.
+    - New test "scanLogs halves a range the node is too busy for, and reads the rest at that size". Logs at blocks 5, 25, 45, …, 185 (ten), `busyOver: 20`, `fromBlock 0`, `toBlock 199`, `maxBlocks 80`. Expect `complete`, all ten blocks in order, exactly 3 busy answers (0-79, 0-39, 40-79), and no later query over 20 blocks. Without the window there would be 7 busy answers; today the scan throws at the first.
+    - New test "a single block too busy to read is an error, and so is a rate limit". With `busyOver: 0`, a scan over blocks 5 to 5 throws. A node answering `-32005 { montra: 'limit', retryAfter: 1 }` throws on the first query.
+- **Docs.**
+  - README's learner RPC note (:236-237): a range the node is too slow for is halved.
+  - Stage 2 spec §5 (:172): re-cite to docs 2026-12-03 2518-2519, and say that the busy answer is retried for every read but `eth_getLogs`, whose range is halved.
+  - Stage 2 spec §16: one build note.
+  - Stage 1 spec §3, where ingest is described: it halves too-slow ranges.
+  - Stage 1 spec §10 (:477): "…including Montra's per-item `-32005` busy reply (but not on a log query, whose range is halved, nor on a `-32005` that names a log limit)".
+
+**17.6 The send pacing is ELYMM's own, not Montra's lanes** (docs and comments; no new test)
+- **The docs.**
+  - The per-account and per-connection send limits (old 2194-2197) and the five lanes (old 2206-2214) are gone.
+  - Sends now: "Across everyone, at most 96 on their way at once and 50 begun a second; and every attempt counts against your connection's and your network's limits, refused or not" (new 2520). That is the read budget of 6,000 a minute per connection (new 2517).
+- **The problem.**
+  - `scheduler.js:3-7` says "The Montra RPC allows 20 sends a minute per connection, 10 approvals a minute per connection, and a shared 40-a-minute lane for plain transfers … (docs 2190-2215)".
+  - `.env.example:197` heads the settings "Montra send lanes".
+  - Stage 1 spec :286 lists "the scheduler's Montra lanes (10 sends a minute, 4 in flight, approvals lane)". The "4 in flight" was never modelled: the sender sends one at a time per account (`sender.js:31-37`).
+  - The caps themselves are far under anything Montra allows now: `SEND_PER_MIN` 9, `SEND_GAP_MS` 6500, `APPROVALS_PER_MIN` 4 and `TRANSFERS_PER_MIN` 9 (`config.js:359-363`).
+- **The fix.**
+  - Keep every cap, env var and default. A brake costs nothing, and dropping the per-kind caps would gain nothing.
+  - Make the words true:
+    - `scheduler.js:3-7`: "…takes a slot here first. These are ELYMM's own brakes. Since its docs of 2026-12-03, the Montra RPC has had no per-account or per-connection send budget and no lanes. Sends are limited across everyone (96 on their way, 50 begun a second), and every attempt, refused or not, counts against the connection's read budget of 6,000 a minute (docs 2026-12-03 2517, 2520). The approval and transfer caps are ELYMM's own pacing."
+    - `.env.example:197`: `# --- Send pacing (agent.js): ELYMM's own brakes. Montra's RPC has no per-account send limit or lanes since 2026-12-03 ---`.
+    - Stage 1 spec :286: "ELYMM's own send pacing (`SEND_PER_MIN` 9, a 6.5 s gap, approvals 4 and plain transfers 9 a minute, one send at a time per account). Montra's per-account limits and lanes are gone (docs 2026-12-03 2520)."
+- **Docs.** As above. The README has no pacing text.
+
+**17.7 Comments that describe the inbox, Montra's queue or its refusal table** (comments; no new test)
+- **The docs.** Sends no longer go through the inbox (new 2507). Montra keeps no queue, and its refusals no longer carry `next` (old 2216-2257 gone). Reads still come from several nodes (new 2505).
+- **The fix,** one comment at a time, re-cited by this task's rule:
+  - `sender.js:57-59`, "Montra answers nonce-blocked / nonce-high with `next` if the transaction was in fact dropped" → "a nonce refusal names the next nonce (Montra's 2026-11-27 `next`, or the sequencer's `state:`, docs 2026-12-03 2507) if the transaction was in fact dropped".
+  - `sender.js:109`, "(the inbox takes up to minutes)" → "(a send the sequencer took lands in seconds, docs 2026-12-03 136; this bound is generous)". `confirmWaitMs` (60 s) and `RECEIPT_TIMEOUT_MS` (180 s) stay: a longer wait only delays giving up.
+  - `nonces.js:3-5`, "The Montra RPC's pending count may or may not include its own queued sends (unverified)" → "The pending count comes from an Elysium node, which may lag a block behind a send the sequencer has just taken, so…" (the rest of the comment stays).
+  - `errors.js:4-5` → "RPC refusals → what the sender does next: Montra's codes of 2026-11-27 (old docs 2220-2239), kept for any RPC that still answers them; the sequencer's own refusals (docs 2026-12-03 2507); anything else may have been sent (2509). A `limit` carries a `scope` and `retryAfter` (2523)." This replaces the `all-low-minute` line.
+  - `client.js:3-6`, "(data.montra, retryAfter, next, need)" → "(data.montra, scope, retryAfter; Montra's 2026-11-27 refusals also next and need)".
+  - `client.js:25-30`, "(docs 2204)" → "Montra's busy answer, no longer in its docs; measured on 2026-12-03 as { code: -32005, message: 'this RPC is busy; try again in a second' }, with no data". Make the same change to the comment at `client.test.js:103`.
+  - `steps.js:58` and `pool.js:45`, "(docs 2160)" → "(docs 2026-12-03 2505)".
+  - The citations at `ingest.js`'s `MAX_BLOCKS`/`BATCH` (docs 2192, 2191) → 2519 and 2518. `learn/rpc.js:7` (docs 2190-2192) → 2517-2519, adding the measured over-range message. `corpus.js:35` (docs 2192) → 2519.
+  - `live.js:11-12`, "Montra holds an account's sends for an hour after 3 drops of its own doing (docs 2224)" → "The 2026-11-27 Montra RPC held an account's sends for an hour after 3 drops of its own doing (old docs 2228; its 2026-12-03 docs have no such answer). An RPC that still answers `barred` pauses the agent for an hour." Also `live.js:144, 156` and `claim.js:132, 270`: "Montra's bar" → "an RPC's bar".
+  - `config.js:10`: `// Montra's RPC. Any Elysium RPC reads and sends (docs 2026-12-03 2527); see .env.example.`
+
+**17.8 Which RPC sends, and `npm run check` proves both RPCs are Elysium's** (docs; robustness)
+- **The docs.**
+  - "Any Elysium RPC reads and sends" (new 2527). The site adds Elysium "with Elysium's own public RPC" (new 106, 136), and a wallet on the Montra RPC "can keep it: it sends too" (new 136).
+  - A script sends through any Elysium RPC (new 2531-2537). The inbox is for "when no Elysium RPC can be reached" (new 2533).
+  - The docs don't give the public RPC's URL. Montra's live site config, viem and Kinetiq's docs all name `https://rpc.elysium.kinetiq.xyz` (`D:\projects\montra\research\liquidv-terminal\research_notes\LiquidV terminal recreation\recreation_feasibility.md:311, 587`). It is a shared Conduit node that rate-limits (`-32017`), and Kinetiq advises a provider's endpoint for production traffic.
+- **The problem.**
+  - `.env.example:9-10` lists `MONTRA_RPC_URL` with no note, saying only "Sends always go to MONTRA_RPC_URL". The README never says which RPCs work.
+  - `npm run check` reads only `READ_RPC_URL` (`check.js:66`) and asks neither RPC its chain id. A send RPC on another chain would first show up as sends held for good.
+- **The fix.**
+  - **`.env.example:9-11`:**
+
+    ```
+    # The Elysium RPC every send goes to, and every read unless READ_RPC_URL is set. Since Montra's docs of
+    # 2026-12-03 any Elysium RPC sends, straight to Elysium's sequencer: Montra's (this default), Elysium's own
+    # public RPC https://rpc.elysium.kinetiq.xyz (shared and rate-limited: use a provider's node in production),
+    # or a provider's node. The name stays MONTRA_RPC_URL.
+    MONTRA_RPC_URL=https://rpc.montramarkets.xyz
+    # Optional: a separate Elysium RPC for reads. Sends always go to MONTRA_RPC_URL. Default: MONTRA_RPC_URL.
+    READ_RPC_URL=
+    ```
+
+    At :141-142 (`LEARN_RPC_PER_SEC`): "…an eth_getLogs weighs 10 on Montra's RPC, and the per-connection allowance (6,000 a minute) is shared with the agent's reads and sends…".
+  - **README Setup,** a short "**Which RPC.**" paragraph after the required table:
+    - the same three choices, and the default works today;
+    - Montra's site already moves wallets to Elysium's own RPC, and is ready to say Montra's RPC no longer sends, so be ready to change `MONTRA_RPC_URL`;
+    - if it stops sending, every send is refused with "nothing was sent", and the refusal names the variable (17.2);
+    - on a network whose DNS filter sinkholes `rpc.elysium.kinetiq.xyz`, a TLS error there is local: resolve the name over DNS-over-HTTPS, and never turn TLS verification off.
+  - **README :75:** `npm run check   # checks both RPCs answer Elysium's chain id, resolves the pool, …; never signs`.
+  - **README :236,** after Task 16.5's text: "Every send attempt counts against the same allowance, refused or not (docs 2026-12-03 2520)."
+  - **`check.js`:** `runCheck({ config, rpc, sendRpc = rpc, print })`.
+    - First read `eth_chainId` through both, each wrapped by `guardSends(…, { dryRun: true })`.
+    - When either answers other than `config.chainId`, throw `READ_RPC_URL answers chain <n>, not 99901` or `MONTRA_RPC_URL answers chain <n>, not 99901`.
+    - Print one more line after the "via" line: `sends     via <redactUrl(sendRpc.url)>, chain 99901`.
+    - `main` passes `sendRpc: createRpc({ url: config.montraRpcUrl, allowSend: false })`.
+  - **Stage 1 spec §10 (:479):** "…sends always go to `MONTRA_RPC_URL`, which may be any Elysium RPC (docs 2026-12-03 2527)".
+- **Tests (RED first), in `check.test.js`.**
+  - "check refuses a send RPC on another chain, and sends nothing". Call `runCheck({ config: liveConfig(), rpc: world.rpc, sendRpc: { url: 'https://other.example', call: async (m) => (m === 'eth_chainId' ? '0x1' : null), batch: async () => [] }, print })`. It rejects with `/MONTRA_RPC_URL answers chain 1, not 99901/`. Today it resolves, since `sendRpc` is ignored.
+  - "check prints the send RPC by scheme and host". With `sendRpc: { ...world.rpc, url: 'https://u:p@send.example/KEY' }`, the second line is `sends     via https://send.example, chain 99901`.
+  - The existing tests still pass: `lines[0]` is unchanged, and `world.rpc` answers `eth_chainId` with `0x1863d` (`fakeChain.js:51`).
+
+**17.9 The barred pause, in the docs** (docs; no new test)
+- **The docs.** The `barred` refusal (old 2228) is not in the 2026-12-03 docs.
+- **The problem.**
+  - The code still reads `barred` and pauses for an hour (`tick.js:59, 240-244`, `live.js:145-147`, `claim.js:143, 315`).
+  - README :179, `docs/API.md:186, 1489` and stage 1 spec :290 say that Montra bars the account. The spec even calls it a "`-32010`-class refusal", though it was `-32005`.
+- **The fix.** Keep the code: an RPC that never answers `barred` never triggers it, and removing `pauses.barred` would change the state, the API and `resume`. Change the docs:
+  - README :179: "**An RPC's bar.** If the send RPC answers `barred` (Montra's did until its docs of 2026-12-03, which have no such answer), the agent pauses itself for an hour."
+  - `docs/API.md:186`: "`"barred"`, for an hour, when the send RPC holds the account's sends (Montra's no longer does)". Change :1489 the same way.
+  - Stage 1 spec :290: "When the send RPC bars the account (`-32005`, `data.montra: "barred"`; Montra's 2026-11-27 RPC did after 3 drops of its own doing, and its 2026-12-03 docs have no such answer), live trading auto-pauses for 1 h…".
+
+**17.10 The stage 1 and stage 3 specs: the inbox route** (docs; no new test)
+- **The docs.** The reasons stage 3 posts bands through the inbox are gone:
+  - the Montra RPC no longer refuses liquidity through the position manager (old 2173; new 2507);
+  - any Elysium RPC sends (new 2527);
+  - the inbox is now the fallback, public and paid in HyperEVM gas (new 2533);
+  - a withdrawal is an ordinary send: the money-leaving lane is gone, and Montra no longer pays its HyperEVM gas (old 2198, 2211).
+- **The problem.** The stage 3 spec builds on these reasons:
+  - its Status (:7) and "Why" (:40);
+  - the route decisions (:89, :120-125) and the route table (:932-938);
+  - §B5 and §B6 (HyperEVM gas, the bootstrap);
+  - the swap-deadline premise (:367, old 2148) and the fee-cap citation (:1045, old 2271);
+  - the risks (:1408, :1415, :1420-1422).
+
+  The stage 1 spec says the same (:24, :38, :312).
+- **The fix.** No redesign here: the owner chose "the HyperEVM inbox now, behind an interface" under the old docs (see For the owner).
+  - Add, under the stage 3 spec's **Status.**:
+
+    > **Montra's docs changed on 2026-12-03** (`.superpowers/montra-docs-change-2026-12-03.md`). The Montra RPC now hands every signed transaction straight to Elysium's sequencer and no longer refuses position-manager calls; any Elysium RPC sends; the inbox is the fallback for when no RPC can be reached (docs 2026-12-03 2507, 2527, 2533). The premises at :40, :89, :120-125, :367, :932-938, §B5, §B6 and :1408-1422 rest on the 2026-11-27 docs. The owner decides whether bands keep the inbox route; until then, this spec is not to be built as it stands.
+  - In the stage 1 spec, at :24, :38 and :312, add "(the owner is to decide the route again after Montra's docs of 2026-12-03; stage 3 spec, Status)".
+  - If the stage 3 spec has already been revised for the new docs when this task runs, skip this item and say so in the report.
+
+**Interfaces.** Append these to `shared-shapes.md` under "Added by the cleanup plan".
+- **`explainRefusal(err)` codes.** No new action. The new codes:
+  - `nonce-low` and `nonce-high` (`use-next`, with `next` from the sequencer's `state:`);
+  - `fee-low` (`raise-fee`, with `need` = 2 × the message's `baseFee`);
+  - `funds`, `gas-low`, and `already-known` (`reconcile`);
+  - `provider-limit` (`wait`);
+  - `public-rpc`, `read-only` and `no-send-method` (`off`).
+- **`LOG_LIMIT`,** exported from `src/rpc/client.js`. `isRateLimit` is false for a `-32005` without `data.montra` whose message matches it. `call` does not retry an `eth_getLogs` answered `-32005` without `data.montra`.
+- **`RpcError` for HTTP 429.** `data` is the body's `error.data` (`montra`, `scope`, `retryAfter`), with the header's `retryAfter` winning, and `message` is the body's.
+- **`scanLogs`** also splits on a `-32005` without `data.montra`, and its window shrinks to the halved size.
+- **`runCheck({ config, rpc, sendRpc = rpc, print })`.**
+
+**For the owner** (not in the fix list; nothing here blocks the task):
+1. **Which RPC sends in production.**
+   - The default stays Montra's RPC, which works today (new 136, 2497).
+   - Montra's site already gives wallets Elysium's own RPC, and carries notices for a Montra RPC that "no longer sends transactions" and then "no longer serves wallets". After that point, every send is refused as "nothing sent" (17.2) until `MONTRA_RPC_URL` changes.
+   - Its `/health` reported 1,033 breaker trips on 2026-12-03. The 30 s hold after five "may have" answers is shared by all its users.
+   - The alternatives:
+     - Elysium's public RPC: shared and rate-limited, and sinkholed by this network's DNS;
+     - a provider's node, which is Kinetiq's advice.
+2. **Stage 3's send route** (17.10).
+   - Sending directly would drop the HyperEVM float, the 0.05 HYPE bootstrap, the inbox tracker and the public wait. The route interface (§B5.1) is where it plugs in.
+   - Unproven: no transaction of ours has tested whether a PositionManager call goes through an RPC. Outside LPs' transactions have landed in sequencer blocks (`D:\projects\montra\research\liquidv-terminal\reports\LiquidV terminal recreation.md:80`).
+3. **The undocumented answer shapes.**
+   - ELYMM reads as "nothing sent" only shapes it can name:
+     - Montra's 2026-11-27 codes;
+     - the sequencer's five messages;
+     - a provider's rate-limit codes;
+     - an RPC that doesn't send.
+   - Montra's own "nothing was sent", "may have" and 30 s answers (new 2509) are read as "may have been sent". That is safe: there is no second transaction, and the identical bytes are sent again. But a definite refusal then holds trading until a later tick settles the send.
+   - One old rule reads the other way: a bare `-32003` counts as "nothing sent" (EIP-1474's "transaction rejected", and old 2218's "sending switched off"). If a "may have" answer ever came as a bare `-32003`, a landed swap would go unbooked.
+   - Learning the real shapes needs either Montra's answer, or a send you approve: one small trade, or a deliberately invalid transaction, which still counts against the limits.
+4. **The docs snapshot and the montra repo.**
+   - The new download lives only in `.superpowers/`, which is gitignored. File it in `D:\projects\montra\docs\montra\` under a dated name.
+   - Overwriting `llms-full.txt` instead would shift every bare `docs NNNN` citation: 113 citations in 22 ELYMM files, plus those in `D:\projects\montra\research\`.
+   - `D:\projects\montra\CLAUDE.md` still says that anything but Montra's own transactions "has to be posted through Elysium's inbox". Under the new docs, that is no longer true.
+
+**Steps:**
+- [ ] **Step 1: Make `errors.js` valid UTF-8,** changing nothing else.
+  - Run `perl -i.bak -pe 's/(?<!\xc2)\xa7/\xc2\xa7/g if $. == 58' src/montra/errors.js && rm src/montra/errors.js.bak`.
+  - Check it with `iconv -f UTF-8 -t UTF-8 src/montra/errors.js > /dev/null && git diff --stat src/montra/errors.js`: one line changed, and CRLF kept.
+  - Run `node --test src/montra/errors.test.js` and commit (a).
+- [ ] **Step 2: Write the failing tests:** 17.1, 17.2, 17.4, 17.5 and 17.8, plus the 17.3 pins.
+- [ ] **Step 3: Watch them fail:** `node --test src/montra/errors.test.js src/send/sender.test.js src/rpc/client.test.js src/learn/rpc.test.js scripts/check.test.js`. Each new test fails for the reason its item names, and the 17.3 pins pass.
+- [ ] **Step 4: Implement:**
+  - 17.1, 17.2 and 17.4's `explainRefusal` line in `errors.js`;
+  - 17.4 and 17.5 in `client.js`;
+  - 17.5 in `scanLogs`;
+  - 17.8 in `check.js`.
+- [ ] **Step 5: Run the same command: GREEN.** Then run `node --test src/exec/live.test.js src/funding/claim.test.js src/funding/gas.test.js src/agent/recover.test.js src/agent/tick*.test.js src/market/ingest.test.js src/learn/corpus.test.js src/send/*.test.js`. The sender, ingest and corpus run through these.
+- [ ] **Step 6: Comments:** 17.6 and 17.7.
+- [ ] **Step 7: Run the full suite:** `npm test`, 0 failures, pristine.
+- [ ] **Step 8: Docs:**
+  - 17.1, 17.3-17.5 and 17.8-17.10, as each item says;
+  - `.env.example` (17.6, 17.8);
+  - the stage 1 spec's citation note (:15): "`docs 2026-12-03 NNNN` means line NNNN of Montra's docs as downloaded on 2026-12-03 (`D:\projects\EYLMM\.superpowers\montra-docs-2026-12-03.txt`, outside git; the summary is beside it). Citations into the rewritten 'The Montra RPC' page use it.";
+  - stage 2 spec :405: "per-connection allowance (6,000 a minute), which the agent's reads and sends share";
+  - shared-shapes.
+- [ ] **Step 9: Check for stale RPC citations:**
+
+  ```
+  grep -rnE "docs 2(1[4-9][0-9]|2[0-9]{2}|30[0-3])\b" src scripts README.md docs/API.md .env.example docs/superpowers/specs/2026-12-01-elymm-design.md docs/superpowers/specs/2026-12-01-elymm-stage-2-learning-design.md | grep -v 'old docs'
+  ```
+
+  This prints one line only: the test name at `src/montra/errors.test.js:31` ("…sending switched off, docs 2218…"), which stays, because every existing test name stays. The stage 3 spec is left to the owner (17.10), and the plans are frozen records.
+- [ ] **Step 10: Commit:**
+  - (a) Step 1;
+  - (b) 17.1-17.3;
+  - (c) 17.4;
+  - (d) 17.5;
+  - (e) 17.8 (`check.js`);
+  - (f) 17.6-17.7 (comments);
+  - (g) the docs.
+
+---
+
 ## Appendix A: items deliberately not fixed
 
 | ID | Item | Reason |
@@ -1558,3 +1952,5 @@ Closed by the triage (FIXED or OBSOLETE): s1b-6, 11, 12, 13, 14, 16, 18, 19, 23,
 | s2-28 | 14.10 | | | | |
 
 Closed by the triage (FIXED): s2-5, 13, 14, 15, 16, 20, 24, 25, 29, 30, 39, 43, 53, 60, 62, 63, 64, 68, 75, 76, 78, 79.
+
+**Task 17** (items 17.1-17.10) has no triage IDs. It comes from Montra's docs of 2026-12-03, not from the ledgers.
