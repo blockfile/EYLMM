@@ -685,3 +685,18 @@ test('a resumed cycle whose recorded step failed limits_corrupt finishes with ou
   assert.deepEqual([done.status, done.outcome], ['failed', 'limits_corrupt']);
   assert.equal(s.collect.calls.length, 0);
 });
+
+// M4 (final review): the collect's heartbeat beats after each read as well as before it. One read
+// can last minutes (429 retries), and a lease lost meanwhile must stop the collect before it writes
+// what that read returned.
+test('M4: a lease lost during a read stops the collect before it writes what the read returned: no launch, no cursor', async () => {
+  const { launchWorld, tokenAt } = require('../../test/helpers/launches');
+  const w = launchWorld({ latest: 1_000, launches: [{ token: tokenAt(1), block: 500 }] });
+  let lost = false;
+  // The lease is lost while the factory's log scan is out.
+  const rpc = overlayRpc(w.rpc, { eth_getLogs: async (params, next) => { const out = await next(); lost = true; return out; } });
+  const heartbeat = async () => { if (lost) throw new LeaseLostError('learner-1'); };
+  await assert.rejects(collectHistory({ db, rpc, config: testConfig(), poolInfo: poolInfoFixture(), log: quietLog(), heartbeat }), LeaseLostError);
+  // corpus_launches holds the launches and the scan's cursor (src/db/corpus.js).
+  assert.deepEqual(await db.collection('corpus_launches').find().toArray(), [], 'no launch and no cursor written');
+});
