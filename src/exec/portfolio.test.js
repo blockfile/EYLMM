@@ -101,3 +101,39 @@ test('utcDay is the UTC calendar day', () => {
   assert.equal(utcDay(Date.UTC(2026, 11, 1, 23, 59, 59, 999)), '2026-12-01');
   assert.equal(utcDay(Date.UTC(2026, 11, 2)), '2026-12-02');
 });
+
+test('a sell of more tokens than are held sells only the held tokens: the balance never goes negative', () => {
+  let p = applyFill(start(), fill({ quoteRaw: (10n * E18).toString(), tokenRaw: (100n * E18).toString() }), { poolInfo });
+  close(p.avgCost, 0.1);
+  p = applyFill(p, fill({ side: 'sell', tokenRaw: (150n * E18).toString(), quoteRaw: (30n * E18).toString() }), { poolInfo });
+  assert.equal(p.tokenRaw, '0');
+  assert.equal(p.quoteRaw, (120n * E18).toString(), 'the quote received still adds in full');
+  // 100 of the 150 tokens were held: they fetched 30 * 100 / 150 = 20 against a cost of 10.
+  close(p.realizedQuote, 10);
+  close(p.today.realizedQuote, 10);
+});
+
+test('a buy for more quote than is held, and gas on a native quote, floor the quote at 0', () => {
+  const buyMore = applyFill(start(), fill({ quoteRaw: (150n * E18).toString(), tokenRaw: (1n * E18).toString() }), { poolInfo });
+  assert.equal(buyMore.quoteRaw, '0');
+  const gasMore = applyFill(start(), { status: 'reverted', side: 'buy', quoteRaw: '0', tokenRaw: '0', feeRaw: '0', gasWei: (200n * E18).toString() }, { poolInfo });
+  assert.equal(gasMore.quoteRaw, '0');
+  assert.equal(gasMore.gasWei, (200n * E18).toString(), 'the gas is still counted');
+});
+
+test('a losing sell realizes a negative P&L into today\'s counters; a full sell leaves no tokens', () => {
+  let p = applyFill(start(), fill({ quoteRaw: (10n * E18).toString(), tokenRaw: (100n * E18).toString() }), { poolInfo });
+  p = applyFill(p, fill({ side: 'sell', tokenRaw: (100n * E18).toString(), quoteRaw: (4n * E18).toString() }), { poolInfo });
+  assert.equal(p.tokenRaw, '0');
+  close(p.realizedQuote, -6);
+  close(p.today.realizedQuote, -6);
+  assert.equal(p.quoteRaw, (94n * E18).toString());
+});
+
+test('a non-finite capital on a day roll does not roll: no NaN day start or end is written', () => {
+  const p = start();
+  const r = rollDay(p, { day: '2026-12-02', capitalQuote: NaN });
+  assert.equal(r.closedDay, null);
+  assert.equal(r.portfolio.day, '2026-12-01');
+  assert.equal(r.portfolio.dayStartCapitalQuote, p.dayStartCapitalQuote);
+});

@@ -1,9 +1,9 @@
 'use strict';
-const { toNum } = require('../market/price');
+const { big, toNum } = require('../market/price');
 
 // Spec 5.3 "Portfolio and P&L". Everything is in the quote asset. Pure: the caller loads and
 // saves the document with getPortfolio / savePortfolio.
-const big = (x) => BigInt(x ?? 0);
+const floor0 = (x) => (x < 0n ? 0n : x);
 const utcDay = (ms) => new Date(ms).toISOString().slice(0, 10);
 const emptyDay = () => ({ realizedQuote: 0, feesQuote: 0, gasWei: '0', trades: 0 });
 const copy = (p) => ({ ...p, today: { ...emptyDay(), ...(p.today || {}) } });
@@ -34,7 +34,7 @@ function applyFill(portfolio, trade, { poolInfo }) {
   let quote = big(p.quoteRaw);
   let token = big(p.tokenRaw);
   const gas = big(trade.gasWei);
-  if (poolInfo.quoteIsNative) quote -= gas; // gas is paid in HYPE, which is the quote here
+  if (poolInfo.quoteIsNative) quote = floor0(quote - gas); // gas is paid in HYPE, which is the quote here
   p.gasWei = (big(p.gasWei) + gas).toString();
   p.today.gasWei = (big(p.today.gasWei) + gas).toString();
   p.today.trades += 1;
@@ -43,14 +43,17 @@ function applyFill(portfolio, trade, { poolInfo }) {
     const tokenAmt = big(trade.tokenRaw);
     const tokensBefore = toNum(token, td);
     if (trade.side === 'buy') {
-      quote -= quoteAmt;
+      quote = floor0(quote - quoteAmt);
       token += tokenAmt;
       const bought = toNum(tokenAmt, td);
       p.avgCost = tokensBefore + bought > 0 ? (p.avgCost * tokensBefore + toNum(quoteAmt, qd)) / (tokensBefore + bought) : 0;
     } else {
-      token -= tokenAmt;
+      // At most the tokens held are sold (a live row's balances can lag the wallet), as the track
+      // record does (tracked = min(tokens, held)); the quote received still adds in full.
+      const sold = tokenAmt < token ? tokenAmt : token;
+      token -= sold;
       quote += quoteAmt;
-      const realized = toNum(quoteAmt, qd) - toNum(tokenAmt, td) * p.avgCost;
+      const realized = (tokenAmt > 0n ? toNum((quoteAmt * sold) / tokenAmt, qd) : 0) - toNum(sold, td) * p.avgCost;
       p.realizedQuote += realized;
       p.today.realizedQuote += realized;
     }
@@ -79,6 +82,8 @@ function valuation(portfolio, { liquidationQuoteRaw, poolInfo }) {
 function rollDay(portfolio, { day, capitalQuote }) {
   const p = copy(portfolio);
   if (Number.isFinite(capitalQuote)) p.peakCapitalQuote = Math.max(p.peakCapitalQuote || 0, capitalQuote);
+  // No roll while the capital is unknown: the next finite valuation rolls it.
+  if (p.day !== day && !Number.isFinite(capitalQuote)) return { portfolio: p, closedDay: null };
   if (p.day === day) {
     if (!(p.dayStartCapitalQuote > 0) && Number.isFinite(capitalQuote)) p.dayStartCapitalQuote = capitalQuote;
     return { portfolio: p, closedDay: null };
@@ -86,7 +91,7 @@ function rollDay(portfolio, { day, capitalQuote }) {
   const closedDay = p.day ? {
     day: p.day,
     startCapitalQuote: p.dayStartCapitalQuote,
-    endCapitalQuote: capitalQuote,
+    endCapitalQuote: capitalQuote, // the capital at the first valuation after 00:00 UTC
     realizedQuote: p.today.realizedQuote,
     feesQuote: p.today.feesQuote,
     gasWei: p.today.gasWei,
