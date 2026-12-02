@@ -182,13 +182,11 @@ function keptNoTarget(version, fromMs, untilMs) {
   return cmp;
 }
 
-// `log` (optional) gets the warning for a rollback with no target the agent would accept.
-// → [{ type, body, commandId, evidence }], one per command queued on this check.
-// Whether the learner's last activation of `versionId` was refused by the agent running now: after
-// `startedAt`, its last start. A state with no start time counts every refusal.
 // The probations already warned about with no shadow row (`${activeId}:${untilMs}`): warned once.
 const warnedNoShadow = new Set();
 
+// Whether the learner's last activation of `versionId` was refused by the agent running now: after
+// `startedAt`, its last start. A state with no start time counts every refusal.
 async function refusedSinceStart(db, versionId, startedAt) {
   const [last] = await db.collection('commands').find({ type: 'strategy_activate', by: 'learner', 'body.versionId': versionId, status: { $ne: 'pending' } })
     .sort({ id: -1 }).limit(1).toArray();
@@ -197,6 +195,9 @@ async function refusedSinceStart(db, versionId, startedAt) {
   return !(new Date(last.appliedAt).getTime() < since);
 }
 
+// `log` (optional) gets the warning for a rollback with no target the agent would accept, and for a
+// probation that ended with no shadow row. → [{ type, body, commandId, evidence }], one per command
+// queued on this check.
 async function checkTrials({ db, config, nowMs, log = null }) {
   const state = await stateForLearner(db);
   if (!state) return [];
