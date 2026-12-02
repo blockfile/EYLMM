@@ -5,7 +5,7 @@ const { MaxUint256, Wallet, toQuantity } = require('ethers');
 const { ERC20, ROUTER } = require('../montra/abi');
 const { RpcError } = require('../rpc/client');
 const { createSendContext } = require('../send/context');
-const { settleSend, runStep } = require('../send/steps');
+const { settleSend, runStep, LegError } = require('../send/steps');
 const { GAS, buildBuy, buildHypeTransfer } = require('../montra/trade');
 const { buildAllowlist, NotAllowedError } = require('../send/allowlist');
 const { createSendsRepo } = require('../db/sends');
@@ -25,9 +25,9 @@ let nextDecision = 100;
 test.before(async () => { mongo = await startMongo(); db = mongo.db; });
 test.after(async () => { await mongo.stop(); });
 
-function setup({ quote = 'native', env = {}, allowFor = trading.address, dryRun = false } = {}) {
+function setup({ quote = 'native', env = {}, allowFor = trading.address, dryRun = false, world: worldOpts = {} } = {}) {
   const clock = fakeClock(1_800_000_000_000);
-  const world = liveWorld({ now: clock.now, quote });
+  const world = liveWorld({ now: clock.now, quote, ...worldOpts });
   const config = liveConfig({ LIVE_SWAPS_ALLOWED: 'true', ...env });
   const poolInfo = world.poolInfo();
   const allowlist = buildAllowlist({ poolInfo, tradingAddress: allowFor, ownerAddress: W.owner });
@@ -150,6 +150,44 @@ test('a swap mined but reverted is a reverted trade that paid only gas', async (
   assert.equal((await ctx.repo.findSend(swapKey(decisionId))).status, 'reverted');
 });
 
+// The sender has seen the swap's receipt (it says reverted) once `ctx.sender.send` has returned:
+// `after(method, args)` then answers the reads liveSwap makes itself (undefined: the real answer).
+function afterTheSend(ctx, after) {
+  const inner = ctx.sender;
+  let sent = false;
+  ctx.sender = { ...inner, send: async (args) => { try { return await inner.send(args); } finally { sent = true; } } };
+  const real = ctx.read.call.bind(ctx.read);
+  const control = { on: true };
+  ctx.read.call = async (m, a) => {
+    const out = sent && control.on ? await after(m, a) : undefined;
+    return out === undefined ? real(m, a) : out;
+  };
+  return control;
+}
+
+// s1b-20: a reverted swap whose receipt a lagging node does not return yet was booked reverted at
+// once, with gas 0 and no block: the gas it paid was never counted.
+test('a reverted swap whose receipt first reads null is pending, then booked reverted with its real gas', async () => {
+  const { world, config, poolInfo, ctx } = setup();
+  world.setHype(trading.address, 10n * E18);
+  world.state.next = { revert: true };
+  const decisionId = (nextDecision += 1);
+  const blind = afterTheSend(ctx, (m) => (m === 'eth_getTransactionReceipt' ? null : undefined));
+  const trade = await liveSwap({ ctx, db, poolInfo, proposal: proposal(world, 'buy', E18), decisionId, config });
+  assert.deepEqual([trade.status, trade.txHash, trade.gasWei], ['pending', world.sent[0].hash, '0']);
+  assert.match(trade.resolveError, /no receipt yet/);
+  await db.collection('trades').insertOne({ ...trade, id: 9065 });
+  blind.on = false;
+  try {
+    const done = (await resolvePendingTrades({ ctx, db, poolInfo })).find((d) => d.trade.id === 9065);
+    assert.equal(done.outcome, 'live_reverted');
+    assert.deepEqual([done.trade.status, done.trade.gasWei], ['reverted', String(60_000n * 500_000_000n)]);
+    assert.ok(Number.isSafeInteger(done.trade.blockNumber));
+  } finally {
+    await db.collection('trades').deleteMany({ id: 9065 });
+  }
+});
+
 test('a swap with no receipt yet is pending; once it lands and is settled, resolvePendingTrades fills it', async () => {
   const { world, config, poolInfo, ctx } = setup();
   world.setHype(trading.address, 10n * E18);
@@ -243,6 +281,37 @@ test('a swap mined but unreadable afterwards is pending with its hash, and resol
   await db.collection('trades').insertOne({ ...trade, id: 9003 });
   const done = (await resolvePendingTrades({ ctx, db, poolInfo })).find((d) => d.trade.id === 9003);
   assert.equal(done.outcome, 'live_filled');
+});
+
+// s1b-20, s1b-22: a read that fails after the swap went out leaves the trade pending for
+// resolvePendingTrades, and the error is kept on it rather than dropped.
+test('a receipt read that throws after a revert, or after a fill, leaves the trade pending with the error on it', async () => {
+  const reverted = setup();
+  reverted.world.setHype(trading.address, 10n * E18);
+  reverted.world.state.next = { revert: true };
+  afterTheSend(reverted.ctx, (m) => (m === 'eth_getTransactionReceipt' ? Promise.reject(new Error('rpc down')) : undefined));
+  const r = await liveSwap({ ...reverted, db, proposal: proposal(reverted.world, 'buy', E18), decisionId: (nextDecision += 1) });
+  assert.deepEqual([r.status, r.txHash], ['pending', reverted.world.sent[0].hash]);
+  assert.equal(r.resolveError, 'mined and reverted, but its receipt could not be read: rpc down');
+
+  const filled = setup();
+  filled.world.setHype(trading.address, 10n * E18);
+  afterTheSend(filled.ctx, (m, a) => (m === 'eth_getBlockByNumber' && a[0] !== 'latest' ? Promise.reject(new Error('rpc down')) : undefined));
+  const f = await liveSwap({ ...filled, db, proposal: proposal(filled.world, 'buy', E18), decisionId: (nextDecision += 1) });
+  assert.deepEqual([f.status, f.txHash], ['pending', filled.world.sent[0].hash]);
+  assert.equal(f.resolveError, 'mined, but its fill could not be read now: rpc down');
+});
+
+// s1b-15: the node's estimate refuses a swap that would fail, before anything is signed.
+test('a swap the node says would fail is refused before signing: no ledger row, no trade', async () => {
+  const estimateGas = () => { throw new RpcError({ code: 3, message: 'execution reverted' }); };
+  const { world, config, poolInfo, ctx } = setup({ world: { estimateGas } });
+  world.setHype(trading.address, 10n * E18);
+  const decisionId = (nextDecision += 1);
+  await assert.rejects(liveSwap({ ctx, db, poolInfo, proposal: proposal(world, 'buy', E18), decisionId, config }), (err) => err instanceof LegError && /would fail|could not estimate/.test(err.message));
+  assert.equal(await ctx.repo.findSend(swapKey(decisionId)), null);
+  assert.deepEqual([world.attempts.length, world.sent.length], [0, 0]);
+  assert.equal(await db.collection('trades').countDocuments({ decisionId }), 0);
 });
 
 // Final review item 1: a fill is never booked without its block's time, from the swap's own

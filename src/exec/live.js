@@ -130,11 +130,14 @@ async function revertedFields(ctx, { side, amountInRaw, expectedOutRaw, minOutRa
   };
 }
 
-function pendingFields({ side, amountInRaw, expectedOutRaw, minOutRaw, impactBps, hash }) {
+// `resolveError`, when given, says why the trade was left pending (as resolvePendingTrades records
+// each failed read).
+function pendingFields({ side, amountInRaw, expectedOutRaw, minOutRaw, impactBps, hash, resolveError = null }) {
   return {
     side, status: 'pending', blockNumber: null, blockTime: null, amountInRaw: String(amountInRaw), amountOutRaw: null,
     quoteRaw: null, tokenRaw: null, price: null, expectedOutRaw: String(expectedOutRaw), minOutRaw: String(minOutRaw),
     slippageBps: null, impactBps, feeRaw: null, creatorPartRaw: null, gasWei: '0', txHash: hash || null,
+    ...(resolveError ? { resolveError } : {}),
   };
 }
 
@@ -192,12 +195,14 @@ async function liveSwap({ ctx, db, poolInfo, proposal, decisionId, config }) {
     });
   } catch (err) {
     if (err instanceof SendError && err.action === 'reverted' && err.hash) {
-      // The send is mined: if reading it back fails, leave the trade pending so resolvePendingTrades books it.
+      // Mined and reverted. Until its receipt can be read the trade stays pending, so
+      // resolvePendingTrades books the revert with the gas it really paid.
       try {
         const receipt = await ctx.read.call('eth_getTransactionReceipt', [err.hash]);
+        if (!receipt) return trade(pendingFields({ ...facts, hash: err.hash, resolveError: 'mined and reverted, but the node returned no receipt yet' }));
         return trade(await revertedFields(ctx, { ...facts, hash: err.hash, receipt }));
-      } catch {
-        return trade(pendingFields({ ...facts, hash: err.hash }));
+      } catch (readErr) {
+        return trade(pendingFields({ ...facts, hash: err.hash, resolveError: `mined and reverted, but its receipt could not be read: ${readErr.message}` }));
       }
     }
     if (err && err.maybeSent) {
@@ -208,9 +213,9 @@ async function liveSwap({ ctx, db, poolInfo, proposal, decisionId, config }) {
   }
   try {
     return trade(await filledFields(ctx, { poolInfo, ...facts, hash: r.hash, receipt: r.receipt }));
-  } catch {
+  } catch (readErr) {
     // Mined, but the fill could not be read now: pending, so resolvePendingTrades re-reads and books it.
-    return trade(pendingFields({ ...facts, hash: r.hash }));
+    return trade(pendingFields({ ...facts, hash: r.hash, resolveError: `mined, but its fill could not be read now: ${readErr.message}` }));
   }
 }
 

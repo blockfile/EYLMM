@@ -76,7 +76,8 @@ const logOf = (address, iface, name, args) => ({ address, ...iface.encodeEventLo
 //         depthQuote (a trade of this much quote would move the price 100%), tokenDecimals,
 //         quoteDecimals, recipient (the hook's fee recipient), claimable, baseFee,
 //         split: { recipients: [address], shares: [bps] }, routeOut(amountIn) (HYPE out of the gas route),
-//         onSend(rec, state) (may throw a refusal or return { receipt: false }) }
+//         onSend(rec, state) (may throw a refusal or return { receipt: false }),
+//         estimateGas(params) (eth_estimateGas: a hex string, or throw; left out, fakeChain answers 60000) }
 function liveWorld(opts = {}) {
   const now = opts.now || (() => 1_800_000_000_000);
   const native = (opts.quote || 'native') === 'native';
@@ -421,6 +422,7 @@ function liveWorld(opts = {}) {
           return topics.every((t, i) => t === null || t === undefined || [].concat(t).map((x) => x.toLowerCase()).includes(String(l.topics[i] || '').toLowerCase()));
         });
       },
+      ...(opts.estimateGas ? { eth_estimateGas: opts.estimateGas } : {}),
     },
   });
   // Another trader's swap is a transaction fakeChain never saw: answer it here first.
