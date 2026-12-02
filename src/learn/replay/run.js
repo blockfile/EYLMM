@@ -9,7 +9,7 @@ const { classifyByRules } = require('../../intel/rules');
 const { mergeStates } = require('../../intel/merge');
 const { waitProposal, orderSize, tradeProposal } = require('../../engine/propose');
 const { runChecks } = require('../../risk');
-const { paperBalances, lossEffects } = require('../../agent/checkContext');
+const { paperBalances, lossEffects, lossTrips } = require('../../agent/checkContext');
 const { newPortfolio, applyFill, valuation, rollDay, utcDay } = require('../../exec/portfolio');
 const { paperLegs, paperReverts } = require('../../exec/paper');
 const { quoteOut, MIN_SQRT_PRICE, MAX_SQRT_PRICE } = require('./impact');
@@ -306,18 +306,16 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
     }
   }
 
-  // The loss limits' effects, as the agent's applyEffects applies them: a daily-loss pause until
-  // 00:00 UTC (a pause already in force to that time is left as it is, so each is counted once), a
-  // kill. → true when the drawdown kill tripped.
-  function trip(effects) {
-    for (const e of effects) {
-      const until = e.pause === 'daily_loss' ? new Date(e.until).getTime() : null;
-      if (until !== null && until > pausedUntilMs) {
-        pausedUntilMs = until;
-        dailyLossTrips += 1;
-      }
-      if (e.kill) killed = true;
+  // The loss limits' effects, as the agent applies them: lossTrips is the agent's own rule for what
+  // is newly tripped (a daily-loss pause until 00:00 UTC, left as it is when one is already in force
+  // to that time so each is counted once; a kill, written once). -> true when the drawdown kill tripped.
+  function trip(effects, nowMs) {
+    const trips = lossTrips({ pause: Number.isFinite(pausedUntilMs) ? { until: new Date(pausedUntilMs) } : null, kill: killed ? {} : null }, effects, nowMs);
+    if (trips.pause) {
+      pausedUntilMs = trips.pause.until.getTime();
+      dailyLossTrips += 1;
     }
+    if (trips.kill) killed = true;
     return killed;
   }
 
@@ -389,7 +387,7 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
 
     // The loss limits on every valued step, as the agent's lossLimits: the drawdown kill ends the
     // segment, valued there; the daily loss stops its trading until 00:00 UTC.
-    if (trip(lossEffects({ capitalQuote: val.capitalQuote, portfolio, limits, nowMs }))) {
+    if (trip(lossEffects({ capitalQuote: val.capitalQuote, portfolio, limits, nowMs }), nowMs)) {
       if (entry) entry.outcome = 'killed';
       break;
     }
@@ -440,7 +438,7 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
       bandInRange: false,
       stateTable: strategy.table,
     });
-    trip(checks.effects);
+    trip(checks.effects, nowMs);
     if (!checks.ok) {
       count('blocked');
       if (entry) Object.assign(entry, { outcome: 'blocked', failing: checks.results.filter((r) => !r.ok).map((r) => r.code) });
