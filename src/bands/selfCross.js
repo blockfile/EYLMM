@@ -14,25 +14,29 @@ const CLEAR_CROSS = Object.freeze({ known: true, why: null, inside: false, reach
 
 // The way a swap moves the tick: a buy moves it `up`, a sale the other way.
 const directionOf = (proposal, poolInfo) => (proposal.action === 'buy' ? 1 : -1) * orientation(poolInfo).up;
+const isPips = (x) => Number.isInteger(x) && x >= 0 && x < 1_000_000;
+const isSpacings = (x) => Number.isInteger(x) && x > 0;
 // The hook's part of the proposal's fee: the pool's LP fee is charged by v4 itself (docs 1432).
-const hookPipsOf = (proposal, read) => Math.max(0, Number(proposal.feePips) - (Number(read.lpFee) || 0));
-// The read's seed liquidity and price, or null when there is none to compute with: v4math is never
-// called on a zero liquidity or a price outside v4's range.
+// Called only on a read whose price priceOf accepts, so read.lpFee is whole pips.
+const hookPipsOf = (proposal, read) => Math.max(0, Number(proposal.feePips) - read.lpFee);
+// The read's seed liquidity, and its price: √P within v4's range with the pool's LP fee in whole
+// pips (a price without its fee is no price). null when there is none to compute with, so v4math is
+// never called on a zero liquidity, a price outside v4's range or an unknown fee.
 const seedOf = (read) => (read && typeof read.seedLiquidity === 'bigint' && read.seedLiquidity > 0n ? read.seedLiquidity : null);
-const priceOf = (read) => (read && typeof read.sqrtPriceX96 === 'bigint' && read.sqrtPriceX96 >= MIN_SQRT_PRICE && read.sqrtPriceX96 < MAX_SQRT_PRICE ? read.sqrtPriceX96 : null);
+const priceOf = (read) => (read && typeof read.sqrtPriceX96 === 'bigint' && read.sqrtPriceX96 >= MIN_SQRT_PRICE && read.sqrtPriceX96 < MAX_SQRT_PRICE && isPips(read.lpFee) ? read.sqrtPriceX96 : null);
 
 // Where the swap's own move ends (spec §A5.3): the replay's v4 single-range step from the read's
 // price at the seed's liquidity, the hook's part off a buy's input and the LP fee on what the pool
 // swaps. At least the seed is in range everywhere a swap can go, so the move is never short.
-// Throws when the read has no seed liquidity or no price; quoteOut's refusal (`refused: true`) past
-// v4's price limits passes through.
+// Throws when the read has no seed liquidity or no price (or no LP fee); quoteOut's refusal
+// (`refused: true`) past v4's price limits passes through.
 function postTradeTick({ proposal, read, poolInfo }) {
   const L = seedOf(read);
   if (L === null) throw new Error('postTradeTick: the pool read has no seed liquidity');
   const P = priceOf(read);
   if (P === null) throw new Error('postTradeTick: the pool read has no price');
   const out = quoteOut({
-    sqrtPriceX96: P, liquidity: L, feePips: hookPipsOf(proposal, read), lpFeePips: Number(read.lpFee) || 0,
+    sqrtPriceX96: P, liquidity: L, feePips: hookPipsOf(proposal, read), lpFeePips: read.lpFee,
     side: proposal.action, amountInRaw: BigInt(proposal.amountInRaw), poolMeta: poolInfo,
   });
   return { tick: tickAtSqrt(out.sqrtPriceAfterX96), sqrtPriceX96: out.sqrtPriceAfterX96 };
@@ -48,12 +52,17 @@ function bandUnknown(b) {
 
 // The rule of spec §A5.4 against every counted band of `guard`. Inside any band, or a band within h
 // spacings behind the swap, refuses whatever its size; otherwise the post-trade tick must stay short
-// of the nearest band ahead by g spacings. Not known when the guard is not, when a counted band
-// cannot be checked, or when a band is counted and the read has no seed liquidity (Plan ruling 4)
-// or no price. → cross.
+// of the nearest band ahead by g spacings. Not known when the guard is not, when its bands are not
+// a list, when the settings lack whole positive g and h, when a counted band cannot be checked, or
+// when a band is counted and the read has no seed liquidity (Plan ruling 4) or no price (with its
+// LP fee) and tick. → cross.
 function bandCross({ proposal, read, poolInfo, guard, settings }) {
   if (!guard || guard.known !== true) return { known: false, why: (guard && guard.why) || 'no guard was read', count: 0 };
-  const bands = guard.bands || [];
+  if (!Array.isArray(guard.bands)) return { known: false, why: 'the guard has no band list', count: 0 };
+  const bands = guard.bands;
+  if (!settings || !isSpacings(settings.guardSpacings) || !isSpacings(settings.behindGuardSpacings)) {
+    return { known: false, why: 'the band settings have no guard spacings', count: bands.length };
+  }
   if (!bands.length) return CLEAR_CROSS;
   for (const b of bands) {
     const why = bandUnknown(b);
@@ -93,8 +102,9 @@ function bandCross({ proposal, read, poolInfo, guard, settings }) {
 // The largest gross input whose end price stays short of the guard edge `edge` ahead (spec §A5.6
 // step 3), by the inverse of postTradeTick at the seed's liquidity: currency1 in moves the price
 // up, currency0 in moves it down. Grossed up for the LP fee and, on a buy, the hook's part. No room
-// (0n) without a seed liquidity or a price, or for an edge outside v4's ticks (only an edge behind
-// the swap can be).
+// (0n) without a seed liquidity or a price (with its LP fee), or for an edge outside v4's ticks: only
+// the guard edge of a band ahead that the price has already passed can be, such as b + g·S for a
+// band at b = 887,200 with the swap moving down.
 function bandRoom({ proposal, read, poolInfo, edge }) {
   const L = seedOf(read);
   const P = priceOf(read);
@@ -109,7 +119,7 @@ function bandRoom({ proposal, read, poolInfo, edge }) {
     net = (L * Q96 * (P - Pe)) / (P * Pe) - 1n;
   }
   if (net <= 0n) return 0n;
-  let gross = (net * PIPS) / (PIPS - BigInt(Number(read.lpFee) || 0));
+  let gross = (net * PIPS) / (PIPS - BigInt(read.lpFee));
   if (proposal.action === 'buy') gross = (gross * PIPS) / (PIPS - BigInt(hookPipsOf(proposal, read)));
   return gross;
 }

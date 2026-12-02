@@ -49,6 +49,8 @@ test('the rule, ahead, at the exact edges (spec §A5.4): a buy toward the asks b
   assert.equal(cross(sell(SELL_ROOM)).reaches, false, 'post 105,399 is allowed');
   const up = cross(sell(SELL_ROOM + E18));
   assert.deepEqual([up.reaches, up.bandId, up.edge, up.postTick], [true, 74, 105400, 105400]);
+  const past = cross(sell(10n ** 60n));
+  assert.deepEqual([past.reaches, past.bandId, past.postTick], [true, 74, 887272], 'a swap v4 would refuse at its price limit reaches everything ahead');
 });
 
 test('the rule, mirrored: with the token as currency0 a buy moves up toward the asks above', () => {
@@ -65,6 +67,10 @@ test('the rule, mirrored: with the token as currency0 a buy moves up toward the 
 test('inside a band, and within h spacings behind, refuse whatever the size', () => {
   const inside = bandCross({ proposal: buy(E18), read: at(104500), poolInfo: hype, guard: GUARD, settings });
   assert.deepEqual([inside.inside, inside.bandId], [true, 71]);
+  for (const [tick, proposal] of [[104400, buy(E18)], [104400, sell(1000n * E18)], [104599, buy(E18)], [104599, sell(1000n * E18)]]) {
+    const edge = bandCross({ proposal, read: at(tick), poolInfo: hype, guard: GUARD, settings });
+    assert.deepEqual([edge.inside, edge.bandId], [true, 71], `a ${proposal.action} at tick ${tick}: a band's lower tick is inside it, its upper tick is not`);
+  }
   const behindBuy = bandCross({ proposal: buy(E18), read: at(105401), poolInfo: hype, guard: GUARD, settings });
   assert.deepEqual([behindBuy.behind, behindBuy.bandId, behindBuy.edge, behindBuy.h], [true, 74, 105600, 1]);
   assert.equal(bandCross({ proposal: buy(E18), read: at(105400), poolInfo: hype, guard: GUARD, settings }).behind, false);
@@ -89,6 +95,8 @@ test('the room the defaults leave (spec §A5.5): 200 to 399 ticks each way, just
 test('pending bands count like live ones; an unknown guard, or a counted band with no seed liquidity, fails closed', () => {
   const pending = { known: true, bands: [{ ...ASK, status: 'pending_mint' }, { ...BID, status: 'pending_burn' }] };
   assert.equal(cross(buy(12n * E18), { guard: pending }).reaches, true);
+  const burning = cross(sell(SELL_ROOM + E18), { guard: pending });
+  assert.deepEqual([burning.reaches, burning.bandId], [true, 74], 'a band pending its burn still counts');
   assert.deepEqual(cross(buy(E18), { guard: { known: false, why: 'own band #9 is unknown', bands: [] } }), { known: false, why: 'own band #9 is unknown', count: 0 });
   assert.equal(cross(buy(E18), { guard: undefined }).known, false);
   const noSeed = cross(buy(E18), { read: { ...READ, seedLiquidity: 0n } });
@@ -142,6 +150,25 @@ test('a counted band that cannot be checked, or a read with no price, fails clos
   assert.equal(bandRoom({ proposal: buy(1n), read: READ, poolInfo: hype, edge: 889000 }), 0n, 'an edge past v4\'s ticks (only one behind the swap can be) leaves no room');
   const notFit = await fitToBands({ proposal: buy(12n * E18), read: READ, poolInfo: hype, guard: GUARD, settings, minTradeQuote: '1', requote: async () => buy(12n * E18) });
   assert.deepEqual([notFit.wait, notFit.cross.reaches], ['band_room', true], 'a re-quote that does not fit waits');
+});
+
+test('a guard without a band list, settings without guard spacings, or a read without its LP fee fails closed', () => {
+  for (const bands of [new Set([ASK, BID]), { 0: ASK, length: 1 }, undefined, null]) {
+    assert.deepEqual(cross(buy(E18), { guard: { known: true, why: null, bands } }), { known: false, why: 'the guard has no band list', count: 0 });
+  }
+  for (const key of ['guardSpacings', 'behindGuardSpacings']) {
+    for (const bad of [undefined, 0, -1, 1.5, '1', NaN]) {
+      const c = cross(buy(E18), { settings: { ...settings, [key]: bad } });
+      assert.deepEqual([c.known, c.why], [false, 'the band settings have no guard spacings'], `${key} ${String(bad)}`);
+    }
+  }
+  assert.deepEqual([cross(buy(E18), { settings: undefined }).known, cross(buy(E18), { settings: undefined, guard: { known: true, bands: [] } }).known], [false, false]);
+  for (const lpFee of [undefined, null, 1.5, '3000', -1, 1_000_000, NaN]) {
+    assert.deepEqual(cross(buy(E18), { read: { ...READ, lpFee } }), { known: false, why: 'the pool read has no price', count: 2 }, `lpFee ${String(lpFee)}`);
+    assert.throws(() => postTradeTick({ proposal: buy(E18), read: { ...READ, lpFee }, poolInfo: hype }), /no price/);
+    assert.equal(bandRoom({ proposal: buy(1n), read: { ...READ, lpFee }, poolInfo: hype, edge: 104800 }), 0n);
+  }
+  assert.deepEqual(cross(buy(E18), { read: { ...READ, lpFee: undefined }, guard: { known: true, bands: [] } }), CLEAR_CROSS, 'nothing counted: nothing to reach');
 });
 
 test('crossedBands: overlapping a band\'s range is a cross; touching an edge is not (spec §A5.8)', () => {
