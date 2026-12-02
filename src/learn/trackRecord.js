@@ -39,7 +39,7 @@ async function trackRecord({ db, fromMs, toMs, quoteDecimals = 18, tokenDecimals
   const from = Math.max(fromMs, toMs - MAX_WINDOW_MS);
 
   const reads = await db.collection('intel')
-    .find({ at: { $gte: new Date(from), $lte: new Date(toMs - HORIZON_MS) }, 'parsed.state': { $in: [...STATE_ORDER] } })
+    .find({ at: { $gte: new Date(from), $lte: new Date(toMs) }, 'parsed.state': { $in: [...STATE_ORDER] } })
     .sort({ at: 1, id: 1 }).toArray();
   const snaps = await db.collection('snapshots')
     .find({ at: { $gte: new Date(from - HOUR_MS), $lte: new Date(toMs) } }, { projection: { _id: 0, at: 1, blockTime: 1, mid: 1, rulesState: 1 } })
@@ -47,9 +47,12 @@ async function trackRecord({ db, fromMs, toMs, quoteDecimals = 18, tokenDecimals
   const snapMs = snaps.map((s) => new Date(s.at).getTime());
 
   const acc = new Map(); // state -> { n, confirmed, vol, change, pnl }
-  const evaluated = []; // { atMs, state }, in time order
+  const allReads = []; // every successful read in the window, { atMs, state, evaluated }, in time order
   for (const read of reads) {
     const t = new Date(read.at).getTime();
+    const entry = { atMs: t, state: read.parsed.state, evaluated: false };
+    allReads.push(entry);
+    if (t > toMs - HORIZON_MS) continue; // 30 minutes have not followed it yet
     const end = bound(snapMs, t + HORIZON_MS); // ticks in (t, t + 30 min] are snaps[first, end)
     const first = bound(snapMs, t);
     if (end <= first) continue;
@@ -67,14 +70,14 @@ async function trackRecord({ db, fromMs, toMs, quoteDecimals = 18, tokenDecimals
     a.vol += m.w15m.volatility;
     a.change += m.w1h.priceChangePct;
     acc.set(read.parsed.state, a);
-    evaluated.push({ atMs: t, state: read.parsed.state });
+    entry.evaluated = true;
   }
 
-  if (evaluated.length) {
+  if (allReads.some((r) => r.evaluated)) {
     const trades = await db.collection('trades')
       .find({ mode: { $in: FILL_MODES }, status: 'filled', blockTime: { $lte: Math.floor(toMs / 1000) } })
       .sort({ blockTime: 1, id: 1 }).toArray();
-    const readMs = evaluated.map((e) => e.atMs);
+    const readMs = allReads.map((e) => e.atMs);
     const books = new Map(); // mode -> { tokens, avgCost }
     for (const t of trades) {
       const book = books.get(t.mode) || { tokens: 0, avgCost: 0 };
@@ -93,7 +96,8 @@ async function trackRecord({ db, fromMs, toMs, quoteDecimals = 18, tokenDecimals
       const ms = t.blockTime * 1000;
       if (realized === null || ms < from) continue;
       const i = bound(readMs, ms) - 1; // the latest read at or before the fill
-      if (i >= 0 && ms - readMs[i] <= HORIZON_MS) acc.get(evaluated[i].state).pnl += realized;
+      // the latest read decides, so a fill after a read that got no verdict is credited to nobody
+      if (i >= 0 && allReads[i].evaluated && ms - readMs[i] <= HORIZON_MS) acc.get(allReads[i].state).pnl += realized;
     }
   }
 

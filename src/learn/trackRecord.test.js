@@ -90,6 +90,15 @@ test('a read with no tick after it is left out, and with no reads the table is e
   assert.equal(tr.byState.volatile.n, 1, 'only the read at 125 min is left');
 });
 
+test('a fill after a read that got no verdict is not credited to the read before it', async () => {
+  await db.collection('snapshots').insertMany(Array.from({ length: 20 }, (_, i) => ({ at: at(i), blockTime: sec(i), mid: 1, rulesState: 'calm' })));
+  await db.collection('intel').insertMany([read(1, 0, 'calm'), read(2, 20, 'thin')]); // no tick follows the second
+  await db.collection('trades').insertMany([trade(1, -5, 'buy', 10, 100), trade(2, 25, 'sell', 20, 100)]); // +10, 25 min after the first read
+  const tr = await trackRecord({ db, fromMs: T0 - 10 * 60_000, toMs: T0 + 100 * 60_000 });
+  assert.deepEqual(Object.keys(tr.byState), ['calm'], 'the unevaluated read has no row');
+  assert.equal(tr.byState.calm.pnlQuote, 0);
+});
+
 test('the window is limited to 7 days and a bad window throws', async () => {
   const day = 86_400_000;
   const tr = await trackRecord({ db, fromMs: T0 - 30 * day, toMs: T0 });
