@@ -25,7 +25,7 @@ const ABANDONED = 'interrupted before it finished; abandoned once its sends were
 //    transaction is in that block succeeded: its row is recorded mined, and the trade then goes the
 //    stuck -> trade_settle way (no receipt: step 2 counts its reads). Any other such send (a funding
 //    send, a swap with no such log) is logged as an error with one status event (`send_stuck`):
-//    nothing settles it without its receipt; a node that returns receipts does.
+//    nothing settles it without its receipt; a read RPC that returns receipts does.
 // Pause and kill are left as stored. Returns { settled, unsettled, abandoned }: the tick trades
 // only when `unsettled` is 0.
 async function recover({ db, ctxs = {}, log, mayResend = () => false, poolInfo = null, now = Date.now, config = null }) {
@@ -71,6 +71,10 @@ async function recover({ db, ctxs = {}, log, mayResend = () => false, poolInfo =
   return { settled, unsettled: left.length, abandoned };
 }
 
+// The variable naming the RPC a held send's receipt is read through: the read RPC, READ_RPC_URL
+// when it is set apart, else MONTRA_RPC_URL, where every read then goes (final re-review N1).
+const receiptRpcName = (config) => (config && config.readRpcUrl && config.readRpcUrl !== config.montraRpcUrl ? 'READ_RPC_URL' : 'MONTRA_RPC_URL');
+
 // Step 3 of recover(). → how many rows it settled.
 async function stalledSends({ db, repo, byAddress, log, poolInfo, config }) {
   let settled = 0;
@@ -97,7 +101,7 @@ async function stalledSends({ db, repo, byAddress, log, poolInfo, config }) {
     }
     if (row.included.reported) continue;
     await repo.markIncluded(key, { ...row.included, reported: true });
-    log.error(`send ${where} is in block ${row.included.blockNumber}, but the node returned no receipt for it in ${row.included.count} reads: nothing new is sent until it settles; point MONTRA_RPC_URL at a node that returns its receipt`);
+    log.error(`send ${where} is in block ${row.included.blockNumber}, but the node returned no receipt for it in ${row.included.count} reads: nothing new is sent until it settles; point ${receiptRpcName(config)} (where the receipts are read) at a node that returns its receipt`);
     if (config) await emitStatus(db, config, { reason: 'send_stuck' });
   }
   return settled;
