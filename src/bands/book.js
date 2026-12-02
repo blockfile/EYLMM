@@ -97,18 +97,15 @@ function applyBandFill(portfolio, fill, { totalTokensBeforeRaw, poolInfo }) {
   return p;
 }
 
-// Collected fees (spec §A8.4): quote fees are realized income; token fees join the inventory at zero
-// cost (avgCost is diluted over `totalTokensBeforeRaw`, the inventory without them).
-function collectFees(portfolio, { quoteRaw, tokenRaw, totalTokensBeforeRaw, poolInfo }) {
+// Collected fees (spec §A8.4): quote fees are realized income. Token fees joined the inventory at zero
+// cost when they accrued (accrueFee), so collecting them changes no cost basis.
+function collectFees(portfolio, { quoteRaw, poolInfo }) {
   const p = { ...portfolio, today: { ...(portfolio.today || {}) } };
   const q = toNum(big(quoteRaw), poolInfo.quoteDecimals);
   if (q > 0) {
     p.realizedQuote = (Number(p.realizedQuote) || 0) + q;
     p.today.realizedQuote = (Number(p.today.realizedQuote) || 0) + q;
   }
-  const t = toNum(big(tokenRaw), poolInfo.tokenDecimals);
-  const before = toNum(big(totalTokensBeforeRaw), poolInfo.tokenDecimals);
-  if (t > 0 && before + t > 0) p.avgCost = ((Number(p.avgCost) || 0) * before) / (before + t);
   return p;
 }
 
@@ -138,15 +135,17 @@ function markBand(portfolio, { band, sqrtPriceX96, poolInfo, meta = {} }) {
 }
 
 // A landed mint: idle pays the band's held currency (its amountRaw, the mint's maximum), and the band
-// is marked at the landing price with no fees.
+// is marked at the landing price with no fees. Throws when the price has reached the band (it would
+// hold the other currency too): such a mint reverts (facts §3.8), and is never booked.
 function mintBand(portfolio, { band, sqrtPriceX96, poolInfo }) {
   const b = bandsOf(portfolio);
   const owed = big(band.amountRaw);
   const token = heldIsToken(band, poolInfo);
+  const h = holdings(band, sqrtPriceX96, poolInfo);
+  if ((token ? h.quoteRaw : h.tokenRaw) > 0n) throw new Error(`mintBand: the price has reached band #${band.id}: it would hold both currencies`);
   const idleQuote = big(b.quoteRaw) - (token ? 0n : owed);
   const idleToken = big(b.tokenRaw) - (token ? owed : 0n);
   if (idleQuote < 0n || idleToken < 0n) throw new Error(`mintBand: band #${band.id} needs ${owed} more than the idle capital holds`);
-  const h = holdings(band, sqrtPriceX96, poolInfo);
   return withBook(portfolio, {
     ...b, quoteRaw: idleQuote.toString(), tokenRaw: idleToken.toString(),
     marks: { ...b.marks, [key(band.id)]: { sqrtPriceX96: str(sqrtPriceX96), quoteRaw: str(h.quoteRaw), tokenRaw: str(h.tokenRaw), feesQuoteRaw: '0', feesTokenRaw: '0' } },
@@ -161,7 +160,6 @@ function burnBand(portfolio, { band, poolInfo }) {
   if (!mark) return { portfolio, collected: { quoteRaw: 0n, tokenRaw: 0n } };
   const fq = big(mark.feesQuoteRaw);
   const ft = big(mark.feesTokenRaw);
-  const before = totalTokensOf(portfolio) - ft;
   const marks = { ...b.marks };
   delete marks[key(band.id)];
   const out = withBook(portfolio, {
@@ -169,20 +167,28 @@ function burnBand(portfolio, { band, poolInfo }) {
     quoteRaw: (big(b.quoteRaw) + big(mark.quoteRaw) + fq).toString(), tokenRaw: (big(b.tokenRaw) + big(mark.tokenRaw) + ft).toString(),
     feesQuoteRaw: (big(b.feesQuoteRaw) + fq).toString(), feesTokenRaw: (big(b.feesTokenRaw) + ft).toString(),
   });
-  return { portfolio: collectFees(out, { quoteRaw: fq, tokenRaw: ft, totalTokensBeforeRaw: before, poolInfo }), collected: { quoteRaw: fq, tokenRaw: ft } };
+  return { portfolio: collectFees(out, { quoteRaw: fq, poolInfo }), collected: { quoteRaw: fq, tokenRaw: ft } };
 }
 
-// A swap's fee on a band's mark (uncollected), and the seed's displaced share on the book.
+// A swap's fee on a band's mark (uncollected), and the seed's displaced share on the book. A token fee
+// joins the inventory at zero cost now (spec §A8.4): it is in the total tokens from here on, so
+// avgCost is diluted over them at once, by the inventory before it over the inventory after it.
 function accrueFee(portfolio, { bandId, currency, feeRaw, displacedSeedRaw }) {
   const b = bandsOf(portfolio);
   const m = b.marks[key(bandId)];
   if (!m) return portfolio;
   const quote = currency === 'quote';
-  const mark = quote ? { ...m, feesQuoteRaw: (big(m.feesQuoteRaw) + big(feeRaw)).toString() } : { ...m, feesTokenRaw: (big(m.feesTokenRaw) + big(feeRaw)).toString() };
+  const fee = big(feeRaw);
+  const mark = quote ? { ...m, feesQuoteRaw: (big(m.feesQuoteRaw) + fee).toString() } : { ...m, feesTokenRaw: (big(m.feesTokenRaw) + fee).toString() };
   const displaced = quote
     ? { displacedSeedQuoteRaw: (big(b.displacedSeedQuoteRaw) + big(displacedSeedRaw)).toString() }
     : { displacedSeedTokenRaw: (big(b.displacedSeedTokenRaw) + big(displacedSeedRaw)).toString() };
-  return withBook(portfolio, { ...b, ...displaced, marks: { ...b.marks, [key(bandId)]: mark } });
+  const out = withBook(portfolio, { ...b, ...displaced, marks: { ...b.marks, [key(bandId)]: mark } });
+  if (!quote && fee > 0n) {
+    const before = totalTokensOf(portfolio);
+    out.avgCost = ((Number(portfolio.avgCost) || 0) * Number(before)) / Number(before + fee);
+  }
+  return out;
 }
 
 // An internal move (spec §A4.2): 'in' from the trading part to idle, 'out' back. No P&L; it never
@@ -216,16 +222,20 @@ function moveCapital(portfolio, { direction, quoteRaw = 0n, tokenRaw = 0n, at = 
 }
 
 // A paper post's gas (Plan ruling 6): on bands.gasWei and, with HYPE as the quote, off the trading
-// quote, floored at 0, as a paper swap's gas is.
+// quote, floored at 0, as a paper swap's gas is. Band gas never reaches the trading measure (spec
+// §A8.5): the quote actually taken is added to `tradingGasPendingQuote`, and the next valuation
+// (rollTrading) scales the trading baselines by the measure after it over the measure before it.
+// That is the same ratio taken here would be, at the valuation's price, which only it knows.
 function chargeBandGas(portfolio, { gasWei, poolInfo }) {
   const b = bandsOf(portfolio);
   const g = big(gasWei);
-  const out = withBook(portfolio, { ...b, gasWei: (big(b.gasWei) + g).toString() });
-  if (poolInfo.quoteIsNative) {
-    const q = big(out.quoteRaw) - g;
-    out.quoteRaw = (q < 0n ? 0n : q).toString();
-  }
-  return out;
+  const held = big(portfolio.quoteRaw);
+  const taken = !poolInfo.quoteIsNative ? 0n : g < held ? g : held;
+  const pending = (Number(b.tradingGasPendingQuote) || 0) + toNum(taken, poolInfo.quoteDecimals);
+  return {
+    ...portfolio, quoteRaw: (held - taken).toString(),
+    bands: { ...b, gasWei: (big(b.gasWei) + g).toString(), tradingGasPendingQuote: pending },
+  };
 }
 
 // The posts booked on the row, with their outcome: a post found here is never booked again.
@@ -237,7 +247,8 @@ const bookedOf = (portfolio, postId) => bandsOf(portfolio).booked.find((x) => x.
 
 // The book's value parts at a price (spec §A8.1): each band's holdings from its liquidity, its
 // uncollected fees from its mark (0 for an id in `zeroFees`: fees that cannot be read, Plan ruling
-// 2), and idle. → bigints.
+// 2), and idle. Only a band the paper ledger marks holds principal: an unmarked band's capital is
+// still in idle, and counting it again would count it twice. → bigints.
 function bookValue({ bands, portfolio, sqrtPriceX96, poolInfo, zeroFees = new Set() }) {
   const b = bandsOf(portfolio);
   const idle = { quoteRaw: big(b.quoteRaw), tokenRaw: big(b.tokenRaw) };
@@ -245,9 +256,10 @@ function bookValue({ bands, portfolio, sqrtPriceX96, poolInfo, zeroFees = new Se
   const uncollected = { quoteRaw: 0n, tokenRaw: 0n };
   const perBand = [];
   for (const band of bands) {
-    const h = holdings(band, sqrtPriceX96, poolInfo);
     const m = b.marks[key(band.id)];
-    const fees = m && !zeroFees.has(band.id) ? { quoteRaw: big(m.feesQuoteRaw), tokenRaw: big(m.feesTokenRaw) } : { quoteRaw: 0n, tokenRaw: 0n };
+    if (!m) continue;
+    const h = holdings(band, sqrtPriceX96, poolInfo);
+    const fees = !zeroFees.has(band.id) ? { quoteRaw: big(m.feesQuoteRaw), tokenRaw: big(m.feesTokenRaw) } : { quoteRaw: 0n, tokenRaw: 0n };
     positions.quoteRaw += h.quoteRaw;
     positions.tokenRaw += h.tokenRaw;
     uncollected.quoteRaw += fees.quoteRaw;

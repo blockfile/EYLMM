@@ -658,7 +658,7 @@ A `band_fill` is one band's net conversion over one tick:
 ### A8.4 Fees, gas and moves
 
 - **Quote fees** collected are realized income.
-- **Token fees** collected join the inventory at **zero cost**. Their value shows through `liq`, and is realized when those tokens are sold.
+- **Token fees** join the inventory at **zero cost** when they accrue, uncollected: they count in `totalTokens` from then on, so `avgCost` is diluted at once, by the inventory before them over the inventory after them. Collecting them changes no cost basis. Their value shows through `liq`, and is realized when those tokens are sold.
 - **Uncollected fees** count in capital.
 - **Gas** is booked as stage 1 books it: in HYPE, and out of capital only when HYPE is the quote. Paper band gas comes from the trading quote (§A7.2).
 - **Moves** are as in §A4.2.
@@ -669,15 +669,16 @@ A `band_fill` is one band's net conversion over one tick:
 - **The trading part's measure.** It is the trading wallet's quote plus its tokens valued by **their own liquidation**, `liq(tradingTokens)`: the router's quote, or the seed figure on a live-bands deployment. It is not valued at `ρ`, because `ρ` moves when band fills change `totalTokens`.
 - **When it is computed** (re-review 2, R1). The measure and its baselines are computed and stored **on every valuation of a row with a band book**, whether or not a probation runs; a probation only reads them.
   - With no band book the measure equals the total, and its baselines equal the row's own, so the behaviour is stage 2's.
-  - When a band book first appears, the move that funds it shifts the baselines (below), so the measure stays continuous.
+  - When a band book first appears, the move that funds it scales the baselines (below), so the measure stays continuous.
+  - After a band book closes mid-day, the measure mirrors the row's own baselines again, and those include that day's band P&L. So for the rest of that day the total's trips drive the rollback.
   - The cost is one more liquidation figure per tick while a band book exists: a `quoteExactIn` on the router method, pure maths on the seed method.
 - **Its baselines (`portfolio.trading`):**
   - **Day roll.** At the row's UTC day roll (`rollDay`), on the same valuation, `trading.day` and `dayStartCapitalQuote` become the day and the measure.
   - **Peak.** `peakCapitalQuote` is the running maximum of the measure, updated on every valuation.
   - **Resume.** When a resume re-baselines the row's day start or peak (stage 1 spec §7), the trading baselines are re-baselined to the measure on that same valuation. This is always possible, because the measure is computed on every valuation.
-  - **Moves and funding.** Every internal move and every funding receipt shifts both baselines by the change it makes to the measure, computed before and after it at the same price. Moves and funding are then exactly neutral, as `bookFunding` treats funding (`src/funding/claim.js:236-237`).
+  - **Moves, funding and band gas (unitised).** Both limits are percentages of the baselines, so every flow into or out of the trading part scales both baselines by `measureAfter / measureBefore`, valued at the same price: every internal move, every funding receipt, and paper band gas taken from the trading quote. The part's return since each baseline is then exactly what it was, so a flow neither trips a limit nor hides a loss. An additive shift would keep the absolute gap but change the percentage. Paper band gas is scaled out on the next valuation, which knows the measure; it uses the quote actually taken, after the floor. An unset (0) baseline stays 0. A `measureBefore` that is not above 0 leaves both unset, and the next valuation starts them at the measure. The total's own baselines are unchanged: they keep stage 1's rules, and `bookFunding` still shifts them (`src/funding/claim.js:236-237`).
 - **The rollback rule.** During probation, `strategy.rollbackDue` is set when the trading part's measure, against its maintained baselines, crosses the daily-loss or drawdown limit on the row the swaps trade on. A trip on the total pauses or kills, but never sets `rollbackDue` by itself.
-- **How far band P&L can leak: none.** The measure holds only the trading wallet's holdings, at their own liquidation. Band fills, fees and the band book's value never enter it, and moves are neutralised. The only thing it shares with the bands is the pool's price, which moves it with or without bands.
+- **How far band P&L can leak: none.** The measure holds only the trading wallet's holdings, at their own liquidation. Band fills, fees and the band book's value never enter it, and moves, funding and paper band gas are neutralised. The only thing it shares with the bands is the pool's price, which moves it with or without bands. The one exception is the rest of a day on which a band book closed (above).
 - **Trials.** `markSeries` rebuilds the row from its trading part and its trades. Band fills and holdings are out of it, and moves are in every point alike. The shadow is seeded from the trading part, sized on its own capital, and given the same guard and fit. So trials compare swaps on a trading part under the same constraint.
 - **Known limit.** The active trading part gains and loses inventory through moves; the shadow's does not.
 

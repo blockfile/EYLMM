@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const book = require('./book');
 const { sqrtAtTick } = require('../market/v4math');
-const { newPortfolio, bandsOf } = require('../exec/portfolio');
+const { newPortfolio, bandsOf, rollTrading } = require('../exec/portfolio');
 const { poolInfoFixture } = require('../../test/helpers/poolFixture');
 
 const E18 = 10n ** 18n;
@@ -153,4 +153,55 @@ test('recordBooked keeps the last 50 posts booked, with their outcome', () => {
   assert.equal(bandsOf(p).booked.length, 50);
   assert.deepEqual(book.bookedOf(p, 55), { id: 55, status: 'landed', revert: null });
   assert.equal(book.bookedOf(p, 3), null);
+});
+
+test('paper band gas never reaches the trading measure: the quote actually charged is scaled out of the baselines at the next valuation (review I2)', () => {
+  const r = { ...row(), trading: { day: '2026-12-03', dayStartCapitalQuote: 125, peakCapitalQuote: 130 } };
+  const gas = E18 / 10n;
+  const charged = book.chargeBandGas(r, { gasWei: gas, poolInfo: pool });
+  assert.equal(bandsOf(charged).tradingGasPendingQuote, 0.1);
+  assert.deepEqual(charged.trading, r.trading, 'the measure is not known here: the valuation scales them');
+  // The measure: the trading quote plus its 1,000,000 tokens' own liquidation, say 20.
+  const before = 100 + 20;
+  const after = 99.9 + 20;
+  const rolled = rollTrading(charged, { day: '2026-12-03', measureQuote: after, hasBook: true });
+  near(rolled.trading.dayStartCapitalQuote, (125 * after) / before);
+  near(rolled.trading.peakCapitalQuote, (130 * after) / before);
+  near((after - rolled.trading.dayStartCapitalQuote) / rolled.trading.dayStartCapitalQuote, (before - 125) / 125);
+  assert.equal(bandsOf(rolled).tradingGasPendingQuote, 0, 'scaled out once');
+  assert.deepEqual(rollTrading(rolled, { day: '2026-12-03', measureQuote: after, hasBook: true }).trading, rolled.trading);
+  assert.equal(rollTrading(charged, { day: '2026-12-03', measureQuote: NaN, hasBook: true }), charged, 'no measure: kept for the next valuation');
+  const fresh = rollTrading({ ...charged, trading: undefined }, { day: '2026-12-03', measureQuote: after, hasBook: true });
+  assert.deepEqual([fresh.trading.dayStartCapitalQuote, bandsOf(fresh).tradingGasPendingQuote], [after, 0], 'baselines started at the measure already exclude it');
+  assert.equal(bandsOf(rollTrading(charged, { day: '2026-12-03', measureQuote: after, hasBook: false })).tradingGasPendingQuote, 0, 'no book: the total\'s baselines rule');
+  const poor = book.chargeBandGas({ ...r, quoteRaw: (E18 / 20n).toString() }, { gasWei: gas, poolInfo: pool });
+  assert.deepEqual([poor.quoteRaw, bandsOf(poor).tradingGasPendingQuote], ['0', 0.05], 'only what the floor let it take');
+  assert.equal(bandsOf(book.chargeBandGas(r, { gasWei: gas, poolInfo: poolInfoFixture({ quoteIsNative: false }) })).tradingGasPendingQuote, 0);
+});
+
+test('token fees join the inventory at zero cost when they accrue: no drift in the cost basis across accrue, a buy fill and the burn (review M1)', () => {
+  const accrued = book.accrueFee(minted(), { bandId: 74, currency: 'token', feeRaw: 1000n * E18, displacedSeedRaw: 0n });
+  near(accrued.avgCost, (0.00003 * 1500000) / 1501000);
+  const { portfolio: filled } = book.markBand(accrued, { band: BID, sqrtPriceX96: s(105700), poolInfo: pool });
+  const cost = 0.00003 * 1500000 + 3.341632816006985145; // the fee tokens cost nothing
+  near(filled.avgCost, cost / (1501000 + 129434.642268494672894445));
+  const { portfolio: burned } = book.burnBand(filled, { band: BID, poolInfo: pool });
+  assert.equal(burned.avgCost, filled.avgCost, 'collecting them changes no cost basis');
+  near((burned.avgCost * Number(book.totalTokensOf(burned))) / 1e18, cost);
+  assert.equal(burned.realizedQuote, 0);
+  assert.equal(book.accrueFee(minted(), { bandId: 74, currency: 'quote', feeRaw: E18, displacedSeedRaw: 0n }).avgCost, 0.00003, 'a quote fee leaves the cost basis');
+});
+
+test('bookValue counts a band\'s principal only where the ledger marks it: an unmarked band\'s capital is still idle (review M2)', () => {
+  const v = book.bookValue({ bands: [BID], portfolio: row(), sqrtPriceX96: s(105004), poolInfo: pool });
+  assert.deepEqual(v.positions, { quoteRaw: 0n, tokenRaw: 0n });
+  assert.equal(v.quoteRaw, 20n * E18);
+  assert.deepEqual(v.perBand, []);
+});
+
+test('mintBand refuses a band the price has reached: it would hold both currencies (review M3)', () => {
+  assert.throws(() => book.mintBand(row(), { band: BID, sqrtPriceX96: s(105700), poolInfo: pool }), /reached/);
+  assert.throws(() => book.mintBand(row(), { band: ASK, sqrtPriceX96: s(104500), poolInfo: pool }), /reached/);
+  assert.doesNotThrow(() => book.mintBand(row(), { band: BID, sqrtPriceX96: s(105600), poolInfo: pool }), 'its edge is not reached');
+  assert.doesNotThrow(() => book.mintBand(row(), { band: ASK, sqrtPriceX96: s(104600), poolInfo: pool }));
 });

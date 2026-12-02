@@ -204,12 +204,56 @@ test('a non-finite capital on a day roll does not roll: no NaN day start or end 
     assert.equal(rollTrading(sameDay, { day: '2026-12-04', measureQuote: NaN, hasBook: true }), sameDay);
   });
 
-  test('shiftTrading moves both baselines by a move\'s change to the measure; an unset 0 stays 0', () => {
-    const shifted = shiftTrading({ ...row, trading: { day: '2026-12-03', dayStartCapitalQuote: 60, peakCapitalQuote: 70 } }, -10);
-    assert.deepEqual(shifted.trading, { day: '2026-12-03', dayStartCapitalQuote: 50, peakCapitalQuote: 60 });
-    assert.deepEqual(shiftTrading(row, -40).trading, { day: '2026-12-03', dayStartCapitalQuote: 70, peakCapitalQuote: 70 }, 'from the mirrored baselines');
-    assert.deepEqual(shiftTrading({ ...row, trading: { day: 'x', dayStartCapitalQuote: 0, peakCapitalQuote: 5 } }, -10).trading, { day: 'x', dayStartCapitalQuote: 0, peakCapitalQuote: 0 });
-    assert.equal(shiftTrading(row, 0), row);
+  test('shiftTrading scales both baselines by measureAfter / measureBefore (unitised); an unset 0 stays 0, a measure before not above 0 unsets both', () => {
+    const scaled = shiftTrading({ ...row, trading: { day: '2026-12-03', dayStartCapitalQuote: 60, peakCapitalQuote: 70 } }, { before: 60, after: 30 });
+    assert.deepEqual(scaled.trading, { day: '2026-12-03', dayStartCapitalQuote: 30, peakCapitalQuote: 35 });
+    assert.deepEqual(shiftTrading(row, { before: 110, after: 66 }).trading, { day: '2026-12-03', dayStartCapitalQuote: 66, peakCapitalQuote: 66 }, 'from the mirrored baselines');
+    assert.deepEqual(shiftTrading({ ...row, trading: { day: 'x', dayStartCapitalQuote: 0, peakCapitalQuote: 5 } }, { before: 10, after: 5 }).trading, { day: 'x', dayStartCapitalQuote: 0, peakCapitalQuote: 2.5 });
+    const set = { ...row, trading: { day: 'x', dayStartCapitalQuote: 60, peakCapitalQuote: 70 } };
+    for (const [before, after] of [[0, 10], [-5, 10], [-5, -10], [NaN, 10], [60, NaN], [60, -1]]) {
+      assert.deepEqual(shiftTrading(set, { before, after }).trading, { day: 'x', dayStartCapitalQuote: 0, peakCapitalQuote: 0 }, `${before} → ${after}: unset, started again at the next measure`);
+    }
+    assert.equal(row.trading, undefined, 'the row is never changed');
+  });
+
+  {
+    const { lossEffects } = require('../agent/checkShared');
+    const limits = { maxDailyLossPct: 5, maxDrawdownPct: 15 };
+    const nowMs = Date.parse('2026-12-03T12:00:00Z');
+    const pct = (measure, p) => (100 * (measure - tradingOf(p).dayStartCapitalQuote)) / tradingOf(p).dayStartCapitalQuote;
+    const quoteRow = (quote, o = {}) => ({ ...newPortfolio({ startQuoteRaw: BigInt(Math.round(quote * 1e6)) * 10n ** 12n, day: '2026-12-03' }), ...o });
+
+    test('a 40% move into the book while the row is down 3.1% on the day makes no rollback: the part keeps its percentage (review scenario)', () => {
+      const before = quoteRow(96.9, { dayStartCapitalQuote: 100, peakCapitalQuote: 100 });
+      const moved = shiftTrading({ ...before, quoteRaw: (58140000n * 10n ** 12n).toString() }, { before: 96.9, after: 58.14 });
+      near(pct(58.14, moved), -3.1);
+      assert.deepEqual(lossEffects({ capitalQuote: 58.14, portfolio: tradingOf(moved), limits, nowMs }), [], 'the move alone trips nothing');
+      assert.deepEqual([moved.dayStartCapitalQuote, moved.peakCapitalQuote], [100, 100], 'the total\'s own baselines are unchanged');
+    });
+
+    test('a return to the trading part while it is down does not hide a further loss (review scenario)', () => {
+      const down = quoteRow(58, { dayStartCapitalQuote: 97, peakCapitalQuote: 97, trading: { day: '2026-12-03', dayStartCapitalQuote: 61, peakCapitalQuote: 61 } });
+      const returned = shiftTrading(down, { before: 58, after: 97 });
+      near(pct(97, returned), pct(58, down));
+      assert.deepEqual(lossEffects({ capitalQuote: 97, portfolio: tradingOf(returned), limits, nowMs }), []);
+      const fx = lossEffects({ capitalQuote: 97 - 1.16, portfolio: tradingOf(returned), limits, nowMs });
+      assert.ok(fx.some((e) => e.pause === 'daily_loss'), 'a further 2% loss of the part still trips the daily loss');
+    });
+
+    test('a funding inflow while the trading part is down keeps its percentage, and a further loss still trips', () => {
+      const down = quoteRow(58.2, { dayStartCapitalQuote: 60, peakCapitalQuote: 60, trading: { day: '2026-12-03', dayStartCapitalQuote: 60, peakCapitalQuote: 60 } });
+      const funded = shiftTrading(down, { before: 58.2, after: 88.2 });
+      near(pct(88.2, funded), -3);
+      assert.deepEqual(lossEffects({ capitalQuote: 88.2, portfolio: tradingOf(funded), limits, nowMs }), []);
+      const fx = lossEffects({ capitalQuote: 88.2 * 0.978, portfolio: tradingOf(funded), limits, nowMs });
+      assert.ok(fx.some((e) => e.pause === 'daily_loss'), '-3% then -2.2% more is past the 5% daily loss');
+    });
+  }
+
+  test('tradingOf(null) is null-safe, as bandsOf is: unset baselines', () => {
+    assert.deepEqual(tradingOf(null), { day: null, dayStartCapitalQuote: 0, peakCapitalQuote: 0 });
+    assert.deepEqual(tradingOf(undefined), { day: null, dayStartCapitalQuote: 0, peakCapitalQuote: 0 });
+    assert.deepEqual(bandsOf(null).marks, {});
   });
 
   test('the trading measure is never valued at ρ: band changes leave it alone, and without its own liquidation figure it is unknown (spec §A8.5)', () => {

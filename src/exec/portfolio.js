@@ -10,29 +10,52 @@ const copy = (p) => ({ ...p, today: { ...emptyDay(), ...(p.today || {}) } });
 
 // Stage 3 (spec §A8.1): a row's band book, with every default, and the trading part's own baselines
 // (spec §A8.5). Both are added to a row lazily, by the band runtime; readers use these. Nothing here
-// loads band code: the learner's replay loads this file (D14).
+// loads band code: the learner's replay loads this file (D14). `tradingGasPendingQuote` is paper band
+// gas taken from the trading quote (src/bands/book.js chargeBandGas) that the trading baselines have
+// not yet been scaled for: the next valuation does it (rollTrading).
 const EMPTY_BANDS = Object.freeze({
   quoteRaw: '0', tokenRaw: '0', feesQuoteRaw: '0', feesTokenRaw: '0', gasWei: '0', revertedPosts: 0, adjustQuote: 0, fills: 0, startedAt: null,
   marks: Object.freeze({}), booked: Object.freeze([]), feeCursor: null, displacedSeedQuoteRaw: '0', displacedSeedTokenRaw: '0',
   movedInQuoteRaw: '0', movedInTokenRaw: '0', movedOutQuoteRaw: '0', movedOutTokenRaw: '0', fillNetQuoteRaw: '0', fillNetTokenRaw: '0',
+  tradingGasPendingQuote: 0,
 });
 const bandsOf = (p) => ({ ...EMPTY_BANDS, ...((p && p.bands) || {}) });
-const tradingOf = (p) => (p && p.trading) || { day: p.day, dayStartCapitalQuote: p.dayStartCapitalQuote, peakCapitalQuote: p.peakCapitalQuote };
+// The stored `trading`, else the row's own baselines; no row has unset ones, as newPortfolio's.
+function tradingOf(p) {
+  if (!p) return { day: null, dayStartCapitalQuote: 0, peakCapitalQuote: 0 };
+  return p.trading || { day: p.day, dayStartCapitalQuote: p.dayStartCapitalQuote, peakCapitalQuote: p.peakCapitalQuote };
+}
+
+// Unitised baselines (spec §A8.5): the loss limits are percentages of the baselines, so a flow into
+// or out of the trading part scales both by measureAfter / measureBefore, valued at one price. The
+// part's return since each baseline is then exactly what it was: a flow neither trips a limit nor
+// hides a loss. An unset (0) baseline stays 0. A measure before that is not above 0, or a ratio that
+// is not finite, leaves both unset, and the next valuation starts them at the measure.
+function scaleBaselines(t, { before, after }) {
+  const ratio = after / before;
+  const known = before > 0 && Number.isFinite(ratio);
+  const scale = (x) => (!known ? 0 : x > 0 ? Math.max(0, x * ratio) : x);
+  return { ...t, dayStartCapitalQuote: scale(t.dayStartCapitalQuote), peakCapitalQuote: scale(t.peakCapitalQuote) };
+}
 
 // The trading part's baselines at a valuation (spec §A8.5, Plan ruling 1). With no band book the
 // measure is the total, and `trading` (when the row has one) mirrors the row's own baselines. With a
-// book they are the measure's own: the day start rolls with the UTC day, the peak is its running
-// maximum, and a row whose book has no baselines yet starts them at the measure.
+// book they are the measure's own: paper band gas taken from the trading quote since the last
+// valuation is first scaled out (the measure before it was this one plus that gas), then the day
+// start rolls with the UTC day and the peak is the running maximum. A row whose book has no
+// baselines yet starts them at the measure. No measure (not finite): the row is left as it is.
 function rollTrading(p, { day, measureQuote, hasBook }) {
+  const gas = Number(bandsOf(p).tradingGasPendingQuote) || 0;
+  if (hasBook && !Number.isFinite(measureQuote)) return p;
+  const row = gas ? { ...p, bands: { ...p.bands, tradingGasPendingQuote: 0 } } : p;
   if (!hasBook) {
-    if (!p.trading) return p;
-    return { ...p, trading: { day: p.day, dayStartCapitalQuote: p.dayStartCapitalQuote, peakCapitalQuote: p.peakCapitalQuote } };
+    if (!row.trading) return row;
+    return { ...row, trading: { day: row.day, dayStartCapitalQuote: row.dayStartCapitalQuote, peakCapitalQuote: row.peakCapitalQuote } };
   }
-  if (!Number.isFinite(measureQuote)) return p;
-  if (!p.trading) return { ...p, trading: { day, dayStartCapitalQuote: measureQuote, peakCapitalQuote: measureQuote } };
-  const t = p.trading;
+  if (!row.trading) return { ...row, trading: { day, dayStartCapitalQuote: measureQuote, peakCapitalQuote: measureQuote } };
+  const t = gas ? scaleBaselines(row.trading, { before: measureQuote + gas, after: measureQuote }) : row.trading;
   return {
-    ...p,
+    ...row,
     trading: {
       day,
       dayStartCapitalQuote: t.day !== day || !(t.dayStartCapitalQuote > 0) ? measureQuote : t.dayStartCapitalQuote,
@@ -41,14 +64,11 @@ function rollTrading(p, { day, measureQuote, hasBook }) {
   };
 }
 
-// An internal move or a funding receipt shifts both baselines by the change it makes to the
-// measure, computed before and after it at one price (spec §A8.5). An unset (0) baseline stays 0;
-// none goes below 0.
-function shiftTrading(p, deltaQuote) {
-  if (!Number.isFinite(deltaQuote) || deltaQuote === 0) return p;
-  const t = tradingOf(p);
-  const shift = (x) => (x > 0 ? Math.max(0, x + deltaQuote) : x);
-  return { ...p, trading: { ...t, dayStartCapitalQuote: shift(t.dayStartCapitalQuote), peakCapitalQuote: shift(t.peakCapitalQuote) } };
+// An internal move or a funding receipt (spec §A8.5): both baselines scale by the measure after it
+// over the measure before it, both valued at one price (scaleBaselines). A row with no `trading` yet
+// scales the row's own baselines, which the measure equals while there is no book.
+function shiftTrading(p, { before, after }) {
+  return { ...p, trading: scaleBaselines(tradingOf(p), { before, after }) };
 }
 
 function newPortfolio({ startQuoteRaw, startTokenRaw = 0n, day, avgCost = 0 }) {
