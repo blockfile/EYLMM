@@ -17,7 +17,7 @@ function decideSignal({ mid, ref, totalFee, capitalQuote, tokenValueShare, effec
   if (!(Number.isFinite(mid) && mid > 0) || !(Number.isFinite(refValue) && refValue > 0)) return wait('no_price');
 
   const row = rowFor(state, s.table);
-  const suggest = clampSuggest(effective.suggest);
+  const suggest = clampSuggest(effective && effective.suggest);
   const d = (mid - refValue) / refValue;
   const c = (2 * totalFee) / 1e6;
   const t = (c + s.edgeBps / 1e4) * (row.thresholdMult ?? 1) * suggest.threshold_mult;

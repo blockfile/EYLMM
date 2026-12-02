@@ -151,3 +151,27 @@ test('a strategy\'s table sets the learnable rows; manipulated and unknown never
   delete noThin.thin;
   assert.equal(sig({ mid: 0.5, effective: eff('thin'), strategy: learned({ table: noThin }) }).reason, 'state_thin', 'a row the table lacks never trades');
 });
+
+// ---- cleanup task 2 ----
+test('a null effective waits state_unknown instead of throwing', () => {
+  const s = sig({ effective: null });
+  assert.equal(s.action, 'wait');
+  assert.equal(s.reason, 'state_unknown');
+});
+
+test('a sell capped by MAX_TRADE_QUOTE takes the state multiplier and size_mult', () => {
+  const s = sig({ mid: 1.1, limits: { ...LIMITS, maxTradeQuote: 20 }, effective: eff('trending_up', { size_mult: 0.5 }) });
+  assert.equal(s.action, 'sell');
+  close(s.sizeQuote, 20 * STATE_TABLE.trending_up.sizeMult * 0.5);
+});
+
+test('a NaN token share never trades', () => {
+  assert.equal(sig({ tokenValueShare: NaN }).reason, 'inside_band');
+  assert.equal(sig({ mid: 0.9, tokenValueShare: NaN }).reason, 'inside_band');
+});
+
+test('zero fee and zero edge with mid equal to ref waits inside_band', () => {
+  const s = sig({ mid: 1, totalFee: 0, strategy: learned({ edgeBps: 0 }) });
+  assert.equal(s.t, 0);
+  assert.equal(s.reason, 'inside_band');
+});
