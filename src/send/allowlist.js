@@ -1,7 +1,7 @@
 'use strict';
 const { AbiCoder, Transaction, ZeroAddress, getAddress } = require('ethers');
 const { ERC20, HOOK, ROUTER, SPLITTER, TOKEN } = require('../montra/abi');
-const { PERMIT2, UNIVERSAL_ROUTER } = require('../montra/universal');
+const { PERMIT2, UNIVERSAL_ROUTER, V4_SWAP, SWAP_EXACT_IN_SETTLE_TAKE, EXACT_IN } = require('../montra/universal');
 const { SendError } = require('./sender');
 
 // The send allowlist (spec 6.3). Every transaction is checked against it before it is signed:
@@ -26,9 +26,6 @@ class NotAllowedError extends SendError {
 }
 
 const coder = AbiCoder.defaultAbiCoder();
-const V4_SWAP = '0x10';
-const SWAP_EXACT_IN_SETTLE_TAKE = '0x070c0f';
-const EXACT_IN = 'tuple(address,tuple(address,uint24,int24,address,bytes)[],uint256[],uint128,uint128)';
 
 const sel = (iface, name) => iface.getFunction(name).selector;
 const SEL = {
@@ -54,8 +51,21 @@ const same = (a, b) => Boolean(a && b) && getAddress(a) === getAddress(b);
 const selectorOf = (data) => (typeof data === 'string' && data.length >= 10 ? data.slice(0, 10).toLowerCase() : null);
 const isPlain = (data) => data === undefined || data === null || data === '0x' || data === '';
 
+// Decoded only when the calldata is exactly what the function's own ABI would encode for those
+// arguments: trailing bytes, dirty padding or a shifted offset decode fine but do not re-encode
+// to the same bytes, so they come back null (refused as undecodable).
 function decode(iface, name, data) {
-  try { return iface.decodeFunctionData(name, data); } catch { return null; }
+  try {
+    const args = iface.decodeFunctionData(name, data);
+    return iface.encodeFunctionData(name, args).toLowerCase() === String(data).toLowerCase() ? args : null;
+  } catch { return null; }
+}
+
+// The same rule for an ABI-encoded value nested in the calldata (the router's commands and inputs).
+function decodeExact(types, data) {
+  const values = coder.decode(types, data);
+  if (coder.encode(types, values).toLowerCase() !== String(data).toLowerCase()) throw new Error('not canonical');
+  return values;
 }
 
 function sameKey(k, key) {
@@ -87,11 +97,11 @@ function buildAllowlist({ poolInfo, tradingAddress = null, feeAddress = null, ow
     if (!a) return 'Universal Router execute: undecodable';
     if (String(a[0]).toLowerCase() !== V4_SWAP || a[1].length !== 1) return 'Universal Router execute: only one V4_SWAP command';
     try {
-      const [actions, params] = coder.decode(['bytes', 'bytes[]'], a[1][0]);
+      const [actions, params] = decodeExact(['bytes', 'bytes[]'], a[1][0]);
       if (String(actions).toLowerCase() !== SWAP_EXACT_IN_SETTLE_TAKE || params.length !== 3) return 'Universal Router execute: only SWAP_EXACT_IN, SETTLE_ALL, TAKE_ALL';
-      const [[currencyIn, path]] = coder.decode([EXACT_IN], params[0]);
-      const [settle] = coder.decode(['address', 'uint256'], params[1]);
-      const [take] = coder.decode(['address', 'uint256'], params[2]);
+      const [[currencyIn, path]] = decodeExact([EXACT_IN], params[0]);
+      const [settle] = decodeExact(['address', 'uint256'], params[1]);
+      const [take] = decodeExact(['address', 'uint256'], params[2]);
       if (!same(currencyIn, quote) || !same(settle, quote)) return 'gas route: it must spend the quote';
       if (getAddress(take) !== ZeroAddress) return 'gas route: it must take HYPE';
       if (!samePath(path, route)) return 'gas route: not the configured route';
@@ -120,7 +130,7 @@ function buildAllowlist({ poolInfo, tradingAddress = null, feeAddress = null, ow
     }
     if (value !== 0n) return `HYPE sent with a call to ${to}`;
     if (to === token) {
-      if (s === SEL.distribute) return null;
+      if (s === SEL.distribute) return decode(TOKEN, 'distribute', data) ? null : 'token.distribute: undecodable';
       if (s === SEL.approve) {
         const a = decode(ERC20, 'approve', data);
         return a && same(a[0], router) ? null : 'token approve: only to LaunchRouter';
@@ -141,7 +151,7 @@ function buildAllowlist({ poolInfo, tradingAddress = null, feeAddress = null, ow
       return `quote: only approve and transfer (got ${nameOf(s)})`;
     }
     if (split && to === split) {
-      if (s === SEL.distribute) return null;
+      if (s === SEL.distribute) return decode(SPLITTER, 'distribute', data) ? null : 'FeeSplitter.distribute: undecodable';
       if (s === SEL.collect) {
         const a = decode(SPLITTER, 'collect', data);
         return a && same(a[0], trading) ? null : 'FeeSplitter.collect: only to the trading wallet';
@@ -216,13 +226,17 @@ function buildAllowlist({ poolInfo, tradingAddress = null, feeAddress = null, ow
 function guardAllowlist(sender, allowlist) {
   return {
     send(args) {
+      let tx;
       try {
         if (typeof args.tx === 'function') throw new NotAllowedError('a transaction built from fees cannot be checked before signing');
-        allowlist.check(args.wallet.address, args.tx);
+        // Check a frozen snapshot and hand the sender that same snapshot: nothing can change the
+        // transaction between the check and the signature.
+        tx = Object.freeze({ ...args.tx });
+        allowlist.check(args.wallet.address, tx);
       } catch (err) {
         return Promise.reject(err instanceof NotAllowedError ? err : new NotAllowedError(`malformed transaction: ${err && err.message}`));
       }
-      return sender.send(args);
+      return sender.send({ ...args, tx });
     },
     resend(args) {
       try {

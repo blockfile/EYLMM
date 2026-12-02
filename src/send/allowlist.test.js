@@ -218,3 +218,115 @@ test('item 16: a deferred allowlist refuses every transaction until set, then ch
   assert.throws(() => later.set(list(hype)), /already set/);
   assert.throws(() => deferredAllowlist().set({}), /needs an allowlist/);
 });
+
+// ---- Task 6: exact calldata, a frozen tx, and the test gaps ----
+
+test('trailing bytes after the arguments are refused on every allowed call', () => {
+  const a = list(erc, { gasRoute: ROUTE });
+  const swapInput = encodeExactIn({ currencyIn: W.quote, path: ROUTE, amountIn: 10n, minOut: 1n, currencyOut: ZeroAddress });
+  const txs = [
+    [trading.address, buildBuy(swapArgs(erc))],
+    [trading.address, buildApprove({ token: W.quote, spender: W.router, amount: 1n })],
+    [trading.address, buildTransfer({ token: W.quote, to: W.owner, amount: 1n })],
+    [trading.address, call(W.splitter, SPLITTER, 'collect', [trading.address, 7n])],
+    [trading.address, call(W.permit2, PERMIT2, 'approve', [W.quote, W.universalRouter, 1n, 1])],
+    [trading.address, buildExecute({ universalRouter: W.universalRouter, swapInput, deadline: 2_000_000_000n })],
+    [fee.address, call(W.hook, HOOK, 'claim', [erc.poolId, fee.address])],
+  ];
+  for (const [from, tx] of txs) {
+    a.check(from, tx);
+    refused(a, from, { ...tx, data: `${tx.data}00` });
+    refused(a, from, { ...tx, data: `${tx.data}${'ab'.repeat(32)}` });
+  }
+  // selector-only calls with no arguments take no trailing bytes either
+  refused(a, trading.address, { ...call(W.token, TOKEN, 'distribute', []), data: `${call(W.token, TOKEN, 'distribute', []).data}00` }, /undecodable/);
+  refused(a, trading.address, { ...call(W.splitter, SPLITTER, 'distribute', []), data: `${call(W.splitter, SPLITTER, 'distribute', []).data}00` }, /undecodable/);
+});
+
+test('a non-canonical encoding (dirty padding, shifted offsets) is refused, at the top level and inside the route', () => {
+  const a = list(erc, { gasRoute: ROUTE });
+  const good = buildApprove({ token: W.quote, spender: W.router, amount: 1n });
+  // the address word's high bytes are not zero: decodable by lenient coders only
+  refused(a, trading.address, { ...good, data: good.data.slice(0, 10) + '01' + good.data.slice(12) });
+  // inner: the settle params with a trailing word
+  const coder = AbiCoder.defaultAbiCoder();
+  const input = encodeExactIn({ currencyIn: W.quote, path: ROUTE, amountIn: 10n, minOut: 1n, currencyOut: ZeroAddress });
+  const [actions, params] = coder.decode(['bytes', 'bytes[]'], input);
+  const padded = [params[0], `${params[1]}${'00'.repeat(32)}`, params[2]];
+  const inner = coder.encode(['bytes', 'bytes[]'], [actions, padded]);
+  refused(a, trading.address, buildExecute({ universalRouter: W.universalRouter, swapInput: inner, deadline: 1n }), /not canonical|undecodable/);
+  const padded0 = [`${params[0]}${'00'.repeat(32)}`, params[1], params[2]];
+  const inner0 = coder.encode(['bytes', 'bytes[]'], [actions, padded0]);
+  refused(a, trading.address, buildExecute({ universalRouter: W.universalRouter, swapInput: inner0, deadline: 1n }), /not canonical|undecodable/);
+  // the inner command bytes with trailing bytes after the encoding
+  const outer = buildExecute({ universalRouter: W.universalRouter, swapInput: input, deadline: 1n });
+  a.check(trading.address, outer);
+  const ok = UNIVERSAL_ROUTER.decodeFunctionData('execute', outer.data);
+  const trailingInner = `${ok[1][0]}00`;
+  refused(a, trading.address, { ...outer, data: UNIVERSAL_ROUTER.encodeFunctionData('execute', [ok[0], [trailingInner], 1n]) }, /not canonical|undecodable/);
+});
+
+test('value on a non-payable call is refused, from either wallet', () => {
+  const a = list(erc, { gasRoute: ROUTE });
+  const calls = [
+    [trading.address, buildApprove({ token: W.quote, spender: W.router, amount: 1n })],
+    [trading.address, buildTransfer({ token: W.quote, to: W.owner, amount: 1n })],
+    [trading.address, call(W.token, TOKEN, 'distribute', [])],
+    [trading.address, call(W.splitter, SPLITTER, 'distribute', [])],
+    [trading.address, call(W.permit2, PERMIT2, 'approve', [W.quote, W.universalRouter, 1n, 1])],
+    [fee.address, call(W.hook, HOOK, 'claim', [erc.poolId, fee.address])],
+  ];
+  for (const [from, tx] of calls) {
+    a.check(from, tx);
+    refused(a, from, { ...tx, value: 1n }, /HYPE sent/);
+  }
+  const swapInput = encodeExactIn({ currencyIn: W.quote, path: ROUTE, amountIn: 10n, minOut: 1n, currencyOut: ZeroAddress });
+  refused(a, trading.address, { ...buildExecute({ universalRouter: W.universalRouter, swapInput, deadline: 1n }), value: 1n }, /HYPE sent/);
+  refused(a, trading.address, { ...buildSell(swapArgs(erc)), value: 1n }, /value/);
+});
+
+test('a native send carries no calldata, and zero-value HYPE is refused', () => {
+  const a = list(erc);
+  a.check(trading.address, buildHypeTransfer({ to: W.owner, amount: 1n }));
+  for (const data of ['0x00', '0x12345678', '0x' + '00'.repeat(32)]) {
+    refused(a, trading.address, { to: W.owner, data, value: 1n });
+    refused(a, fee.address, { to: W.owner, data, value: 1n });
+  }
+  refused(a, trading.address, buildHypeTransfer({ to: W.owner, amount: 0n }), /OWNER_ADDRESS/);
+  refused(a, fee.address, buildHypeTransfer({ to: trading.address, amount: 0n }), /trading wallet or OWNER_ADDRESS/);
+  refused(a, fee.address, buildHypeTransfer({ to: W.owner, amount: 0n }), /trading wallet or OWNER_ADDRESS/);
+  refused(a, trading.address, { to: W.owner, value: 0n }, /OWNER_ADDRESS/);
+  refused(a, trading.address, { to: W.owner, data: '0x', value: -1n });
+});
+
+test('addresses may be lowercase or checksummed, and a wrong checksum is refused', () => {
+  const a = list(erc);
+  const tx = buildTransfer({ token: W.quote, to: W.owner, amount: 1n });
+  a.check(trading.address.toLowerCase(), { ...tx, to: tx.to.toLowerCase() });
+  a.check(trading.address, { ...tx, to: tx.to.toLowerCase() });
+  const swap = buildSell(swapArgs(erc));
+  a.check(trading.address.toLowerCase(), { ...swap, to: swap.to.toLowerCase() });
+  const flip = (x) => x.replace(/[a-f]/i, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase()));
+  refused(a, flip(trading.address), tx);
+  // the owner may be given in any case when the list is built
+  const lower = list(erc, { ownerAddress: W.owner.toLowerCase() });
+  lower.check(trading.address, tx);
+});
+
+test('guardAllowlist hands the sender a frozen copy: changing the original after the check changes nothing sent', async () => {
+  const inner = spySender();
+  const guarded = guardAllowlist(inner, list(erc));
+  const tx = { ...buildSell(swapArgs(erc)), gasLimit: 1n };
+  const args = { wallet: trading, tx, kind: 'trade' };
+  await guarded.send(args);
+  const sent = inner.calls[0][1];
+  assert.equal(Object.isFrozen(sent.tx), true);
+  assert.notEqual(sent.tx, tx);
+  assert.equal(sent.kind, 'trade');
+  const to = tx.to;
+  tx.to = W.stranger;
+  tx.data = '0xdeadbeef';
+  assert.equal(sent.tx.to, to);
+  assert.notEqual(sent.tx.data, '0xdeadbeef');
+  assert.throws(() => { 'use strict'; sent.tx.to = W.stranger; }, TypeError);
+});

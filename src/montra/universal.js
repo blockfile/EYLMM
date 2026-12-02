@@ -45,4 +45,4 @@ async function quoteRoute(rpc, quoter, { currencyIn, path, amountIn }) {
   return BigInt(QUOTER.decodeFunctionResult('quoteExactInput', out)[0]);
 }
 
-module.exports = { UNIVERSAL_ROUTER, QUOTER, PERMIT2, MAX_UINT160, gasPath, encodeExactIn, buildExecute, quoteRoute };
+module.exports = { V4_SWAP, SWAP_EXACT_IN_SETTLE_TAKE, EXACT_IN, UNIVERSAL_ROUTER, QUOTER, PERMIT2, MAX_UINT160, gasPath, encodeExactIn, buildExecute, quoteRoute };
