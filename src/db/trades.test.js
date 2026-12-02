@@ -229,3 +229,7 @@ test('tradesPage without a mode lists paper and live trades only, mode shadow li
   assert.equal(await hasPendingTrade(db, 'paper'), false);
   assert.equal(await hasPendingTrade(db, 'live'), false);
 });
+
+test('tradesPage refuses a before that is empty or zero', async () => {
+  for (const before of ['', 0, '0']) await assert.rejects(tradesPage(db, { before }), /before: not a trade cursor/, `before ${JSON.stringify(before)}`);
+});

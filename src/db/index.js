@@ -26,7 +26,6 @@ async function dropIndex(collection, name) {
 // both entries call it at start. Later tasks add theirs here.
 async function ensureIndexes(db) {
   const c = (name) => db.collection(name);
-  await dropIndex(c('trades'), 'mode_1_status_1'); // now a strict prefix of { mode, status, blockTime, id }
   await Promise.all([
     c('swaps').createIndex({ txHash: 1, logIndex: 1 }, { unique: true }),
     c('swaps').createIndex({ blockTime: 1 }),
@@ -75,6 +74,8 @@ async function ensureIndexes(db) {
     c('corpus_swaps').createIndex({ poolId: 1, blockTime: 1 }),
     c('corpus_swaps').createIndex({ blockTime: 1 }),
   ]);
+  // Only once its replacement exists: { mode, status } is a strict prefix of { mode, status, blockTime, id }.
+  await dropIndex(c('trades'), 'mode_1_status_1');
 }
 
 module.exports = { connect, ensureIndexes };

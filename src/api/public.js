@@ -30,8 +30,8 @@ class HttpError extends Error {
 // Every `before` cursor is checked against its exact shape here, so a malformed one is a 400 and
 // never reaches a repository (ObjectId.isValid, for one, accepts any number).
 const CURSORS = {
-  id: { re: /^\d{1,15}$/, help: 'an id from the previous page' },
-  seq: { re: /^\d{1,15}$/, help: 'a seq from the previous page' },
+  id: { re: /^[1-9]\d{0,14}$/, help: 'an id from the previous page' },
+  seq: { re: /^[1-9]\d{0,14}$/, help: 'a seq from the previous page' },
   swap: { re: /^\d{1,15}:\d{1,15}$/, help: '<blockNumber>:<logIndex> from the previous page' },
   anomaly: { re: /^[0-9a-f]{24}$/i, help: 'an anomaly id from the previous page' },
   day: { re: /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/, help: 'a YYYY-MM-DD day from the previous page' },

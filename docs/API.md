@@ -95,16 +95,16 @@ List routes take two query parameters:
 
 They answer `{ "items": [...], "next": <cursor or null> }`, newest first. To get the next (older) page, pass `next` back as `before`. `next` is `null` on the last page. A full page always carries a `next`, so when the items run out exactly at a page's end, the request that follows answers an empty `items`.
 
-A `before` that is not a cursor of the route's kind (the exact patterns below) answers `400 bad_request`. `limit` outside 1 to 200 does too, and so does a `limit` that is not written as 1 to 3 plain digits (`1e2`, `0x10` and ` 5` are refused).
+A `before` that is not a cursor of the route's kind (the exact patterns below) answers `400 bad_request`; a whole-number cursor starts at 1, so `before=0` is refused. `limit` outside 1 to 200 does too, and so does a `limit` that is not written as 1 to 3 plain digits (`1e2`, `0x10` and ` 5` are refused).
 
 The cursor depends on the route:
 
 | Route | Cursor (`before`, `next`) |
 | --- | --- |
 | `/api/swaps` | `"<blockNumber>:<logIndex>"`, two whole numbers joined by a colon: the swap's `cursor` field |
-| `/api/strategy/versions`, `/api/learning` | the item's `seq`, a whole number |
+| `/api/strategy/versions`, `/api/learning` | the item's `seq`, a whole number from 1 |
 | `/api/anomalies` | the anomaly's `id`, exactly 24 hex characters |
-| `/api/intel`, `/api/decisions`, `/api/trades`, `/api/funding`, `/api/operator/commands` | the item's `id`, a whole number |
+| `/api/intel`, `/api/decisions`, `/api/trades`, `/api/funding`, `/api/operator/commands` | the item's `id`, a whole number from 1 |
 | `/api/pnl/daily` | the row's `day`, a real date `"YYYY-MM-DD"` |
 
 ## Limits on callers

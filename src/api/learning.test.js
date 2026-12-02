@@ -343,7 +343,7 @@ test('Claude\'s text and stored errors on the learning routes lose URLs, address
 
 test('a malformed before cursor is a 400 bad_request on the new paged routes', async () => {
   for (const route of ['/api/strategy/versions', '/api/learning']) {
-    for (const bad of ['abc', '1.5', '-1', '1e3', 'v1.2']) {
+    for (const bad of ['abc', '1.5', '-1', '1e3', 'v1.2', '0']) {
       const r = await get(`${route}?before=${encodeURIComponent(bad)}`);
       assert.equal(r.status, 400, `${route}?before=${bad}`);
       assert.equal(r.body.error.code, 'bad_request', `${route}?before=${bad}`);
