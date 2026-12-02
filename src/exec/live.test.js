@@ -253,16 +253,22 @@ test('a swap whose block the node does not return is left pending, never filled 
   world.setHype(trading.address, 10n * E18);
   const decisionId = (nextDecision += 1);
   const real = ctx.read.call.bind(ctx.read);
-  let blind = true;
-  ctx.read.call = async (m, a) => (blind && m === 'eth_getBlockByNumber' && a[0] !== 'latest' ? null : real(m, a));
+  let blind = 'null';
+  ctx.read.call = async (m, a) => {
+    if (!blind || m !== 'eth_getBlockByNumber' || a[0] === 'latest') return real(m, a);
+    return blind === 'null' ? null : { ...(await real(m, a)), timestamp: '0x0' }; // no block, or one at time 0
+  };
   const trade = await liveSwap({ ctx, db, poolInfo, proposal: proposal(world, 'buy', E18), decisionId, config });
   assert.equal(trade.status, 'pending');
   await db.collection('trades').insertOne({ ...trade, id: 9004 });
-  assert.equal((await resolvePendingTrades({ ctx, db, poolInfo })).find((d) => d.trade.id === 9004), undefined);
-  const row = await db.collection('trades').findOne({ id: 9004 });
-  assert.deepEqual([row.status, row.resolveAttempts], ['pending', 1]);
-  assert.match(row.resolveError, /^the swap was mined, but its block \d+ could not be read$/);
-  blind = false;
+  for (const [attempt, answer] of [[1, 'null'], [2, 'zero']]) {
+    blind = answer;
+    assert.equal((await resolvePendingTrades({ ctx, db, poolInfo })).find((d) => d.trade.id === 9004), undefined, answer);
+    const row = await db.collection('trades').findOne({ id: 9004 });
+    assert.deepEqual([row.status, row.resolveAttempts], ['pending', attempt], answer);
+    assert.match(row.resolveError, /^the swap was mined, but its block \d+ could not be read$/);
+  }
+  blind = null;
   const done = (await resolvePendingTrades({ ctx, db, poolInfo })).find((d) => d.trade.id === 9004);
   assert.equal(done.trade.status, 'filled');
   assert.ok(Number.isFinite(done.trade.blockTime) && done.trade.blockTime > 0);
@@ -397,26 +403,35 @@ test('trade_settle: a receipt that cannot be read books gas 0 and no block, at t
   }
 });
 
-test('trade_settle: a receipt whose block cannot be read books its gas and block number, at the latest block\'s time', async () => {
+test('trade_settle: a receipt whose block cannot be read (or reads as time 0) books its gas and block number, at the latest block\'s time', async () => {
   const { world, clock, poolInfo, ctx } = setup();
   world.setHype(trading.address, 10n * E18);
-  const s = await stuckTrade({ ctx, clock, id: 9042 });
-  const block = Number(BigInt((await world.rpc.call('eth_getTransactionReceipt', [s.hash])).blockNumber));
-  clock.advance(30_000);
   const real = ctx.read.call.bind(ctx.read);
+  let answer = null;
   ctx.read.call = async (m, a) => {
-    if (m === 'eth_getBlockByNumber' && a[0] !== 'latest') throw new Error('rpc down');
+    if (answer && m === 'eth_getBlockByNumber' && a[0] !== 'latest') {
+      if (answer === 'throw') throw new Error('rpc down');
+      return { ...(await real(m, a)), timestamp: '0x0' };
+    }
     return real(m, a);
   };
+  const ids = [9042, 9047];
   try {
-    const done = await settleStuckTrade({ ctx, db, poolInfo, tradeId: 9042, amountOutRaw: String(995n * E18), reason: 'x', deadlineSec: 60 });
-    assert.equal(done.note, 'settled by the operator; gas from its receipt, and its block\'s time could not be read, so it is booked at the latest block\'s time (it was mined no later)');
-    const t = done.trade;
-    assert.deepEqual([t.blockNumber, t.gasWei], [block, String(60_000n * 500_000_000n)]);
-    assert.deepEqual([t.blockTime, t.blockTimeFrom], [world.timeOf(world.head()), 'settle']);
-    assert.ok(t.blockTime > world.timeOf(block), 'later than its block: the latest it can have been mined');
+    for (const [i, broken] of ['throw', 'zero'].entries()) {
+      answer = null;
+      const s = await stuckTrade({ ctx, clock, id: ids[i] });
+      const block = Number(BigInt((await world.rpc.call('eth_getTransactionReceipt', [s.hash])).blockNumber));
+      clock.advance(30_000);
+      answer = broken;
+      const done = await settleStuckTrade({ ctx, db, poolInfo, tradeId: ids[i], amountOutRaw: String(995n * E18), reason: 'x', deadlineSec: 60 });
+      assert.equal(done.note, 'settled by the operator; gas from its receipt, and its block\'s time could not be read, so it is booked at the latest block\'s time (it was mined no later)', broken);
+      const t = done.trade;
+      assert.deepEqual([t.blockNumber, t.gasWei], [block, String(60_000n * 500_000_000n)], broken);
+      assert.deepEqual([t.blockTime, t.blockTimeFrom], [world.timeOf(world.head()), 'settle'], broken);
+      assert.ok(t.blockTime > world.timeOf(block), 'later than its block: the latest it can have been mined');
+    }
   } finally {
-    await db.collection('trades').deleteMany({ id: 9042 });
+    await db.collection('trades').deleteMany({ id: { $in: ids } });
   }
 });
 

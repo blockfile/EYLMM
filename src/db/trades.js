@@ -52,6 +52,15 @@ async function tradesPage(db, { mode = null, limit = 50, before = null } = {}) {
 
 // A block time MongoDB can range over: a finite number (no null, NaN, ±Infinity, text or Date).
 const FINITE = { $gt: -Infinity, $lt: Infinity };
+// A block time that is not one, as clauses the { mode, blockTime } index bounds (a $nor of FINITE
+// would read every trade of the mode on each tick): null or missing, the doubles that are not
+// finite, and the other kinds a document could hold instead (booleans, text, dates, objects).
+const UNTIMED = [
+  { blockTime: { $in: [null, NaN, Infinity, -Infinity, true, false] } },
+  { blockTime: { $gte: '' } },
+  { blockTime: { $gte: new Date(-8.64e15) } },
+  { blockTime: { $gte: {} } },
+];
 
 // The inputs of the integrity checks, on the chain's clock (blockTimeNow). A pending trade may
 // land at any moment, so it counts as landing now. A reverted trade moved nothing: it counts only
@@ -81,7 +90,7 @@ async function tradeStats(db, { mode, versionId = null, nowMs, blockTimeNow, quo
   // Every untimed filled trade comes too, whatever its `at`: it may still be the last of its side.
   const recent = await col.find({
     ...scope,
-    $or: [{ status: 'pending' }, { blockTime: { $gt: blockTimeNow - 86400, $lt: Infinity } }, { status: 'filled', $nor: [{ blockTime: FINITE }] }],
+    $or: [{ status: 'pending' }, { blockTime: { $gt: blockTimeNow - 86400, $lt: Infinity } }, ...UNTIMED.map((c) => ({ status: 'filled', ...c }))],
   }).toArray();
   const untimed = recent.filter((t) => t.status === 'filled' && !Number.isFinite(t.blockTime));
   async function lastOf(filter, settled) {

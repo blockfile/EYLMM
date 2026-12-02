@@ -21,6 +21,8 @@ const keyOf = tradeSendKey; // (decisionId, step): the trade's swap leg in the s
 const abs = (x) => (x < 0n ? -x : x);
 const atOf = (fields, nowMs) => (fields.blockTime ? new Date(fields.blockTime * 1000) : new Date(nowMs));
 const gasWeiOf = (receipt) => BigInt(receipt.gasUsed || 0) * BigInt(receipt.effectiveGasPrice || 0);
+// A block time a fill may be booked at: seconds, finite and over 0 (a node's 0 is no time: 1970).
+const knownTime = (sec) => Number.isFinite(sec) && sec > 0;
 
 async function allowanceOf(ctx, token, owner, spender) {
   const [a] = await callView(ctx.read, { to: token, iface: ERC20, fn: 'allowance', args: [owner, spender] });
@@ -99,7 +101,7 @@ function fillFields({ poolInfo, side, fill, expectedOutRaw, minOutRaw, impactBps
 async function filledFields(ctx, { poolInfo, side, receipt, ...facts }) {
   const fill = parseFill(receipt, { poolInfo, side });
   const blockTime = await blockTimeOf(ctx, receipt.blockNumber);
-  if (!Number.isFinite(blockTime)) throw new LegError(`the swap was mined, but its block ${Number(BigInt(receipt.blockNumber))} could not be read`);
+  if (!knownTime(blockTime)) throw new LegError(`the swap was mined, but its block ${Number(BigInt(receipt.blockNumber))} could not be read`);
   return fillFields({
     poolInfo, side, fill, ...facts,
     blockNumber: Number(BigInt(receipt.blockNumber)), blockTime, gasWei: gasWeiOf(receipt),
@@ -318,7 +320,7 @@ async function receiptFacts(ctx, hash) {
 async function settleTimeOf(ctx, trade, deadlineSec) {
   try {
     const { timestamp } = await latestBlock(ctx.read);
-    if (Number.isFinite(timestamp) && timestamp > 0) return { blockTime: timestamp, how: 'the latest block\'s time (it was mined no later)' };
+    if (knownTime(timestamp)) return { blockTime: timestamp, how: 'the latest block\'s time (it was mined no later)' };
   } catch {
     // the trade's own time, below
   }
@@ -362,8 +364,8 @@ async function settleStuckTrade({ ctx, db, poolInfo, tradeId, amountOutRaw, reas
     ? { quoteRaw: paid, tokenRaw: got, feeRaw: null, creatorPartRaw: null }
     : { quoteRaw: got, tokenRaw: paid, feeRaw: null, creatorPartRaw: null };
   const chain = read || { blockNumber: null, blockTime: null, gasWei: 0n };
-  const estimate = Number.isFinite(chain.blockTime) ? null : await settleTimeOf(ctx, t, deadlineSec);
-  if (!Number.isFinite(chain.blockTime) && !estimate) {
+  const estimate = knownTime(chain.blockTime) ? null : await settleTimeOf(ctx, t, deadlineSec);
+  if (!knownTime(chain.blockTime) && !estimate) {
     return refused('settle_failed', 'cannot be given a time: its block and the latest block could not be read, nor its own time with DEADLINE_SEC, and a trade with no time would count in no integrity check; nothing was booked; send the settle again once the node answers');
   }
   const fields = {

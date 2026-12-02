@@ -97,6 +97,10 @@ test('a filled trade with no block time counts by its at: the last buy, in the h
   await insertTrade(db, trade({ side: 'sell', blockTime: 'soon', at: null, quoteRaw: q(1) }));
   s = await stats();
   assert.deepEqual([s.lastSellAt, s.lastTradeAt, s.tradesLastHour, s.netBuy24hQuote], [atSec(NOW), atSec(NOW), 4, 6]);
+  // Nor is Infinity, a date, a boolean or an object.
+  for (const [i, blockTime] of [Infinity, new Date(5), true, { n: 1 }].entries()) await insertTrade(db, trade({ blockTime, at: atSec(NOW - 40 - i), quoteRaw: q(1) }));
+  s = await stats();
+  assert.deepEqual([s.lastBuyAt, s.tradesLastHour, s.netBuy24hQuote], [atSec(NOW - 40), 8, 10]);
 
   // One older than the day by its at is still the last sell, and in no window.
   await db.collection('trades').deleteMany({});
