@@ -247,7 +247,7 @@ test('GET /api/performance is cached for 60 s per mode: a repeat reads neither d
     added = await insertDecision(db, { at: new Date(NOW - 10_000), mode: 'paper', versionId: 'v1.1', mid: 0.001, checks: [], outcome: 'wait', tradeId: null, error: null });
     t = NOW + 59_000;
     const cached = await request(srv.base, '/api/performance');
-    assert.deepEqual(cached.body, first.body, 'the current mode (paper) shares the cache: the same answer, its own from and to');
+    assert.deepEqual(cached.body, first.body, 'the current mode (paper) shares the cache: a repeat within that time gets the same answer, including the from and to it was measured with');
     assert.equal(measured(), reads, 'nothing measured again within 60 s');
     const shadow = await request(srv.base, '/api/performance?mode=shadow');
     assert.equal(shadow.body.mode, 'shadow', 'each mode has its own answer');

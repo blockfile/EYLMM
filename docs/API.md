@@ -1374,7 +1374,7 @@ The latest finished cycle, and the cycle running now.
 
 ### `GET /api/performance?mode=`
 
-How the agent's own fills and decisions did over the last `LEARN_WINDOW_DAYS` days (`windowDays`). `mode` is `paper`, `live` or `shadow`, and defaults to the current mode. With nothing measured it answers `0` fills and `null` means, never a 503. Each mode's answer is kept for 60 seconds: a repeat within that time gets the same answer, with its own `from` and `to`.
+How the agent's own fills and decisions did over the last `LEARN_WINDOW_DAYS` days (`windowDays`). `mode` is `paper`, `live` or `shadow`, and defaults to the current mode. With nothing measured it answers `0` fills and `null` means, never a 503. Each mode's answer is kept for 60 seconds: a repeat within that time gets the same answer, including the `from` and `to` it was measured with.
 
 ```json
 {

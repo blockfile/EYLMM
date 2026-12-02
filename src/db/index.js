@@ -28,6 +28,7 @@ async function ensureIndexes(db) {
     c('intel').createIndex({ at: -1 }), // the day's Claude spend (spentToday)
     c('decisions').createIndex({ id: 1 }, { unique: true }),
     c('decisions').createIndex({ mode: 1, versionId: 1, at: -1 }), // stage 2 spec 12: one version's decisions (shadow trials)
+    c('decisions').createIndex({ mode: 1, at: -1 }), // decisionCounts (the public performance count) matches { mode, at range }, which the index above cannot serve
     c('trades').createIndex({ id: 1 }, { unique: true }),
     c('trades').createIndex({ mode: 1, status: 1 }), // hasPendingTrade, tradeStats, resolvePendingTrades
     c('trades').createIndex({ mode: 1, blockTime: -1 }), // tradeStats' windows and last trade

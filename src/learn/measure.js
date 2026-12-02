@@ -9,6 +9,8 @@ const DUE_GRACE_SEC = 120; // the agent's swap ingest may lag the chain by a lit
 const NO_ID = { projection: { _id: 0 } };
 
 const mean = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
+// A stored amount as a BigInt: a malformed or missing one is 0n (it adds no volume), never a throw.
+const safeBig = (x) => (typeof x === 'string' && /^\d+$/.test(x) ? BigInt(x) : typeof x === 'bigint' ? x : 0n);
 const finite = (x) => typeof x === 'number' && Number.isFinite(x);
 
 // The mid after a swap: from its sqrtPriceX96 when stored (Task 6 rows), else its stage 1 priceAfter.
@@ -100,8 +102,14 @@ async function writeTradeMeasures({ db, poolInfo, nowSec, windowDays }) {
       if (m) set.markouts = m;
     }
     if (!Object.keys(set).length) continue;
-    await col.updateOne({ id: t.id }, { $set: set });
-    updated += 1;
+    // Each field is set only where it is still absent, so a value another pass wrote since the read stays.
+    let wrote = false;
+    for (const field of ['costBps', 'markouts']) {
+      if (!(field in set)) continue;
+      const res = await col.updateOne({ id: t.id, [field]: { $exists: false } }, { $set: { [field]: set[field] } });
+      if (res.modifiedCount) wrote = true;
+    }
+    if (wrote) updated += 1;
   }
   return updated;
 }
@@ -153,7 +161,7 @@ async function measureMode({ db, mode, fromSec, toSec, quoteDecimals = 18 }) {
   const pnlByState = {};
   for (const t of trades) {
     const state = stateOf(t);
-    const volume = toNum(BigInt(t.quoteRaw ?? 0), quoteDecimals);
+    const volume = toNum(safeBig(t.quoteRaw), quoteDecimals);
     const sides = (pnlByState[state] = pnlByState[state] || {});
     const row = (sides[t.side] = sides[t.side] || { n: 0, volumeQuote: 0, edgeQuote: 0, m30Quote: 0 });
     row.n += 1;

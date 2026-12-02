@@ -52,6 +52,11 @@ test('midAt: a swap without priceAfter is priced from its sqrtPriceX96', () => {
   near(midAt(swaps, 100, { tokenDecimals: 18, quoteDecimals: 18, quoteIsCurrency0: false }), 1);
 });
 
+test('midAt: with the quote as currency0 the sqrt price is inverted (sqrtPriceX96 of 2 is a raw price of 4, a mid of 0.25)', () => {
+  const swaps = [{ blockTime: 100, blockNumber: 1, logIndex: 0, sqrtPriceX96: (2n * 2n ** 96n).toString() }];
+  near(midAt(swaps, 100, { tokenDecimals: 18, quoteDecimals: 18, quoteIsCurrency0: true }), 0.25);
+});
+
 test('midAt: sqrtPriceX96 wins over priceAfter when both are stored', () => {
   const swaps = [{ blockTime: 100, blockNumber: 1, logIndex: 0, priceAfter: 7, sqrtPriceX96: (2n ** 96n).toString() }];
   near(midAt(swaps, 100, { tokenDecimals: 18, quoteDecimals: 18, quoteIsCurrency0: false }), 1);
@@ -134,6 +139,42 @@ test('writeTradeMeasures: changes only markouts and costBps of a trade', async (
   const { markouts, costBps, ...rest } = after;
   assert.ok(markouts && costBps !== undefined);
   assert.deepEqual(rest, before);
+});
+
+test('writeTradeMeasures: a trade that gains markouts or a cost between the read and the write keeps the ones it has', async () => {
+  await insertSwaps(db, [sw(990, 1), sw(1030, 1.25), sw(1250, 1.5), sw(2000, 0.75)]);
+  const a = await seedFill({ price: 1, mid: 0.8, blockTime: 1000 });
+  const b = await seedFill({ price: 1, mid: 0.8, blockTime: 1000 });
+  const theirs = { m1: 1, m5: 2, m30: 3 };
+  const trades = db.collection('trades');
+  // another writer lands its values just after this one has read the trades
+  const racing = {
+    collection: (name) => (name !== 'trades' ? db.collection(name) : new Proxy(trades, {
+      get(target, prop) {
+        const v = Reflect.get(target, prop, target);
+        if (typeof v !== 'function') return v;
+        if (prop !== 'find') return v.bind(target);
+        return (...args) => {
+          const cursor = target.find(...args);
+          return {
+            toArray: async () => {
+              const rows = await cursor.toArray();
+              await target.updateOne({ id: a.id }, { $set: { markouts: theirs } });
+              await target.updateOne({ id: b.id }, { $set: { costBps: 7 } });
+              return rows;
+            },
+          };
+        };
+      },
+    })),
+  };
+  await writeTradeMeasures({ db: racing, poolInfo, nowSec: 100000, windowDays: 30 });
+  const ra = await trades.findOne({ id: a.id });
+  assert.deepEqual(ra.markouts, theirs, 'the markouts it already had');
+  near(ra.costBps, 2500, 'its cost, which it lacked');
+  const rb = await trades.findOne({ id: b.id });
+  assert.equal(rb.costBps, 7, 'the cost it already had');
+  near(rb.markouts.m5, 5000, 'its markouts, which it lacked');
 });
 
 test('writeTradeMeasures: a trade not yet due gets its cost now and its markouts once due', async () => {
@@ -244,6 +285,18 @@ test('measureMode: fills, mean markouts, adverse selection and cost, by hand', a
   near(m.adverse.byState.volatile.meanM5, -20);
   // cost over all four fills: (30 + 10 + 50 + 20) / 4
   near(m.costBps, 27.5);
+});
+
+test('measureMode: a trade with a malformed quoteRaw adds no volume and does not abort the measurement', async () => {
+  await seedFill({ quote: 10, blockTime: 1000, markouts: { m1: 0, m5: 0, m30: 0 }, costBps: 0 });
+  const bad = await seedFill({ quote: 10, blockTime: 1100, markouts: { m1: 0, m5: 0, m30: 0 }, costBps: 0 });
+  await seedFill({ side: 'sell', quote: 5, blockTime: 1200, markouts: { m1: 0, m5: 0, m30: 0 }, costBps: 0 });
+  await db.collection('trades').updateOne({ id: bad.id }, { $set: { quoteRaw: 'abc' } });
+  const m = await measureMode({ db, mode: 'paper', fromSec: 1000, toSec: 5000 });
+  assert.equal(m.fills, 3);
+  assert.equal(m.pnlByState.calm.buy.n, 2);
+  near(m.pnlByState.calm.buy.volumeQuote, 10, 'the bad one adds nothing');
+  near(m.pnlByState.calm.sell.volumeQuote, 5);
 });
 
 test('measureMode: P&L booked to the decision\'s effective state, per side', async () => {

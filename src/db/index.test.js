@@ -84,6 +84,20 @@ test('ensureIndexes creates the learning cycles\' indexes (stage 2 spec 12)', as
   assert.ok(find(list, { status: 1, seq: -1 }), 'unfinishedCycle, latestTrackRecord: learning_cycles {status:1,seq:-1}');
 });
 
+test('decisions has a { mode, at } index, and the public performance count match examines no more documents than it returns', async () => {
+  const { db } = mongo;
+  await ensureIndexes(db);
+  assert.ok(find(await indexes(db, 'decisions'), { mode: 1, at: -1 }), 'decisions {mode:1,at:-1}');
+  const t0 = Date.UTC(2026, 11, 1);
+  await db.collection('decisions').insertMany(Array.from({ length: 500 }, (_, i) => ({
+    id: i + 1, mode: i % 2 ? 'paper' : 'live', versionId: 'v1.0', at: new Date(t0 + i * 60_000), outcome: 'wait',
+  })));
+  const match = { mode: 'paper', at: { $gte: new Date(t0 + 100 * 60_000), $lte: new Date(t0 + 199 * 60_000) } };
+  const stats = (await db.collection('decisions').find(match).explain('executionStats')).executionStats;
+  assert.equal(stats.nReturned, 50);
+  assert.ok(stats.totalDocsExamined <= stats.nReturned, `examined ${stats.totalDocsExamined} for ${stats.nReturned}`);
+});
+
 test('latestSnapshot\'s sort is served by an index, not a collection scan', async () => {
   const { db } = mongo;
   await ensureIndexes(db);
