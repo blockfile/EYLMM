@@ -11,3 +11,9 @@
 *.woff binary
 *.woff2 binary
 *.keystore binary
+*.ttf binary
+*.otf binary
+*.eot binary
+*.zip binary
+*.gz binary
+*.mp4 binary

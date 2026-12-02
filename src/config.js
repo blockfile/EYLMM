@@ -104,10 +104,12 @@ function reader(env) {
       return v;
     },
     // Express `trust proxy`, strictly: false (blank too), true, a hop count 1..32, or a comma list of
-    // IPs and CIDR ranges. Express's own keywords (loopback, uniquelocal ...) are refused on purpose.
+    // IPs and CIDR ranges; blank is 'loopback' (a same-host proxy). `loopback` is the one Express keyword
+    // accepted; the others (uniquelocal, linklocal ...) are refused on purpose.
     trustProxy(name) {
       const v = raw(name);
-      if (v === null || v.toLowerCase() === 'false') return false;
+      if (v === null || v.toLowerCase() === 'loopback') return 'loopback';
+      if (v.toLowerCase() === 'false') return false;
       if (v.toLowerCase() === 'true') return true;
       if (/^\d+$/.test(v)) {
         const n = Number(v);
@@ -116,6 +118,7 @@ function reader(env) {
       }
       const entries = v.split(',').map((s) => s.trim());
       for (const e of entries) {
+        if (e.includes('%')) fail(name, `an IPv6 zone ID is not allowed, bad entry "${e}"`);
         const [ip, prefix, ...extra] = e.split('/');
         const family = isIP(ip);
         const ok = family && !extra.length && (prefix === undefined
@@ -350,7 +353,7 @@ function loadConfig(env = {}) {
       // GET /api/stream: open streams per client address, and in all (429 past either).
       sseMaxPerIp: r.num('SSE_MAX_PER_IP', 5, INT(1)),
       sseMaxStreams: r.num('SSE_MAX_STREAMS', 200, INT(1)),
-      // Express `trust proxy`: which hops' X-Forwarded-For to believe. Off unless set.
+      // Express `trust proxy`: which hops' X-Forwarded-For to believe. Default: a loopback proxy.
       trustProxy: r.trustProxy('API_TRUST_PROXY'),
     },
     send: {

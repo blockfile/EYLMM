@@ -39,7 +39,7 @@ test('the minimal env gives every default of the shared config shape', () => {
     model: 'claude-opus-5-5', everyMin: 10, minGapSec: 120, minConfidence: 0.5, timeoutMs: 60000,
     dailyBudgetUsd: 10, priceInPerMtok: 4, priceOutPerMtok: 20, volHigh: 0.03, thinImpactBps: 100, trendPct: 10,
   });
-  assert.deepEqual(c.api, { port: 3200, corsOrigins: [], operatorApiKey: null, publicRatePerMin: 120, sseMaxPerIp: 5, sseMaxStreams: 200, trustProxy: false });
+  assert.deepEqual(c.api, { port: 3200, corsOrigins: [], operatorApiKey: null, publicRatePerMin: 120, sseMaxPerIp: 5, sseMaxStreams: 200, trustProxy: 'loopback' });
   assert.deepEqual(c.send, { perMin: 9, gapMs: 6500, approvalsPerMin: 4, transfersPerMin: 9, receiptPollMs: 750, receiptTimeoutMs: 180000 });
 });
 
@@ -95,7 +95,7 @@ test('each env name sets its leaf', () => {
     model: 'claude-test', everyMin: 5, minGapSec: 60, minConfidence: 0.7, timeoutMs: 30000,
     dailyBudgetUsd: 2.5, priceInPerMtok: 3, priceOutPerMtok: 15, volHigh: 0.05, thinImpactBps: 150, trendPct: 8,
   });
-  assert.deepEqual(c.api, { port: 8080, corsOrigins: ['https://a.example', 'https://b.example'], operatorApiKey: 'op-key-0123456789abcdefghij', publicRatePerMin: 60, sseMaxPerIp: 3, sseMaxStreams: 50, trustProxy: false });
+  assert.deepEqual(c.api, { port: 8080, corsOrigins: ['https://a.example', 'https://b.example'], operatorApiKey: 'op-key-0123456789abcdefghij', publicRatePerMin: 60, sseMaxPerIp: 3, sseMaxStreams: 50, trustProxy: 'loopback' });
   assert.deepEqual(c.send, { perMin: 8, gapMs: 7000, approvalsPerMin: 3, transfersPerMin: 5, receiptPollMs: 500, receiptTimeoutMs: 120000 });
 });
 
@@ -332,15 +332,16 @@ test('learn: a LEARN_RANGE_* that is unknown, boolean, malformed or outside the 
   bad('LEARN_RANGE_SIZE_SCALE', '0,1', '0,1 is not inside the built-in range 0.1,1');
 });
 
-test('API_TRUST_PROXY: false by default, and strictly one of false, true, a hop count or IPs and CIDRs', () => {
-  assert.equal(load().api.trustProxy, false);
-  assert.equal(load({ API_TRUST_PROXY: '' }).api.trustProxy, false);
+test('API_TRUST_PROXY: loopback by default, and strictly one of false, true, a hop count or IPs and CIDRs, no zone IDs', () => {
+  assert.equal(load().api.trustProxy, 'loopback');
+  assert.equal(load({ API_TRUST_PROXY: '' }).api.trustProxy, 'loopback');
+  assert.equal(load({ API_TRUST_PROXY: 'Loopback' }).api.trustProxy, 'loopback');
   assert.equal(load({ API_TRUST_PROXY: 'false' }).api.trustProxy, false);
   assert.equal(load({ API_TRUST_PROXY: 'TRUE' }).api.trustProxy, true);
   assert.equal(load({ API_TRUST_PROXY: '1' }).api.trustProxy, 1);
   assert.equal(load({ API_TRUST_PROXY: '32' }).api.trustProxy, 32);
   assert.deepEqual(load({ API_TRUST_PROXY: '127.0.0.1, 10.0.0.0/8,::1,fd00::/8' }).api.trustProxy, ['127.0.0.1', '10.0.0.0/8', '::1', 'fd00::/8']);
-  for (const bad of ['0', '33', '-1', '1.5', 'yes', 'loopback', 'abc', '10.0.0.0/33', '::1/129', '999.1.1.1', '10.0.0.0/', '10.0.0.0/8/8', '127.0.0.1,', '127.0.0.1,,::1', '10.0.0.0/-1']) {
+  for (const bad of ['0', '33', '-1', '1.5', 'yes', 'uniquelocal', 'linklocal', 'abc', 'fe80::1%eth0', '10.0.0.1,fe80::1%25', '10.0.0.0/33', '::1/129', '999.1.1.1', '10.0.0.0/', '10.0.0.0/8/8', '127.0.0.1,', '127.0.0.1,,::1', '10.0.0.0/-1']) {
     throwsFor({ API_TRUST_PROXY: bad }, /API_TRUST_PROXY/);
   }
 });

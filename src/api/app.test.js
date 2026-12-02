@@ -43,7 +43,7 @@ test('CORS exposes retry-after so a browser can read a rate-limit wait', async (
   });
 });
 
-test('req.ip follows API_TRUST_PROXY: the connection by default, X-Forwarded-For when its hop is trusted', async () => {
+test('req.ip follows API_TRUST_PROXY: a loopback proxy by default, X-Forwarded-For when its hop is trusted', async () => {
   const ipOf = async (env, xff) => {
     const operator = express.Router();
     operator.get('/ip', (req, res) => res.json({ ip: req.ip }));
@@ -52,8 +52,8 @@ test('req.ip follows API_TRUST_PROXY: the connection by default, X-Forwarded-For
     return ip;
   };
   const xff = '203.0.113.9';
-  assert.match(await ipOf({}, xff), /127\.0\.0\.1$/, 'off by default: a forged header is ignored');
-  assert.equal(await ipOf({ API_TRUST_PROXY: 'false' }, xff), await ipOf({}, xff));
+  assert.equal(await ipOf({}, xff), xff, 'default: a loopback peer is a proxy, its header is believed');
+  assert.match(await ipOf({ API_TRUST_PROXY: 'false' }, xff), /127\.0\.0\.1$/, 'false ignores a forged header');
   assert.equal(await ipOf({ API_TRUST_PROXY: '1' }, xff), xff);
   assert.equal(await ipOf({ API_TRUST_PROXY: 'true' }, xff), xff);
   assert.equal(await ipOf({ API_TRUST_PROXY: '127.0.0.1,::1' }, xff), xff);
