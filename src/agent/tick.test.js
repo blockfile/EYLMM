@@ -468,6 +468,74 @@ test('s1b-36: a funding collect that lands after its cycle stopped is booked by 
   assert.equal((await getPortfolio(db, 'live')).fundingQuote, 2, 'booked once');
 });
 
+// M2 (Task 4 fix round 1): a funding send step 2 leaves unsettled may land before step 3 reads the
+// wallet. The world moves the money when it takes the send (a held receipt is still to come), so the
+// next tick's wallet read is exactly that. Each test: tick 1 funds (its send held), tick 2 values the
+// wallet with the send unsettled, then the send lands and tick 3's recovery books it.
+const LIVE_FUND_ENV = { ...FUND_ENV, LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner };
+const holdFirst = (match) => {
+  const held = { hash: null };
+  held.onSend = (rec) => {
+    if (held.hash || !match(rec)) return null;
+    held.hash = rec.hash;
+    return { receipt: false };
+  };
+  return held;
+};
+const near = (x, want, what) => assert.ok(Math.abs(x - want) < 1e-9, `${what} ${x}, expected ${want}`);
+
+test('M2: a funding return that leaves the wallet before it is booked sets no kill and no daily-loss pause', async () => {
+  const held = holdFirst((rec) => String(rec.tx.to).toLowerCase() === W.owner.toLowerCase());
+  // A cap of 500: the 1002 after the collect sweeps 502 to the owner, half the capital.
+  const a = await agentFor({ env: { ...LIVE_FUND_ENV, AI_MAX_CAPITAL_QUOTE: '500' }, world: { ...FUND_WORLD, onSend: held.onSend }, switches: { swaps: true, funding: true } });
+  a.world.setHype(trading.address, 1000n * E18);
+  await lock(a);
+  await a.agent.tick();
+  const f = await db.collection('funding').findOne();
+  assert.equal(f.status, 'running', 'the return may still land');
+  assert.equal(f.toOwnerRaw, String(502n * E18));
+  a.clock.advance(5000);
+  await a.agent.tick();
+  let state = await getState(db, a.config);
+  assert.equal(state.kill, null, 'not killed on a capital the return has left before it is booked');
+  assert.ok(!(state.pauses && state.pauses.daily_loss), 'no daily-loss pause either');
+  let live = await getPortfolio(db, 'live');
+  near(live.peakCapitalQuote, 1002, 'peak');
+  near(live.dayStartCapitalQuote, 1002, 'day start');
+  a.world.land(held.hash);
+  a.clock.advance(5000);
+  await a.agent.tick();
+  state = await getState(db, a.config);
+  assert.equal(state.kill, null);
+  assert.ok(!(state.pauses && state.pauses.daily_loss));
+  live = await getPortfolio(db, 'live');
+  near(live.fundingQuote, -500, 'funding');
+  near(live.peakCapitalQuote, 500, 'peak, once the return is booked');
+  near(live.dayStartCapitalQuote, 500, 'day start, once the return is booked');
+});
+
+test('M2: a collect that reaches the wallet before it is booked does not raise the stored peak', async () => {
+  const COLLECT = SPLITTER.getFunction('collect').selector;
+  const held = holdFirst((rec) => String(rec.tx.data).startsWith(COLLECT));
+  const a = await agentFor({ env: LIVE_FUND_ENV, world: { ...FUND_WORLD, onSend: held.onSend }, switches: { swaps: true, funding: true } });
+  a.world.setHype(trading.address, 1000n * E18);
+  await lock(a);
+  await a.agent.tick();
+  assert.equal((await db.collection('funding').findOne()).status, 'running', 'the collect may still land');
+  a.clock.advance(5000);
+  await a.agent.tick();
+  let live = await getPortfolio(db, 'live');
+  near(live.peakCapitalQuote, 1000, 'peak while the collect is not booked');
+  near(live.dayStartCapitalQuote, 1000, 'day start while the collect is not booked');
+  a.world.land(held.hash);
+  a.clock.advance(5000);
+  await a.agent.tick();
+  live = await getPortfolio(db, 'live');
+  near(live.fundingQuote, 2, 'funding');
+  near(live.peakCapitalQuote, 1002, 'peak: the collect counted once');
+  near(live.dayStartCapitalQuote, 1002, 'day start');
+});
+
 test('every live send context, trading and fee, is behind the allowlist: a transaction off it is refused before signing', async () => {
   const a = await agentFor({
     env: { LIVE_SWAPS_ALLOWED: 'true', LIVE_FUNDING_ALLOWED: 'true', FUNDING_MODE: 'recipient', AI_MAX_CAPITAL_QUOTE: '1000000', OWNER_ADDRESS: W.owner },
