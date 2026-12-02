@@ -5,7 +5,7 @@ require('dotenv').config();
 const Anthropic = require('@anthropic-ai/sdk');
 const { loadConfig } = require('./src/config');
 const { loadWallets } = require('./src/wallets');
-const { createLog } = require('./src/log');
+const { createLog, exitOnFailure } = require('./src/log');
 const { connect, ensureIndexes } = require('./src/db');
 const { createRpc } = require('./src/rpc/client');
 const { createSendContext } = require('./src/send/context');
@@ -52,10 +52,4 @@ async function main() {
   }
 }
 
-main().then(
-  () => process.exit(0),
-  (err) => {
-    process.stderr.write(`ELYMM agent stopped: ${err.message}\n`);
-    process.exit(1); // pm2 restarts it
-  },
-);
+main().then(() => process.exit(0), exitOnFailure('agent')); // pm2 restarts it on a failure

@@ -83,4 +83,15 @@ function createLog({ name, level = 'info', write = (line) => process.stdout.writ
   return { debug: at('debug'), info: at('info'), warn: at('warn'), error: at('error') };
 }
 
-module.exports = { createLog, LEVELS, redactText };
+// What an entry file (agent.js, server.js, learner.js) does when its main() fails: one line to
+// stderr, `ELYMM <what> stopped: <message>`, the message redacted as a log line is (a driver or
+// RPC error can carry a URL with its API key; final review of stage 2.1, item 6), then exit 1, and
+// pm2 restarts it. → the handler for main()'s rejection. `stderr` and `exit` are for tests.
+function exitOnFailure(what, { stderr = process.stderr, exit = process.exit } = {}) {
+  return (err) => {
+    stderr.write(`ELYMM ${what} stopped: ${redactText((err && err.message) || String(err))}\n`);
+    exit(1);
+  };
+}
+
+module.exports = { createLog, LEVELS, redactText, exitOnFailure };

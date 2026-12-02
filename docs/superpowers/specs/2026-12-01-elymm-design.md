@@ -481,7 +481,7 @@ Indexes are created at startup.
   - A throw while settling (the database, the booking) never leaves `applyCommands`. It is logged, the command is rejected `settle_failed`, and the commands queued behind it (a kill) still apply.
 - **Lock lost.** If the lease can't be renewed, the agent stops trading at once and exits non-zero. pm2 restarts it.
 - **Restart after a hard crash.** The dead agent's lease is still stored. On start, the agent waits until it has been over for 5 s, looking again every 5 s, and then takes the lock. If another agent keeps renewing it for two leases (120 s), it gives up with a clear error.
-- **Logs.** One line per tick at debug level; decisions, trades, refusals and errors at info and above. No key material is ever logged.
+- **Logs.** One line per tick at debug level; decisions, trades, refusals and errors at info and above. No key material is ever logged. The line each process prints to stderr as it stops on an error (`ELYMM agent stopped: …`, and the same for the API and the learner) is redacted as a log line is: a URL keeps only its scheme and host, and a key-like hex is removed (final review of stage 2.1, item 6).
 
 ## 11. Testing
 

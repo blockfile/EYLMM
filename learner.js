@@ -226,13 +226,8 @@ async function main() {
 }
 
 if (require.main === module) {
-  main().then(
-    () => process.exit(0),
-    (err) => {
-      process.stderr.write(`ELYMM learner stopped: ${err.message}\n`);
-      process.exit(1); // pm2 restarts it
-    },
-  );
+  const { exitOnFailure } = require('./src/log');
+  main().then(() => process.exit(0), exitOnFailure('learner')); // pm2 restarts it on a failure
 }
 
 module.exports = { createLearner, LEASE_MS, LOOP_MS, RENEW_MS, TRIALS_MS, LOCK_ID };

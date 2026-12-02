@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createLog } = require('./log');
+const { createLog, exitOnFailure } = require('./log');
 
 function capture(level) {
   const lines = [];
@@ -129,4 +129,18 @@ test('an allowlisted name holding a container shows it only when every leaf is a
   const { log: l2, lines: out } = capture('info');
   l2.info('y', { corpusTokens: [addr, addr], tokens: { a: 1, b: '5', c: false } });
   assert.ok(out[0].includes(`"corpusTokens":["${addr}","${addr}"]`) && out[0].includes('"tokens":{"a":1,"b":"5","c":false}'), out[0]);
+});
+
+// Final review of stage 2.1, item 6: the entry files' last line went to stderr with a raw err.message,
+// past the log's redaction. A driver or RPC error can carry a URL with its API key.
+test('exitOnFailure: the line an entry file prints as it stops is redacted as a log line is, and it exits 1', () => {
+  const written = [];
+  const exits = [];
+  const key = `0x${'ab'.repeat(32)}`;
+  exitOnFailure('agent', { stderr: { write: (s) => written.push(s) }, exit: (n) => exits.push(n) })(new Error(`request to https://node.example/v2/KEY123?apikey=s3 failed; private key ${key}`));
+  assert.deepEqual(exits, [1]);
+  assert.deepEqual(written, ['ELYMM agent stopped: request to https://node.example failed; private key [redacted]\n']);
+  const other = [];
+  exitOnFailure('API', { stderr: { write: (s) => other.push(s) }, exit: () => {} })('not an Error');
+  assert.deepEqual(other, ['ELYMM API stopped: not an Error\n']);
 });

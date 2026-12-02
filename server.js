@@ -3,7 +3,7 @@
 // a sender, and writes only operator commands.
 require('dotenv').config();
 const { loadConfig } = require('./src/config');
-const { createLog } = require('./src/log');
+const { createLog, exitOnFailure } = require('./src/log');
 const { connect, ensureIndexes } = require('./src/db');
 const { createApp } = require('./src/api/app');
 
@@ -24,7 +24,4 @@ async function main() {
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
-main().catch((err) => {
-  process.stderr.write(`ELYMM API stopped: ${err.message}\n`);
-  process.exit(1);
-});
+main().catch(exitOnFailure('API'));
