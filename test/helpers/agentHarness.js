@@ -47,7 +47,7 @@ async function warmHistory(db, world, clock) {
   const head = world.head();
   const docs = [3, 2, 1].map((k) => ({
     at: new Date(clock.now() - k * 60_000), blockNumber: head - 60 * k, blockTime: world.timeOf(head) - 60 * k, mid: s.mid,
-    tick: s.tick, activeLiquidity: String(s.activeLiquidity), seeded: true,
+    tick: world.tick(), activeLiquidity: String(s.activeLiquidity), seeded: true,
   }));
   await db.collection('snapshots').insertMany(docs);
 }

@@ -269,3 +269,18 @@ test('item 6.7: ?limit= takes only 1 to 3 digits: 1e2, 0x10 and " 5" are 400', a
   for (const v of ['1e2', '0x10', '%205', '5.0', '-1']) assert.equal((await get(`/api/decisions?limit=${v}`)).status, 400, v);
   assert.equal((await get('/api/decisions?limit=5')).status, 200);
 });
+
+test('GET /api/swaps: a swap OURS_ADDRESS marked ours is served as not ours: only the trading address\'s swaps are ours (Plan ruling 18, Task 12 review)', async () => {
+  const { insertSwaps } = require('../db/swaps');
+  const doc = { txHash: hash(99), logIndex: 0, blockNumber: 1, blockTime: 1, trader: STRANGER.toLowerCase(), side: 'buy', quoteRaw: '1', tokenRaw: '1', quote: 1e-18, token: 1e-18, priceAfter: 0.001, feeRaw: null, protocolPartRaw: null, ours: true, oursBy: 'ours_address' };
+  await insertSwaps(db, [doc]);
+  try {
+    const all = await get('/api/swaps?limit=200');
+    const served = all.body.items.find((s) => s.txHash === hash(99));
+    assert.ok(served);
+    assert.equal(served.ours, false);
+    assert.ok(all.body.items.some((s) => s.ours === true), 'the trading address\'s swap is still ours');
+  } finally {
+    await db.collection('swaps').deleteMany({ txHash: hash(99) });
+  }
+});

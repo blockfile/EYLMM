@@ -418,3 +418,14 @@ test('a band book that cannot be valued leaves the tick without a valuation: no 
   assert.equal(a.log.lines.filter((l) => /not valued this tick: own band #9 unknown/.test(l.message)).length, 1, 'the why, once for the episode (the runtime has loaded)');
   assert.ok((await getState(db, a.config)).bands.unvaluedSince);
 });
+
+test('the seeded history carries the pool\'s own tick, the one the agent\'s first snapshot reads (Task 12 review, Minor 3)', async () => {
+  const a = await agentFor();
+  await lock(a);
+  await a.agent.tick();
+  const seeded = await db.collection('snapshots').find({ seeded: true }).toArray();
+  const own = await db.collection('snapshots').findOne(NOT_SEEDED);
+  assert.equal(seeded.length, 3);
+  assert.ok(Number.isInteger(own.tick));
+  assert.deepEqual(seeded.map((s) => s.tick), [own.tick, own.tick, own.tick]);
+});

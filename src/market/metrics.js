@@ -3,8 +3,15 @@
 // Market metrics over trailing windows of block time (spec section 3). Pure.
 const WINDOWS = Object.freeze({ w5m: 300, w15m: 900, w1h: 3600, w24h: 86400 });
 
+// How a swap became ours (stage 3, Plan ruling 18): the trading address's own swap, or one that
+// OURS_ADDRESS marked on a key-less instance (the live wallet's: the band code reads `ours` for its
+// fees and crosses). Our volume, our share, and what Claude and the public API call ours are the
+// trading address's swaps only. A swap stored before stage 3 has no mark: the trading address made it.
+const OURS_BY = Object.freeze({ trading: 'trading', oursAddress: 'ours_address' });
+const ownTrade = (swap) => Boolean(swap && swap.ours === true && swap.oursBy !== OURS_BY.oursAddress);
+
 function isOurs(swap, ourAddress) {
-  if (swap.ours === true) return true;
+  if (ownTrade(swap)) return true;
   return Boolean(ourAddress && swap.trader && swap.trader.toLowerCase() === ourAddress.toLowerCase());
 }
 
@@ -111,4 +118,4 @@ function keepSince(points, cutoffSec) {
   return sorted.slice(Math.max(0, i - 1));
 }
 
-module.exports = { computeMetrics, volatilityOf, keepSince, WINDOWS };
+module.exports = { computeMetrics, volatilityOf, keepSince, WINDOWS, OURS_BY, ownTrade };

@@ -118,3 +118,16 @@ test('N3: returns counts the adjacent one-minute returns in a window; a gap betw
   assert.equal(computeMetrics({ snapshots: [at(140), at(80), at(20)], nowSec: now }).w15m.returns, 2);
   assert.equal(computeMetrics({ snapshots: [at(260), at(140), at(80), at(20)], nowSec: now }).w15m.returns, 2);
 });
+
+test('our share counts only swaps the trading address made ours: an OURS_ADDRESS mark is the pool\'s volume, not ours (Plan ruling 18, Task 12 review)', () => {
+  const swaps = [
+    swap(10, 'buy', 30, A),
+    swap(20, 'sell', 40, US, { ours: true, oursBy: 'ours_address' }),
+    swap(30, 'buy', 20, B, { ours: true, oursBy: 'trading' }),
+    swap(40, 'buy', 10, B, { ours: true }), // stored before stage 3: the trading address's mark
+  ];
+  const m = computeMetrics({ swaps, snapshots: [], nowSec: NOW });
+  assert.equal(m.w5m.ourVolQuote, 30);
+  close(m.w5m.ourShare, 0.3);
+  assert.equal(computeMetrics({ swaps: [swaps[1]], snapshots: [], nowSec: NOW }).w5m.ourShare, 0);
+});

@@ -475,6 +475,8 @@ function liveWorld(opts = {}) {
     quoteAddr,
     head,
     timeOf: (n) => t0 + (n - BASE),
+    // The pool's tick as poolView and the Swap logs give it: the `tick` option, else its price's.
+    tick: () => tickNow(),
     setMid: (m) => { s.mid = m; },
     setLp: ({ stage, lpFee, poolLpFee }) => {
       if (stage !== undefined) s.stage = stage;

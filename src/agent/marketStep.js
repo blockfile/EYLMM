@@ -2,7 +2,7 @@
 const { readPool, readBalances, quoteExactInAt } = require('../market/pool');
 const { probeDepth } = require('../market/depth');
 const { ingestSwaps } = require('../market/ingest');
-const { computeMetrics, keepSince } = require('../market/metrics');
+const { computeMetrics, keepSince, OURS_BY } = require('../market/metrics');
 const { detectAnomalies } = require('../market/anomalies');
 const { toRaw } = require('../market/price');
 const { classifyByRules, depthMaxAgeSec } = require('../intel/rules');
@@ -12,6 +12,7 @@ const { buildSummary } = require('../intel/summary');
 const { updateRef } = require('../engine/reference');
 const { newPortfolio, valuation, rollDay, rollTrading, utcDay } = require('../exec/portfolio');
 const { openingTickOf } = require('../bands/ladder');
+const { NO_USABLE_PRICE } = require('../bands/valueBook');
 const { patchState } = require('../db/state');
 const { emitEvent } = require('../db/events');
 const { insertSnapshot, latestSnapshot, snapshotsSince, insertAnomalies, liveAnomalies } = require('../db/market');
@@ -79,13 +80,17 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
   }
 
   // Step 9's band book (stage 3 spec §A8.6). valueBook answers a book it cannot value ({ ok: false,
-  // why }: its 60 s alert and 600 s removal run inside it); its one throw, a read with no usable price
-  // (nothing can be valued without one), is an unvalued book here too, never a failed tick.
+  // why }: its 60 s alert and 600 s removal run inside it). Its one throw, a read with no usable price
+  // (NO_USABLE_PRICE: nothing can be valued without one), is an unvalued book here too, never a failed
+  // tick. Anything else that escapes it (its own state write failing, say) is unvalued as well, but
+  // no 600 s rule reaches it: it is logged as an error on every tick.
   async function bookOf(args) {
     try {
       return await bands.valueBook(args);
     } catch (err) {
-      return { ok: false, why: `the band book could not be valued: ${err.message}` };
+      const why = `the band book could not be valued: ${err.message}`;
+      if (!err || err.code !== NO_USABLE_PRICE) log.error(`${why}; the ${args.mode} row is not valued, and no 600 s rule reaches this failure`);
+      return { ok: false, why };
     }
   }
 
@@ -165,14 +170,16 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     // again (`reread`), and a swap stored twice is stored once (insertSwaps).
     // Stage 3 (re-review N8, Plan ruling 18): a key-less paper instance may name the live trading
     // wallet (OURS_ADDRESS), so its swaps are marked ours (their fees are left out of paper bands,
-    // their crosses reported only). Only at ingest: metrics keep the trading address.
+    // their crosses reported only). Only at ingest, and the mark says how (oursBy): metrics, Claude's
+    // input and the public API count as ours only the trading address's swaps.
     const ourAddress = tradingAddress || config.bands.oursAddress;
+    const oursBy = tradingAddress ? OURS_BY.trading : OURS_BY.oursAddress;
     let newSwaps = [];
     let cursor = state.ingestCursor;
     const fromBlock = cursor === null || cursor === undefined ? read.blockNumber : cursor + 1;
     if (fromBlock <= read.blockNumber) {
       try {
-        const ing = await ingestSwaps({ rpc: readRpc, db, poolInfo, ourAddress, fromBlock, toBlock: read.blockNumber });
+        const ing = await ingestSwaps({ rpc: readRpc, db, poolInfo, ourAddress, oursBy, fromBlock, toBlock: read.blockNumber });
         const keyOf = (s) => `${s.txHash}:${s.logIndex}`;
         newSwaps = ing.swaps.filter((s) => !reread.has(keyOf(s)));
         cursor = Math.min(ing.cursor, read.blockNumber - 1);
@@ -319,9 +326,10 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
         portfolio = rolled.portfolio;
         if (rolled.closedDay) await upsertDaily(db, mode, rolled.closedDay);
         // The trading part's measure and baselines, on every valuation (R1): after valueBook (whose
-        // landings' band gas this scales out) and before the loss limits.
+        // landings' band gas this scales out), before the re-baselines (a resume's, a probation's
+        // start: they set the measure exactly) and the loss limits.
         portfolio = rollTrading(portfolio, { day: utcDay(nowMs), measureQuote: val.tradingMeasureQuote, hasBook: valued.hasBook });
-        rb = await rebaseline({ state, mode, portfolio, val, nowMs });
+        rb = await rebaseline({ state, mode, portfolio, val, nowMs, hasBook: valued.hasBook });
         portfolio = rb.portfolio;
       }
       // While a live trade is pending, the wallet already shows what its fill will book when it
@@ -349,7 +357,9 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
       } catch (err) {
         log.error(`the band book's documents could not be written (the row is saved; the next valuation writes them again): ${err.message}`);
       }
-      if (!holdBaselines) rollbackEffects = await lossLimits({ state, mode, portfolio, val, nowMs, hasBook: valued.hasBook });
+      // The loss limits keep the trading part's new trips on the row, saving it again: `portfolio` is
+      // then the row as stored, which the band step books onto.
+      if (!holdBaselines) ({ rollbackEffects, portfolio } = await lossLimits({ state, mode, portfolio, val, nowMs, hasBook: valued.hasBook }));
     }
 
     // 10. The snapshot and the tick event. `effective` and `valuation` are kept for the API.

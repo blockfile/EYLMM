@@ -11,6 +11,7 @@ const { newPortfolio, bandsOf } = require('../exec/portfolio');
 const { toQuantity } = require('ethers');
 const { ROUTER } = require('../montra/abi');
 const { readPool } = require('../market/pool');
+const { NO_USABLE_PRICE } = require('../bands/valueBook');
 const { sqrtAtTick, tickAtSqrt, liquidityForAmount0 } = require('../market/v4math');
 const { baselineParams, strategyOf } = require('../strategy/params');
 const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
@@ -32,7 +33,7 @@ test.after(async () => { await mongo.stop(); });
 
 // One market step on a fresh fake chain, a minute in (so the cursor can sit blocks behind the head).
 // `wrap(runtime, calls)` may replace runtime methods; `calls` records valueBook and lossLimits in order.
-async function stepFor({ env = {}, world: worldOpts = {}, wrap = null, tradingAddress = null } = {}) {
+async function stepFor({ env = {}, world: worldOpts = {}, wrap = null, tradingAddress = null, anthropicClient = null } = {}) {
   const clock = fakeClock(Date.parse(`${DAY}T12:00:00Z`));
   const world = liveWorld({ now: clock.now, ...worldOpts });
   clock.advance(60_000);
@@ -50,7 +51,7 @@ async function stepFor({ env = {}, world: worldOpts = {}, wrap = null, tradingAd
   const bands = wrap ? wrap(recorded, calls) : recorded;
   const effects = createLimitEffects({ db, config, log, now: clock.now });
   const lossLimits = async (args) => { calls.push(['lossLimits', args]); return effects.lossLimits(args); };
-  const step = createMarketStep({ config, db, readRpc: world.rpc, anthropicClient: null, now: clock.now, log, tradingAddress, rebaseline: effects.rebaseline, lossLimits, bands });
+  const step = createMarketStep({ config, db, readRpc: world.rpc, anthropicClient, now: clock.now, log, tradingAddress, rebaseline: effects.rebaseline, lossLimits, bands });
   step.setPool(poolInfo);
   await step.seedHistory();
   const strategy = { id: 'v1.0', view: strategyOf(baselineParams(config)) };
@@ -162,7 +163,8 @@ test('a post the stored cursor alone could not prove has landed: with step 4 stu
 });
 
 test('a read no price can be valued from (valueBook throws) leaves the row unvalued: no loss limits, no save, and a snapshot with valuation null (Task 12 amendment, Plan ruling 16)', async () => {
-  const a = await stepFor({ wrap: (b) => ({ ...b, valueBook: async () => { throw new Error('valueBook: the read has no usable price (0)'); } }) });
+  const noPrice = () => Object.assign(new Error('valueBook: the read has no usable price (0)'), { code: NO_USABLE_PRICE });
+  const a = await stepFor({ wrap: (b) => ({ ...b, valueBook: async () => { throw noPrice(); } }) });
   const row = bookRow();
   await savePortfolio(db, 'paper', row);
   const m = await a.market();
@@ -176,6 +178,17 @@ test('a read no price can be valued from (valueBook throws) leaves the row unval
   assert.deepEqual(strip_(await getPortfolio(db, 'paper')), strip_(row), 'the row is not saved');
   assert.equal(warned(a.log, /no usable price/).length, 1);
   assert.equal((await getState(db, a.config)).ingestCursor, m.read.blockNumber - 1, 'the rest of the tick goes on');
+});
+
+test('any other throw out of valueBook is unvalued too, and logged as an error on every tick (Task 12 review, Minor 1)', async () => {
+  const a = await stepFor({ wrap: (b) => ({ ...b, valueBook: async () => { throw new Error('emitStatus down'); } }) });
+  await savePortfolio(db, 'paper', bookRow());
+  const m = await a.market();
+  assert.deepEqual([m.val, m.bandsUnvalued, m.snapshot.valuation], [null, true, null]);
+  a.clock.advance(5000);
+  await a.market();
+  assert.equal(a.log.lines.filter((l) => l.level === 'error' && /emitStatus down/.test(l.message)).length, 2, 'every tick: no 600 s rule reaches it');
+  assert.equal(lossCall(a.calls), undefined);
 });
 
 test('a book valueBook answers unvalued ({ ok: false, why }) is logged with its why once per episode, and again in the next one (Task 12 amendment)', async () => {
@@ -303,9 +316,12 @@ test('OURS_ADDRESS marks a key-less instance\'s swaps by that address ours, and 
   a.world.externalSwap({ trader: OURS, side: 'buy', quote: 5 });
   a.world.externalSwap({ trader: '0xb0b0000000000000000000000000000000000b0b', side: 'sell', quote: 5 });
   a.clock.advance(3000);
-  await a.market();
-  const stored = await db.collection('swaps').find({}, { projection: { _id: 0, trader: 1, ours: 1 } }).toArray();
-  assert.deepEqual(stored.map((s) => [s.trader, s.ours]), [[OURS, true], ['0xb0b0000000000000000000000000000000000b0b', false]]);
+  const m = await a.market();
+  const stored = await db.collection('swaps').find({}, { projection: { _id: 0, trader: 1, ours: 1, oursBy: 1 } }).toArray();
+  assert.deepEqual(stored.map((s) => [s.trader, s.ours, s.oursBy]), [[OURS, true, 'ours_address'], ['0xb0b0000000000000000000000000000000000b0b', false, undefined]]);
+  // Plan ruling 18 (Task 12 review): only the ingest marks it; metrics keep the trading address.
+  assert.ok(m.snapshot.metrics.w5m.poolVolQuote > 0);
+  assert.deepEqual([m.snapshot.metrics.w5m.ourShare, m.snapshot.metrics.w5m.ourVolQuote], [0, 0], 'the live wallet\'s volume is not our volume here');
   assert.equal(detect.length, 1);
   assert.equal(detect[0].tradingKey, false, 'reported only: no trading key');
   assert.deepEqual(detect[0].swaps.filter((s) => s.ours).map((s) => s.trader), [OURS]);
@@ -316,10 +332,27 @@ test('OURS_ADDRESS marks a key-less instance\'s swaps by that address ours, and 
   await k.market();
   k.clock.advance(2000);
   k.world.externalSwap({ trader: OURS, side: 'buy', quote: 5 });
+  k.world.externalSwap({ trader: KEY_ADDRESS, side: 'sell', quote: 5 });
   k.clock.advance(3000);
-  await k.market();
-  assert.deepEqual((await db.collection('swaps').find().toArray()).map((s) => s.ours), [false], 'OURS_ADDRESS is read only without a trading key');
-  assert.equal(detect.length, 0, 'no ours swap: no detection');
+  const mk = await k.market();
+  assert.deepEqual((await db.collection('swaps').find().sort({ logIndex: 1 }).toArray()).map((s) => [s.ours, s.oursBy]), [[false, undefined], [true, 'trading']], 'OURS_ADDRESS is read only without a trading key');
+  assert.ok(mk.snapshot.metrics.w5m.ourShare > 0, 'the trading address\'s swaps are our volume');
+  assert.equal(detect.length, 1);
+  assert.equal(detect[0].tradingKey, true);
+});
+
+test('Claude\'s input reads an OURS_ADDRESS swap as not ours, in its swaps and its metrics (Plan ruling 18, Task 12 review)', async () => {
+  const { fakeAnthropic, okReply } = require('../../test/helpers/fakeAnthropic');
+  const client = fakeAnthropic([okReply()]);
+  const a = await stepFor({ env: { OURS_ADDRESS: OURS, ANTHROPIC_API_KEY: 'test-key' }, anthropicClient: client });
+  a.world.externalSwap({ trader: OURS, side: 'buy', quote: 5 });
+  await a.market(); // the first read ingests the head block, then asks Claude
+  for (let i = 0; i < 2000 && !(await db.collection('events').countDocuments({ type: 'intel' })); i += 1) await new Promise((r) => setImmediate(r));
+  const intel = await db.collection('intel').findOne();
+  assert.ok(intel, 'Claude was asked');
+  assert.equal((await db.collection('swaps').findOne()).ours, true, 'the band code still sees it ours');
+  assert.deepEqual(intel.input.summary.swaps.map((w) => w.ours), [false]);
+  assert.equal(intel.input.summary.metrics.w5m.ourShare, 0);
 });
 
 test('a detection that throws is logged and the tick goes on', async () => {
@@ -335,3 +368,37 @@ test('a detection that throws is logged and the tick goes on', async () => {
 
 // A row without Mongo's _id and the save's own time (savePortfolio sets updatedAt), for comparisons.
 function strip_(p) { const { _id, updatedAt, ...rest } = p || {}; return rest; }
+
+test('the probation\'s first valuation re-baselines the trading part to its measure: a drawdown from before it rolls nothing back (Task 12 review, Important 2)', async () => {
+  const a = await stepFor();
+  // The trading part is 25% under its peak (800 → 600), the total flat; a new version is on probation.
+  await savePortfolio(db, 'paper', { ...bookRow(), trading: { day: DAY, dayStartCapitalQuote: 600, peakCapitalQuote: 800 } });
+  const until = new Date(a.clock.now() + 86_400_000);
+  await patchState(db, { strategy: { activeId: 'v1.3', shadowId: 'v1.2', shadowStartedAt: new Date(a.clock.now()), probation: { previousId: 'v1.2', until } } });
+  const m = await a.market();
+  assert.deepEqual(m.rollbackEffects, []);
+  assert.equal((await getState(db, a.config)).strategy.rollbackDue, undefined);
+  const p = await getPortfolio(db, 'paper');
+  assert.deepEqual([p.trading.dayStartCapitalQuote, p.trading.peakCapitalQuote, p.trading.probation], [600, 600, `v1.3@${until.toISOString()}`]);
+  // A loss of its own then makes the rollback due, once.
+  await savePortfolio(db, 'paper', { ...p, quoteRaw: (500n * E18).toString() });
+  a.clock.advance(5000);
+  const lost = await a.market();
+  assert.equal(lost.rollbackEffects.length, 2);
+  assert.match((await getState(db, a.config)).strategy.rollbackDue.reason, /trading part$/);
+  assert.deepEqual((await getPortfolio(db, 'paper')).trading.tripped, { daily_loss: true, drawdown: true });
+  assert.deepEqual(strip_(lost.portfolio), strip_(await getPortfolio(db, 'paper')), 'market() answers the row as saved, its trips included');
+});
+
+test('rollTrading runs before the resume\'s re-baseline: the trading day start is the measure exactly, with pending band gas scaled out of the peak (Task 12 review, Minor 4)', async () => {
+  const a = await stepFor();
+  // 0.5 of band gas is pending: the measure was 600.5 before it.
+  await savePortfolio(db, 'paper', { ...bookRow(), bands: { ...bookRow().bands, tradingGasPendingQuote: 0.5 }, trading: { day: DAY, dayStartCapitalQuote: 650, peakCapitalQuote: 700 } });
+  await patchState(db, { 'rebaseline.daily': { commandId: 3, at: new Date(a.clock.now()), modes: ['paper'] } });
+  const m = await a.market();
+  assert.equal(m.val.tradingMeasureQuote, 600);
+  const p = await getPortfolio(db, 'paper');
+  assert.equal(p.trading.dayStartCapitalQuote, 600, 'the re-baseline came last: run first, the gas scaling would leave 600 × 600 / 600.5');
+  assert.equal(p.trading.peakCapitalQuote, 700 * (600 / 600.5));
+  assert.equal(p.bands.tradingGasPendingQuote, 0);
+});

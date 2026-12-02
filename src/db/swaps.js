@@ -1,4 +1,5 @@
 'use strict';
+const { OURS_BY } = require('../market/metrics');
 
 // The pool's swaps, one document per PoolManager Swap log, unique on { txHash, logIndex }.
 const NO_ID = { projection: { _id: 0 } };
@@ -73,11 +74,13 @@ async function swapsPage(db, { limit = 50, before = null } = {}) {
   return db.collection('swaps').find(filter, NO_ID).sort({ blockNumber: -1, logIndex: -1 }).limit(clampLimit(limit)).toArray();
 }
 
-// The pool's quote volume, and ours, since a block time (unix seconds).
+// The pool's quote volume, and ours, since a block time (unix seconds). Ours is the trading address's
+// own swaps only, not an OURS_ADDRESS mark (Plan ruling 18; src/market/metrics.js ownTrade).
 async function poolVolumeSince(db, sinceBlockTime) {
+  const own = { $and: [{ $eq: ['$ours', true] }, { $ne: ['$oursBy', OURS_BY.oursAddress] }] };
   const [row] = await db.collection('swaps').aggregate([
     { $match: { blockTime: { $gte: sinceBlockTime } } },
-    { $group: { _id: null, pool: { $sum: '$quote' }, ours: { $sum: { $cond: ['$ours', '$quote', 0] } } } },
+    { $group: { _id: null, pool: { $sum: '$quote' }, ours: { $sum: { $cond: [own, '$quote', 0] } } } },
   ]).toArray();
   return { poolVolQuote: row ? row.pool : 0, ourVolQuote: row ? row.ours : 0 };
 }

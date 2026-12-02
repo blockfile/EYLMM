@@ -23,7 +23,9 @@ const { bandsStateOf, COUNTED, IN_POOL, UNVALUED_ALERT_MS, UNVALUED_REMOVE_MS, U
 // A book that cannot be valued (spec §A8.6) is answered here, never thrown: the band collections
 // unreadable, an unknown band, or a walk that fails all start the same 60 s alert and 600 s rule, and
 // after 600 s the book values degraded. The one throw is a read with no usable price, stage 1's
-// unvalued row, which no 600 s rule covers (nothing can be valued without a price).
+// unvalued row, which no 600 s rule covers (nothing can be valued without a price). It carries
+// `code: NO_USABLE_PRICE`, so the caller can tell it apart: any other failure in here (the pool not
+// loaded, a malformed row) is answered under the unvalued rule too.
 
 const END_OF_BLOCK = Number.MAX_SAFE_INTEGER;
 const DIGITS = /^\d+$/;
@@ -32,6 +34,9 @@ const secOf = (d) => (d ? Math.floor(new Date(d).getTime() / 1000) : null);
 const brief = (b, status = b.status) => ({ id: b.id, side: b.side, index: b.index, tickLower: b.tickLower, tickUpper: b.tickUpper, status });
 const emptyBook = (b) => BigInt(b.quoteRaw) === 0n && BigInt(b.tokenRaw) === 0n && Object.keys(b.marks).length === 0;
 const raw = (x) => BigInt(x ?? 0).toString();
+const NO_USABLE_PRICE = 'no_usable_price';
+// An idle balance the row can be read as: a whole number of raw units, not below 0.
+const readableRaw = (x) => (typeof x === 'bigint' ? x >= 0n : DIGITS.test(String(x)));
 // A √P v4 can hold (a bigint, or its decimal string).
 function usablePrice(x) {
   if (typeof x !== 'bigint' && !DIGITS.test(String(x ?? ''))) return false;
@@ -127,9 +132,13 @@ function createBookValuer({ config, db, now, log, live }) {
   // (Plan ruling 2): nothing is walked, landed or marked, so the row is as it was and the fee cursor
   // waits. Principal comes from each counted band's liquidity at the read's price where the row marks
   // it (a post booked before a crash included), an unknown band's fees count 0, and what cannot be
-  // computed (the bands unreadable, or a band whose range cannot be) counts 0.
+  // computed or read (the bands unreadable, a band whose range cannot be, an idle balance that is not
+  // a whole number of raw units) counts 0 (spec §A8.6).
   function staticBook({ portfolio, counted, unknown, read }) {
-    const at = { portfolio, sqrtPriceX96: read.sqrtPriceX96, poolInfo };
+    const b = bandsOf(portfolio);
+    const idle = { quoteRaw: readableRaw(b.quoteRaw) ? b.quoteRaw : '0', tokenRaw: readableRaw(b.tokenRaw) ? b.tokenRaw : '0' };
+    if (idle.quoteRaw !== b.quoteRaw || idle.tokenRaw !== b.tokenRaw) log.error(`the paper row's idle band balances cannot be read (${String(b.quoteRaw)}, ${String(b.tokenRaw)}), so they count 0`);
+    const at = { portfolio: { ...portfolio, bands: { ...b, ...idle } }, sqrtPriceX96: read.sqrtPriceX96, poolInfo };
     let book;
     try {
       book = bookValue({ ...at, bands: counted || [], zeroFees: new Set(unknown.map((b) => b.id)) });
@@ -142,7 +151,21 @@ function createBookValuer({ config, db, now, log, live }) {
 
   // `ingestCursor` is step 4's cursor this tick (the last block whose swaps are all recorded): the
   // walk stops there, and a post due lands only once the swaps up to its landing time are recorded.
-  async function valueBook({ mode, read, portfolio, state, nowMs, ingestCursor = null }) {
+  // The one throw is a read with no usable price (NO_USABLE_PRICE). Any other failure (the pool not
+  // loaded, a malformed row, a read past the ones handled below) is unvalued under the same 60 s and
+  // 600 s rule, then values degraded with nothing it could not read (Task 12 review).
+  async function valueBook(args) {
+    try {
+      return await valueOnce(args);
+    } catch (err) {
+      if ((err && err.code === NO_USABLE_PRICE) || args.mode !== 'paper') throw err;
+      const stop = await unvalued({ why: `the band book could not be valued: ${err.message}`, bs: bandsStateOf(args.state), nowMs: args.nowMs });
+      if (stop) return stop;
+      return staticBook({ portfolio: args.portfolio, counted: null, unknown: [], read: args.read });
+    }
+  }
+
+  async function valueOnce({ mode, read, portfolio, state, nowMs, ingestCursor = null }) {
     const none = { ok: true, portfolio, book: EMPTY_BOOK, hasBook: false, degraded: false, commit: async () => {} };
     if (mode !== 'paper') {
       await live.valueBook({ read }); // Part B values the live book; the stub has none
@@ -166,11 +189,16 @@ function createBookValuer({ config, db, now, log, live }) {
     }
     const unknown = (counted || []).filter((b) => b.status === 'unknown');
     if (!why && unknown.length) why = `own band #${unknown.map((b) => b.id).join(', #')} unknown`;
-    if (!why && !counted.length && !pending && emptyBook(bandsOf(portfolio))) {
+    const b0 = bandsOf(portfolio);
+    const idleOk = readableRaw(b0.quoteRaw) && readableRaw(b0.tokenRaw);
+    if (!why && !idleOk) why = `the paper row's idle band balances cannot be read (${String(b0.quoteRaw)}, ${String(b0.tokenRaw)})`;
+    if (!why && !counted.length && !pending && emptyBook(b0)) {
       await settled(bs);
       return none;
     }
-    if (!usablePrice(read && read.sqrtPriceX96)) throw new Error(`valueBook: the read has no usable price (${String(read && read.sqrtPriceX96)})`);
+    if (!usablePrice(read && read.sqrtPriceX96)) {
+      throw Object.assign(new Error(`valueBook: the read has no usable price (${String(read && read.sqrtPriceX96)})`), { code: NO_USABLE_PRICE });
+    }
     if (!poolInfo) throw new Error('valueBook: the band runtime has not loaded the pool');
     let degraded = false;
     if (why) {
@@ -178,7 +206,7 @@ function createBookValuer({ config, db, now, log, live }) {
       if (stop) return stop;
       degraded = true; // Plan ruling 2: from here on, what cannot be read counts at 0
     }
-    if (counted === null || !postsRead) return staticBook({ portfolio, counted, unknown, read });
+    if (counted === null || !postsRead || !idleOk) return staticBook({ portfolio, counted, unknown, read });
     try {
       return await walkBook({ read, portfolio, nowMs, ingestCursor, bs, counted, pending, unknown, degraded });
     } catch (err) {
@@ -328,4 +356,4 @@ function createBookValuer({ config, db, now, log, live }) {
   return { setPool, valueBook };
 }
 
-module.exports = { createBookValuer, returnedOf };
+module.exports = { createBookValuer, returnedOf, NO_USABLE_PRICE };

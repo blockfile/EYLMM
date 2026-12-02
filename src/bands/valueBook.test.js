@@ -653,3 +653,42 @@ test('a removal booked as reverted leaves the ladder alone and puts its burns ba
   assert.deepEqual([p.status, p.revert, p.gasWei], ['reverted', 'MaximumAmountExceeded', '1']);
   assert.deepEqual((await events('band_post_failed')).map((e) => e.purpose), ['remove']);
 });
+
+// Task 12 review, Minor 1: only the no-price throw leaves valueBook; anything else is unvalued.
+
+test('the one throw, a read with no usable price, is tagged, so step 9 can tell it from any other failure (Task 12 review)', async () => {
+  const { NO_USABLE_PRICE } = require('./valueBook');
+  await repo.insertBands(db, [{ ...BID, status: 'live', liveAt: new Date((T - 100) * 1000) }]);
+  await assert.rejects(at(valuer(), 0, { read: read({ sqrtPriceX96: 0n }) }), (err) => err.code === NO_USABLE_PRICE);
+});
+
+test('an idle balance on the row that cannot be read leaves the book unvalued, not a throw; after 600 s it values degraded, that idle at 0 and the positions from the marks (Task 12 review, spec §A8.6)', async () => {
+  await repo.insertBands(db, [{ ...BID, status: 'live', liveAt: new Date((T - 100) * 1000) }]);
+  const bad = { ...markedRow(), bands: { ...markedRow().bands, quoteRaw: 'not a number' } };
+  const v = valuer();
+  const first = await at(v, 0, { portfolio: bad });
+  assert.equal(first.ok, false);
+  assert.match(first.why, /idle band balances cannot be read/);
+  assert.equal((await getState(db, config)).bands.unvaluedSince.getTime(), NOW);
+  await at(v, 60_000, { portfolio: bad });
+  assert.deepEqual((await events('status')).map((e) => e.reason), ['band_book_unvalued']);
+  const late = await at(v, 600_000, { portfolio: bad });
+  assert.deepEqual([late.ok, late.degraded, late.hasBook], [true, true, true]);
+  assert.deepEqual(late.book.idle, { quoteRaw: 0n, tokenRaw: 0n });
+  assert.deepEqual(late.book.positions, { quoteRaw: 6666599999999999999n, tokenRaw: 0n });
+  assert.equal(late.portfolio, bad, 'nothing walked');
+  const negative = await at(valuer(), 600_000, { portfolio: { ...markedRow(), bands: { ...markedRow().bands, tokenRaw: '-5' } } });
+  assert.deepEqual([negative.degraded, negative.book.idle.tokenRaw], [true, 0n], 'a negative balance cannot be read either');
+});
+
+test('a failure valueBook does not expect (here the pool never loaded) goes through the same unvalued rule, never out of it (Task 12 review)', async () => {
+  const v = createBookValuer({ config, db, now: () => NOW, log: quietLog(), live: createLiveStub() }); // no setPool
+  const first = await at(v, 0);
+  assert.equal(first.ok, false);
+  assert.match(first.why, /has not loaded the pool/);
+  assert.equal((await getState(db, config)).bands.unvaluedSince.getTime(), NOW);
+  const late = await at(v, 600_000);
+  assert.deepEqual([late.ok, late.degraded], [true, true]);
+  assert.deepEqual(late.book.positions, { quoteRaw: 0n, tokenRaw: 0n }, 'what cannot be read counts 0');
+  assert.deepEqual(late.book.idle, { quoteRaw: 20n * E18, tokenRaw: 0n });
+});

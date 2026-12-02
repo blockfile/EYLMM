@@ -204,6 +204,20 @@ test('a non-finite capital on a day roll does not roll: no NaN day start or end 
     assert.equal(rollTrading(sameDay, { day: '2026-12-04', measureQuote: NaN, hasBook: true }), sameDay);
   });
 
+  test('rollTrading keeps the trading part\'s trips in force: a day roll clears the daily-loss trip, a restarted peak the drawdown\'s; its other fields are kept (Task 12 review, Important 2)', () => {
+    const t = { day: '2026-12-03', dayStartCapitalQuote: 66, peakCapitalQuote: 80, tripped: { daily_loss: true, drawdown: true }, probation: 'v1.3@x' };
+    const same = rollTrading({ ...row, trading: t }, { day: '2026-12-03', measureQuote: 60, hasBook: true });
+    assert.deepEqual(same.trading, { ...t, peakCapitalQuote: 80 }, 'the same day: both trips stay, as does the probation it was re-baselined for');
+    const next = rollTrading({ ...row, trading: t }, { day: '2026-12-04', measureQuote: 60, hasBook: true });
+    assert.deepEqual(next.trading, { day: '2026-12-04', dayStartCapitalQuote: 60, peakCapitalQuote: 80, tripped: { drawdown: true }, probation: 'v1.3@x' });
+    const unset = rollTrading({ ...row, trading: { ...t, dayStartCapitalQuote: 0, peakCapitalQuote: 0 } }, { day: '2026-12-03', measureQuote: 60, hasBook: true });
+    assert.deepEqual(unset.trading.tripped, {}, 'baselines started again at the measure: their trips go with them');
+    assert.deepEqual([unset.trading.dayStartCapitalQuote, unset.trading.peakCapitalQuote], [60, 60]);
+    const scaled = shiftTrading({ ...row, trading: t }, { before: 60, after: 30 });
+    assert.deepEqual([scaled.trading.tripped, scaled.trading.probation], [t.tripped, 'v1.3@x'], 'a move scales the baselines and keeps the trips');
+    assert.deepEqual(rollTrading({ ...row, trading: t }, { day: '2026-12-03', measureQuote: 60, hasBook: false }).trading, { day: '2026-12-03', dayStartCapitalQuote: 110, peakCapitalQuote: 110 }, 'no book: the mirror carries no trips');
+  });
+
   test('shiftTrading scales both baselines by measureAfter / measureBefore (unitised); an unset 0 stays 0, a measure before not above 0 unsets both', () => {
     const scaled = shiftTrading({ ...row, trading: { day: '2026-12-03', dayStartCapitalQuote: 60, peakCapitalQuote: 70 } }, { before: 60, after: 30 });
     assert.deepEqual(scaled.trading, { day: '2026-12-03', dayStartCapitalQuote: 30, peakCapitalQuote: 35 });

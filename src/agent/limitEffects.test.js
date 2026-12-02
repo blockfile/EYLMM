@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createLimitEffects } = require('./limitEffects');
 const { getState, patchState } = require('../db/state');
+const { getPortfolio, savePortfolio } = require('../db/portfolio');
 const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { liveConfig, quietLog } = require('../../test/helpers/liveWorld');
 
@@ -26,7 +27,7 @@ const stateNow = () => getState(db, config);
 
 test('R1: a probation starting while 40% is in bands does not trip: the measure is the trading part\'s, against its own baselines', async () => {
   const out = await effects().lossLimits(limits({ portfolio: row(), val: { capitalQuote: 100, tradingMeasureQuote: 60 }, hasBook: true }));
-  assert.deepEqual(out, []);
+  assert.deepEqual(out.rollbackEffects, []);
   const s = await stateNow();
   assert.equal(s.strategy.rollbackDue, undefined);
   assert.equal(s.pauses.daily_loss, null);
@@ -34,7 +35,7 @@ test('R1: a probation starting while 40% is in bands does not trip: the measure 
 
 test('R1: a real trading-part loss during probation makes the rollback due, with no pause when the total holds', async () => {
   const out = await effects().lossLimits(limits({ portfolio: row(), val: { capitalQuote: 97, tradingMeasureQuote: 56.9 }, hasBook: true }));
-  assert.equal(out.length, 1);
+  assert.equal(out.rollbackEffects.length, 1);
   const s = await stateNow();
   assert.equal(s.strategy.rollbackDue.reason, 'loss_limit: daily_loss on the paper row\'s trading part');
   assert.equal(s.pauses.daily_loss, null, 'the total did not trip');
@@ -65,17 +66,19 @@ test('a resume re-baselines the trading baselines with the row\'s, at the same v
 
 test('a trading-part drawdown during probation makes the rollback due with drawdown named, and the total\'s kill is not stored for it', async () => {
   const out = await effects().lossLimits(limits({ portfolio: row(), val: { capitalQuote: 99, tradingMeasureQuote: 50 }, hasBook: true }));
-  assert.deepEqual(out.map((e) => Boolean(e.kill)).sort(), [false, true], 'the trading part trips both limits');
+  assert.deepEqual(out.rollbackEffects.map((e) => Boolean(e.kill)).sort(), [false, true], 'the trading part trips both limits');
   const s = await stateNow();
   assert.equal(s.strategy.rollbackDue.reason, 'loss_limit: daily_loss and drawdown on the paper row\'s trading part');
   assert.equal(s.kill, null, 'the total did not trip: no kill');
   assert.equal(s.pauses.daily_loss, null);
 });
 
-test('outside probation a trading-part trip writes nothing: the measure only makes a probation\'s rollback due', async () => {
+test('outside probation a trading-part trip writes no pause, kill or rollback: the measure only makes a probation\'s rollback due, and the trip is kept on the row', async () => {
   await patchState(db, { 'strategy.probation': null });
   const out = await effects().lossLimits(limits({ portfolio: row(), val: { capitalQuote: 97, tradingMeasureQuote: 50 }, hasBook: true }));
-  assert.equal(out.length, 2);
+  assert.equal(out.rollbackEffects.length, 2);
+  assert.deepEqual(out.portfolio.trading.tripped, { daily_loss: true, drawdown: true });
+  assert.deepEqual((await getPortfolio(db, 'paper')).trading.tripped, { daily_loss: true, drawdown: true });
   const s = await stateNow();
   assert.equal(s.strategy.rollbackDue, undefined);
   assert.equal(s.pauses.daily_loss, null);
@@ -84,7 +87,7 @@ test('outside probation a trading-part trip writes nothing: the measure only mak
 
 test('a trading measure that is not a number trips nothing and makes no rollback due (it is never valued at rho)', async () => {
   const out = await effects().lossLimits(limits({ portfolio: row(), val: { capitalQuote: 100, tradingMeasureQuote: NaN }, hasBook: true }));
-  assert.deepEqual(out, []);
+  assert.deepEqual(out.rollbackEffects, []);
   assert.equal((await stateNow()).strategy.rollbackDue, undefined);
 });
 
@@ -105,4 +108,108 @@ test('a resume re-baselines the trading part to its measure only when that measu
   const { portfolio: p } = await effects().rebaseline({ state: await stateNow(), mode: 'paper', portfolio: row(), val: { capitalQuote: 90, tradingMeasureQuote: NaN }, nowMs: NOW });
   assert.equal(p.peakCapitalQuote, 90);
   assert.deepEqual(p.trading, row().trading, 'an unknown measure leaves the trading baselines as they were');
+});
+
+// ---- Task 12 review, Important 2: the trading part's trips are edges, and a probation is judged on its own losses ----
+
+// One step 9 as marketStep runs it: the re-baseline, the row saved, then the loss limits. → the row as saved.
+async function valueAt(fx, { portfolio, val, hasBook = true }) {
+  const state = await stateNow();
+  const rb = await fx.rebaseline({ state, mode: 'paper', portfolio, val, nowMs: NOW, hasBook });
+  await savePortfolio(db, 'paper', rb.portfolio);
+  await rb.commit();
+  const out = await fx.lossLimits({ state, mode: 'paper', portfolio: rb.portfolio, val, nowMs: NOW, hasBook });
+  return { ...out, saved: await getPortfolio(db, 'paper') };
+}
+const strip = (p) => { const { _id, updatedAt, ...rest } = p; return rest; };
+const PROBATION = { activeId: 'v1.3', shadowId: 'v1.2', shadowStartedAt: new Date(NOW), probation: { previousId: 'v1.2', until: new Date(NOW + 86_400_000) } };
+// A row whose trading part is 25% under its peak (80 → 60), the total flat (the bands made up for it).
+const down = () => ({ day: '2026-12-03', dayStartCapitalQuote: 100, peakCapitalQuote: 100, trading: { day: '2026-12-03', dayStartCapitalQuote: 60, peakCapitalQuote: 80 } });
+
+test('a trading-part drawdown made before a probation does not roll the probation back: its first valuation re-baselines the trading part to its measure (Task 12 review, Important 2)', async () => {
+  await patchState(db, { strategy: { ...PROBATION, probation: null } });
+  const fx = effects();
+  const val = { capitalQuote: 100, tradingMeasureQuote: 60 };
+  // Down 6.25% on the day too (64 → 60): both limits trip before the probation.
+  const before = await valueAt(fx, { portfolio: { ...down(), trading: { ...down().trading, dayStartCapitalQuote: 64 } }, val });
+  assert.equal(before.rollbackEffects.length, 2, 'the daily loss and the drawdown trip before the probation');
+  assert.deepEqual(before.saved.trading.tripped, { daily_loss: true, drawdown: true }, 'and are kept in force on the row');
+  await patchState(db, { strategy: PROBATION }); // a new version is activated; the market has not moved
+  const first = await valueAt(fx, { portfolio: strip(before.saved), val });
+  assert.deepEqual(first.rollbackEffects, []);
+  assert.equal((await stateNow()).strategy.rollbackDue, undefined, 'the previous version\'s loss is not the new one\'s');
+  assert.deepEqual([first.saved.trading.dayStartCapitalQuote, first.saved.trading.peakCapitalQuote], [60, 60], 'the probation starts from the measure');
+  assert.deepEqual(first.saved.trading.tripped, {});
+  assert.equal(first.saved.trading.probation, `v1.3@${new Date(NOW + 86_400_000).toISOString()}`);
+  assert.equal(first.saved.dayStartCapitalQuote, 100, 'the total\'s baselines are not touched');
+  // Once per probation: a later valuation keeps the probation's own baselines.
+  const later = await valueAt(fx, { portfolio: strip(first.saved), val: { capitalQuote: 100, tradingMeasureQuote: 62 } });
+  assert.deepEqual([later.saved.trading.dayStartCapitalQuote, later.saved.trading.peakCapitalQuote], [60, 60], 'not re-baselined again: it would read 62');
+});
+
+test('a new drawdown during the probation makes the rollback due once; the same breach is not set again after a refused rollback, every tick (Task 12 review, Important 2)', async () => {
+  const fx = effects();
+  const start = await valueAt(fx, { portfolio: down(), val: { capitalQuote: 100, tradingMeasureQuote: 60 } });
+  assert.equal((await stateNow()).strategy.rollbackDue, undefined);
+  const loss = { capitalQuote: 99, tradingMeasureQuote: 50 }; // the probation's own: 60 → 50, -16.7%
+  const tripped = await valueAt(fx, { portfolio: strip(start.saved), val: loss });
+  assert.equal(tripped.rollbackEffects.length, 2);
+  assert.equal((await stateNow()).strategy.rollbackDue.reason, 'loss_limit: daily_loss and drawdown on the paper row\'s trading part');
+  assert.deepEqual(tripped.saved.trading.tripped, { daily_loss: true, drawdown: true });
+  await patchState(db, { 'strategy.rollbackDue': null }); // refused, then dropped
+  for (let i = 0; i < 3; i += 1) {
+    const again = await valueAt(fx, { portfolio: strip(tripped.saved), val: loss });
+    assert.deepEqual(again.rollbackEffects, []);
+  }
+  assert.equal((await stateNow()).strategy.rollbackDue, null, 'no retry on every tick');
+});
+
+test('a trip kept in force on the row is not a new trip: with no re-baseline, the same standing breach never makes a probation\'s rollback due (Task 12 review, Important 2)', async () => {
+  const key = `v1.3@${new Date(NOW + 86_400_000).toISOString()}`;
+  const row2 = { ...down(), trading: { ...down().trading, tripped: { drawdown: true }, probation: key } };
+  await savePortfolio(db, 'paper', row2);
+  const out = await effects().lossLimits(limits({ portfolio: row2, val: { capitalQuote: 100, tradingMeasureQuote: 60 }, hasBook: true }));
+  assert.deepEqual(out.rollbackEffects, []);
+  assert.equal((await stateNow()).strategy.rollbackDue, undefined);
+  // A daily loss on top is a new kind of trip: it makes it due.
+  const daily = await effects().lossLimits(limits({ portfolio: row2, val: { capitalQuote: 100, tradingMeasureQuote: 56 }, hasBook: true }));
+  assert.deepEqual(daily.rollbackEffects.map((e) => e.pause), ['daily_loss']);
+  assert.equal((await stateNow()).strategy.rollbackDue.reason, 'loss_limit: daily_loss on the paper row\'s trading part');
+});
+
+test('the trips in force are the stored row\'s: a caller passing an older copy of the row does not trip again (the reviewer\'s scenario)', async () => {
+  await patchState(db, { strategy: { ...PROBATION, probation: null } });
+  const fx = effects();
+  const args = limits({ portfolio: down(), val: { capitalQuote: 100, tradingMeasureQuote: 60 }, hasBook: true });
+  await fx.lossLimits(args);
+  await patchState(db, { strategy: PROBATION });
+  await fx.lossLimits(args);
+  assert.equal((await stateNow()).strategy.rollbackDue, undefined, 'the drawdown was in force before the probation');
+  await patchState(db, { 'strategy.rollbackDue': null });
+  await fx.lossLimits(args);
+  assert.equal((await stateNow()).strategy.rollbackDue, null);
+});
+
+test('a resume re-baseline clears the trading trip of the kind it re-baselines (spec §A8.5)', async () => {
+  await patchState(db, { 'rebaseline.drawdown': { commandId: 9, at: new Date(NOW), modes: ['paper'] } });
+  const p = { ...down(), trading: { ...down().trading, tripped: { daily_loss: true, drawdown: true } } };
+  const { portfolio: out } = await effects().rebaseline({ state: await stateNow(), mode: 'paper', portfolio: p, val: { capitalQuote: 100, tradingMeasureQuote: 60 }, nowMs: NOW });
+  assert.equal(out.trading.peakCapitalQuote, 60);
+  assert.deepEqual(out.trading.tripped, { daily_loss: true });
+});
+
+test('without a book the probation re-baselines nothing: the total\'s rule (stage 2) applies, and the trading part mirrors the row', async () => {
+  const { portfolio: out } = await effects().rebaseline({ state: await stateNow(), mode: 'paper', portfolio: down(), val: { capitalQuote: 100, tradingMeasureQuote: 60 }, nowMs: NOW, hasBook: false });
+  assert.deepEqual(out, down());
+});
+
+test('a state write that fails after a new trip leaves the trip new on the next valuation: the rollback is never lost (spec §A8.5, crash order)', async () => {
+  const { dbFailing } = require('../../test/helpers/dbProxy');
+  const failing = createLimitEffects({ db: dbFailing(db, 'state', 'findOneAndUpdate', 1, 'state down'), config, log: quietLog(), now: () => NOW });
+  const args = limits({ portfolio: row(), val: { capitalQuote: 97, tradingMeasureQuote: 56.9 }, hasBook: true });
+  await assert.rejects(failing.lossLimits(args), /state down/);
+  assert.equal((await getPortfolio(db, 'paper')), null, 'the trip is not kept: the state never had it');
+  const out = await effects().lossLimits(args);
+  assert.equal(out.rollbackEffects.length, 1);
+  assert.equal((await stateNow()).strategy.rollbackDue.reason, 'loss_limit: daily_loss on the paper row\'s trading part');
 });

@@ -1,5 +1,6 @@
 'use strict';
 const { shortHash } = require('../market/price');
+const { ownTrade } = require('../market/metrics');
 const { STATE_ORDER } = require('../engine/states');
 
 // Spec section 4 "Input": a compact, JSON-safe market summary with no full addresses.
@@ -88,7 +89,7 @@ function buildSummary({ poolInfo, snapshot, metrics, anomalies = [], recentSwaps
       token: w.token,
       priceAfter: w.priceAfter,
       trader: w.trader ? shortHash(w.trader) : null,
-      ours: Boolean(w.ours),
+      ours: ownTrade(w), // the trading address's own trades only (Plan ruling 18)
     })),
     inventory: portfolioView,
     decisions: decisions.slice(0, MAX_DECISIONS).map((d) => ({

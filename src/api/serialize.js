@@ -2,6 +2,7 @@
 const { formatUnits } = require('ethers');
 const { URL_RE } = require('../redact');
 const { shortHash } = require('../market/price');
+const { ownTrade } = require('../market/metrics');
 const { activePauses } = require('../db/state');
 const { modeOf, fundingLive } = require('../agent/commands');
 const { limitBounds, clampLimits } = require('../risk/limits');
@@ -179,7 +180,7 @@ function swapView(s, pool) {
     at: iso(s.blockTime * 1000),
     side: s.side,
     trader: s.trader ? shortHash(s.trader) : null,
-    ours: Boolean(s.ours),
+    ours: ownTrade(s), // the trading address's own trades only (Plan ruling 18)
     quote: human(s.quoteRaw, dec(pool, 'quoteDecimals')),
     quoteRaw: str(s.quoteRaw),
     token: human(s.tokenRaw, dec(pool, 'tokenDecimals')),

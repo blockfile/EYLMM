@@ -118,3 +118,14 @@ test('M6: a decision error carrying calldata with the trading address leaves no 
   // A 64-hex hash is no long run, and stays.
   assert.equal(sanitize({ tx: swaps[0].txHash }).tx, swaps[0].txHash);
 });
+
+test('Claude sees ours only on the trading address\'s swaps: an OURS_ADDRESS mark reads not ours (its prompt: ours is ELYMM\'s own trades; Task 12 review)', () => {
+  const marked = [
+    { ...swaps[0], ours: true, oursBy: 'ours_address' },
+    { ...swaps[1], ours: true, oursBy: 'trading' },
+    { ...swaps[2], ours: true },
+    { ...swaps[3], ours: false },
+  ];
+  const s = buildSummary({ poolInfo, snapshot, metrics: null, recentSwaps: marked });
+  assert.deepEqual(s.swaps.map((w) => w.ours), [false, true, true, false]);
+});

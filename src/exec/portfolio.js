@@ -44,6 +44,9 @@ function scaleBaselines(t, { before, after }) {
 // valuation is first scaled out (the measure before it was this one plus that gas), then the day
 // start rolls with the UTC day and the peak is the running maximum. A row whose book has no
 // baselines yet starts them at the measure. No measure (not finite): the row is left as it is.
+// The part's trips in force (`trading.tripped`, src/agent/limitEffects.js) go with the baseline
+// they were measured from: the daily loss's at the day roll, and each one's when its baseline starts
+// again from unset. Its other fields (the probation it was re-baselined for) are kept.
 function rollTrading(p, { day, measureQuote, hasBook }) {
   const gas = Number(bandsOf(p).tradingGasPendingQuote) || 0;
   if (hasBook && !Number.isFinite(measureQuote)) return p;
@@ -54,14 +57,21 @@ function rollTrading(p, { day, measureQuote, hasBook }) {
   }
   if (!row.trading) return { ...row, trading: { day, dayStartCapitalQuote: measureQuote, peakCapitalQuote: measureQuote } };
   const t = gas ? scaleBaselines(row.trading, { before: measureQuote + gas, after: measureQuote }) : row.trading;
-  return {
-    ...row,
-    trading: {
-      day,
-      dayStartCapitalQuote: t.day !== day || !(t.dayStartCapitalQuote > 0) ? measureQuote : t.dayStartCapitalQuote,
-      peakCapitalQuote: Math.max(t.peakCapitalQuote || 0, measureQuote),
-    },
+  const newDayStart = t.day !== day || !(t.dayStartCapitalQuote > 0);
+  const newPeak = !(t.peakCapitalQuote > 0);
+  const trading = {
+    ...t,
+    day,
+    dayStartCapitalQuote: newDayStart ? measureQuote : t.dayStartCapitalQuote,
+    peakCapitalQuote: Math.max(t.peakCapitalQuote || 0, measureQuote),
   };
+  if (t.tripped) {
+    const tripped = { ...t.tripped };
+    if (newDayStart) delete tripped.daily_loss;
+    if (newPeak) delete tripped.drawdown;
+    trading.tripped = tripped;
+  }
+  return { ...row, trading };
 }
 
 // An internal move or a funding receipt (spec §A8.5): both baselines scale by the measure after it

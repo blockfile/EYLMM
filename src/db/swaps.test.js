@@ -63,6 +63,14 @@ test('poolVolumeSince sums the pool\'s quote volume and ours', async () => {
   assert.deepEqual(await poolVolumeSince(db, 1_002), { poolVolQuote: 12, ourVolQuote: 10 });
 });
 
+test('poolVolumeSince counts as ours only the trading address\'s swaps, not an OURS_ADDRESS mark (Plan ruling 18, Task 12 review)', async () => {
+  const { db } = mongo;
+  await db.collection('swaps').deleteMany({});
+  await insertSwaps(db, [swap(11, 0, { quote: 5, ours: true, oursBy: 'ours_address' }), swap(12, 0, { quote: 3, ours: true, oursBy: 'trading' }), swap(13, 0, { quote: 2, ours: true })]);
+  assert.deepEqual(await poolVolumeSince(db, 1_011), { poolVolQuote: 10, ourVolQuote: 5 });
+  await db.collection('swaps').deleteMany({});
+});
+
 test('insertSwaps writes to the named collection and leaves swaps alone', async () => {
   const { db } = mongo;
   assert.equal(await insertSwaps(db, [swap(1, 0), swap(2, 0)], { collection: 'corpus_swaps' }), 2);

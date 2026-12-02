@@ -8,6 +8,31 @@ const { lossEffects, lossTrips } = require('./checkContext');
 const { strategyStateOf } = require('../strategy/versions');
 const { rebaselineExpired, commandIdsOf, rollbackDueOf } = require('./commandShared');
 const { tradingOf } = require('../exec/portfolio');
+const { getPortfolio, savePortfolio } = require('../db/portfolio');
+
+// The trading part's trips (stage 3 spec §A8.5): each kind a loss effect trips, kept in force on the
+// row (`trading.tripped`) as the total's pause and kill are kept in the state.
+const tripKind = (e) => (e.kill ? 'drawdown' : 'daily_loss');
+const trippedOf = (p) => ({ ...((p && p.trading && p.trading.tripped) || {}) });
+const without = (tripped, kind) => {
+  const out = { ...(tripped || {}) };
+  delete out[kind];
+  return out;
+};
+
+// Stage 3 spec §A8.5 (Task 12 review): a probation is judged on its own losses. On its first
+// valuation with a band book, the trading part's day start and peak become its measure and its trips
+// are cleared; the row keeps which probation that was (`trading.probation`), so it happens once. The
+// total's baselines are not touched: its limits still pause and kill on every loss.
+function probationStart(state, p, val) {
+  const { activeId, probation } = strategyStateOf(state);
+  if (!probation || !p.trading || !Number.isFinite(val.tradingMeasureQuote)) return p;
+  const until = new Date(probation.until);
+  const key = `${activeId}@${Number.isFinite(until.getTime()) ? until.toISOString() : String(probation.until)}`;
+  if (p.trading.probation === key) return p;
+  const m = val.tradingMeasureQuote;
+  return { ...p, trading: { ...p.trading, dayStartCapitalQuote: m, peakCapitalQuote: m, tripped: {}, probation: key } };
+}
 
 // What the agent writes itself from its runtime limits, for tick.js: the stored limits re-clamped
 // to the environment at start, the pause or kill a loss limit trips (with the rollback it makes
@@ -69,14 +94,29 @@ function createLimitEffects({ db, config, log, now }) {
   // that builds while it waits still pauses or kills (and so stops funding too), on the total
   // capital (spec 5.2). Stored limits that are not an object read as none (runtimeLimitsOf): each
   // loss check then fails closed. With a band book the trading part's measure runs too, on its own
-  // baselines (stage 3 spec §A8.5, Plan ruling 1): only it can make a probation's rollback due.
-  // → its effects, or null without a book.
+  // baselines (stage 3 spec §A8.5, Plan ruling 1), and only it can make a probation's rollback due:
+  // a trip of a kind not already in force on the stored row (`trading.tripped`, the ledger of record:
+  // step 9 saved it just before). A breach that stands is not a new trip, so it neither rolls back a
+  // probation that started after it nor sets a refused rollback again on every tick. The state is
+  // written before the new trips are kept on the row: a crash between the two makes the trip new
+  // again on the next tick, so it is never lost.
+  // → { rollbackEffects: the new trips (null without a book), portfolio: the row as now stored }.
   async function lossLimits({ state, mode, portfolio, val, nowMs, hasBook = false }) {
     const limits = runtimeLimitsOf(state);
     const total = lossEffects({ capitalQuote: val.capitalQuote, portfolio, limits, nowMs });
-    const rollbackEffects = hasBook ? lossEffects({ capitalQuote: val.tradingMeasureQuote, portfolio: tradingOf(portfolio), limits, nowMs }) : null;
-    await applyEffects(total, { mode, nowMs, rollbackEffects });
-    return rollbackEffects;
+    if (!hasBook) {
+      await applyEffects(total, { mode, nowMs });
+      return { rollbackEffects: null, portfolio };
+    }
+    const trading = tradingOf(portfolio);
+    const inForce = trippedOf(await getPortfolio(db, mode));
+    const fresh = lossEffects({ capitalQuote: val.tradingMeasureQuote, portfolio: trading, limits, nowMs }).filter((e) => !inForce[tripKind(e)]);
+    await applyEffects(total, { mode, nowMs, rollbackEffects: fresh });
+    if (!fresh.length) return { rollbackEffects: fresh, portfolio };
+    for (const e of fresh) inForce[tripKind(e)] = true;
+    const out = { ...portfolio, trading: { ...trading, tripped: inForce } };
+    await savePortfolio(db, mode, out);
+    return { rollbackEffects: fresh, portfolio: out };
   }
 
   // A resume that cleared a kill or the daily-loss pause asked for a re-baseline of each portfolio
@@ -90,7 +130,10 @@ function createLimitEffects({ db, config, log, now }) {
   // → { portfolio, commit }: the portfolio, re-baselined, and the async `commit` that clears the
   // flag, notes the commands and sends the status. The caller runs it once the portfolio is saved:
   // a crash before that leaves the flag, and the next tick re-baselines again (s1b-44).
-  async function rebaseline({ state, mode, portfolio, val, nowMs }) {
+  // With a band book (`hasBook`) a probation's first valuation also re-baselines the trading part
+  // (probationStart); the row carries that in the save, so it needs no commit.
+  async function rebaseline({ state, mode, portfolio: given, val, nowMs, hasBook = false }) {
+    const portfolio = hasBook ? probationStart(state, given, val) : given;
     const asked = state.rebaseline || {};
     const patch = {};
     const expired = [];
@@ -119,8 +162,12 @@ function createLimitEffects({ db, config, log, now }) {
         const change = { field, from: portfolio[field], to: val.capitalQuote, at };
         out[field] = val.capitalQuote;
         // Stage 3 spec §A8.5: the trading part's baselines are re-baselined by the same command, at
-        // the same valuation, to its own measure (left as they are when it is unknown).
-        if (out.trading && Number.isFinite(val.tradingMeasureQuote)) out.trading = { ...out.trading, [field]: val.tradingMeasureQuote };
+        // the same valuation, to its own measure (left as they are when it is unknown), and the trip
+        // that baseline measured is no longer in force.
+        if (out.trading && Number.isFinite(val.tradingMeasureQuote)) {
+          out.trading = { ...out.trading, [field]: val.tradingMeasureQuote };
+          if (out.trading.tripped) out.trading.tripped = without(out.trading.tripped, k === 'drawdown' ? 'drawdown' : 'daily_loss');
+        }
         const rest = asked[k].modes.filter((x) => x !== mode);
         patch[`rebaseline.${k}`] = rest.length ? { ...asked[k], modes: rest } : null;
         for (const id of commandIdsOf(asked[k])) byCommand.set(id, { ...(byCommand.get(id) || {}), [k]: change });

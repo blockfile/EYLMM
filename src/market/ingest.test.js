@@ -69,7 +69,7 @@ test('pairs each Swap with its FeeAccrued in the same transaction and stores buy
   assert.deepEqual(out.swaps, [
     { txHash: tx(1), logIndex: 4, blockNumber: b, blockTime: timeOf(b), trader: WALLET.toLowerCase(), side: 'buy',
       quoteRaw: (990n * E15).toString(), tokenRaw: (3960n * E15).toString(), quote: 0.99, token: 3.96, ...common,
-      feeRaw: (10n * E15).toString(), protocolPartRaw: (3n * E15).toString(), ours: true },
+      feeRaw: (10n * E15).toString(), protocolPartRaw: (3n * E15).toString(), ours: true, oursBy: 'trading' },
     { txHash: tx(2), logIndex: 0, blockNumber: b + 1, blockTime: timeOf(b + 1), trader: STRANGER.toLowerCase(), side: 'sell',
       quoteRaw: (500n * E15).toString(), tokenRaw: (2n * E18).toString(), quote: 0.5, token: 2, ...common,
       feeRaw: (5n * E15).toString(), protocolPartRaw: E15.toString(), ours: false },
@@ -378,4 +378,20 @@ test('a node busy above 20,000 blocks still serves a 100,000-block catch-up: the
   assert.deepEqual(out.swaps.map((s) => s.blockNumber), [10_000, 45_000, 60_000, 95_000]);
   assert.equal(await mongo.db.collection('swaps').countDocuments({}), 4);
   assert.deepEqual([...busy.values()], [3, 3], 'each event\'s scan: the halving chain alone (100,000, 50,000, 25,000)');
+});
+
+test('a swap marked ours records how (stage 3, Task 12 review): the trading address by default, or OURS_ADDRESS; others carry no mark', async () => {
+  const b = BLOCK0 + 1;
+  const logs = [buy(b, 1, tx(1)), sell(b, 2, tx(2))];
+  const from = { [tx(1)]: WALLET, [tx(2)]: STRANGER };
+  let w = await world({ logs, from });
+  const byTrading = await ingestSwaps({ rpc: w.rpc, db: mongo.db, poolInfo: w.poolInfo, ourAddress: WALLET, fromBlock: b, toBlock: b });
+  assert.deepEqual(byTrading.swaps.map((s) => [s.ours, s.oursBy]), [[true, 'trading'], [false, undefined]]);
+  await mongo.db.collection('swaps').deleteMany({});
+  w = await world({ logs, from });
+  const byAddress = await ingestSwaps({ rpc: w.rpc, db: mongo.db, poolInfo: w.poolInfo, ourAddress: WALLET, oursBy: 'ours_address', fromBlock: b, toBlock: b });
+  assert.deepEqual(byAddress.swaps.map((s) => [s.ours, s.oursBy]), [[true, 'ours_address'], [false, undefined]]);
+  const stored = await mongo.db.collection('swaps').find({}, { projection: { _id: 0, ours: 1, oursBy: 1 } }).sort({ logIndex: 1 }).toArray();
+  assert.deepEqual(stored, [{ ours: true, oursBy: 'ours_address' }, { ours: false }]);
+  await assert.rejects(ingestSwaps({ rpc: w.rpc, db: mongo.db, poolInfo: w.poolInfo, ourAddress: WALLET, oursBy: 'someone', fromBlock: b, toBlock: b }), /oursBy/);
 });

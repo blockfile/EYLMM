@@ -3,6 +3,7 @@ const { toQuantity } = require('ethers');
 const { POOL_MANAGER, HOOK } = require('../montra/abi');
 const { insertSwaps } = require('../db/swaps');
 const { toNum, midFromSqrt } = require('./price');
+const { OURS_BY } = require('./metrics');
 const { scanLogs, MAX_BLOCKS_INDEXED } = require('../learn/rpc');
 
 // PoolManager: Swap(bytes32 indexed id, address indexed sender, int128 amount0, int128 amount1,
@@ -170,9 +171,11 @@ async function blockTimes(rpc, swaps) {
 // { poolId }). Returns the swaps written this call (ascending) and the new cursor: the last block
 // whose swaps are all stored. Swaps whose trader is not known yet (past the lookup budget, or a
 // transaction the node did not return) are not written, and the cursor stops before their block:
-// `stuck` is then { block, reason }, else null.
-async function ingestSwaps({ rpc, db, poolInfo, ourAddress = null, fromBlock, toBlock, maxTxLookups = 50, collection = 'swaps', extra = {} }) {
+// `stuck` is then { block, reason }, else null. A swap by `ourAddress` is marked ours, with `oursBy`
+// saying how (src/market/metrics.js OURS_BY): the trading address's (the default), or OURS_ADDRESS's.
+async function ingestSwaps({ rpc, db, poolInfo, ourAddress = null, oursBy = OURS_BY.trading, fromBlock, toBlock, maxTxLookups = 50, collection = 'swaps', extra = {} }) {
   if (!Number.isInteger(fromBlock) || !Number.isInteger(toBlock)) throw new Error('ingestSwaps needs whole fromBlock and toBlock');
+  if (!Object.values(OURS_BY).includes(oursBy)) throw new Error(`ingestSwaps: oursBy must be one of ${Object.values(OURS_BY).join(', ')}, got ${String(oursBy)}`);
   if (fromBlock > toBlock) return { swaps: [], cursor: fromBlock - 1, stuck: null };
   const range = { poolId: poolInfo.poolId, fromBlock, toBlock };
   const [swapLogs, feeLogs] = await Promise.all([
@@ -201,6 +204,7 @@ async function ingestSwaps({ rpc, db, poolInfo, ourAddress = null, fromBlock, to
   for (const s of keep) {
     s.trader = traders.get(s.txHash);
     s.ours = ours !== null && s.trader === ours;
+    if (s.ours) s.oursBy = oursBy;
     s.blockTime = times.get(s.blockNumber);
     for (const [k, v] of Object.entries(extra)) if (!(k in s)) s[k] = v;
   }

@@ -291,7 +291,7 @@ The latest tick's view of the pool. It answers `503 no_data` before the first ti
   - `trades`, `buyVolQuote`, `sellVolQuote`: the number of swaps and the volume each way.
   - `imbalance`: `(buy − sell) / total`.
   - `uniqueTraders`, `topTraderShare`: how many wallets traded, and the largest one's share of the volume.
-  - `ourShare`, `ourVolQuote`: ELYMM's own volume and its share.
+  - `ourShare`, `ourVolQuote`: ELYMM's own volume and its share: its trading wallet's swaps only. On a key-less instance, the swaps `OURS_ADDRESS` marks are not counted here.
   - `poolVolQuote`: the total volume.
   - `points` and `gapSec`: how many prices the window holds, and its longest stretch, in seconds, without one (counted from the last price before the window when there is one). The rules read a 15-minute or 1-hour window with fewer than 3 prices, or a stretch over half the window, as `unknown` (as they do a 1× depth probe missing or older than three probe intervals, at least 5 minutes).
   - `returns`: how many one-minute returns between adjacent minutes `volatility` is measured on. The rules read a 15-minute window with fewer than 2 as `unknown`: its volatility is not measurable (a fresh start, for its first 2 or 3 minutes).
@@ -337,7 +337,7 @@ The latest tick's view of the pool. It answers `503 no_data` before the first ti
 
 ### `GET /api/swaps?limit=&before=`
 
-The pool's swaps, everyone's, newest first. ELYMM's own are flagged with `ours: true`. Paged by `cursor`.
+The pool's swaps, everyone's, newest first. ELYMM's own (its trading wallet's) are flagged with `ours: true`; on a key-less instance, the swaps `OURS_ADDRESS` marks read `ours: false` here. Paged by `cursor`.
 
 ```json
 {
@@ -1011,7 +1011,7 @@ The strategy the agent trades now, and what is being tried. A strategy is a set 
   - `version` is `null` if that version's document is missing.
   - `endsAt` and `hoursLeft` say when the trial or probation is due to be judged. The learner judges it on its next check after that. Without a running learner, a trial or probation simply continues.
 - `probation`: set for the hours after an activation, and `null` otherwise.
-  - The agent rolls back by itself when the daily-loss pause or the drawdown kill trips during it. With a band book, what counts is the trading part's own measure (its quote and its tokens' own sale, against its own day start and peak): a loss in the bands alone pauses or kills on the total but makes no rollback due. It goes back to `previousId`, or to `v1.0` when `previousId` fails the agent's ranges (a `LEARN_RANGE_*` narrowed during the probation; `v1.0` always passes them).
+  - The agent rolls back by itself when the daily-loss pause or the drawdown kill trips during it. With a band book, what counts is a new trip of the trading part's own measure (its quote and its tokens' own sale, against its own day start and peak, both set to that measure when the probation starts): a loss in the bands alone, or a loss from before the probation, pauses or kills on the total but makes no rollback due. It goes back to `previousId`, or to `v1.0` when `previousId` fails the agent's ranges (a `LEARN_RANGE_*` narrowed during the probation; `v1.0` always passes them).
   - The learner rolls back at its end when the previous version did better by more than `LEARN_ROLLBACK_MARGIN`. It names a version the agent accepts, judged by the agent's own ranges: `previousId`, else `v1.0`. When the agent would accept neither, it queues nothing (see `evidence.probation.noTarget`) and the probation goes on until the operator acts.
 - `rollbackDue`: set when a loss limit tripped during probation and the agent's own rollback has not been applied yet, for example `{"reason": "loss_limit: daily_loss on the paper row", "at": "2026-12-01T11:59:55.000Z"}`, or `"loss_limit: daily_loss on the paper row's trading part"` when a band book's trading part tripped it (then without a pause or kill of its own). The agent applies it on its next tick, and tries again on each later tick if that fails. Until then the agent does not trade, the shadow does not decide, and a probation pass or an approval is rejected (`"rollback_due"`). If the rollback is refused (and, when `previousId` failed the agent's ranges, the one to `v1.0` too), the agent drops it with an error in its log; the pause or kill that made it due still holds. `null` otherwise.
 - `proposed`: a version that passed its trial and waits for the operator (`POST /api/operator/strategy/approve`), or `null`. In auto mode the learner activates it without waiting, unless it switches a side back on for a state, or a stored runtime limit is corrupt (the agent's `limits_corrupt` pause: it waits until the limits are valid).
