@@ -13,6 +13,7 @@ const { getPortfolio, savePortfolio } = require('../db/portfolio');
 const { newPortfolio } = require('../exec/portfolio');
 const { emitEvent } = require('../db/events');
 const { insertFunding, updateFunding } = require('../db/funding');
+const { createSendsRepo } = require('../db/sends');
 const { BarredError } = require('../exec/live');
 
 // Automatic funding (spec 6.2). Every send is a runStep on the ledger, cycle_id `funding:<id>`,
@@ -251,8 +252,9 @@ const BOOKED_STEPS = {
   splitter: { collect: (doc) => doc.collectRaw, 'to-owner': (doc) => (doc.toOwnerRaw === null ? null : `-${doc.toOwnerRaw}`) },
 };
 
-// A cycle recovery is about to abandon (all its sends settled): each step of it that was mined
-// after the cycle stopped (a send held, then landed) is booked now, once (bookFunding's key).
+// A cycle recovery is about to abandon (all its sends settled), or one runFunding is about to mark
+// failed: each step of it that was mined but not booked (a send held, then landed; a booking that
+// failed) is booked now, once (bookFunding's key).
 async function bookLandedFunding({ db, poolInfo, doc, repo, nowMs }) {
   const steps = BOOKED_STEPS[doc.mode] || {};
   for (const row of await repo.getSends({ cycleId: `funding:${doc.id}`, leg: 'funding' })) {
@@ -308,6 +310,11 @@ async function runFunding({ ctxTrading, ctxFee = null, db, poolInfo, config, fun
     // no later tick settles it, so the cycle fails now rather than wait to be abandoned.
     const reverted = isReverted(err);
     const maybeSent = Boolean(err && err.maybeSent) && !reverted;
+    // A cycle marked failed is never revisited by recovery, which books only running ones: a step
+    // that mined but was not booked (a booking or a record that failed after its send, a collect
+    // whose receipt has no Collected log) is booked now, once (the keys pass over the ones booked).
+    // Should that throw too, the cycle is left running, and recovery books it.
+    if (!maybeSent) await bookLandedFunding({ db, poolInfo, doc, repo: createSendsRepo(db), nowMs });
     await record(maybeSent
       ? { error: `${err.message} (a send may still land; it is settled on a later tick)`, steps }
       : { status: 'failed', error: reverted ? `${err.message} (it was mined and reverted: it moved nothing but its gas)` : err.message, steps });

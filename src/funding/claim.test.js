@@ -422,3 +422,74 @@ test('s1b-25: splitter mode with nothing owed is empty: nothing booked, nothing 
   assert.deepEqual(s.world.sent, []);
   assert.equal(await getPortfolio(db, 'live'), null);
 });
+
+// ---- Task 4 fix round 1 (M1): a cycle runFunding marks failed is never revisited by recovery ----
+
+// The test's db, with the first `times` calls of `method` on `collection` failing; the rest go through.
+function dbFailing(collection, method, times, message) {
+  let left = times;
+  const wrap = (coll) => new Proxy(coll, {
+    get(target, prop) {
+      const v = Reflect.get(target, prop, target);
+      if (typeof v !== 'function') return v;
+      if (prop !== method) return v.bind(target);
+      return (...args) => {
+        if (left > 0) {
+          left -= 1;
+          return Promise.reject(new Error(message));
+        }
+        return v.apply(target, args);
+      };
+    },
+  });
+  return new Proxy(db, {
+    get(target, prop) {
+      if (prop === 'collection') return (name, ...rest) => (name === collection ? wrap(target.collection(name, ...rest)) : target.collection(name, ...rest));
+      const v = Reflect.get(target, prop, target);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+}
+
+test('M1: a booking that fails right after to-trading mined is made before the cycle is marked failed', async () => {
+  const s = setup({ quote: 'erc20', env: { ...RECIPIENT_ENV, FUNDING_AI_PCT: '70' }, world: { recipient: fee.address, claimable: 10n * E18 } });
+  const fundingId = (nextId += 1);
+  const failing = dbFailing('portfolio', 'replaceOne', 1, 'portfolio write down');
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, ctxFee: s.ctxFee, db: failing, poolInfo: s.poolInfo, config: s.config, fundingId });
+  assert.equal(doc.status, 'failed');
+  assert.match(doc.error, /portfolio write down/);
+  const live = await getPortfolio(db, 'live');
+  assert.equal(live.fundingQuote, 7, 'what reached the trading wallet is booked all the same');
+  assert.deepEqual(live.fundingBooked, [`${fundingId}:to-trading`]);
+});
+
+test('M1: a collect mined with no Collected log fails the cycle, and what it collected is booked first', async () => {
+  const s = setup({ env: SPLIT_ENV, world: splitWorld });
+  const COLLECT = SPLITTER.getFunction('collect').selector;
+  const inner = s.ctxTrading.sender;
+  s.ctxTrading.sender = {
+    send: async (a) => {
+      const r = await inner.send(a);
+      return String(a.tx.data).startsWith(COLLECT) ? { ...r, receipt: { ...r.receipt, logs: [] } } : r;
+    },
+    resend: (a) => inner.resend(a),
+  };
+  const fundingId = (nextId += 1);
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, db, poolInfo: s.poolInfo, config: s.config, fundingId });
+  assert.equal(doc.status, 'failed');
+  assert.match(doc.error, /no Collected/);
+  assert.equal((await ledgerRow(fundingId, 'collect')).status, 'mined');
+  assert.equal((await getPortfolio(db, 'live')).fundingQuote, 2, 'collect(me, owed) took exactly collectRaw');
+});
+
+test('M1: when that booking fails too, the cycle stays running, and recovery books it', async () => {
+  const s = setup({ quote: 'erc20', env: { ...RECIPIENT_ENV, FUNDING_AI_PCT: '70' }, world: { recipient: fee.address, claimable: 10n * E18 } });
+  const fundingId = (nextId += 1);
+  const failing = dbFailing('portfolio', 'replaceOne', 2, 'portfolio write down');
+  await assert.rejects(runFunding({ ctxTrading: s.ctxTrading, ctxFee: s.ctxFee, db: failing, poolInfo: s.poolInfo, config: s.config, fundingId }), /portfolio write down/);
+  assert.equal((await db.collection('funding').findOne({ id: fundingId })).status, 'running', 'left for recovery');
+  assert.equal(await getPortfolio(db, 'live'), null);
+  const r = await recover({ db, ctxs: { trading: s.ctxTrading, fee: s.ctxFee }, log: quietLog(), poolInfo: s.poolInfo, now: s.clock.now });
+  assert.deepEqual(r.abandoned, [fundingId]);
+  assert.equal((await getPortfolio(db, 'live')).fundingQuote, 7);
+});
