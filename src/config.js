@@ -103,9 +103,9 @@ function reader(env) {
       if (!options.includes(v)) fail(name, `must be one of ${options.join(' | ')}, got "${env[name]}"`);
       return v;
     },
-    // Express `trust proxy`, strictly: false (blank too), true, a hop count 1..32, or a comma list of
-    // IPs and CIDR ranges; blank is 'loopback' (a same-host proxy). `loopback` is the one Express keyword
-    // accepted; the others (uniquelocal, linklocal ...) are refused on purpose.
+    // Express `trust proxy`, strictly: 'loopback' (the default, blank too: a proxy on this host),
+    // false, true, a hop count 1..32, or a comma list of IPs and CIDR ranges. `loopback` is the one
+    // Express keyword accepted; the others (uniquelocal, linklocal ...) are refused on purpose.
     trustProxy(name) {
       const v = raw(name);
       if (v === null || v.toLowerCase() === 'loopback') return 'loopback';

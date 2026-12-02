@@ -11,7 +11,8 @@ const { operatorRouter } = require('./operator');
 function createApp({ db, config, now = Date.now, log = null, operator = operatorRouter({ db, config }) }) {
   const app = express();
   app.disable('x-powered-by');
-  // Off unless API_TRUST_PROXY says which hops to believe: req.ip (rate limits, the stream cap) is then the client's.
+  // The hops API_TRUST_PROXY says to believe ('loopback' by default: a proxy on this host), so req.ip
+  // (rate limits, the stream cap) is the client's, not the proxy's.
   app.set('trust proxy', Array.isArray(config.api.trustProxy) ? [...config.api.trustProxy] : config.api.trustProxy);
   const origins = config.api.corsOrigins;
   app.use(cors({
