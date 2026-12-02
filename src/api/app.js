@@ -11,12 +11,14 @@ const { operatorRouter } = require('./operator');
 function createApp({ db, config, now = Date.now, log = null, operator = operatorRouter({ db, config }) }) {
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 'loopback'); // behind a local nginx: req.ip is the client's
+  // Off unless API_TRUST_PROXY says which hops to believe: req.ip (rate limits, the stream cap) is then the client's.
+  app.set('trust proxy', Array.isArray(config.api.trustProxy) ? [...config.api.trustProxy] : config.api.trustProxy);
   const origins = config.api.corsOrigins;
   app.use(cors({
     origin: (origin, cb) => cb(null, Boolean(origin) && (origins.includes('*') || origins.includes(origin))),
     methods: ['GET', 'POST', 'PUT', 'OPTIONS'],
     allowedHeaders: ['content-type', 'x-api-key', 'last-event-id'],
+    exposedHeaders: ['retry-after'],
     maxAge: 600,
   }));
   app.use(express.json({ limit: '16kb' }));

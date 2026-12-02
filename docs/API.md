@@ -613,6 +613,7 @@ What the agent decided, newest first, paged by `id`. `mode` (`paper`, `live` or 
 - `proposal`:
   - `action` is `"buy"`, `"sell"` or `"wait"`;
   - `amountIn` is in the quote for a buy and in the token for a sell, and `expectedOut` the other way;
+  - `amountInQuote` is the trade's size as a number **in the quote asset**, for a buy and a sell alike. For a sell it is the token amount sold times the mid price (its quote value), not a quote amount received. It is `0` on a wait. It is a float for display; use `amountInRaw` for exact amounts;
   - `minOut` is the least the trade may receive: below it, the trade reverts;
   - `impactBps` is the price impact beyond the fee;
   - `d` and `t` are the deviation and the threshold it crossed;
@@ -2034,6 +2035,8 @@ From most to least careful:
 | `trending_down` | does not buy, and sells only on bigger moves. |
 | `trending_up` | trades a little smaller, and only on bigger moves. |
 | `calm` | trades normally. |
+
+These seven are a closed set: every `state`, `effectiveState` and `rules`/`effective` value in the API is one of them, spelled as above (a market read that failed has `state: null`). A new state would be a breaking change and would be announced here first.
 
 ### Risk checks
 

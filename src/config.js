@@ -1,4 +1,5 @@
 'use strict';
+const { isIP } = require('node:net');
 const { isAddress, parseUnits, ZeroAddress } = require('ethers');
 const { PARAMS } = require('./strategy/params');
 
@@ -101,6 +102,27 @@ function reader(env) {
       const v = (raw(name) ?? d).toLowerCase();
       if (!options.includes(v)) fail(name, `must be one of ${options.join(' | ')}, got "${env[name]}"`);
       return v;
+    },
+    // Express `trust proxy`, strictly: false (blank too), true, a hop count 1..32, or a comma list of
+    // IPs and CIDR ranges. Express's own keywords (loopback, uniquelocal ...) are refused on purpose.
+    trustProxy(name) {
+      const v = raw(name);
+      if (v === null || v.toLowerCase() === 'false') return false;
+      if (v.toLowerCase() === 'true') return true;
+      if (/^\d+$/.test(v)) {
+        const n = Number(v);
+        if (n < 1 || n > 32) fail(name, `a hop count must be 1 to 32 (use false for none), got ${v}`);
+        return n;
+      }
+      const entries = v.split(',').map((s) => s.trim());
+      for (const e of entries) {
+        const [ip, prefix, ...extra] = e.split('/');
+        const family = isIP(ip);
+        const ok = family && !extra.length && (prefix === undefined
+          || (/^\d{1,3}$/.test(prefix) && Number(prefix) <= (family === 4 ? 32 : 128)));
+        if (!ok) fail(name, `must be false, true, a hop count, or a comma list of IPs and CIDR ranges; bad entry "${e}"`);
+      }
+      return entries;
     },
     list: (name) => (raw(name) ?? '').split(',').map((s) => s.trim()).filter(Boolean),
   };
@@ -328,6 +350,8 @@ function loadConfig(env = {}) {
       // GET /api/stream: open streams per client address, and in all (429 past either).
       sseMaxPerIp: r.num('SSE_MAX_PER_IP', 5, INT(1)),
       sseMaxStreams: r.num('SSE_MAX_STREAMS', 200, INT(1)),
+      // Express `trust proxy`: which hops' X-Forwarded-For to believe. Off unless set.
+      trustProxy: r.trustProxy('API_TRUST_PROXY'),
     },
     send: {
       perMin: r.num('SEND_PER_MIN', 9, INT(1)),

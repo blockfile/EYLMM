@@ -2,6 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const express = require('express');
 const { spawnSync } = require('node:child_process');
 const { createApp } = require('./app');
 const { ensureIndexes } = require('../db/index');
@@ -31,6 +32,35 @@ test('CORS answers only the configured origins, and allows x-api-key on a prefli
   });
 });
 
+test('CORS exposes retry-after so a browser can read a rate-limit wait', async () => {
+  await withApp({ CORS_ORIGINS: 'https://app.example', PUBLIC_RATE_PER_MIN: '1' }, async (base) => {
+    const headers = { origin: 'https://app.example' };
+    await request(base, '/api/health', { headers });
+    const limited = await request(base, '/api/health', { headers });
+    assert.equal(limited.status, 429);
+    assert.ok(limited.headers.get('retry-after'));
+    assert.match(limited.headers.get('access-control-expose-headers'), /retry-after/i);
+  });
+});
+
+test('req.ip follows API_TRUST_PROXY: the connection by default, X-Forwarded-For when its hop is trusted', async () => {
+  const ipOf = async (env, xff) => {
+    const operator = express.Router();
+    operator.get('/ip', (req, res) => res.json({ ip: req.ip }));
+    let ip;
+    await withApp(env, async (base) => { ip = (await request(base, '/api/operator/ip', { headers: { 'x-forwarded-for': xff } })).body.ip; }, db, { operator });
+    return ip;
+  };
+  const xff = '203.0.113.9';
+  assert.match(await ipOf({}, xff), /127\.0\.0\.1$/, 'off by default: a forged header is ignored');
+  assert.equal(await ipOf({ API_TRUST_PROXY: 'false' }, xff), await ipOf({}, xff));
+  assert.equal(await ipOf({ API_TRUST_PROXY: '1' }, xff), xff);
+  assert.equal(await ipOf({ API_TRUST_PROXY: 'true' }, xff), xff);
+  assert.equal(await ipOf({ API_TRUST_PROXY: '127.0.0.1,::1' }, xff), xff);
+  assert.equal(await ipOf({ API_TRUST_PROXY: '127.0.0.0/8' }, `${xff}, 198.51.100.7`), '198.51.100.7', 'the nearest untrusted address');
+  assert.match(await ipOf({ API_TRUST_PROXY: '10.0.0.0/8' }, xff), /127\.0\.0\.1$/, 'a connection outside the list is not believed');
+});
+
 test('errors are JSON: 404, a bad JSON body, and a 500 that names nothing internal', async () => {
   await withApp({}, async (base) => {
     const nf = await request(base, '/api/nope');
@@ -58,7 +88,6 @@ test('public routes are rate-limited per address (PUBLIC_RATE_PER_MIN)', async (
 });
 
 test('the public limit counts public routes only: unknown /api paths and a mounted operator router do not use it up', async () => {
-  const express = require('express');
   const operator = express.Router();
   operator.post('/pause', (req, res) => res.json({ ok: true }));
   await withApp({ PUBLIC_RATE_PER_MIN: '2' }, async (base) => {

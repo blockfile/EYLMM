@@ -102,6 +102,14 @@ Without `OPERATOR_API_KEY`, the operator routes answer 503. When it is set, it m
 
 The event stream (`GET /api/stream`) is capped, because each open stream polls MongoDB once a second. One client address may hold `SSE_MAX_PER_IP` streams (default 5), and the server `SSE_MAX_STREAMS` in all (default 200). One more is answered `429 too_many_streams`. The address is `req.ip`, so behind a proxy it follows Express `trust proxy`. A client that stops reading is paused, and closed if it stays stuck for 30 seconds.
 
+**Running behind nginx.** The API is meant to sit behind a reverse proxy. Two things must agree, or every client looks like the proxy and shares one rate limit and one stream cap:
+- nginx passes the client address on: `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` (and, for the event stream, `proxy_buffering off;`).
+- the API is told to believe it, with `API_TRUST_PROXY`. It is `false` by default, so a forged `X-Forwarded-For` is ignored. Accepted values: `false`; `true` (believe every hop: only safe when nothing but the proxy can reach the port); a hop count from 1 to 32 (`1` for one nginx in front); or a comma list of the proxies' IPs and CIDR ranges (`127.0.0.1,::1`). Anything else, including Express's keywords such as `loopback`, stops the start with an error naming the variable. For nginx on the same host, use `1` or `127.0.0.1,::1`.
+
+`req.ip` is what `SSE_MAX_PER_IP` and `PUBLIC_RATE_PER_MIN` count by, so both follow this setting. Earlier versions trusted a loopback proxy without being asked: after upgrading, set `API_TRUST_PROXY` or all clients share one limit.
+
+**Connecting a frontend.** Set `CORS_ORIGINS` to the site's origin (for example `https://app.example`; comma-separate several). The browser can then call the public routes and read the `Retry-After` header on a 429. Never call the operator routes (`/api/operator/*`) from browser code: the `OPERATOR_API_KEY` would be shipped to every visitor. Keep the key on your server and call the operator routes from there, behind your own proxy or backend.
+
 ## Going live
 
 Every live action needs two keys turned on: one in the environment and one at runtime.
