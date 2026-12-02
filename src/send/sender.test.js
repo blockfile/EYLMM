@@ -519,3 +519,31 @@ test('a send answered with a provider\'s rate limit (-32017) waits 2 s and sends
   assert.deepEqual(sleeps, [2000]);
   assert.ok(out.receipt);
 });
+
+// M3 (final review): Montra's legacy `nonce-blocked` refusal (an RPC that still sends `data.montra`
+// codes) re-signs at `next`, like `use-next`; a higher `next` may mean these very bytes were taken,
+// so it gets the same receipt check first.
+test('M3: nonce-blocked naming a higher next after our first bytes landed finishes them: no second signature', async () => {
+  const blocked = () => refuse({ montra: 'nonce-blocked', next: 1 });
+  const { sender, sent, wallet } = setup({ sendHandler: () => { throw blocked(); } });
+  const out = await sender.send({ wallet, tx: { to: TO, gasLimit: 21000n } });
+  assert.equal(sent.length, 1, 'never signed at the higher nonce');
+  assert.equal(out.nonce, 0);
+  assert.equal(out.hash, keccak256(sent[0]));
+});
+
+test('M3: nonce-blocked with no receipt in the 5 s check re-signs at next', async () => {
+  const waits = [];
+  let first = null; // the bytes refused: they never get a receipt
+  const lookup = (h) => (h === first ? null : { transactionHash: h, status: '0x1' });
+  const receipts = { wait: async (h, opts) => { waits.push(opts && opts.timeoutMs); const r = lookup(h); if (!r) throw new Error(`no receipt for ${h}`); return r; } };
+  const { sender, sent, wallet } = setup({ lookup, receipts, sendHandler: (raw, n) => {
+    if (n === 1) { first = keccak256(raw); throw refuse({ montra: 'nonce-blocked', next: 1 }); }
+    return keccak256(raw);
+  } });
+  const out = await sender.send({ wallet, tx: { to: TO, gasLimit: 21000n } });
+  assert.equal(waits[0], 5_000, 'the receipt check came first');
+  assert.equal(sent.length, 2);
+  assert.equal(Transaction.from(sent[1]).nonce, 1);
+  assert.equal(out.nonce, 1);
+});
