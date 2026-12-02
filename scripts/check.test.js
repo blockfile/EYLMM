@@ -57,7 +57,15 @@ test('check refuses a send RPC on another chain, and sends nothing', async () =>
 test('check refuses a read RPC on another chain', async () => {
   const world = liveWorld({ quote: 'native' });
   const rpc = { ...world.rpc, call: (m, p) => (m === 'eth_chainId' ? Promise.resolve('0x2105') : world.rpc.call(m, p)) };
-  await assert.rejects(runCheck({ config: liveConfig(), rpc, sendRpc: world.rpc, print: () => {} }), /READ_RPC_URL answers chain 8453, not 99901/);
+  await assert.rejects(runCheck({ config: liveConfig({ READ_RPC_URL: 'http://read.invalid' }), rpc, sendRpc: world.rpc, print: () => {} }), /READ_RPC_URL answers chain 8453, not 99901/);
+});
+
+test('with READ_RPC_URL blank, a read RPC on another chain is named MONTRA_RPC_URL, where the reads go', async () => {
+  const world = liveWorld({ quote: 'native' });
+  const config = liveConfig();
+  assert.equal(config.readRpcUrl, config.montraRpcUrl);
+  const rpc = { ...world.rpc, call: (m, p) => (m === 'eth_chainId' ? Promise.resolve('0x2105') : world.rpc.call(m, p)) };
+  await assert.rejects(runCheck({ config, rpc, sendRpc: world.rpc, print: () => {} }), /^Error: MONTRA_RPC_URL answers chain 8453, not 99901/);
 });
 
 test('check prints the send RPC by scheme and host', async () => {

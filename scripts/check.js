@@ -27,7 +27,9 @@ async function chainOf(rpc) {
 async function runCheck({ config, rpc, sendRpc = rpc, print = (line) => process.stdout.write(`${line}\n`) }) {
   const read = guardSends(rpc, { dryRun: true });
   const readChain = await chainOf(read);
-  if (readChain !== config.chainId) throw new Error(`READ_RPC_URL answers chain ${readChain}, not ${config.chainId}`);
+  // With READ_RPC_URL blank the reads go to MONTRA_RPC_URL: name the variable that holds the URL.
+  const readName = config.readRpcUrl === config.montraRpcUrl ? 'MONTRA_RPC_URL' : 'READ_RPC_URL';
+  if (readChain !== config.chainId) throw new Error(`${readName} answers chain ${readChain}, not ${config.chainId}`);
   const sendChain = await chainOf(guardSends(sendRpc, { dryRun: true }));
   if (sendChain !== config.chainId) throw new Error(`MONTRA_RPC_URL answers chain ${sendChain}, not ${config.chainId}`);
   const pool = await resolvePool(read, { registry: config.registry, token: config.token });
