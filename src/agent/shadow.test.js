@@ -210,6 +210,16 @@ test('the shadow\'s own loss limits trip on its own row only: kept as pause, kil
   assert.equal(await db.collection('decisions').countDocuments(), 1, 'only the first tick\'s wait');
 });
 
+test('a shadow row rolled across 00:00 UTC writes no pnl_daily row (trials share a day, and the unique { mode, day } index cannot tell them apart)', async () => {
+  const h = harness();
+  const strategy = strategyWith(h.config);
+  await h.step(strategy);
+  h.clock.advance(13 * 3600_000); // 01:00 UTC the next day
+  const { row } = await h.step(strategy);
+  assert.equal(row.day, '2026-12-02', 'the day rolled');
+  assert.equal(await db.collection('pnl_daily').countDocuments({ mode: 'shadow' }), 0);
+});
+
 test('while the agent itself is paused the shadow writes no decision, but it is still valued and its reference price moves', async () => {
   const h = harness();
   const strategy = strategyWith(h.config);

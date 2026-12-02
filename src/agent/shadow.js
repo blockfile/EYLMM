@@ -7,7 +7,7 @@ const { buildProposal } = require('../engine/propose');
 const { newPortfolio, applyFill, valuation, rollDay, utcDay } = require('../exec/portfolio');
 const { paperFill } = require('../exec/paper');
 const { activePauses } = require('../db/state');
-const { getPortfolio, savePortfolio, upsertDaily } = require('../db/portfolio');
+const { getPortfolio, savePortfolio } = require('../db/portfolio');
 const { insertDecision, updateDecision } = require('../db/decisions');
 const { insertTradeOnce } = require('../db/trades');
 const { validateParams, strategyOf } = require('../strategy/params');
@@ -193,7 +193,9 @@ async function runShadow({
   const liquidationQuoteRaw = tokenRaw > 0n ? await quoteExactInAt(readRpc, poolInfo, { side: 'sell', amountInRaw: tokenRaw, blockTag: read.blockNumber }) : 0n;
   const val = valuation(row, { liquidationQuoteRaw, poolInfo });
   const rolled = rollDay(row, { day: utcDay(nowMs), capitalQuote: val.capitalQuote });
-  if (rolled.closedDay) await upsertDaily(db, SHADOW, rolled.closedDay);
+  // A closed shadow day is not written to pnl_daily: its unique { mode, day } index would make two
+  // trials on one UTC day share (and overwrite) one row, and a trial replaced mid-day never closes
+  // its partial day. A trial's evidence is its portfolio row's `trial` and GET /api/performance?mode=shadow.
   row = {
     ...rolled.portfolio,
     ref,
