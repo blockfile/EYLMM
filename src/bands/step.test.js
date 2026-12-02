@@ -43,7 +43,7 @@ const m = (o = {}) => ({
   val: { capitalQuote: 100, tokenValueShare: 0.4, rho: RHO, bandBookQuote: 0, tradingCapitalQuote: 100 }, ...o,
 });
 const stepper = (o = {}) => {
-  const st = createBandStep({ config, db: o.db || db, readRpc: rpc, now: () => NOW, log: o.log || quietLog() });
+  const st = createBandStep({ config, db: o.db || db, readRpc: o.rpc || rpc, now: () => NOW, log: o.log || quietLog() });
   st.setPool(pool, STATE_TABLE);
   return st;
 };
@@ -54,6 +54,8 @@ const events = async (type) => (await db.collection('events').find({ type }).toA
 // What the decided (pending_mint) bands of a side mint, raw, and how many there are.
 const decided = async (side) => (await repo.bandsOfMode(db, 'paper', ['pending_mint'])).filter((b) => b.side === side);
 const minted = async (side) => (await decided(side)).reduce((sum, b) => sum + BigInt(b.amountRaw), 0n);
+// What a side's mints need the book to hold, with the 2% sizing margin: ceil(mints × 100 / 98).
+const ceil98 = (x) => (x * 100n + 97n) / 98n;
 // The trading measure of a stored row at the fake router's rate: its quote plus its tokens' sale.
 const measureOf = (p) => toNum(BigInt(p.quoteRaw), 18) + toNum(BigInt(p.tokenRaw) / RATE, 18);
 // A db whose `name` collection's `method` throws when `when(...args)` holds.
@@ -82,14 +84,17 @@ test('place: 40% of capital moves in, six bands are decided pending_mint in one 
   assert.deepEqual([out.moved, out.action, out.reason], [true, 'place', 'no_bands']);
   const p = await getPortfolio(db, 'paper');
   const b = bandsOf(p);
-  // Fix round 1 (Important 2): what the placed bands mint moves in, each side sized at 98% of its
-  // target (bids 40 × 0.6, asks 40 × 0.4 at rho).
+  // Fix rounds 1 and 2 (Important 2): what the placed bands mint, with the 2% sizing margin, moves
+  // in: each side is sized at 98% of its target (bids 40 × 0.6, asks 40 × 0.4 at rho), so a full
+  // ladder moves in its targets, less a few raw units of rounding.
   const bids = await minted('bid');
   const asks = await minted('ask');
-  assert.deepEqual([b.movedInQuoteRaw, b.movedInTokenRaw], [bids.toString(), asks.toString()]);
   assert.ok(bids <= 24n * E18 * 98n / 100n && bids > 24n * E18 * 97n / 100n, `bids mint ${bids}`);
   assert.ok(asks <= 16n * 32768n * E18 * 98n / 100n && asks > 16n * 32768n * E18 * 97n / 100n, `asks mint ${asks}`);
-  assert.equal(p.quoteRaw, (60n * E18 - bids).toString());
+  assert.deepEqual([b.movedInQuoteRaw, b.movedInTokenRaw], [ceil98(bids).toString(), ceil98(asks).toString()]);
+  assert.equal(b.movedInQuoteRaw, (24n * E18).toString(), 'bids: 40 × 0.6');
+  assert.ok(16n * 32768n * E18 - ceil98(asks) < 10n, 'asks: 40 × 0.4 at rho, to a few raw units');
+  assert.equal(p.quoteRaw, (60n * E18 - ceil98(bids)).toString());
   // The measure, 60 + 40 before the move, scales the baselines (100) by its ratio after it.
   const ratio = measureOf(p) / 100;
   assert.deepEqual(tradingOf(p), { day: '2026-12-03', dayStartCapitalQuote: 100 * ratio, peakCapitalQuote: 100 * ratio });
@@ -274,7 +279,7 @@ test('a move scales the trading baselines by the measure after over the measure 
   assert.equal(out.moved, true);
   const p = await getPortfolio(db, 'paper');
   const ratio = measureOf(p) / 100;
-  assert.ok(ratio > 0.6 && ratio < 0.62, `about 40% moved in: ${ratio}`);
+  assert.ok(Math.abs(ratio - 0.6) < 1e-9, `40% moved in: ${ratio}`);
   assert.deepEqual(tradingOf(p), { day: '2026-12-03', dayStartCapitalQuote: 125 * ratio, peakCapitalQuote: 200 * ratio }, 'scaled, not shifted by the measure\'s fall');
 });
 
@@ -298,8 +303,12 @@ test('re-centre: every band in the pool is burned and the new ladder minted in o
   assert.deepEqual((await repo.bandsOfMode(db, 'paper', ['pending_burn'])).map((b) => [b.id, b.burnPostId]), [[71, post.id], [72, post.id]]);
   assert.equal((await repo.bandsOfMode(db, 'paper', ['pending_mint'])).length, 6);
   const b = bandsOf(await getPortfolio(db, 'paper'));
+  // A full ladder: what its mints need with the 2% margin is the target (to a few raw units of the
+  // asks' rounding), less the burned band and its fees, as the budget's move has it.
   assert.equal(b.movedInQuoteRaw, (24n * E18 - 6666599999999999999n - 1000n).toString(), 'the bid target less the burned bid and its fees');
-  assert.equal(b.movedInTokenRaw, (16n * 32768n * E18 - askHeld - 7n).toString(), 'the ask target less the burned ask and its fees');
+  assert.equal(b.movedInQuoteRaw, (ceil98(await minted('bid')) - 6666599999999999999n - 1000n).toString());
+  assert.equal(b.movedInTokenRaw, (ceil98(await minted('ask')) - askHeld - 7n).toString(), 'the asks\' need less the burned ask and its fees');
+  assert.ok(16n * 32768n * E18 - askHeld - 7n - BigInt(b.movedInTokenRaw) < 10n, 'the ask target less the burned ask and its fees, to a few raw units');
   const st = await getState(db, config);
   assert.deepEqual([st.bands.ladder.centreTick, st.bands.ladder.id], [105400, post.ladderId]);
 });
@@ -363,10 +372,12 @@ test('a move in leaves the trading part its gas reserve (spec §A4.1)', async ()
   const out = await run({ m: m({ portfolio: row }) });
   assert.equal(out.action, 'place');
   const p = await getPortfolio(db, 'paper');
-  // Only 10.05 − 0.05 can move in: the bids are sized at 98% of that, and what they mint moves.
+  // Only 10.05 − 0.05 can move in: the bids are sized at 98% of that, and their need with the 2%
+  // margin, the 10 to a few raw units, moves.
   const bids = await minted('bid');
   assert.ok(bids <= 98n * E18 / 10n && bids > 979n * E18 / 100n, `bids mint ${bids}`);
-  assert.deepEqual([bandsOf(p).movedInQuoteRaw, p.quoteRaw], [bids.toString(), (1005n * E18 / 100n - bids).toString()]);
+  assert.deepEqual([bandsOf(p).movedInQuoteRaw, p.quoteRaw], [ceil98(bids).toString(), (1005n * E18 / 100n - ceil98(bids)).toString()]);
+  assert.ok(ceil98(bids) <= 10n * E18 && 10n * E18 - ceil98(bids) < 10n, 'never into the reserve');
 });
 
 test('a side with no placed band moves nothing in: bids switched off, its quote stays in the trading wallet (fix round 1, Important 2, S1)', async () => {
@@ -379,11 +390,11 @@ test('a side with no placed band moves nothing in: bids switched off, its quote 
   const p = await getPortfolio(db, 'paper');
   const b = bandsOf(p);
   assert.deepEqual([b.movedInQuoteRaw, b.quoteRaw, p.quoteRaw], ['0', '0', (60n * E18).toString()], 'nothing parked for the bids');
-  assert.equal(b.movedInTokenRaw, (await minted('ask')).toString());
+  assert.equal(b.movedInTokenRaw, ceil98(await minted('ask')).toString());
   assert.deepEqual((await db.collection('band_moves').find().toArray()).map((x) => x.currency), ['token']);
 });
 
-test('every bid past the opening (a fresh launch): no quote moves in; one bid past it: only the two placed bids\' quote moves (fix round 1, Important 2, S7)', async () => {
+test('every bid past the opening (a fresh launch): no quote moves in; one bid past it: only the two placed bids\' need moves (fix rounds 1 and 2, Important 2, S7)', async () => {
   await getState(db, config);
   await savePortfolio(db, 'paper', paperRow());
   const out = await run({ m: m({ read: read({ seedTickUpper: 105400 }) }) });
@@ -402,7 +413,45 @@ test('every bid past the opening (a fresh launch): no quote moves in; one bid pa
   const two = await minted('bid');
   assert.ok(two <= 24n * E18 * 98n / 100n * 2n / 3n && two > 24n * E18 * 97n / 100n * 2n / 3n, `two bids mint ${two}`);
   const p2 = await getPortfolio(db, 'paper');
-  assert.deepEqual([bandsOf(p2).movedInQuoteRaw, bandsOf(p2).quoteRaw, p2.quoteRaw], [two.toString(), two.toString(), (60n * E18 - two).toString()]);
+  // The two bids' mint with its 2% margin: 16 of the 24 the bid side's target names.
+  const need = ceil98(two);
+  assert.ok(need <= 16n * E18 && 16n * E18 - need < 10n, `the two bids need ${need}`);
+  assert.deepEqual([bandsOf(p2).movedInQuoteRaw, bandsOf(p2).quoteRaw, p2.quoteRaw], [need.toString(), need.toString(), (60n * E18 - need).toString()]);
+});
+
+test('a fresh placement keeps the 2% sizing margin idle on each side (fix round 2, X2)', async () => {
+  await getState(db, config);
+  await savePortfolio(db, 'paper', paperRow());
+  assert.equal((await run()).action, 'place');
+  const b = bandsOf(await getPortfolio(db, 'paper'));
+  for (const [side, idle] of [['bid', BigInt(b.quoteRaw)], ['ask', BigInt(b.tokenRaw)]]) {
+    const mint = await minted(side);
+    const margin = idle - mint;
+    // At least 2/98 of the mint, and no more than that plus a raw unit of rounding.
+    assert.ok(margin * 98n >= mint * 2n && (margin - 1n) * 98n < mint * 2n, `${side}: idle ${idle}, mint ${mint}`);
+  }
+  assert.equal(BigInt(b.quoteRaw) - (await minted('bid')), 48n * E18 / 100n, 'bids: 24 held, 23.52 minted');
+});
+
+test('a re-centre whose burns already hold what its smaller ladder mints moves nothing in for that side (fix round 2, X3)', async () => {
+  await getState(db, config);
+  // A 20 HYPE bid (three times the usual liquidity), and an opening at 106,400 that cuts the new
+  // ladder's third bid: the two new bids mint 15.68, which the burned 20 already pays.
+  const bid = live(71, { liquidity: (131539408499387493098646n * 3n).toString(), amountRaw: '19999800000000000000' });
+  const held = holdings(bid, s(105404), pool).quoteRaw;
+  const marks = { 71: { sqrtPriceX96: s(105004).toString(), quoteRaw: held.toString(), tokenRaw: '0', feesQuoteRaw: '0', feesTokenRaw: '0' } };
+  const row = { ...paperRow(), bands: { ...bandsOf({}), marks } };
+  await savePortfolio(db, 'paper', row);
+  await repo.insertBands(db, [bid]);
+  await patchState(db, { 'bands.ladder': { id: 3, mode: 'paper', centreTick: 105000, decidedAt: new Date(NOW - 900_000), landedAt: new Date(NOW - 897_000), returnPending: false } });
+  const out = await run({ m: m({ read: read({ tick: 105404, sqrtPriceX96: s(105404), seedTickUpper: 106400 }), portfolio: row }) });
+  assert.deepEqual([out.action, out.reason], ['recentre', 'moved']);
+  assert.deepEqual((await decided('bid')).map((x) => x.index), [0, 1]);
+  assert.ok(held > ceil98(await minted('bid')), `the burned bid's ${held} covers the new bids' need`);
+  const p = await getPortfolio(db, 'paper');
+  assert.equal(bandsOf(p).movedInQuoteRaw, '0', 'no trading quote is moved in to sit idle');
+  assert.equal(p.quoteRaw, (60n * E18).toString());
+  assert.deepEqual((await db.collection('band_moves').find().toArray()).map((x) => x.currency), ['token'], 'the asks, with nothing burned, still move in');
 });
 
 test('a re-centre that only burns (every side switched off) moves nothing in', async () => {
@@ -613,4 +662,73 @@ test('a removal that can prove no band (only unknown ones) says so in a warning 
   assert.deepEqual([out.action, out.reason], ['none', 'nothing_provable']);
   assert.ok(log.lines.some((l) => l.level === 'warn' && /#2/.test(l.message) && /unknown/.test(l.message)), JSON.stringify(log.lines));
   assert.equal(await repo.pendingPost(db, 'paper'), null);
+});
+
+// --- Fix round 2 ---
+
+test('a move whose row write lands but whose reply is lost counts as moved; a throw before the write does not (fix round 2, Minor A, X1b)', async () => {
+  await getState(db, config);
+  await savePortfolio(db, 'paper', paperRow());
+  // The write is applied, then its reply fails.
+  const replyLost = new Proxy(db, { get(t, prop) {
+    if (prop === 'collection') {
+      return (n) => {
+        const c = t.collection(n);
+        if (n !== 'portfolio') return c;
+        return new Proxy(c, { get(ct, p) {
+          const v = Reflect.get(ct, p, ct);
+          if (p === 'replaceOne') return async (...args) => { await v.apply(ct, args); throw new Error('reply lost'); };
+          return typeof v === 'function' ? v.bind(ct) : v;
+        } });
+      };
+    }
+    const v = Reflect.get(t, prop, t);
+    return typeof v === 'function' ? v.bind(t) : v;
+  } });
+  const step = async (o) => stepper(o).step({ state: await getState(db, config), swapMode: 'paper', m: m({ portfolio: await getPortfolio(db, 'paper'), ...(o.m || {}) }), nowMs: NOW, blocked: false, lockOrStop });
+  const lost = await step({ db: replyLost }).then(() => null, (e) => e);
+  assert.deepEqual([lost && lost.message, lost && lost.bandMoved], ['reply lost', true]);
+  assert.notEqual(bandsOf(await getPortfolio(db, 'paper')).movedInQuoteRaw, '0', 'the move is on the row');
+  // A quote that fails before the write moves nothing, and says so.
+  await clearDatabase(db);
+  await getState(db, config);
+  await savePortfolio(db, 'paper', paperRow());
+  const { rpc: down } = routerRpc({ quote: () => { throw new Error('quote failed'); } });
+  const early = await step({ rpc: down, m: { tradingLiquidationQuoteRaw: null } }).then(() => null, (e) => e);
+  assert.equal(early.bandMoved, false, early.message);
+  assert.equal(bandsOf(await getPortfolio(db, 'paper')).movedInQuoteRaw, '0');
+});
+
+test('cannot_plan and nothing_provable warn once, then at most every 5 min; a new episode warns at once (fix round 2, Minor B)', async () => {
+  await getState(db, config);
+  await savePortfolio(db, 'paper', paperRow());
+  const log = quietLog();
+  const st = stepper({ log });
+  const warns = (re) => log.lines.filter((l) => l.level === 'warn' && re.test(l.message)).length;
+  const at = async (nowMs, o = {}) => st.step({ state: await getState(db, config), swapMode: 'paper', m: m({ portfolio: await getPortfolio(db, 'paper'), ...o }), nowMs, blocked: false, lockOrStop });
+  const bad = read({ seedTickUpper: 169800n });
+  for (const t of [0, 60_000, 299_999]) assert.equal((await at(NOW + t, { read: bad })).reason, 'cannot_plan');
+  assert.equal(warns(/cannot be planned/), 1);
+  await at(NOW + 300_000, { read: bad });
+  assert.equal(warns(/cannot be planned/), 2, 'again 5 min after the last');
+  assert.equal((await at(NOW + 301_000)).action, 'place', 'a read it can plan on ends the episode');
+  await at(NOW + 302_000, { read: bad });
+  assert.equal(warns(/cannot be planned/), 3, 'a new episode warns at once');
+
+  await clearDatabase(db);
+  await getState(db, config);
+  await repo.insertBands(db, [live(2, { status: 'unknown' })]);
+  await patchState(db, { kill: { reason: 'x', at: new Date(NOW), by: 'operator' } });
+  for (const t of [0, 60_000, 299_999]) assert.equal((await at(NOW + t, { read: read() })).reason, 'nothing_provable');
+  assert.equal(warns(/cannot be proven/), 1);
+  await at(NOW + 300_000, { read: read() });
+  assert.equal(warns(/cannot be proven/), 2);
+  // A band it can prove is removed (the episode ends); once it is gone, the unknown band warns at once.
+  await repo.insertBands(db, [live(3)]);
+  assert.equal(await st.removeNow({ reason: 'kill', nowMs: NOW + 301_000 }), 'posted');
+  const post = await repo.pendingPost(db, 'paper');
+  await repo.setBandStatus(db, 3, { from: ['pending_burn'], to: 'removed', set: { removedAt: new Date(NOW + 301_000) } });
+  await repo.setPostStatus(db, post.id, { set: { status: 'landed' } });
+  assert.equal((await at(NOW + 302_000, { read: read() })).reason, 'nothing_provable');
+  assert.equal(warns(/cannot be proven/), 3);
 });
