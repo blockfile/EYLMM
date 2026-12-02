@@ -167,10 +167,10 @@ async function blockTimes(rpc, swaps) {
 
 // Reads the pool's swaps in [fromBlock, toBlock] (spec 3 step 4) and stores them once each, in
 // `collection` ('swaps' by default) with `extra` merged into every document (the corpus passes
-// { poolId }). Returns the swaps written this call (ascending) and the new cursor: the last block whose swaps
-// are all stored. Swaps whose trader is not known yet (past the lookup budget, or a transaction
-// the node did not return) are not written, and the cursor stops before their block: `stuck` is
-// then { block, reason }, else null.
+// { poolId }). Returns the swaps written this call (ascending) and the new cursor: the last block
+// whose swaps are all stored. Swaps whose trader is not known yet (past the lookup budget, or a
+// transaction the node did not return) are not written, and the cursor stops before their block:
+// `stuck` is then { block, reason }, else null.
 async function ingestSwaps({ rpc, db, poolInfo, ourAddress = null, fromBlock, toBlock, maxTxLookups = 50, collection = 'swaps', extra = {} }) {
   if (!Number.isInteger(fromBlock) || !Number.isInteger(toBlock)) throw new Error('ingestSwaps needs whole fromBlock and toBlock');
   if (fromBlock > toBlock) return { swaps: [], cursor: fromBlock - 1, stuck: null };
