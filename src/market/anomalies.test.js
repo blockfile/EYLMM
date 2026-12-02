@@ -71,7 +71,7 @@ test('price_jump: 8% inside 60 s is flagged, 7.9% is not', () => {
   const before = sw({ blockNumber: 380, blockTime: T0 + 900, priceAfter: 1.0, trader: B });
   const jump = sw({ blockNumber: 399, blockTime: T0 + 990, priceAfter: 1.08 });
   const [j] = ofType(run({ recentSwaps: [before], newSwaps: [jump], snapshot: snap({ mid: 1.08 }) }), 'price_jump');
-  assert.equal(j.key, `price_jump:${Math.floor((T0 + 1000) / 60)}`);
+  assert.equal(j.key, `price_jump:up:${T0 + 990}`);
   assert.equal(j.evidence.direction, 'up');
   const small = sw({ blockNumber: 399, blockTime: T0 + 990, priceAfter: 1.079 });
   assert.equal(ofType(run({ recentSwaps: [before], newSwaps: [small], snapshot: snap({ mid: 1.079 }) }), 'price_jump').length, 0);
@@ -122,4 +122,73 @@ test('no full address appears in any key or evidence', () => {
   const a2 = sw({ blockNumber: 200, logIndex: 3, side: 'sell' });
   const text = JSON.stringify(run({ newSwaps: [a1, b, a2] }));
   assert.ok(!text.includes(A.slice(2)) && !text.includes(B.slice(2)));
+});
+
+test('round_trip: a sell then a buy by one trader fires too; the evidence names the trade by its side', () => {
+  const sell = sw({ blockNumber: 100, blockTime: T0, side: 'sell' });
+  const buy = sw({ blockNumber: 101, blockTime: T0 + 10 });
+  const [a] = ofType(run({ recentSwaps: [sell], newSwaps: [buy] }), 'round_trip');
+  assert.equal(a.key, `round_trip:${shortHash(A)}:${sell.txHash}`);
+  assert.equal(a.evidence.buyTx, buy.txHash);
+  assert.equal(a.evidence.sellTx, sell.txHash);
+});
+
+test('price_jump: one move seen by ticks on either side of a minute boundary is one key', () => {
+  const Ts = T0 + 30; // T0 is a multiple of 60
+  const before = sw({ blockNumber: 380, blockTime: T0 - 600, priceAfter: 1.0, trader: B });
+  const jump = sw({ blockNumber: 399, blockTime: Ts, priceAfter: 1.1 });
+  const seen = (dt) => ofType(run({ recentSwaps: [before], newSwaps: [jump], snapshot: snap({ blockTime: Ts + dt, mid: 1.1 }) }), 'price_jump');
+  assert.notEqual(Math.floor((Ts + 20) / 60), Math.floor((Ts + 50) / 60));
+  const [a, b] = [seen(20), seen(50)];
+  assert.equal(a.length, 1);
+  assert.equal(b.length, 1);
+  assert.equal(a[0].key, b[0].key);
+  assert.equal(a[0].key, `price_jump:up:${Ts}`);
+});
+
+test('price_jump: a move down is flagged, keyed by its later extreme', () => {
+  const before = sw({ blockNumber: 380, blockTime: T0 + 900, priceAfter: 1.0, trader: B });
+  const drop = sw({ blockNumber: 399, blockTime: T0 + 990, priceAfter: 0.9 });
+  const [j] = ofType(run({ recentSwaps: [before], newSwaps: [drop], snapshot: snap({ mid: 0.9 }) }), 'price_jump');
+  assert.equal(j.evidence.direction, 'down');
+  assert.equal(j.evidence.from, 1.0);
+  assert.equal(j.evidence.to, 0.9);
+  assert.equal(j.key, `price_jump:down:${T0 + 990}`);
+});
+
+test('price_jump: the earlier point can be the previous snapshot', () => {
+  const prev = snap({ blockNumber: 399, blockTime: T0 + 980, mid: 1.0 });
+  const [j] = ofType(run({ prevSnapshot: prev, snapshot: snap({ mid: 1.1 }) }), 'price_jump');
+  assert.equal(j.evidence.direction, 'up');
+  assert.equal(j.evidence.from, 1.0);
+  assert.equal(j.evidence.to, 1.1);
+});
+
+test('price_jump: 10% spread over more than 60 s is not a jump', () => {
+  const start = sw({ blockNumber: 360, blockTime: T0 + 800, priceAfter: 1.0, trader: B });
+  const middle = sw({ blockNumber: 385, blockTime: T0 + 930, priceAfter: 1.05, trader: B }); // before the window (from = T0 + 940)
+  const end = sw({ blockNumber: 399, blockTime: T0 + 1000, priceAfter: 1.1 });
+  assert.equal(ofType(run({ recentSwaps: [start, middle], newSwaps: [end], snapshot: snap({ mid: 1.1 }) }), 'price_jump').length, 0, 'only 4.8% inside the window');
+});
+
+test('sandwich: A, A, A with no victim does not fire, nor does an attacker who sells before the victim', () => {
+  const a = (index, side) => sw({ blockNumber: 210, logIndex: index, side });
+  assert.equal(ofType(run({ newSwaps: [a(1, 'buy'), a(2, 'buy'), a(3, 'sell')] }), 'sandwich').length, 0);
+  const a1 = sw({ blockNumber: 211, logIndex: 1 });
+  const a2 = sw({ blockNumber: 211, logIndex: 2, side: 'sell' });
+  const b = sw({ blockNumber: 211, logIndex: 3, trader: B });
+  assert.equal(ofType(run({ newSwaps: [a1, a2, b] }), 'sandwich').length, 0);
+});
+
+test('concentration: 5 or more trades with the top trader under 50% does not fire', () => {
+  const five = [1, 2, 3, 4, 5].map((i) => sw({ blockNumber: 300 + i, blockTime: T0 + 100 * i, quote: 10 }));
+  const others = [sw({ blockNumber: 390, blockTime: T0 + 950, trader: B, side: 'sell', quote: 51 })];
+  assert.equal(ofType(run({ recentSwaps: five, newSwaps: others }), 'concentration').length, 0); // 50 of 101
+});
+
+test('liquidity_change: 0 before never divides by 0; 0 to 0 does not fire, 0 to something has no percentage', () => {
+  const prev = snap({ blockNumber: 399, blockTime: T0 + 995, activeLiquidity: '0' });
+  assert.equal(ofType(run({ prevSnapshot: prev, snapshot: snap({ activeLiquidity: '0' }) }), 'liquidity_change').length, 0);
+  const [l] = ofType(run({ prevSnapshot: prev, snapshot: snap({ activeLiquidity: '750' }) }), 'liquidity_change');
+  assert.equal(l.evidence.changePct, null);
 });

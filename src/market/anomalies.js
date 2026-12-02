@@ -38,6 +38,10 @@ function mergeSwaps(recentSwaps, newSwaps) {
   return [...byId.values()].sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex);
 }
 
+// Either order counts: a buy then a sell, or a sell then a buy, by one trader inside the window.
+// `buyTx` and `sellTx` in the evidence name the trade by its side, not by its time. Our own swaps
+// count here and in concentration like anyone's: the 600 s gap between our opposite-side trades
+// and the 20% volume cap keep us out of both.
 function roundTrips(newSwaps, all, nowMs) {
   const out = [];
   for (const n of newSwaps) {
@@ -104,7 +108,7 @@ function priceJump(all, prevSnapshot, snapshot, nowMs) {
   const max = pts[hi].price;
   if (max < min * (1 + RULES.priceJumpPct / 100)) return [];
   const up = lo < hi;
-  return [make('price_jump', `price_jump:${Math.floor(t / 60)}`, {
+  return [make('price_jump', `price_jump:${up ? 'up' : 'down'}:${pts[Math.max(lo, hi)].time}`, {
     from: up ? min : max, to: up ? max : min, movePct: (max / min - 1) * 100, direction: up ? 'up' : 'down', windowSec: RULES.priceJumpSec, blockTime: t,
   }, nowMs)];
 }
