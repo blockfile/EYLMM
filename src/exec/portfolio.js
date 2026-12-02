@@ -8,6 +8,49 @@ const utcDay = (ms) => new Date(ms).toISOString().slice(0, 10);
 const emptyDay = () => ({ realizedQuote: 0, feesQuote: 0, gasWei: '0', trades: 0 });
 const copy = (p) => ({ ...p, today: { ...emptyDay(), ...(p.today || {}) } });
 
+// Stage 3 (spec §A8.1): a row's band book, with every default, and the trading part's own baselines
+// (spec §A8.5). Both are added to a row lazily, by the band runtime; readers use these. Nothing here
+// loads band code: the learner's replay loads this file (D14).
+const EMPTY_BANDS = Object.freeze({
+  quoteRaw: '0', tokenRaw: '0', feesQuoteRaw: '0', feesTokenRaw: '0', gasWei: '0', revertedPosts: 0, adjustQuote: 0, fills: 0, startedAt: null,
+  marks: Object.freeze({}), booked: Object.freeze([]), feeCursor: null, displacedSeedQuoteRaw: '0', displacedSeedTokenRaw: '0',
+  movedInQuoteRaw: '0', movedInTokenRaw: '0', movedOutQuoteRaw: '0', movedOutTokenRaw: '0', fillNetQuoteRaw: '0', fillNetTokenRaw: '0',
+});
+const bandsOf = (p) => ({ ...EMPTY_BANDS, ...((p && p.bands) || {}) });
+const tradingOf = (p) => (p && p.trading) || { day: p.day, dayStartCapitalQuote: p.dayStartCapitalQuote, peakCapitalQuote: p.peakCapitalQuote };
+
+// The trading part's baselines at a valuation (spec §A8.5, Plan ruling 1). With no band book the
+// measure is the total, and `trading` (when the row has one) mirrors the row's own baselines. With a
+// book they are the measure's own: the day start rolls with the UTC day, the peak is its running
+// maximum, and a row whose book has no baselines yet starts them at the measure.
+function rollTrading(p, { day, measureQuote, hasBook }) {
+  if (!hasBook) {
+    if (!p.trading) return p;
+    return { ...p, trading: { day: p.day, dayStartCapitalQuote: p.dayStartCapitalQuote, peakCapitalQuote: p.peakCapitalQuote } };
+  }
+  if (!Number.isFinite(measureQuote)) return p;
+  if (!p.trading) return { ...p, trading: { day, dayStartCapitalQuote: measureQuote, peakCapitalQuote: measureQuote } };
+  const t = p.trading;
+  return {
+    ...p,
+    trading: {
+      day,
+      dayStartCapitalQuote: t.day !== day || !(t.dayStartCapitalQuote > 0) ? measureQuote : t.dayStartCapitalQuote,
+      peakCapitalQuote: Math.max(t.peakCapitalQuote || 0, measureQuote),
+    },
+  };
+}
+
+// An internal move or a funding receipt shifts both baselines by the change it makes to the
+// measure, computed before and after it at one price (spec §A8.5). An unset (0) baseline stays 0;
+// none goes below 0.
+function shiftTrading(p, deltaQuote) {
+  if (!Number.isFinite(deltaQuote) || deltaQuote === 0) return p;
+  const t = tradingOf(p);
+  const shift = (x) => (x > 0 ? Math.max(0, x + deltaQuote) : x);
+  return { ...p, trading: { ...t, dayStartCapitalQuote: shift(t.dayStartCapitalQuote), peakCapitalQuote: shift(t.peakCapitalQuote) } };
+}
+
 function newPortfolio({ startQuoteRaw, startTokenRaw = 0n, day, avgCost = 0 }) {
   return {
     quoteRaw: big(startQuoteRaw).toString(),
@@ -26,7 +69,7 @@ function newPortfolio({ startQuoteRaw, startTokenRaw = 0n, day, avgCost = 0 }) {
   };
 }
 
-function applyFill(portfolio, trade, { poolInfo }) {
+function applyFill(portfolio, trade, { poolInfo, totalTokensBeforeRaw = null }) {
   const p = copy(portfolio);
   if (trade.status !== 'filled' && trade.status !== 'reverted') return p; // pending: booked when it settles
   const qd = poolInfo.quoteDecimals;
@@ -41,7 +84,8 @@ function applyFill(portfolio, trade, { poolInfo }) {
   if (trade.status === 'filled') {
     const quoteAmt = big(trade.quoteRaw);
     const tokenAmt = big(trade.tokenRaw);
-    const tokensBefore = toNum(token, td);
+    // Stage 3 (spec §A8.3): avgCost is over the whole inventory, the band book's tokens too.
+    const tokensBefore = totalTokensBeforeRaw === null ? toNum(token, td) : toNum(big(totalTokensBeforeRaw), td);
     if (trade.side === 'buy') {
       quote = floor0(quote - quoteAmt);
       token += tokenAmt;
@@ -66,16 +110,42 @@ function applyFill(portfolio, trade, { poolInfo }) {
   return p;
 }
 
-// Unrealized P&L is at liquidation value: quoteExactIn of selling the whole token balance.
-function valuation(portfolio, { liquidationQuoteRaw, poolInfo }) {
-  const quote = toNum(big(portfolio.quoteRaw), poolInfo.quoteDecimals);
-  const liq = toNum(big(liquidationQuoteRaw), poolInfo.quoteDecimals);
-  const tokens = toNum(big(portfolio.tokenRaw), poolInfo.tokenDecimals);
-  const capitalQuote = quote + liq;
+// Unrealized P&L is at liquidation value: quoteExactIn of selling every token the row holds (spec
+// §A8.1): the trading part's and, with a band book (`book`: { quoteRaw, tokenRaw }, idle and positions
+// and uncollected fees), the book's. One liquidation figure values them all: rho is its rate per
+// token, so moves between the parts change no capital and nothing is valued at mid. The trading
+// part is its quote plus its tokens at rho; the trading measure (spec §A8.5) is its quote plus its
+// tokens' own liquidation (`tradingLiquidationQuoteRaw`). With no book, each equals stage 1's figure.
+// The measure is never valued at rho, which band fills move: with a book, trading tokens and no
+// figure for them, it is unknown (NaN), so band P&L can never reach a probation's rollback.
+function valuation(portfolio, { liquidationQuoteRaw, poolInfo, book = null, tradingLiquidationQuoteRaw = null }) {
+  const qd = poolInfo.quoteDecimals;
+  const td = poolInfo.tokenDecimals;
+  const quote = toNum(big(portfolio.quoteRaw), qd);
+  const tradingTokens = toNum(big(portfolio.tokenRaw), td);
+  const bookQuote = book ? toNum(big(book.quoteRaw), qd) : 0;
+  const totalTokens = tradingTokens + (book ? toNum(big(book.tokenRaw), td) : 0);
+  const liq = toNum(big(liquidationQuoteRaw), qd);
+  const capitalQuote = quote + bookQuote + liq;
+  const tokenValueShare = capitalQuote > 0 ? liq / capitalQuote : 0;
+  const rho = totalTokens > 0 ? liq / totalTokens : 0;
+  if (!book) {
+    return {
+      capitalQuote, tokenValueShare, unrealizedQuote: liq - totalTokens * portfolio.avgCost,
+      tradingCapitalQuote: capitalQuote, tradingTokenValueShare: tokenValueShare, bandBookQuote: 0, rho, tradingMeasureQuote: capitalQuote,
+    };
+  }
+  const tradingCapitalQuote = quote + tradingTokens * rho;
+  const tradingLiq = tradingLiquidationQuoteRaw !== null ? toNum(big(tradingLiquidationQuoteRaw), qd) : tradingTokens > 0 ? NaN : 0;
   return {
     capitalQuote,
-    tokenValueShare: capitalQuote > 0 ? liq / capitalQuote : 0,
-    unrealizedQuote: liq - tokens * portfolio.avgCost,
+    tokenValueShare,
+    unrealizedQuote: liq - totalTokens * portfolio.avgCost,
+    tradingCapitalQuote,
+    tradingTokenValueShare: tradingCapitalQuote > 0 ? (tradingTokens * rho) / tradingCapitalQuote : 0,
+    bandBookQuote: capitalQuote - tradingCapitalQuote,
+    rho,
+    tradingMeasureQuote: quote + tradingLiq,
   };
 }
 
@@ -103,4 +173,4 @@ function rollDay(portfolio, { day, capitalQuote }) {
   return { portfolio: p, closedDay };
 }
 
-module.exports = { newPortfolio, applyFill, valuation, rollDay, utcDay };
+module.exports = { newPortfolio, applyFill, valuation, rollDay, utcDay, bandsOf, tradingOf, rollTrading, shiftTrading };

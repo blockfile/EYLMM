@@ -137,3 +137,92 @@ test('a non-finite capital on a day roll does not roll: no NaN day start or end 
   assert.equal(r.portfolio.day, '2026-12-01');
   assert.equal(r.portfolio.dayStartCapitalQuote, p.dayStartCapitalQuote);
 });
+
+{
+  const { bandsOf, tradingOf, rollTrading, shiftTrading } = require('./portfolio');
+  const P_E18 = 10n ** 18n;
+  const pool = poolInfoFixture();
+  const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} is not ${b}`);
+  const row = { ...newPortfolio({ startQuoteRaw: 60n * P_E18, startTokenRaw: 10000n * P_E18, day: '2026-12-03', avgCost: 0.001 }), peakCapitalQuote: 110, dayStartCapitalQuote: 110 };
+
+  test('valuation with a band book: one liquidation figure for every token, ρ, the trading part and the book (spec §A8.1)', () => {
+    const v = valuation(row, { liquidationQuoteRaw: 30n * P_E18, poolInfo: pool, book: { quoteRaw: 20n * P_E18, tokenRaw: 10000n * P_E18 }, tradingLiquidationQuoteRaw: 16n * P_E18 });
+    near(v.capitalQuote, 110);
+    near(v.rho, 0.0015);
+    near(v.tradingCapitalQuote, 75);
+    near(v.bandBookQuote, 35);
+    near(v.tokenValueShare, 30 / 110);
+    near(v.tradingTokenValueShare, 0.2);
+    near(v.unrealizedQuote, 30 - 20000 * 0.001);
+    near(v.tradingMeasureQuote, 76); // its quote and its tokens' own liquidation (§A8.5)
+  });
+
+  test('moves between the trading part and the book change no capital (spec §A8.1)', () => {
+    const before = valuation(row, { liquidationQuoteRaw: 30n * P_E18, poolInfo: pool, book: { quoteRaw: 20n * P_E18, tokenRaw: 10000n * P_E18 } });
+    const moved = { ...row, quoteRaw: (50n * P_E18).toString(), tokenRaw: (5000n * P_E18).toString() };
+    const after = valuation(moved, { liquidationQuoteRaw: 30n * P_E18, poolInfo: pool, book: { quoteRaw: 30n * P_E18, tokenRaw: 15000n * P_E18 } });
+    near(after.capitalQuote, before.capitalQuote);
+    near(after.tradingCapitalQuote, 57.5);
+    near(after.bandBookQuote, 52.5);
+  });
+
+  test('without a book, every new figure is stage 1\'s', () => {
+    const v = valuation(row, { liquidationQuoteRaw: 50n * P_E18, poolInfo: pool });
+    assert.equal(v.tradingCapitalQuote, v.capitalQuote);
+    assert.equal(v.tradingTokenValueShare, v.tokenValueShare);
+    assert.equal(v.tradingMeasureQuote, v.capitalQuote);
+    assert.equal(v.bandBookQuote, 0);
+  });
+
+  test('applyFill weights avgCost by the whole inventory when given it (spec §A8.3); left out, by the row\'s own tokens', () => {
+    const p = { ...newPortfolio({ startQuoteRaw: 100n * P_E18, day: '2026-12-03', avgCost: 0.002 }) };
+    const f = fill({ quoteRaw: (10n * P_E18).toString(), tokenRaw: (10000n * P_E18).toString() });
+    near(applyFill(p, f, { poolInfo: pool, totalTokensBeforeRaw: 10000n * P_E18 }).avgCost, 0.0015);
+    near(applyFill(p, f, { poolInfo: pool }).avgCost, 0.001);
+  });
+
+  test('bandsOf and tradingOf supply the defaults and never change the row', () => {
+    const b = bandsOf(row);
+    assert.equal(b.quoteRaw, '0');
+    assert.deepEqual(b.marks, {});
+    assert.deepEqual(b.booked, []);
+    assert.equal(b.feeCursor, null);
+    assert.equal(row.bands, undefined);
+    assert.deepEqual(tradingOf(row), { day: '2026-12-03', dayStartCapitalQuote: 110, peakCapitalQuote: 110 });
+  });
+
+  test('rollTrading: no book mirrors the row (or leaves it alone); a book keeps its own day start and peak (Plan ruling 1)', () => {
+    assert.equal(rollTrading(row, { day: '2026-12-03', measureQuote: 66, hasBook: false }), row, 'no book and no baselines yet: untouched');
+    const mirrored = rollTrading({ ...row, trading: { day: '2026-12-02', dayStartCapitalQuote: 1, peakCapitalQuote: 1 } }, { day: '2026-12-03', measureQuote: 66, hasBook: false });
+    assert.deepEqual(mirrored.trading, { day: '2026-12-03', dayStartCapitalQuote: 110, peakCapitalQuote: 110 });
+    const fresh = rollTrading(row, { day: '2026-12-03', measureQuote: 66, hasBook: true });
+    assert.deepEqual(fresh.trading, { day: '2026-12-03', dayStartCapitalQuote: 66, peakCapitalQuote: 66 }, 'a book with no baselines starts them at the measure, never at the total');
+    const sameDay = rollTrading({ ...row, trading: { day: '2026-12-03', dayStartCapitalQuote: 66, peakCapitalQuote: 70 } }, { day: '2026-12-03', measureQuote: 72, hasBook: true });
+    assert.deepEqual(sameDay.trading, { day: '2026-12-03', dayStartCapitalQuote: 66, peakCapitalQuote: 72 });
+    const nextDay = rollTrading(sameDay, { day: '2026-12-04', measureQuote: 60, hasBook: true });
+    assert.deepEqual(nextDay.trading, { day: '2026-12-04', dayStartCapitalQuote: 60, peakCapitalQuote: 72 });
+    assert.equal(rollTrading(sameDay, { day: '2026-12-04', measureQuote: NaN, hasBook: true }), sameDay);
+  });
+
+  test('shiftTrading moves both baselines by a move\'s change to the measure; an unset 0 stays 0', () => {
+    const shifted = shiftTrading({ ...row, trading: { day: '2026-12-03', dayStartCapitalQuote: 60, peakCapitalQuote: 70 } }, -10);
+    assert.deepEqual(shifted.trading, { day: '2026-12-03', dayStartCapitalQuote: 50, peakCapitalQuote: 60 });
+    assert.deepEqual(shiftTrading(row, -40).trading, { day: '2026-12-03', dayStartCapitalQuote: 70, peakCapitalQuote: 70 }, 'from the mirrored baselines');
+    assert.deepEqual(shiftTrading({ ...row, trading: { day: 'x', dayStartCapitalQuote: 0, peakCapitalQuote: 5 } }, -10).trading, { day: 'x', dayStartCapitalQuote: 0, peakCapitalQuote: 0 });
+    assert.equal(shiftTrading(row, 0), row);
+  });
+
+  test('the trading measure is never valued at ρ: band changes leave it alone, and without its own liquidation figure it is unknown (spec §A8.5)', () => {
+    const book = (liq, tokens) => valuation(row, { liquidationQuoteRaw: liq, poolInfo: pool, book: { quoteRaw: 20n * P_E18, tokenRaw: tokens }, tradingLiquidationQuoteRaw: 16n * P_E18 });
+    const a = book(30n * P_E18, 10000n * P_E18);
+    const b = book(40n * P_E18, 20000n * P_E18); // a band fill bought tokens: ρ and the total move
+    assert.notEqual(a.rho, b.rho);
+    assert.notEqual(a.capitalQuote, b.capitalQuote);
+    assert.equal(a.tradingMeasureQuote, b.tradingMeasureQuote, 'band fills never reach the measure');
+    const unknown = valuation(row, { liquidationQuoteRaw: 30n * P_E18, poolInfo: pool, book: { quoteRaw: 20n * P_E18, tokenRaw: 10000n * P_E18 } });
+    assert.ok(Number.isNaN(unknown.tradingMeasureQuote), 'no figure for its tokens: unknown, never ρ × tokens');
+    near(unknown.capitalQuote, 110);
+    const noTokens = valuation({ ...row, tokenRaw: '0' }, { liquidationQuoteRaw: 15n * P_E18, poolInfo: pool, book: { quoteRaw: 20n * P_E18, tokenRaw: 10000n * P_E18 } });
+    near(noTokens.tradingMeasureQuote, 60);
+  });
+}
