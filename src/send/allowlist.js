@@ -44,6 +44,7 @@ const NAMES = new Map();
 for (const [label, iface] of [['LaunchHook', HOOK], ['FeeSplitter', SPLITTER], ['LaunchRouter', ROUTER], ['token', TOKEN]]) {
   iface.forEachFunction((f) => { if (!NAMES.has(f.selector)) NAMES.set(f.selector, `${label}.${f.name}`); });
 }
+const undec = (call) => `${call}: undecodable or not canonical`;
 const nameOf = (s) => NAMES.get(s) || `selector ${s}`;
 
 const addr = (a) => (a ? getAddress(a) : null);
@@ -94,7 +95,7 @@ function buildAllowlist({ poolInfo, tradingAddress = null, feeAddress = null, ow
 
   function gasRouteRefusal(data) {
     const a = decode(UNIVERSAL_ROUTER, 'execute', data);
-    if (!a) return 'Universal Router execute: undecodable';
+    if (!a) return undec('Universal Router.execute');
     if (String(a[0]).toLowerCase() !== V4_SWAP || a[1].length !== 1) return 'Universal Router execute: only one V4_SWAP command';
     try {
       const [actions, params] = decodeExact(['bytes', 'bytes[]'], a[1][0]);
@@ -107,7 +108,7 @@ function buildAllowlist({ poolInfo, tradingAddress = null, feeAddress = null, ow
       if (!samePath(path, route)) return 'gas route: not the configured route';
       return null;
     } catch {
-      return 'Universal Router execute: undecodable swap';
+      return 'Universal Router execute: the swap input is undecodable or not canonical';
     }
   }
 
@@ -120,7 +121,7 @@ function buildAllowlist({ poolInfo, tradingAddress = null, feeAddress = null, ow
     if (to === router) {
       if (s !== SEL.swapExactIn) return `LaunchRouter: only swapExactIn (got ${nameOf(s)})`;
       const a = decode(ROUTER, 'swapExactIn', data);
-      if (!a) return 'LaunchRouter.swapExactIn: undecodable';
+      if (!a) return undec('LaunchRouter.swapExactIn');
       const p = a[0];
       if (!sameKey(p.key, poolInfo.key)) return 'swapExactIn: not this token\'s pool';
       if (!same(p.recipient, trading)) return 'swapExactIn: the recipient must be the trading wallet';
@@ -130,9 +131,10 @@ function buildAllowlist({ poolInfo, tradingAddress = null, feeAddress = null, ow
     }
     if (value !== 0n) return `HYPE sent with a call to ${to}`;
     if (to === token) {
-      if (s === SEL.distribute) return decode(TOKEN, 'distribute', data) ? null : 'token.distribute: undecodable';
+      if (s === SEL.distribute) return decode(TOKEN, 'distribute', data) ? null : undec('token.distribute');
       if (s === SEL.approve) {
         const a = decode(ERC20, 'approve', data);
+        if (!a) return undec('token approve');
         return a && same(a[0], router) ? null : 'token approve: only to LaunchRouter';
       }
       return `token: only approve(LaunchRouter) and distribute() (got ${nameOf(s)})`;
@@ -140,20 +142,23 @@ function buildAllowlist({ poolInfo, tradingAddress = null, feeAddress = null, ow
     if (quote && to === quote) {
       if (s === SEL.approve) {
         const a = decode(ERC20, 'approve', data);
+        if (!a) return undec('quote approve');
         if (a && same(a[0], router)) return null;
         if (a && route && same(a[0], permit2)) return null;
         return route ? 'quote approve: only to LaunchRouter or Permit2' : 'quote approve: only to LaunchRouter';
       }
       if (s === SEL.transfer) {
         const a = decode(ERC20, 'transfer', data);
+        if (!a) return undec('quote transfer');
         return a && owner && same(a[0], owner) ? null : 'quote transfer from the trading wallet: only to OWNER_ADDRESS';
       }
       return `quote: only approve and transfer (got ${nameOf(s)})`;
     }
     if (split && to === split) {
-      if (s === SEL.distribute) return decode(SPLITTER, 'distribute', data) ? null : 'FeeSplitter.distribute: undecodable';
+      if (s === SEL.distribute) return decode(SPLITTER, 'distribute', data) ? null : undec('FeeSplitter.distribute');
       if (s === SEL.collect) {
         const a = decode(SPLITTER, 'collect', data);
+        if (!a) return undec('FeeSplitter.collect');
         return a && same(a[0], trading) ? null : 'FeeSplitter.collect: only to the trading wallet';
       }
       return `FeeSplitter: only distribute() and collect(tradingWallet, …) (got ${nameOf(s)})`;
@@ -161,6 +166,7 @@ function buildAllowlist({ poolInfo, tradingAddress = null, feeAddress = null, ow
     if (route && to === permit2) {
       if (s !== SEL.permit2Approve) return `Permit2: only approve (got ${nameOf(s)})`;
       const a = decode(PERMIT2, 'approve', data);
+      if (!a) return undec('Permit2.approve');
       return a && same(a[0], quote) && same(a[1], universalRouter) ? null : 'Permit2.approve: only the quote, for the Universal Router';
     }
     if (route && to === universalRouter) {
@@ -180,11 +186,13 @@ function buildAllowlist({ poolInfo, tradingAddress = null, feeAddress = null, ow
     if (to === hook) {
       if (s !== SEL.claim) return `LaunchHook: the fee wallet may only claim (got ${nameOf(s)})`;
       const a = decode(HOOK, 'claim', data);
+      if (!a) return undec('LaunchHook.claim');
       return a && String(a[0]).toLowerCase() === String(poolInfo.poolId).toLowerCase() && same(a[1], fee)
         ? null : 'LaunchHook.claim: only this pool, paid to the fee wallet';
     }
     if (quote && to === quote && s === SEL.transfer) {
       const a = decode(ERC20, 'transfer', data);
+      if (!a) return undec('quote transfer');
       return a && (same(a[0], trading) || (owner && same(a[0], owner))) ? null : 'quote transfer from the fee wallet: only to the trading wallet or OWNER_ADDRESS';
     }
     return `the fee wallet may not call ${to} (${nameOf(s)})`;
@@ -231,6 +239,7 @@ function guardAllowlist(sender, allowlist) {
         if (typeof args.tx === 'function') throw new NotAllowedError('a transaction built from fees cannot be checked before signing');
         // Check a frozen snapshot and hand the sender that same snapshot: nothing can change the
         // transaction between the check and the signature.
+        if (!args.tx || typeof args.tx !== 'object' || Array.isArray(args.tx)) throw new NotAllowedError('a transaction must be a plain { to, data, value } object');
         tx = Object.freeze({ ...args.tx });
         allowlist.check(args.wallet.address, tx);
       } catch (err) {

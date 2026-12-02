@@ -339,7 +339,7 @@ While it runs, the agent reads `recipientOf(poolId)` again at least every 10 min
 
 ### 6.3 Send allowlist (`src/send/allowlist.js`)
 
-Before anything is signed, the sender checks `(to, selector, wallet)` against a fixed allowlist built at startup from the registry and config. Anything else throws `NotAllowedError` and is never signed.
+Before anything is signed, the sender checks the wallet, the contract, the selector and the decoded arguments against a fixed allowlist built at startup from the registry and config; the calldata must be exactly their canonical ABI encoding (at every level of the Universal Router input), and the sender signs the frozen copy that was checked. Anything else throws `NotAllowedError` and is never signed.
 
 | Wallet | Allowed |
 | --- | --- |

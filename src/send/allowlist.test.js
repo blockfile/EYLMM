@@ -221,6 +221,8 @@ test('item 16: a deferred allowlist refuses every transaction until set, then ch
 
 // ---- Task 6: exact calldata, a frozen tx, and the test gaps ----
 
+const UNDEC = /undecodable or not canonical/;
+
 test('trailing bytes after the arguments are refused on every allowed call', () => {
   const a = list(erc, { gasRoute: ROUTE });
   const swapInput = encodeExactIn({ currencyIn: W.quote, path: ROUTE, amountIn: 10n, minOut: 1n, currencyOut: ZeroAddress });
@@ -228,6 +230,8 @@ test('trailing bytes after the arguments are refused on every allowed call', () 
     [trading.address, buildBuy(swapArgs(erc))],
     [trading.address, buildApprove({ token: W.quote, spender: W.router, amount: 1n })],
     [trading.address, buildTransfer({ token: W.quote, to: W.owner, amount: 1n })],
+    [trading.address, buildApprove({ token: W.token, spender: W.router, amount: 1n })],
+    [fee.address, buildTransfer({ token: W.quote, to: trading.address, amount: 1n })],
     [trading.address, call(W.splitter, SPLITTER, 'collect', [trading.address, 7n])],
     [trading.address, call(W.permit2, PERMIT2, 'approve', [W.quote, W.universalRouter, 1n, 1])],
     [trading.address, buildExecute({ universalRouter: W.universalRouter, swapInput, deadline: 2_000_000_000n })],
@@ -235,35 +239,35 @@ test('trailing bytes after the arguments are refused on every allowed call', () 
   ];
   for (const [from, tx] of txs) {
     a.check(from, tx);
-    refused(a, from, { ...tx, data: `${tx.data}00` });
-    refused(a, from, { ...tx, data: `${tx.data}${'ab'.repeat(32)}` });
+    refused(a, from, { ...tx, data: `${tx.data}00` }, UNDEC);
+    refused(a, from, { ...tx, data: `${tx.data}${'ab'.repeat(32)}` }, UNDEC);
   }
   // selector-only calls with no arguments take no trailing bytes either
-  refused(a, trading.address, { ...call(W.token, TOKEN, 'distribute', []), data: `${call(W.token, TOKEN, 'distribute', []).data}00` }, /undecodable/);
-  refused(a, trading.address, { ...call(W.splitter, SPLITTER, 'distribute', []), data: `${call(W.splitter, SPLITTER, 'distribute', []).data}00` }, /undecodable/);
+  refused(a, trading.address, { ...call(W.token, TOKEN, 'distribute', []), data: `${call(W.token, TOKEN, 'distribute', []).data}00` }, UNDEC);
+  refused(a, trading.address, { ...call(W.splitter, SPLITTER, 'distribute', []), data: `${call(W.splitter, SPLITTER, 'distribute', []).data}00` }, UNDEC);
 });
 
 test('a non-canonical encoding (dirty padding, shifted offsets) is refused, at the top level and inside the route', () => {
   const a = list(erc, { gasRoute: ROUTE });
   const good = buildApprove({ token: W.quote, spender: W.router, amount: 1n });
   // the address word's high bytes are not zero: decodable by lenient coders only
-  refused(a, trading.address, { ...good, data: good.data.slice(0, 10) + '01' + good.data.slice(12) });
+  refused(a, trading.address, { ...good, data: good.data.slice(0, 10) + '01' + good.data.slice(12) }, UNDEC);
   // inner: the settle params with a trailing word
   const coder = AbiCoder.defaultAbiCoder();
   const input = encodeExactIn({ currencyIn: W.quote, path: ROUTE, amountIn: 10n, minOut: 1n, currencyOut: ZeroAddress });
   const [actions, params] = coder.decode(['bytes', 'bytes[]'], input);
   const padded = [params[0], `${params[1]}${'00'.repeat(32)}`, params[2]];
   const inner = coder.encode(['bytes', 'bytes[]'], [actions, padded]);
-  refused(a, trading.address, buildExecute({ universalRouter: W.universalRouter, swapInput: inner, deadline: 1n }), /not canonical|undecodable/);
+  refused(a, trading.address, buildExecute({ universalRouter: W.universalRouter, swapInput: inner, deadline: 1n }), /swap input is undecodable or not canonical/);
   const padded0 = [`${params[0]}${'00'.repeat(32)}`, params[1], params[2]];
   const inner0 = coder.encode(['bytes', 'bytes[]'], [actions, padded0]);
-  refused(a, trading.address, buildExecute({ universalRouter: W.universalRouter, swapInput: inner0, deadline: 1n }), /not canonical|undecodable/);
+  refused(a, trading.address, buildExecute({ universalRouter: W.universalRouter, swapInput: inner0, deadline: 1n }), /swap input is undecodable or not canonical/);
   // the inner command bytes with trailing bytes after the encoding
   const outer = buildExecute({ universalRouter: W.universalRouter, swapInput: input, deadline: 1n });
   a.check(trading.address, outer);
   const ok = UNIVERSAL_ROUTER.decodeFunctionData('execute', outer.data);
   const trailingInner = `${ok[1][0]}00`;
-  refused(a, trading.address, { ...outer, data: UNIVERSAL_ROUTER.encodeFunctionData('execute', [ok[0], [trailingInner], 1n]) }, /not canonical|undecodable/);
+  refused(a, trading.address, { ...outer, data: UNIVERSAL_ROUTER.encodeFunctionData('execute', [ok[0], [trailingInner], 1n]) }, /swap input is undecodable or not canonical/);
 });
 
 test('value on a non-payable call is refused, from either wallet', () => {
@@ -329,4 +333,61 @@ test('guardAllowlist hands the sender a frozen copy: changing the original after
   assert.equal(sent.tx.to, to);
   assert.notEqual(sent.tx.data, '0xdeadbeef');
   assert.throws(() => { 'use strict'; sent.tx.to = W.stranger; }, TypeError);
+});
+
+test('an extra Universal Router command, input or action is refused', () => {
+  const a = list(erc, { gasRoute: ROUTE });
+  const coder = AbiCoder.defaultAbiCoder();
+  const input = encodeExactIn({ currencyIn: W.quote, path: ROUTE, amountIn: 10n, minOut: 1n, currencyOut: ZeroAddress });
+  const [actions, params] = coder.decode(['bytes', 'bytes[]'], input);
+  const exec = (commands, inputs) => ({ to: W.universalRouter, data: UNIVERSAL_ROUTER.encodeFunctionData('execute', [commands, inputs, 2_000_000_000n]), value: 0n });
+  a.check(trading.address, exec('0x10', [input]));
+  refused(a, trading.address, exec('0x1010', [input, input]), /only one V4_SWAP command/);
+  refused(a, trading.address, exec('0x10', [input, input]), /only one V4_SWAP command/);
+  refused(a, trading.address, exec('0x90', [input]), /only one V4_SWAP command/);
+  refused(a, trading.address, exec('0x', []), /only one V4_SWAP command/);
+  const four = coder.encode(['bytes', 'bytes[]'], ['0x070c0f0f', [...params, params[2]]]);
+  refused(a, trading.address, exec('0x10', [four]), /only SWAP_EXACT_IN, SETTLE_ALL, TAKE_ALL/);
+  const fourParams = coder.encode(['bytes', 'bytes[]'], [actions, [...params, params[2]]]);
+  refused(a, trading.address, exec('0x10', [fourParams]), /only SWAP_EXACT_IN, SETTLE_ALL, TAKE_ALL/);
+  const fourActions = coder.encode(['bytes', 'bytes[]'], ['0x070c0f0f', params]);
+  refused(a, trading.address, exec('0x10', [fourActions]), /only SWAP_EXACT_IN, SETTLE_ALL, TAKE_ALL/);
+});
+
+test('a dirty word in a masked uint or bool is refused at the top level', () => {
+  const a = list(erc, { gasRoute: ROUTE });
+  const approve = call(W.permit2, PERMIT2, 'approve', [W.quote, W.universalRouter, 5n, 7]);
+  a.check(trading.address, approve);
+  const hex = approve.data;
+  // word 3 is the uint160 amount, word 4 the uint48 expiration: set a bit above their width
+  const dirty = (word) => hex.slice(0, 10 + 64 * word) + 'ff' + hex.slice(10 + 64 * word + 2);
+  refused(a, trading.address, { ...approve, data: dirty(2) }, UNDEC);
+  refused(a, trading.address, { ...approve, data: dirty(3) }, UNDEC);
+  const swap = buildBuy(swapArgs(erc));
+  // zeroForOne is a bool inside the swap tuple: find its word by encoding both values
+  const words = (d) => d.slice(10).match(/.{64}/g);
+  const w = words(swap.data);
+  const k = w.findIndex((x) => /^0{63}[01]$/.test(x));
+  assert.ok(k >= 0);
+  const mutated = w.slice();
+  mutated[k] = '0'.repeat(63) + '2';
+  refused(a, trading.address, { ...swap, data: swap.data.slice(0, 10) + mutated.join('') }, UNDEC);
+});
+
+test('the guard requires a plain object tx and signs exactly the snapshot it checked', async () => {
+  const inner = spySender();
+  const guarded = guardAllowlist(inner, list(erc));
+  for (const tx of [null, undefined, 'hello', 42, [], [buildSell(swapArgs(erc))]]) {
+    await assert.rejects(guarded.send({ wallet: trading, tx }), (err) => err instanceof NotAllowedError && /plain { to, data, value } object/.test(err.message));
+  }
+  assert.equal(inner.calls.length, 0);
+  // a tx whose `to` is the router on the first read and a stranger after
+  const good = { ...buildSell(swapArgs(erc)), gasLimit: 1n };
+  let reads = 0;
+  const shifty = { data: good.data, value: good.value, gasLimit: 1n, get to() { reads += 1; return reads === 1 ? good.to : W.stranger; } };
+  await guarded.send({ wallet: trading, tx: shifty });
+  assert.equal(inner.calls.length, 1);
+  const sent = inner.calls[0][1].tx;
+  assert.equal(sent.to, good.to);
+  assert.equal(Object.isFrozen(sent), true);
 });
