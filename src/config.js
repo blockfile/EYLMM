@@ -171,7 +171,7 @@ function learnRanges(env) {
     const [min, max] = parts.map(Number);
     if (min > max) fail(name, `min must not exceed max, got "${raw}"`);
     const [lo, hi] = p.range;
-    if (min < lo || max > hi) fail(name, `${raw} is not inside the built-in range ${lo},${hi}`);
+    if (min < lo || max > hi) fail(name, `${min},${max} is not inside the built-in range ${lo},${hi}`);
     ranges[p.name] = [min, max];
   }
   return ranges;

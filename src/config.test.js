@@ -330,6 +330,9 @@ test('learn: a LEARN_RANGE_* that is unknown, boolean, malformed or outside the 
   bad('LEARN_RANGE_EDGE_BPS', '20,400', '20,400 is not inside the built-in range 10,300');
   bad('LEARN_RANGE_STATES_VOLATILE_THRESHOLD_MULT', '0.5,3', '0.5,3 is not inside the built-in range 1,4');
   bad('LEARN_RANGE_SIZE_SCALE', '0,1', '0,1 is not inside the built-in range 0.1,1');
+  bad('LEARN_RANGE_EDGE_BPS', '1,Infinity', 'must be "min,max", got "1,Infinity"');
+  bad('LEARN_RANGE_EDGE_BPS', '1e2,200', 'must be "min,max", got "1e2,200"');
+  bad('LEARN_RANGE_EDGE_BPS', ' 5 , 100 ', '5,100 is not inside the built-in range 10,300'); // the normalised bounds, not the raw text
 });
 
 test('API_TRUST_PROXY: loopback by default, and strictly one of false, true, a hop count or IPs and CIDRs, no zone IDs', () => {
