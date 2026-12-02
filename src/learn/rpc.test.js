@@ -156,16 +156,38 @@ test('scanLogs halves a range the node is too busy for, and reads the rest at th
   assert.equal(out.complete, true);
   assert.deepEqual(seen, blocks, 'every block, in order');
   const queried = queriedRanges(rpc);
-  assert.deepEqual(queried.filter(([a, b]) => b - a + 1 > 20), [[0, 79], [0, 39], [40, 79]], 'three busy answers: the first range, then each half of 40');
-  const afterBusy = queried.slice(queried.findIndex(([a, b]) => a === 40 && b === 79) + 1);
+  // Two busy answers: the first range, then its lower half of 40. The upper half [40, 79] waits on
+  // the stack and is cut to the 20-block window before it is asked, so it is never asked whole.
+  assert.deepEqual(queried.filter(([a, b]) => b - a + 1 > 20), [[0, 79], [0, 39]], 'two busy answers: the halving alone');
+  const lastBusy = queried.findIndex(([a, b]) => a === 0 && b === 39);
+  const afterBusy = queried.slice(lastBusy + 1);
   assert.ok(afterBusy.length > 0 && afterBusy.every(([a, b]) => b - a + 1 <= 20), 'no later query over 20 blocks');
-  // Newest first, the same: the fresh ranges below the busy one are read at the halved size.
+  // Newest first, the same: the pending half and the fresh ranges below the busy one are read at the halved size.
   const down = logsNode(blocks, { busyOver: 20 });
   const seenDown = [];
   const outDown = await scanLogs(down, { address: '0x01', topics: ['0x02'], fromBlock: 0, toBlock: 199, maxBlocks: 80, descending: true, onRange: (logs) => { seenDown.push(...blocksOf(logs)); } });
   assert.equal(outDown.complete, true);
   assert.deepEqual(seenDown, [...blocks].reverse());
-  assert.equal(queriedRanges(down).filter(([a, b]) => b - a + 1 > 20).length, 3);
+  assert.deepEqual(queriedRanges(down).filter(([a, b]) => b - a + 1 > 20), [[120, 199], [160, 199]]);
+  const downRanges = queriedRanges(down).filter(([a, b]) => b - a + 1 <= 20);
+  assert.ok(downRanges.every((r, i) => i === 0 || r[1] < downRanges[i - 1][0]), 'read ranges go down without overlap');
+});
+
+test('a node busy above a fifth of the span completes: the pending halves are cut to the window before they are asked', async () => {
+  // The small-scale form of a node busy above 20,000 blocks in a 100,000-block ingest query: asked
+  // whole, each pending half over the threshold cost a busy answer of its own (7 in all), and the
+  // fifth threw after half the span was read. Now only the halving meets busy answers.
+  const blocks = [5, 25, 45, 65, 85];
+  const rpc = logsNode(blocks, { busyOver: 20 });
+  const seen = [];
+  const out = await scanLogs(rpc, { address: '0x01', topics: ['0x02'], fromBlock: 0, toBlock: 99, maxBlocks: 100, onRange: (logs) => { seen.push(...blocksOf(logs)); } });
+  assert.equal(out.complete, true);
+  assert.deepEqual(seen, blocks);
+  const queried = queriedRanges(rpc);
+  assert.deepEqual(queried.filter(([a, b]) => b - a + 1 > 20), [[0, 99], [0, 49], [0, 24]], 'three busy answers, under the cap');
+  const read = queried.filter(([a, b]) => b - a + 1 <= 20);
+  assert.ok(read.every((r, i) => r[0] === (i === 0 ? 0 : read[i - 1][1] + 1)), 'every block read once, oldest first');
+  assert.equal(read.at(-1)[1], 99);
 });
 
 test('a single block too busy to read is an error, and so is a rate limit', async () => {
@@ -184,7 +206,8 @@ test('a busy answer that outlasts the query budget leaves the scan incomplete, n
 test('a fifth busy answer in one scan throws it: a node busy for every range is not halved down to one block', async () => {
   const rpc = logsNode([5], { busyOver: 0 });
   await assert.rejects(scanLogs(rpc, { address: '0x01', topics: ['0x02'], fromBlock: 0, toBlock: 99, maxBlocks: 100, onRange: () => {} }), (e) => e instanceof RpcError && e.code === -32005 && /busy/.test(e.message));
-  assert.deepEqual(queriedRanges(rpc), [[0, 99], [0, 49], [0, 24], [0, 12], [0, 6]], 'exactly 5 queries');
+  // The lower half of 25 blocks (13) is cut to the 12-block window before it is asked.
+  assert.deepEqual(queriedRanges(rpc), [[0, 99], [0, 49], [0, 24], [0, 11], [0, 5]], 'exactly 5 queries');
   // The count is per call: the next scan starts afresh.
   const again = logsNode([5, 25, 45], { busyOver: 20 });
   const out = await scanLogs(again, { address: '0x01', topics: ['0x02'], fromBlock: 0, toBlock: 59, maxBlocks: 60, onRange: () => {} });

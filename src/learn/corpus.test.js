@@ -343,10 +343,11 @@ test('a span the node was too busy to read in full marks nothing tried, and a si
   const w = market();
   const poolInfo = await stage1(w);
   await mongo.db.collection('swaps').insertOne({ txHash: '0x' + 'cd'.repeat(32), logIndex: 0, blockNumber: 240_000, blockTime: timeOf(240_000), trader: lower(WALLET), side: 'buy', ours: false });
-  // The span is 240,000 to 260,000: busy, then its lower half busy, then 240,000-245,000 read; the budget ends there.
+  // The span is 240,000 to 260,000: busy, then 240,000-249,999 (its lower half cut to the 10,000-block
+  // window) read; the budget ends there, before 250,000 and 260,000.
   const busy = busyOver(w.rpc, 10_000);
-  const out = await backfillOwn({ rpc: busy, db: mongo.db, config: cfg(), poolInfo, toBlock: T0, maxCalls: 3 });
-  assert.equal(logQueries(busy).length, 3);
+  const out = await backfillOwn({ rpc: busy, db: mongo.db, config: cfg(), poolInfo, toBlock: T0, maxCalls: 2 });
+  assert.equal(logQueries(busy).length, 2);
   assert.equal(out.filled, 0, 'neither stored swap\'s range was read');
   assert.equal(await mongo.db.collection('swaps').countDocuments({ fillTried: true }), 0, 'unread rows are not marked: the span was not read completely');
   // A node too busy even for one block: the scan throws, and nothing is marked.

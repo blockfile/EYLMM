@@ -64,7 +64,8 @@ function countCalls(rpc) {
 
 // Busy answers one scan halves before it gives up: a node busy for every range would otherwise be
 // asked about log2(maxBlocks) + 1 times (about 18 for 100,000 blocks, some 80 s at the 4.4 s a busy
-// answer took on 2026-12-03), past the agent's 60 s lease.
+// answer took on 2026-12-03), past the agent's 60 s lease. Since only the halving chain meets busy
+// answers (see scanLogs), 4 let a scan finish on a node busy above a sixteenth of maxBlocks.
 const MAX_BUSY = 4;
 
 // One filter's logs over [fromBlock, toBlock], one query at a time, in ranges of at most maxBlocks
@@ -72,21 +73,31 @@ const MAX_BUSY = 4;
 // logs, or answered with logCap logs (perhaps cut short), is split in two and asked again; a single
 // block refused that way is an error. A query the node is too busy for (Montra's busy answer:
 // isBusyAnswer in src/rpc/client.js, which the client does not retry for eth_getLogs) is split in
-// two too, and the fresh ranges after it are read at most half its size: a node too slow for a range
-// stays too slow for it. The window never grows within one call. A single block too busy to read is
-// an error, and so is a busy answer past maxBusy in one call: both throw the busy answer, never
-// return early, since a caller such as ingestSwaps reads on without looking at `complete`. Removed
-// (reorged) logs are dropped. After each range, `onRange(logs, { from, to })` runs in reading order
-// and may return true to stop. At most maxQueries queries are made. Returns { queries, complete }:
-// complete is true only when every block was read, false when it stopped early (onRange or
-// maxQueries) with blocks left unread.
+// two too, and every range asked after it, fresh or still waiting to be read (the other half
+// included), is at most half its size: a node too slow for a range stays too slow for it, so only
+// the halving itself meets busy answers. The window never grows within one call. A single block too
+// busy to read is an error, and so is a busy answer past maxBusy in one call: both throw the busy
+// answer, never return early, since a caller such as ingestSwaps reads on without looking at
+// `complete`. Removed (reorged) logs are dropped. After each range, `onRange(logs, { from, to })`
+// runs in reading order and may return true to stop. At most maxQueries queries are made. Returns
+// { queries, complete }: complete is true only when every block was read, false when it stopped
+// early (onRange or maxQueries) with blocks left unread.
 async function scanLogs(rpc, { address, topics, fromBlock, toBlock, maxBlocks, descending = false, maxQueries = Infinity, maxBusy = MAX_BUSY, logCap = LOG_CAP, onRange }) {
   let edge = descending ? toBlock : fromBlock; // where the next fresh range starts
-  let window = maxBlocks; // the size of the next fresh range; only a busy answer shrinks it
+  let window = maxBlocks; // the most blocks a query asks for; only a busy answer shrinks it
   let busy = 0; // busy answers so far in this call
   const split = []; // halves of a refused range; the next to read is last
   const next = () => {
-    if (split.length) return split.pop();
+    while (split.length) {
+      const r = split.pop();
+      if (r.to - r.from + 1 <= window) return r;
+      // A range waiting since before the window shrank: its first `window` blocks in reading order
+      // are read now, the rest stays on the stack (cut again when its turn comes). Nothing is dropped.
+      const [now, later] = descending
+        ? [{ from: r.to - window + 1, to: r.to }, { from: r.from, to: r.to - window }]
+        : [{ from: r.from, to: r.from + window - 1 }, { from: r.from + window, to: r.to }];
+      split.push(later, now);
+    }
     if (descending ? edge < fromBlock : edge > toBlock) return null;
     const r = descending ? { from: Math.max(fromBlock, edge - window + 1), to: edge } : { from: edge, to: Math.min(toBlock, edge + window - 1) };
     edge = descending ? r.from - 1 : r.to + 1;

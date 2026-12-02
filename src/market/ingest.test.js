@@ -356,3 +356,26 @@ test('a node busy for every range fails the ingest after 5 busy answers, and not
   assert.deepEqual([...asked.values()], [5, 5], 'each event\'s scan: four halvings, then the fifth busy answer is thrown');
   assert.equal(await mongo.db.collection('swaps').countDocuments({}), 0);
 });
+
+test('a node busy above 20,000 blocks still serves a 100,000-block catch-up: the swaps are stored and the cursor moves', async () => {
+  // Asked whole, each pending half over 20,000 blocks cost a busy answer of its own: the fifth threw
+  // after half the span, every tick, and the cursor never moved.
+  const swaps = [10_000, 45_000, 60_000, 95_000].map((at, i) => buy(at, 0, tx(i + 1)));
+  const from = Object.fromEntries(swaps.map((_, i) => [tx(i + 1), STRANGER]));
+  const { rpc, poolInfo } = await world({ logs: swaps, from, latest: 120_000 });
+  const busy = new Map(); // address → busy answers
+  const inner = rpc.call;
+  rpc.call = async (method, params) => {
+    if (method === 'eth_getLogs' && num(params[0].toBlock) - num(params[0].fromBlock) + 1 > 20_000) {
+      const a = getAddress(params[0].address);
+      busy.set(a, (busy.get(a) || 0) + 1);
+      throw new RpcError({ code: -32005, message: 'this RPC is busy; try again in a second' });
+    }
+    return inner(method, params);
+  };
+  const out = await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: 1, toBlock: 100_000 });
+  assert.equal(out.cursor, 100_000);
+  assert.deepEqual(out.swaps.map((s) => s.blockNumber), [10_000, 45_000, 60_000, 95_000]);
+  assert.equal(await mongo.db.collection('swaps').countDocuments({}), 4);
+  assert.deepEqual([...busy.values()], [3, 3], 'each event\'s scan: the halving chain alone (100,000, 50,000, 25,000)');
+});
