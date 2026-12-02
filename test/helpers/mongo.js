@@ -4,9 +4,11 @@ const { connect, ensureIndexes } = require('../../src/db/index');
 
 // An in-memory mongod and a connected `db`, with every index ensureIndexes creates (as both entry
 // files do at start); `{ indexes: false }` for a bare database. Nothing in process.env is touched.
-// Call stop() in test.after: it closes the client and the mongod.
+// Call stop() in test.after: it closes the client and the mongod. The mongod runs with its TTL monitor
+// off: fixtures are dated by a fake clock (2026-12-01) and the monitor deletes by real time, so a row
+// older than a TTL index's window (events 1 day, snapshots 7) would vanish mid-test. The indexes stay.
 async function startMongo({ indexes = true } = {}) {
-  const mongod = await MongoMemoryServer.create();
+  const mongod = await MongoMemoryServer.create({ instance: { args: ['--setParameter', 'ttlMonitorEnabled=false'] } });
   const uri = mongod.getUri();
   let client = null;
   try {
