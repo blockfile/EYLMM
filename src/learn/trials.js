@@ -15,7 +15,7 @@ const { switchesSideOn } = require('../strategy/params');
 const { getVersion, versionsWithStatus, strategyStateOf, agentRanges, checkVersionParams, BASELINE_ID } = require('../strategy/versions');
 const { scoreOf } = require('./replay/run');
 const { stateForLearner, noteVersionEvidence, trialFills, midPoints, lossLimitBlocked, liveInWindow } = require('../db/learning');
-const { corruptLimitKeys } = require('../risk/limits');
+const { corruptLimitKeys, runtimeLimitsOf } = require('../risk/limits');
 
 const HOUR_MS = 3_600_000;
 const TRIAL_TYPES = ['strategy_propose', 'strategy_reject', 'strategy_activate', 'strategy_probation_pass', 'strategy_rollback'];
@@ -143,7 +143,7 @@ async function compareRows({ db, config, state, shadowVersion, mainVersion, star
   const mainRow = await getPortfolio(db, mode);
   if (!mainRow) return null;
   const points = await midPoints(db, fromMs, toMs);
-  const limits = { ...config.limits, ...(state.limits || {}) };
+  const limits = { ...config.limits, ...runtimeLimitsOf(state) };
   const common = { db, config, points, pool, limits, fromMs, toMs };
   const shadow = await scoreRow({ ...common, row: shadowRow, mode: 'shadow', versionId: shadowVersion._id, targetPct: shadowVersion.params.targetTokenPct });
   const main = await scoreRow({ ...common, row: mainRow, mode, versionId: null, targetPct: mainVersion.params.targetTokenPct });

@@ -7,7 +7,7 @@ const { baselineParams, withParam, rangesFor, validateParams } = require('./para
 const { getState, patchState } = require('../db/state');
 const {
   ensureBaseline, getVersion, getVersions, insertCandidate, setVersionStatus,
-  versionsPage, versionsWithStatus, strategyStateOf, baselineRanges, agentRanges, learnRangesOf, BASELINE_ID, STATUSES,
+  versionsPage, versionsWithStatus, strategyStateOf, baselineRanges, agentRanges, learnerRanges, learnRangesOf, BASELINE_ID, STATUSES,
 } = require('./versions');
 
 const config = loadConfig({ MONGODB_URI: 'mongodb://x', PAPER_START_QUOTE: '1000', MIN_TRADE_QUOTE: '5', TOKEN: '0x7a11000000000000000000000000000000007a11', EDGE_BPS: '60' });
@@ -340,4 +340,24 @@ test('state.learnRanges is plain JSON-safe data, and an infinite bound survives 
   const back = await agentRanges(db, config, await getState(db, config));
   assert.deepEqual(back, ranges);
   assert.deepEqual([back.edgeBps[0], back.edgeBps[1], back.trendPct[1]], [-Infinity, Infinity, Infinity]);
+});
+
+// Cleanup 9.2 (hd-12): a learned candidate must fit the learner's ranges to be inserted and the
+// agent's to be run: the overlap, per number param.
+test('learnerRanges is the per-param overlap of the learner and the agent ranges, with null (infinite) bounds read back', async () => {
+  await ensureBaseline(db, config);
+  const own = await baselineRanges(db, config);
+  assert.deepEqual(own.edgeBps, [10, 300]);
+  // No agent ranges stored: the learner's own.
+  assert.deepEqual(await learnerRanges(db, config, {}), own);
+  // Narrower on one side, wider on the other, infinite on a third.
+  const agent = { ...own, edgeBps: [40, 400], trendPct: [-Infinity, Infinity], volHigh: [0.02, 0.05] };
+  const stored = learnRangesOf(agent);
+  assert.deepEqual(stored.trendPct, [null, null]);
+  const out = await learnerRanges(db, config, { learnRanges: stored });
+  assert.deepEqual(out.edgeBps, [40, 300]);
+  assert.deepEqual(out.trendPct, own.trendPct, 'an infinite agent bound leaves the learner range');
+  assert.deepEqual(out.volHigh, [Math.max(own.volHigh[0], 0.02), Math.min(own.volHigh[1], 0.05)]);
+  assert.deepEqual(Object.keys(out), Object.keys(own));
+  for (const [name, [lo, hi]] of Object.entries(out)) assert.ok(lo <= hi, `${name} is never empty`);
 });

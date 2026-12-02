@@ -13,7 +13,7 @@ const { emitEvent } = require('../db/events');
 const { insertCommand, pendingCommands } = require('../db/commands');
 const { activeCorpus } = require('../db/corpus');
 const { strategyOf, diffParams } = require('../strategy/params');
-const { baselineRanges, getVersion, insertCandidate, versionsWithStatus, strategyStateOf } = require('../strategy/versions');
+const { learnerRanges, getVersion, insertCandidate, versionsWithStatus, strategyStateOf } = require('../strategy/versions');
 const {
   CYCLE_STEPS, insertCycle, patchCycle, setCycleStep, addCycleCost, unfinishedCycle,
   stateForLearner, versionOfCycle, commandFor, marketSwaps, swapBefore,
@@ -28,13 +28,19 @@ const { applyStress } = require('./replay/stress');
 const { searchCandidates } = require('./search');
 const { STRESS_KINDS, TOP_TRAINING, splitSegments, evaluate, passes, pickWinner } = require('./gates');
 const { templateExplanation } = require('./researcher');
-const { corruptLimitKeys } = require('../risk/limits');
+const { corruptLimitKeys, runtimeLimitsOf } = require('../risk/limits');
 
 const DAY_SEC = 86_400;
 const HOUR_MS = 3_600_000;
 const MIN_MODEL_FILLS = 20; // spec 7.2: the model error refuses a cycle only on at least 20 fills
 const DEGRADE = new Set(['research', 'explain']); // spec 8.3: these steps fail without failing the cycle
 const lower = (a) => String(a).toLowerCase();
+
+// The stored limits over the environment's. Only a plain object counts (a string would spread its
+// characters, an array its indexes). Only read once corruptLimitsNow found none corrupt.
+function limitsOf(config, state) {
+  return { ...config.limits, ...runtimeLimitsOf(state) };
+}
 
 // Thrown by the learner's heartbeat when its lease is gone. It is never recorded on the cycle: the
 // learner that holds the lock resumes the step.
@@ -310,8 +316,6 @@ function createCycleRunner({
     if (!pool) pool = await resolvePool(rpc, { registry: config.registry, token: config.token });
     return pool;
   }
-  // The stored limits over the environment's. Only read once corruptLimitsNow found none corrupt.
-  const limitsOf = (state) => ({ ...config.limits, ...((state && state.limits) || {}) });
   // The stored runtime limits that are corrupt now (the agent's rule), by name.
   async function corruptLimitsNow() {
     const state = await stateForLearner(db);
@@ -324,7 +328,7 @@ function createCycleRunner({
     if (markets && markets.cycleId === cycle._id) return markets;
     const state = await stateForLearner(db);
     const startTokenPct = (await activeOf(cycle)).params.targetTokenPct;
-    const value = await loadMarkets({ db, config, poolInfo: await ownPool(), window: cycle.steps.collect.result, limits: limitsOf(state), startTokenPct, heartbeat });
+    const value = await loadMarkets({ db, config, poolInfo: await ownPool(), window: cycle.steps.collect.result, limits: limitsOf(config, state), startTokenPct, heartbeat });
     markets = { cycleId: cycle._id, value, results: new Map(), strategyIds: new Map() };
     return markets;
   }
@@ -457,7 +461,7 @@ function createCycleRunner({
       const m = mk.value;
       const active = await activeOf(cycle);
       const { training, validation } = splitAll(m, L.ownWeight);
-      const found = searchCandidates({ active: active.params, ranges: await baselineRanges(db, config), maxStepPct: L.maxStepPct, size: L.searchSize, seed: cycle._id });
+      const found = searchCandidates({ active: active.params, ranges: await learnerRanges(db, config, await stateForLearner(db)), maxStepPct: L.maxStepPct, size: L.searchSize, seed: cycle._id });
       const baselineStrategy = strategyOf(active.params);
       await replayAll(mk, training, [baselineStrategy, ...found.map((c) => strategyOf(c.params))], [null]);
       const baseline = await scoreOn(mk, training, baselineStrategy);
@@ -484,7 +488,7 @@ function createCycleRunner({
       const top = cycle.candidates.filter((c) => c.source === 'search' && c.pass === null);
       const input = scrubIds({
         active: { id: active._id, params: active.params },
-        ranges: await baselineRanges(db, config),
+        ranges: await learnerRanges(db, config, await stateForLearner(db)),
         maxStepPct: L.maxStepPct,
         measurement: cycle.measurement,
         trackRecord: cycle.trackRecord,
@@ -656,7 +660,10 @@ function createCycleRunner({
       const done = cycle.steps && cycle.steps[name];
       // A step recorded as failed just before a crash still ends the cycle (research and explain
       // only degrade).
-      if (done && done.status === 'failed' && !DEGRADE.has(name)) return finish(cycle._id, 'failed', 'failed');
+      if (done && done.status === 'failed' && !DEGRADE.has(name)) {
+        const corrupt = typeof done.error === 'string' && done.error.startsWith('limits_corrupt:');
+        return finish(cycle._id, 'failed', corrupt ? 'limits_corrupt' : 'failed');
+      }
       if (done) continue;
       if (shouldStop()) {
         log.info(`cycle ${cycle._id}: stopping before ${name}; the next learner resumes it there`);
@@ -681,9 +688,14 @@ function createCycleRunner({
         if (err instanceof LeaseLostError) throw err;
         const error = err && err.message ? err.message : String(err);
         log.error(`cycle ${cycle._id}: ${name} failed: ${error}`);
+        await heartbeat(); // the failure is fenced like a result: a lost lease records nothing
         await setCycleStep(db, cycle._id, name, { status: 'failed', error, at: new Date(now()) });
         return finish(cycle._id, 'failed', 'failed');
       }
+      // A learner that lost its lease while the step ran must not write over the new owner's cycle:
+      // the heartbeat throws LeaseLostError and the result is discarded. The window left is one round
+      // trip; only a transaction across locks and learning_cycles could close it.
+      await heartbeat();
       cycle = await setCycleStep(db, cycle._id, name, { status: out.status, result: out.result ?? null, error: out.error ?? null, at: new Date(now()) }, out.patch || {});
       log.info(`cycle ${cycle._id}: ${name} ${out.status}${out.error ? ` (${out.error})` : ''}`);
     }
@@ -718,4 +730,4 @@ function createCycleRunner({
   return { runCycle, resume };
 }
 
-module.exports = { createCycleRunner, collectHistory, loadReplayMarkets, LeaseLostError, scrubIds };
+module.exports = { createCycleRunner, collectHistory, loadReplayMarkets, limitsOf, LeaseLostError, scrubIds };

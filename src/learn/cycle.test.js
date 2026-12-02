@@ -2,12 +2,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { toQuantity, ZeroAddress } = require('ethers');
-const { createCycleRunner, collectHistory, loadReplayMarkets, LeaseLostError } = require('./cycle');
+const { createCycleRunner, collectHistory, loadReplayMarkets, limitsOf, LeaseLostError } = require('./cycle');
 const { getState, patchState } = require('../db/state');
 const { insertCommand, pendingCommands } = require('../db/commands');
 const { insertTrade } = require('../db/trades');
 const { CYCLE_STEPS, insertCycle, setCycleStep, getCycle, unfinishedCycle } = require('../db/learning');
-const { ensureBaseline, getVersion, insertCandidate, setVersionStatus } = require('../strategy/versions');
+const { ensureBaseline, getVersion, insertCandidate, setVersionStatus, baselineRanges, learnRangesOf } = require('../strategy/versions');
 const { baselineParams, rangesFor, validateParams, withParam, diffParams, strategyOf } = require('../strategy/params');
 const { LENS } = require('../montra/abi');
 const { guardSends } = require('../send/dryrun');
@@ -627,4 +627,60 @@ test('determinism: on recorded swaps, the replay, the search, the stress scenari
   assert.equal(runs[0].candidates.length, 6);
   assert.ok(new Set(runs[0].candidates.map((c) => c.training.score)).size > 1, 'the versions scored apart');
   assert.deepEqual(runs[1], runs[0]);
+});
+
+// ---------- cleanup Task 9 ----------
+
+// 9.1 (s2-65): a step's result is not written once the lease is gone.
+test('a lease lost while a step ran discards the step\'s result: the heartbeat after the step throws before setCycleStep', async () => {
+  let beats = 0;
+  const s = await setup({ runnerOpts: { heartbeat: async () => { beats += 1; if (beats === 2) throw new LeaseLostError('learner-1'); } } });
+  await assert.rejects(s.runner.runCycle({ trigger: 'schedule' }), LeaseLostError);
+  const cycle = await getCycle(db, 'c1');
+  assert.equal(cycle.steps && cycle.steps.collect, undefined, 'the collect result was not recorded');
+  // The failure path is fenced the same way: a step that throws, then a lease lost, records nothing.
+  let n = 0;
+  const f = await setup({
+    collectOpts: { onCall: () => { throw new Error('rpc down'); } },
+    runnerOpts: { heartbeat: async () => { n += 1; if (n === 2) throw new LeaseLostError('learner-1'); } },
+  });
+  await db.collection('learning_cycles').deleteMany({});
+  await db.collection('counters').deleteMany({ _id: 'cycle' });
+  await assert.rejects(f.runner.runCycle({ trigger: 'schedule' }), LeaseLostError);
+  const failed = await db.collection('learning_cycles').findOne({});
+  assert.equal(failed.steps && failed.steps.collect, undefined, 'the failure was not recorded either');
+  assert.equal(failed.status, 'running');
+});
+
+// 9.2 (hd-12): the search and the researcher use the overlap of the learner's and the agent's ranges.
+test('the search and the researcher use the agent\'s narrower ranges: no candidate leaves them', async () => {
+  const s = await setup();
+  const narrow = { ...(await baselineRanges(db, s.config)), edgeBps: [40, 45] };
+  await patchState(db, { learnRanges: learnRangesOf(narrow) });
+  const cycle = await s.runner.runCycle({ trigger: 'schedule' });
+  assert.equal(cycle.status, 'finished');
+  const search = cycle.candidates.filter((c) => c.source === 'search');
+  const edges = search.flatMap((c) => c.changes.filter((ch) => ch.param === 'edgeBps').map((ch) => ch.to));
+  assert.ok(edges.length > 0, 'the search moved edgeBps');
+  for (const e of edges) assert.ok(e >= 40 && e <= 45, `edgeBps ${e} is inside the agent's [40, 45]`);
+  assert.deepEqual(s.researcher.inputs.research[0].ranges.edgeBps, [40, 45]);
+});
+
+// 9.3 (hd-18): stored limits that are not an object never spread into the environment's.
+test('limitsOf reads only a plain object of stored limits: a string or an array adds no keys', async () => {
+  const s = await setup();
+  assert.deepEqual(limitsOf(s.config, { limits: 'abc' }), s.config.limits);
+  assert.deepEqual(limitsOf(s.config, { limits: ['x'] }), s.config.limits);
+  assert.deepEqual(limitsOf(s.config, null), s.config.limits);
+  assert.deepEqual(limitsOf(s.config, { limits: { maxTradePct: 1 } }), { ...s.config.limits, maxTradePct: 1 });
+});
+
+// 9.4 (hd-19)
+test('a resumed cycle whose recorded step failed limits_corrupt finishes with outcome limits_corrupt', async () => {
+  const s = await setup();
+  await insertCycle(db, { trigger: 'schedule', baselineId: 'v1.0', startedAt: new Date(NOW_MS) });
+  await setCycleStep(db, 'c1', 'collect', { status: 'failed', error: 'limits_corrupt: stored runtime limits not valid: maxTradePct; x', at: new Date(NOW_MS) });
+  const done = await s.runner.resume();
+  assert.deepEqual([done.status, done.outcome], ['failed', 'limits_corrupt']);
+  assert.equal(s.collect.calls.length, 0);
 });

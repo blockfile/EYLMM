@@ -246,7 +246,7 @@ test('a lease lost in the middle of a cycle stops the learner at its next heartb
   await assert.rejects(t.learner.start(), LeaseLostError);
   const c1 = await getCycle(db, 'c1');
   assert.equal(c1.status, 'running');
-  assert.deepEqual(Object.keys(c1.steps), ['collect'], 'the step that was running is recorded; nothing after it ran');
+  assert.deepEqual(Object.keys(c1.steps), [], 'the step that was running is not recorded (its result is fenced by the heartbeat after it); nothing after it ran');
   assert.equal((await db.collection('locks').findOne({ _id: 'learner' })).owner, 'someone-else', 'the new holder\'s lock is left alone');
 });
 

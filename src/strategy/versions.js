@@ -95,6 +95,18 @@ async function agentRanges(db, config, state) {
   return rangesFromState(state && state.learnRanges) || baselineRanges(db, config);
 }
 
+// The ranges a learned candidate must fit to be inserted (baselineRanges, this process's) and to be
+// run (agentRanges, the agent's): per number param, the overlap. Both are built around the stored
+// v1.0, so v1.0's value is in both and the overlap is never empty.
+async function learnerRanges(db, config, state) {
+  const mine = await baselineRanges(db, config);
+  const agent = await agentRanges(db, config, state);
+  return Object.fromEntries(Object.entries(mine).map(([name, [lo, hi]]) => {
+    const [alo, ahi] = agent[name] || [lo, hi];
+    return [name, [Math.max(lo, alo), Math.min(hi, ahi)]];
+  }));
+}
+
 // A stored version checked as the agent checks one when it reads it (spec 3.1, 10): validateParams
 // against `ranges`, a malformed document (one that makes it throw, or has no params) failing too.
 // → { ok, errors }.
@@ -183,6 +195,6 @@ function strategyStateOf(state) {
 }
 
 module.exports = {
-  ensureBaseline, baselineRanges, rangesAround, agentRanges, learnRangesOf, checkVersionParams, getVersion, getVersions, insertCandidate,
+  ensureBaseline, baselineRanges, rangesAround, agentRanges, learnerRanges, learnRangesOf, checkVersionParams, getVersion, getVersions, insertCandidate,
   setVersionStatus, versionsPage, versionsWithStatus, strategyStateOf, BASELINE_ID, STATUSES,
 };
