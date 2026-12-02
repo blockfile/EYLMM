@@ -1983,7 +1983,8 @@ Body `{ "amountOutRaw": "41936425014203082236311", "reason": "…" }`. It settle
   - `400 bad_request`: no `reason`, another field, or a `tradeId` in the body (the path names the trade).
 - The agent checks it all again when it applies the command, and also refuses `swap_not_mined` when the swap's receipt can be read and says it did not succeed. A trade that settled in between (its receipt read after all, or another settle) is rejected `already_settled`, and nothing is booked twice.
 - When no time can be read to book the trade at (neither its block, nor the latest block, nor its own time with `DEADLINE_SEC`), the agent rejects the command `settle_failed` and books nothing: a trade with no time would count in no risk check. Send it again once the node answers.
-- If settling fails on the agent's side (a database error, say), the command is rejected `settle_failed` with the error, the agent logs it, and the commands queued after it still apply. Send it again once the cause is gone. If the trade reads `"filled"` by then, the failure came while booking it, and a new settle is `already_settled`.
+- If settling or booking fails on the agent's side (a database or node error, say), the command is rejected `settle_failed` with the error, the agent logs it, and the commands queued after it still apply. Send it again once the cause is gone. If the trade reads `"filled"` by then, the failure came while booking it, and a new settle is `already_settled`.
+- A database error a step earlier, while the agent reads the trade and its send-ledger row to check the command, is not caught that way: it fails that tick closed (nothing is read or traded after it). The command stays `pending`, and it and the commands queued after it are applied on a later tick. At start, the agent stops instead, and pm2 restarts it.
 
 ### `GET /api/operator/commands?limit=&before=`
 

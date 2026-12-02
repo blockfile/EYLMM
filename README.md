@@ -175,7 +175,8 @@ All of this is in `docs/API.md`:
   - The agent books it as filled on its next tick, as it books a fill read from a receipt: the trade's recorded amount in, your amount out, and the receipt's gas (0 when the receipt can't be read, and the decision says so). The fee isn't known, so it is left out.
   - A settled trade always has a time, so the risk checks count it (the gaps, trades per hour, net buying). It is its block's time. When that can't be read, the trade is booked at the latest block's time, or else at its own time plus `DEADLINE_SEC`: the latest the swap can have been mined. The decision says so, and the learner takes no markouts from it. When no time can be read at all, the command is rejected `settle_failed` and nothing is booked. Send it again once the node answers.
   - The server and the agent refuse a trade that isn't stuck (`not_stuck`), one already settled (`already_settled`), and one whose swap isn't mined in the send ledger (`swap_not_mined`): a reverted, dropped or unsent swap is booked reverted by the agent itself. They also refuse an amount under the trade's `minOutRaw`, or 10 times it or more, which catches an appended digit (`invalid_amount`).
-  - If the agent fails while settling (a database error, say), the command is rejected `settle_failed` and the commands behind it still apply. Send it again.
+  - If the agent fails while settling or booking the trade (a database or node error, say), the command is rejected `settle_failed` and the commands behind it still apply. Send it again.
+  - A database error a step earlier, while the agent reads the trade to check your command, is not caught that way: it fails the whole tick closed (nothing is read or traded after it). Your command stays pending, and it and the commands behind it are applied on a later tick. At start, the agent stops instead, and pm2 restarts it.
   - `GET /api/trades` shows `settledBy: "operator"` on a trade you settled.
 
 ## Learning

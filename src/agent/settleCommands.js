@@ -49,7 +49,9 @@ function settleRefusal(trade, body, swapRow) {
 
 // The trade a trade_settle names and its swap's ledger row, for planCommand: { trade, swapRow },
 // each null when there is none. The stored body is not trusted as a query: the trade is read only
-// for a whole-number id (validateCommand refuses any other).
+// for a whole-number id (validateCommand refuses any other). It runs outside settleOutcome's catch,
+// as strategyContext does: a database error here leaves applyCommands and fails the tick closed,
+// and the command stays pending for a later tick.
 async function settleContext(db, body) {
   const id = body && typeof body === 'object' ? body.tradeId : null;
   const trade = Number.isSafeInteger(id) ? await getTrade(db, id) : null;
@@ -58,8 +60,9 @@ async function settleContext(db, body) {
 }
 
 // A trade_settle's plan once `settleTrade` has run: { result } becomes the command's result, and
-// { reject } its refusal (the trade settled meanwhile, its swap was not mined). A throw (the
-// database, the booking) never leaves applyCommands: it is logged and the command rejected
+// { reject } its refusal (the trade settled meanwhile, its swap was not mined, no time to book it
+// at). A throw while settling or booking (the database, the node) never leaves applyCommands (only
+// settleContext's reads, before it, do): it is logged and the command rejected
 // settle_failed, so the commands queued behind it (a kill) still apply. The operator sends it again
 // once the cause is gone; one that did settle before the throw is then already_settled.
 async function settleOutcome(settleTrade, out, log) {
