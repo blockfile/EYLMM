@@ -1449,6 +1449,10 @@ The stream also sends:
 
 Events are kept for a day. If an event with a lower `id` is not in the database yet when a later one is, the stream holds for it, up to 5 seconds, so that `id`s arrive in order; it then moves on and the missing one is skipped. Without either, a client starts at the newest event and gets only what happens after it connects.
 
+A `Last-Event-ID` newer than the newest event (the counter was reset, or the id is wrong) is treated as the newest event: the stream carries on from there and does not stay silent. A new client that starts at the newest event also watches the 20 `id`s below it for 5 seconds, and sends one that appears late, so a lower `id` is not lost to a client that connected just before it was written.
+
+**Slow clients.** If the connection stops taking data (the server's write buffer is full), the stream writes nothing more to it, keep-alives included, until it drains; nothing is lost, it resumes from the same `id`. A client that stays undrained for 30 seconds is disconnected, and can reconnect with `Last-Event-ID`.
+
 ```js
 const es = new EventSource('https://elymm.example/api/stream');
 es.addEventListener('tick', (e) => showMarket(JSON.parse(e.data)));

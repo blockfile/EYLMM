@@ -100,7 +100,7 @@ Without `ANTHROPIC_API_KEY`, the agent reads the market by rules alone and says 
 
 Without `OPERATOR_API_KEY`, the operator routes answer 503. When it is set, it must be at least 24 characters, or both processes refuse to start (the error names the variable, never the key).
 
-The event stream (`GET /api/stream`) is capped, because each open stream polls MongoDB once a second. One client address may hold `SSE_MAX_PER_IP` streams (default 5), and the server `SSE_MAX_STREAMS` in all (default 200). One more is answered `429 too_many_streams`.
+The event stream (`GET /api/stream`) is capped, because each open stream polls MongoDB once a second. One client address may hold `SSE_MAX_PER_IP` streams (default 5), and the server `SSE_MAX_STREAMS` in all (default 200). One more is answered `429 too_many_streams`. The address is `req.ip`, so behind a proxy it follows Express `trust proxy`. A client that stops reading is paused, and closed if it stays stuck for 30 seconds.
 
 ## Going live
 

@@ -246,3 +246,79 @@ test('item 7: the caps default to SSE_MAX_PER_IP and SSE_MAX_STREAMS from the co
     await srv.close();
   }
 });
+
+// Task 7 (stage 1 minor): backpressure, a new client's late lower seq, a Last-Event-ID past the newest.
+const { EventEmitter } = require('node:events');
+function fakeRes({ writeOk = () => true } = {}) {
+  const res = new EventEmitter();
+  res.writes = [];
+  res.destroyed = false;
+  res.status = () => res;
+  res.set = () => res;
+  res.flushHeaders = () => {};
+  res.json = () => res;
+  res.write = (chunk) => { res.writes.push(chunk); return writeOk(res.writes.length); };
+  res.destroy = () => { res.destroyed = true; res.emit('close'); };
+  return res;
+}
+const fakeReq = (headers = {}) => ({ ip: '10.0.0.9', query: {}, get: (k) => headers[k.toLowerCase()] });
+const eventIds = (res) => res.writes.map((w) => /^id: (\d+)/.exec(w)).filter(Boolean).map((m) => Number(m[1]));
+
+test('backpressure: after write returns false nothing more is written until drain, then it resumes in order', async () => {
+  const base = 100000;
+  const res = fakeRes({ writeOk: (n) => n !== 2 }); // write 1 is the retry line; write 2 (first event) is refused
+  const handler = sseHandler({ db, config, now: () => NOW, pollMs: 10, keepAliveMs: 30, drainTimeoutMs: 5000 });
+  await rawEvent(base + 1); await rawEvent(base + 2); await rawEvent(base + 3);
+  await handler(fakeReq({ 'last-event-id': String(base) }), res, () => {});
+  await sleep(150); // many polls and keep-alives
+  assert.deepEqual(eventIds(res), [base + 1], 'only the write that filled the buffer went out');
+  assert.equal(res.writes.filter((w) => w.startsWith(':')).length, 0, 'no comment frames either while undrained');
+  res.emit('drain');
+  await sleep(100);
+  assert.deepEqual(eventIds(res), [base + 1, base + 2, base + 3]);
+  res.destroy();
+});
+
+test('backpressure: a client undrained for longer than the timeout is closed; a drain in time keeps it', async () => {
+  const base = 110000;
+  await rawEvent(base + 1);
+  const timers = countingTimers();
+  const stuck = fakeRes({ writeOk: (n) => n < 2 });
+  const handler = sseHandler({ db, config, now: () => NOW, pollMs: 10, keepAliveMs: 5000, drainTimeoutMs: 120, timers });
+  await handler(fakeReq({ 'last-event-id': String(base) }), stuck, () => {});
+  await sleep(60);
+  assert.equal(stuck.destroyed, false, 'still inside the timeout');
+  await sleep(150);
+  assert.equal(stuck.destroyed, true, 'closed after the timeout');
+  assert.equal(timers.active, 0);
+
+  await rawEvent(base + 2);
+  const slow = fakeRes({ writeOk: (n) => n < 2 });
+  await handler(fakeReq({ 'last-event-id': String(base + 1) }), slow, () => {});
+  await sleep(60);
+  slow.emit('drain');
+  await sleep(200);
+  assert.equal(slow.destroyed, false, 'a drain cancels the timeout');
+  slow.destroy();
+});
+
+test('a new client does not miss a lower seq that becomes visible after a higher one it started at', async () => {
+  const base = 120000;
+  await rawEvent(base + 2); // seq base+1 is taken but not inserted yet
+  const reading = readSse(`${server.base}/stream-gap`, { until: (f) => named(f).length >= 2 });
+  await sleep(100);
+  await rawEvent(base + 1); // lower than the cursor the new client started at
+  await rawEvent(base + 3);
+  const { frames } = await reading;
+  assert.deepEqual(named(frames).map((f) => f.id), [String(base + 1), String(base + 3)]);
+});
+
+test('a Last-Event-ID newer than the newest event is treated as the newest, not as silence', async () => {
+  const base = 130000;
+  await rawEvent(base + 1);
+  const reading = readSse(`${server.base}/stream`, { headers: { 'last-event-id': String(base + 5000) }, until: (f) => named(f).length >= 1 });
+  await sleep(100);
+  await rawEvent(base + 2);
+  const { frames } = await reading;
+  assert.deepEqual(named(frames).map((f) => f.id), [String(base + 2)]);
+});

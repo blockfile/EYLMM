@@ -8,6 +8,10 @@ const { eventView } = require('./serialize');
 // still kept (events live a day); a new client starts at the newest. A comment line keeps the
 // connection open every keepAliveMs.
 const BATCH = 100;
+// A new client starts at the newest seq, but a lower seq may still be about to appear (emitEvent
+// takes its seq before inserting). For lateMs after it connects, it also watches the REORDER_WINDOW
+// seqs up to its start and sends any that were not there at connect, in seq order.
+const REORDER_WINDOW = 20;
 
 const parseSeq = (v) => (typeof v === 'string' && /^\d{1,15}$/.test(v.trim()) ? Number(v.trim()) : null);
 const frame = ({ id, type, data }) => `id: ${id}\nevent: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -25,11 +29,16 @@ async function latestSeq(db) {
 // Each open stream polls MongoDB, so the load is bounded (final review item 7): at most maxPerIp
 // streams per client address (SSE_MAX_PER_IP) and maxStreams in all (SSE_MAX_STREAMS). One more is
 // answered 429 too_many_streams at once, before any read. The counts are this handler's (one per app).
+//
+// Backpressure: when res.write returns false the stream writes nothing more (events or keep-alives)
+// until the socket's 'drain'; the cursor holds, so nothing is lost. A client that stays undrained
+// for drainTimeoutMs (30 s) is closed.
 const RETRY_AFTER_SEC = 10;
 function sseHandler({
   db, config, now = Date.now, pollMs = 1000, keepAliveMs = 15_000, gapMs = 5000, gapClock = Date.now,
   log = null, latest = latestSeq, timers = { setInterval, clearInterval },
   maxPerIp = config.api.sseMaxPerIp, maxStreams = config.api.sseMaxStreams,
+  drainTimeoutMs = 30_000, lateMs = gapMs,
 }) {
   let total = 0;
   const byIp = new Map();
@@ -54,20 +63,42 @@ function sseHandler({
     let closed = false;
     let pollTimer = null;
     let aliveTimer = null;
+    let drainTimer = null;
+    let paused = false;
     const stop = () => {
       closed = true;
       release();
+      if (drainTimer) clearTimeout(drainTimer);
+      drainTimer = null;
       if (pollTimer) timers.clearInterval(pollTimer);
       if (aliveTimer) timers.clearInterval(aliveTimer);
       pollTimer = null;
       aliveTimer = null;
     };
     res.on('close', stop);
+    res.on('drain', () => {
+      paused = false;
+      if (drainTimer) clearTimeout(drainTimer);
+      drainTimer = null;
+    });
+    const send = (chunk) => {
+      if (closed) return;
+      if (res.write(chunk) !== false || paused) return;
+      paused = true;
+      drainTimer = setTimeout(() => { if (!closed) res.destroy(); }, drainTimeoutMs);
+    };
 
     let last;
+    let fresh = false; // a new client: no Last-Event-ID
     try {
       last = parseSeq(req.get('last-event-id') ?? req.query.lastEventId);
-      if (last === null) last = await latest(db);
+      if (last === null) {
+        last = await latest(db);
+        fresh = true;
+      } else {
+        // An id newer than the newest event (a counter reset, a typo) is the newest, not silence.
+        try { const newest = await latest(db); if (last > newest) last = newest; } catch { /* keep the id; the poll retries reads */ }
+      }
     } catch (err) {
       return next(err);
     }
@@ -79,36 +110,68 @@ function sseHandler({
       'X-Accel-Buffering': 'no', // nginx: do not buffer the stream
     });
     res.flushHeaders();
-    res.write('retry: 3000\n\n');
+    send('retry: 3000\n\n');
+
+    const startSeq = last;
+    let lateSeen = null; // the seqs present in the window at connect; one that appears later is late
+    let lateUntil = 0;
+    if (fresh) {
+      lateUntil = gapClock() + lateMs;
+      try {
+        const rows = await db.collection('events').find({ seq: { $gt: startSeq - REORDER_WINDOW, $lte: startSeq } }, { projection: { seq: 1 } }).toArray();
+        lateSeen = new Set(rows.map((r) => r.seq));
+      } catch { lateSeen = null; } // cannot tell: no late watch
+      if (closed || res.destroyed) { stop(); return undefined; }
+    }
+    const render = (ev, pool) => {
+      try {
+        return frame(eventView(ev, { config, pool, nowMs: now() }));
+      } catch (err) {
+        // A stored event that cannot be rendered is skipped, never allowed to stop the stream.
+        if (log) log.error(`sse: skipped event ${ev.seq} (${ev.type}): ${err && err.message}`);
+        return null;
+      }
+    };
+    async function sendLate() {
+      if (!lateSeen) return;
+      if (gapClock() > lateUntil) { lateSeen = null; return; }
+      const rows = await db.collection('events').find({ seq: { $gt: startSeq - REORDER_WINDOW, $lte: startSeq } }, { projection: { _id: 0 } }).sort({ seq: 1 }).toArray();
+      const fresher = rows.filter((ev) => !lateSeen.has(ev.seq));
+      if (!fresher.length) return;
+      const state = await db.collection('state').findOne({ _id: 'agent' }, { projection: { info: 1 } });
+      const pool = state && state.info ? state.info.pool : null;
+      for (const ev of fresher) {
+        if (closed || paused) return;
+        lateSeen.add(ev.seq);
+        const out = render(ev, pool);
+        if (out) send(out);
+      }
+    }
 
     let busy = false;
     let gap = null; // { seq, since }: the missing seq the cursor is held at
     let lastDbLog = 0;
     async function poll() {
-      if (closed || busy) return;
+      if (closed || busy || paused) return;
       busy = true;
       try {
+        await sendLate();
         for (;;) {
+          if (paused) break;
           const events = await eventsAfter(db, last, BATCH);
           if (!events.length || closed) break;
           const state = await db.collection('state').findOne({ _id: 'agent' }, { projection: { info: 1 } });
           const pool = state && state.info ? state.info.pool : null;
           let held = false;
           for (const ev of events) {
-            if (closed) return;
+            if (closed || paused) return;
             if (ev.seq !== last + 1) {
               if (!gap || gap.seq !== last + 1) gap = { seq: last + 1, since: gapClock() };
               if (gapClock() - gap.since < gapMs) { held = true; break; }
             }
             gap = null;
-            let out = null;
-            try {
-              out = frame(eventView(ev, { config, pool, nowMs: now() }));
-            } catch (err) {
-              // A stored event that cannot be rendered is skipped, never allowed to stop the stream.
-              if (log) log.error(`sse: skipped event ${ev.seq} (${ev.type}): ${err && err.message}`);
-            }
-            if (out) res.write(out);
+            const out = render(ev, pool);
+            if (out) send(out);
             last = ev.seq;
           }
           if (held || events.length < BATCH) break;
@@ -117,13 +180,13 @@ function sseHandler({
         // The database read failed: the cursor has not moved, so the next poll retries.
         const t = gapClock();
         if (log && t - lastDbLog >= 10_000) { lastDbLog = t; log.error(`sse: reading events failed: ${err && err.message}`); }
-        if (!closed) res.write(': events unavailable, retrying\n\n');
+        if (!closed && !paused) send(': events unavailable, retrying\n\n');
       } finally {
         busy = false;
       }
     }
     pollTimer = timers.setInterval(poll, pollMs);
-    aliveTimer = timers.setInterval(() => { if (!closed) res.write(': keep-alive\n\n'); }, keepAliveMs);
+    aliveTimer = timers.setInterval(() => { if (!closed && !paused) send(': keep-alive\n\n'); }, keepAliveMs);
     poll();
     return undefined;
   };
