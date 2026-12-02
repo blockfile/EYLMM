@@ -6,6 +6,8 @@ const { startMongo } = require('../../test/helpers/mongo');
 
 let mongo;
 test.before(async () => { mongo = await startMongo({ indexes: false }); });
+// Each test from a database with no collection and no index (M14): each makes its own indexes.
+test.beforeEach(async () => { await mongo.db.dropDatabase(); });
 test.after(async () => { if (mongo) await mongo.stop(); });
 
 const indexes = async (db, name) => (await db.collection(name).indexes()).filter((i) => i.name !== '_id_');
@@ -122,6 +124,7 @@ test('the decisionId index refuses a second trade for one decision, and leaves t
 });
 
 test('the unique swap index refuses a second copy of a log', async () => {
+  await ensureIndexes(mongo.db); // its own indexes: it relied on an earlier test's (M14)
   const swaps = mongo.db.collection('swaps');
   await swaps.insertOne({ txHash: '0x01', logIndex: 0 });
   await assert.rejects(swaps.insertOne({ txHash: '0x01', logIndex: 0 }), (e) => e.code === 11000);
