@@ -1,6 +1,6 @@
 # ELYMM stage 3: liquidity bands
 
-**Date:** 2026-12-02. Revised three times on 2026-12-03: after the review; after the re-review and Montra's change to its RPC; and after re-review 2 (R1 to R10).
+**Date:** 2026-12-02. Revised on 2026-12-03 after the review, after the re-review and Montra's change to its RPC, and after re-review 2 (R1 to R10). Then aligned with the Part A plan (`docs/superpowers/plans/2026-12-03-elymm-stage-3a-paper-bands.md`, its "Plan rulings").
 
 **Status.** The owner answered the stage 3 questions on 2026-12-02 and approved design section 1 ("go write stage 3 also"). The answers:
 - bands are for **both** resting quotes and LP fees;
@@ -127,7 +127,7 @@ Part B's live rollout (§B11) starts only after Part A's acceptance check passes
 | No swap after a move | *default* (review I11): a tick whose band step moved capital makes no swap. |
 | The swap engine's capital | *default* (review I9): the swap engine, its sizing checks and the replay use the trading part. That means `decideSignal`, `trade_size` and `net_buy` in `tick.js`, the shadow, and `run.js` (re-review N1). |
 | Learning stays swaps-only | *default* (review I9, re-review N4). A probation rollback is due only when the **trading part's own** measure trips. That measure values the trading wallet's tokens by their own liquidation, so band P&L never reaches it. **It and its baselines are maintained on every valuation of a row with a band book, not only during probation** (re-review 2, R1). A probation only reads them, so one that starts while 40% of capital is in bands sees no false drawdown. The baselines roll with the UTC day, track their own peak, re-baseline on resume, and are neutralised across moves and funding (§A8.5). The shadow gets the same guard and the same shrink-or-skip fit as the active version (re-review N11). |
-| A book that cannot be valued | *default* (review I7, re-review N7). That row skips valuation and loss limits, and swaps and placements fail closed. An alert follows after 60 s, and every band is removed after 600 s. **After 600 s the row values again, counting at 0 only what cannot be read** (an `unknown` band's holdings, unreadable idle balances). A position's principal is never zeroed: it is computed from its stored liquidity and the pool price. Unreadable uncollected fees keep their last figure and then go to 0 with an equal baseline shift, so a StateView outage alone never trips a limit. With the pool price itself unreadable, the row is unvalued, as stage 1 (re-review 2, R2; §A8.6). |
+| A book that cannot be valued | *default* (review I7, re-review N7). That row skips valuation and loss limits, and swaps and placements fail closed. The tick's snapshot is still written, with `valuation: null`. An alert follows after 60 s, and every band is removed after 600 s. **After 600 s the row values again, counting at 0 only what cannot be read**: unreadable fees, unreadable idle balances, and positions whose band records cannot be read. A live `unknown` band also counts at 0, because its funds may already be back in idle; a paper one's principal is still computed. A position's principal is never zeroed: it is computed from its stored liquidity and the pool price. Unreadable uncollected fees keep their last figure and then go to 0 with an equal baseline shift, so a StateView outage alone never trips a limit. With the pool price itself unreadable, the row is unvalued, as stage 1 (re-review 2, R2; §A8.6). |
 | Sides | *default* (review M11): from **v1.0's** state table and Claude's suggestion, so the learner cannot steer bands. |
 | Band mode under live swaps | *default*: live or off (D11, above). The paper book closes when swaps go live (review M10). |
 | `OURS_ADDRESS` | *default* (re-review N8). A key-less paper instance (the rollout's precondition, §B11.2) may name the live trading wallet, so its swaps are marked `ours`. Their fees are left out of paper bands, and their crosses are reported only. |
@@ -144,6 +144,7 @@ Part B's live rollout (§B11) starts only after Part A's acceptance check passes
 | Own liquidity in market data | *default* (review M18): `ownActiveLiquidity` is stored on the snapshot and left out of `liquidity_change`. The depth bias it causes is a stated limit. |
 | `AI_MAX_CAPITAL_QUOTE`, gas top-up | *default*: the funding cap counts the live band book, and the gas top-up also runs while bands are live. |
 | First live band | *default*: `BAND_SIDES` and `BAND_COUNT=1`. |
+| Part A plan alignment | *default*: these settle details the Part A plan raised (its Plan rulings). Placement and the "sides" trigger count a side only when `planLadder` would actually place a band there (ruling 10). Returns after a re-centre take the book's holdings of a currency (idle plus positions) above 1.1 × its target out of idle (ruling 28). Operator removals post at once through a `bandRemoval` hook in `applyCommands` (ruling 12). The runtime has no `view`: the server builds `GET /api/bands` from the database, and the agent writes `state.bands.summary` each tick (ruling 13). A paper post lands at the base fee of the tick's read (ruling 8), and a paper re-centre that cannot pay its mints reverts `shortfall` (ruling 7). Paper band gas comes from the trading quote on a HYPE pool, never from band capital (ruling 6). The guard needs `seedLiquidity` only when a band is counted (ruling 4). The paper portfolio row is the paper book's ledger of record (ruling 5). |
 
 # Part A: paper bands
 
@@ -165,7 +166,10 @@ src/bands/
   book.js        pure: holdings at a price, fills between prices, a swap's fee share, the book's value, applyBandFill
   paper.js       paper posts: landing and revert rules, the gas model, paper fills and fees from recorded swaps
   state.js       pure: band and post status transitions; bandsStateOf(state), defaults for older state documents
-  runtime.js     createBandRuntime: what the tick calls; takes a `live` adapter (A1.3)
+  runtime.js     createBandRuntime: what the tick calls; takes a `live` adapter (A1.3); the guard
+  valueBook.js   step 9's paper valuation, landings, marks and fees, and the unvalued rule (A8.6)
+  step.js        step 12a: removals, holds, moves, posts, returns, closing the paper book; removeNow; detection
+src/agent/bandCommands.js  validation and planning of bands_on, bands_off, bands_remove_all (as strategy and settle commands)
 src/db/bands.js  repositories: bands, band_posts, band_fills, band_moves
 src/market/v4math.js  TickMath, SqrtPriceMath, LiquidityAmounts (impact.js imports it, with no change of behaviour)
 src/api/bands.js GET /api/bands, GET /api/bands/posts, and the band operator routes
@@ -185,7 +189,10 @@ scripts/bandsCheck.js  the paper acceptance check (npm run bands:check)
 - `src/risk/limits.js`: `bandsMaxPct`, with its ceiling named `BANDS_MAX_PCT_CEILING`.
 - `src/exec/portfolio.js`: valuation on total tokens, `avgCost` on the total, and `applyBandFill`.
 - `src/exec/paper.js`: `startSqrtPriceX96` and `endSqrtPriceX96` on paper fills.
-- `src/market/pool.js`: `readPool` returns the LP and seed fields.
+- `src/market/pool.js`: `readPool` returns the LP and seed fields, and the block's `baseFeePerGas` (§A7.2).
+- `src/db/swaps.js`: swap cursors, for paper fees and detection.
+- `src/engine/propose.js`: `requoteProposal`, for the fit.
+- `src/db/commands.js`, `src/db/events.js`: the band commands and events.
 - `src/market/anomalies.js`: own liquidity is left out.
 - `src/learn/replay/run.js`: an empty known guard, and **`tradingCapitalQuote: val.capitalQuote`**. The replay has no bands, so its trading part is its whole row (re-review N1).
 - `src/learn/replay/impact.js`: now on `v4math`.
@@ -228,7 +235,7 @@ Amounts are bigint raw units, ticks are integers, and times are chain seconds un
 | | `crossedBands({ startSqrtX96, endSqrtX96, bands })` → `[bandId]` | §A5.8 |
 | `book` | `holdings`, `fillBetween`, `feeShare`, `bookValue`, `applyBandFill(portfolio, fill, { totalTokensBeforeRaw, poolInfo })` | §A7, §A8 |
 | `paper` | `paperPost`, `landPaperPost`, `paperFees` | §A7 |
-| `runtime` | `createBandRuntime(…)` → `{ init, settle, valueBook, housekeeping, step, guardFor(swapMode), detect, view }` | §A6 |
+| `runtime` | `createBandRuntime(…)` → `{ init, settle, valueBook, ownActiveLiquidity, housekeeping, step, guardFor(swapMode), detectFill, detectSwaps, removeNow }`. There is no `view`: the server has no runtime, so `GET /api/bands` is built from the database, and the band step writes `state.bands.summary` every tick for `GET /api/status` (plan ruling 13). | §A6 |
 
 ## A2. Band mode and switches
 
@@ -255,6 +262,7 @@ bands: {
   ladder: null | { id, mode, centreTick, decidedAt, landedAt },
   lastPostAt: null | Date, removedAt: null | Date,
   unvaluedSince: null | Date,                   // §A8.6
+  summary: null | { mode, why, count, pending, lpStage, lpStageName, at },   // written by the band step every tick
 }
 ```
 
@@ -322,11 +330,11 @@ At a placement or re-centre, with the row's valuation from step 9 (§A8.1):
 - The bid target is `D* = B · (1 − s)`, in quote.
 
 **What the book can use:**
-- **Available** is what the band book will hold once this post's burns land: idle holdings, plus the burned bands' holdings at the decision price, plus their uncollected fees. **On a HYPE quote, the band wallet's gas reserve (`BAND_GAS_RESERVE_HYPE`) and one removal's gas come off the quote first** (re-review 2, R3). Paper keeps the same carve-out, so it sizes as live will.
+- **Available** is what the band book will hold once this post's burns land: idle holdings, plus the burned bands' holdings at the decision price, plus their uncollected fees. **On a HYPE quote, the band wallet's gas reserve (`BAND_GAS_RESERVE_HYPE`) and one removal's gas come off the quote first** (re-review 2, R3). Paper has no band wallet and keeps no gas reserve: paper band gas is taken from the trading quote (§A7.2), so on paper there is nothing to carve out.
 - **Moves in** (review I10). A currency short of its target by more than 10% moves in `min(target − available, what the trading part holds above its gas reserve)`. On paper this is a book entry; live, a plain transfer.
 - **Sizing.** Each side's amount is `min(target, available × 0.98)`, split equally among its bands. A band worth under `BAND_MIN_QUOTE` is dropped, and its share stays idle.
 
-**Returns (review M9).** Idle above 1.1 × its target goes back only:
+**Returns (review M9).** For each currency, the book's holdings, idle plus positions at the read's price, above 1.1 × that currency's target go back to the trading part. They are taken from idle, at most all of it, once nothing holds the book (plan ruling 28). This keeps a re-centred book within the same 1.1 × bound the over-cap trigger uses. Read literally, "idle above 1.1 × target" would let a book hold positions at the target and idle at 1.1 × it besides. Returns happen only:
 - after a **re-centre** lands;
 - after `bands_off`, live bands switched off, or `bandsMaxPct` set to 0. These three return everything but the band wallet's gas reserve.
 
@@ -347,12 +355,12 @@ An internal move is a `band_moves` row: currency, amount, direction, and (live) 
 1. **Removal.** Any trigger in §A9 → `remove_all`, ahead of everything, even with no market read.
 2. **Holds.** Any hold in §A9 → `none`.
 3. **In flight.** A post in flight → `none`. A removal decided meanwhile waits in `state.bands.removeDue`.
-4. **Place.** No counted bands, a fresh read, and `BAND_MIN_RECENTER_SEC` (300) since both `lastPostAt` and `removedAt` → `place`.
+4. **Place.** No counted bands, a fresh read, `BAND_MIN_RECENTER_SEC` (300) since both `lastPostAt` and `removedAt`, and at least one **placeable** side → `place`. A side is placeable when `planLadder`, at the budget's targets, leaves at least one band on it (plan ruling 10). With no placeable side the answer is `none` (`nothing_to_place`).
 5. **Re-centre.** Counted bands, `BAND_MIN_RECENTER_SEC` since `lastPostAt`, and any of these:
    - **moved:** `|T0 − ladder.centreTick| ≥ R × S`, with `R = BAND_RECENTER_SPACINGS` (2);
    - **converted:** a band holds only the other currency;
    - **over the cap:** the book is worth more than 1.1 × `B`;
-   - **sides:** a side the state turned off still has bands, or an allowed side with a target of at least `BAND_MIN_QUOTE` has none.
+   - **sides:** a side the state turned off still has bands, or a placeable side has none. A side that cannot be placed (every bid past the opening, say) never triggers a re-centre, so the trigger cannot loop.
 
 **Why `R ≤ G + 1`.** The price enters the nearest band only after `T0` has moved `G + 1` spacings toward it (review M5), so the move trigger fires first.
 
@@ -389,7 +397,7 @@ For a swap in mode `Y`:
 - the collections cannot be read;
 - a counted band is `unknown`;
 - the band runtime's database load has not finished;
-- the read has no `seedLiquidity`.
+- a band is counted and the read has no `seedLiquidity`. With no counted band there is nothing to reach (plan ruling 4).
 
 A Part B outage never makes the guard unknown on its own (review M14): the guard needs only the database.
 
@@ -475,6 +483,8 @@ A start price that has moved `δ` toward a band ahead cuts the output by about `
 
   The seed's liquidity overstates the move, so this errs toward alerting (re-review N9).
 
+**Timing.** Bands decided at this tick's 12a are not live yet, since they land later, so 12b's check of a paper fill cannot see them. The guard already counted them as pending (§A5.2), and `bands:check` re-checks every stored path against the final live intervals (plan ruling 17).
+
 **What counts as a cross.** `crossedBands` compares the path with every band of the same mode that was live at the swap's time: `liveAt ≤ swap < removedAt`, by time on paper, and by `(block, logIndex)` live. A cross is any overlap with the band's range in `√P`. A path that only touches an edge is not one.
 
 **What happens on a cross of the agent's own swap:**
@@ -507,7 +517,7 @@ A start price that has moved `δ` toward a band ahead cuts the output by about `
 The order inside `tick()` (`src/agent/tick.js`). New steps are in **bold**; Part B's are marked.
 
 0. Lock, `init()`, then **`bands.init(poolInfo)`**: the pool checks and loading band state. Part B adds its identity checks (§B9). Then `rollbackIfDue`.
-1. `applyCommands`, the band commands included (§A10.4).
+1. `applyCommands`, the band commands included (§A10.4). Its `bandRemoval(reason)` hook is the runtime's `removeNow`, so an operator's removal posts at once.
 2. Live work as stage 1. Part B: `recover` also runs whenever live bands are allowed, and settles band rows (§B2.3).
    - **2b.** **`bands.settle()`** (Part B: book band posts whose `sends` rows settled; a no-op in Part A).
 3–8. `market()` as now:
@@ -549,10 +559,12 @@ A paper post is a `band_posts` row with `mode: "paper"`, decided at step 12a.
 
 ### A7.2 Landing
 
-- **The landing price** is the last recorded swap's `sqrtPriceX96` and tick at or before the landing time, else the decision's price.
+- **The landing block** is the read of the first tick at or after `landsAt`. Its base fee is the read's new `baseFeePerGas` (a `readPool` field); a read without one defers the landing a tick (plan ruling 8).
+- **The landing price** is the last recorded swap's `sqrtPriceX96` and tick at or before the landing time. Failing that, the decision's price (`decidedSqrtPriceX96`). Failing that, the landing read's.
 - **Reverts.** If the landing tick has entered or passed any band the post mints, the whole post reverts `MaximumAmountExceeded`, and the old bands stay (facts §3.8).
+- **Shortfall.** A re-centre whose burns plus idle cannot pay its mints at the landing price reverts `shortfall`, as the live post would (§B5.2). It is counted with the reverts (plan ruling 7).
 - **A landed post.** Its burned bands are `removed`, and their holdings and fees go to idle. Its new bands are `live`.
-- **Elysium gas,** landed or reverted, is refit to facts §3.9 (review M16): `130k + 130k per MINT + 90k per ask MINT + 90k per BURN`, at the landing block's base fee.
+- **Elysium gas,** landed or reverted, is refit to facts §3.9 (review M16): `130k + 130k per MINT + 90k per ask MINT + 90k per BURN`, at the landing read's base fee. It is added to `bands.gasWei`. When HYPE is the quote it is taken from the paper row's **trading** quote, floored at 0, as a paper swap's gas is, and never from band idle capital (plan ruling 6). That keeps the band book's currencies free of a gas term, which `bands:check` reconciles.
 
   | Post | Model | Measured |
   | --- | --- | --- |
@@ -597,9 +609,13 @@ Each `portfolio` row keeps stage 1's fields as **the trading part**: `quoteRaw` 
 
 ```
 avgCost        // over the total inventory (A8.3)
-bands: { quoteRaw, tokenRaw /* idle */, feesQuoteRaw, feesTokenRaw /* collected */, gasWei, revertedPosts, adjustQuote, fills, startedAt },
+bands: { quoteRaw, tokenRaw /* idle */, feesQuoteRaw, feesTokenRaw /* collected */, gasWei, revertedPosts, adjustQuote, fills, startedAt,
+         marks /* per band: last booked holdings and uncollected fees */, booked /* last 50 posts booked */, feeCursor,
+         displacedSeedQuoteRaw, displacedSeedTokenRaw, movedIn*/movedOut* /* per currency */, fillNet* /* per currency */ },
 trading: { day, dayStartCapitalQuote, peakCapitalQuote },   // the trading part's own baselines (A8.5)
 ```
+
+On paper, this row is the band book's **ledger of record** (plan ruling 5). Its `marks` hold each band's last booked holdings and fees, and band documents mirror them for display. A post already in `booked` is never booked twice after a crash, the same rule as stage 1's `bookedTradeIds`.
 
 **One liquidation figure** (review I8):
 - `totalTokens` is the trading part's tokens, plus band idle, plus band positions' tokens (`holdingsAt` at the current price, D10), plus uncollected token fees.
@@ -634,7 +650,7 @@ A `band_fill` is one band's net conversion over one tick:
   sqrtBefore, sqrtAfter, blockNumber, blockTime, at, source: 'paper' | 'chain', oursMoved /* an ours swap moved the price this tick */ }
 ```
 
-- **`applyBandFill`** changes only the cost basis and realized P&L. A buy sets `avgCost = (avgCost × totalTokensBefore + quote) / (totalTokensBefore + tokens)`. A sell adds `quote − tokens × avgCost` to realized P&L. It changes neither the trading part's balances nor its trade count; `today.bandFills` counts fills apart.
+- **`applyBandFill`** changes only the cost basis and realized P&L. A buy sets `avgCost = (avgCost × totalTokensBefore + quote) / (totalTokensBefore + tokens)`. A sell adds `quote − tokens × avgCost` to realized P&L. It changes neither the trading part's balances nor its trade count. `today.bandFills` counts fills apart: it starts on the day's first band fill, and closed days in `pnl_daily` do not carry it (plan ruling 21).
 - **No hook fee** (docs 906), and no gas.
 - **Stage 1's `applyFill`** now weights by `totalTokensBefore` too.
 - **Not trades.** Band fills are never in `trades`, so `tradeStats` and the swap integrity limits never see them. They appear in performance.
@@ -644,7 +660,7 @@ A `band_fill` is one band's net conversion over one tick:
 - **Quote fees** collected are realized income.
 - **Token fees** collected join the inventory at **zero cost**. Their value shows through `liq`, and is realized when those tokens are sold.
 - **Uncollected fees** count in capital.
-- **Gas** is booked as stage 1 books it: in HYPE, and out of capital only when HYPE is the quote.
+- **Gas** is booked as stage 1 books it: in HYPE, and out of capital only when HYPE is the quote. Paper band gas comes from the trading quote (§A7.2).
 - **Moves** are as in §A4.2.
 
 ### A8.5 Limits and learning (review I9, re-review N4)
@@ -678,14 +694,17 @@ What a failed read means depends on what failed (re-review 2, R2):
 When the book is unvaluable:
 
 **For the first 600 s:**
-- the row skips its valuation, loss limits and snapshot valuation (`valuation: null`), as stage 1 does when its quote fails (`marketStep.js:203-208`);
+- the row skips its valuation and loss limits, like stage 1's failed quote. Unlike that path, the tick's snapshot is still written for market data, with `valuation: null`. `market()` returns its read with `val: null` and `bandsUnvalued: true`, so the band step can still remove (plan ruling 16). Stage 1's own failed-quote path, which returns `null` and writes no snapshot, is unchanged;
 - trading on that row and placements fail closed, and removals still go;
 - `state.bands.unvaluedSince` is set;
 - after 60 s, a `status` event (`band_book_unvalued`) and an error log follow.
 
 **At 600 s:**
 - every band of the row is removed (§A9). A removal burns every id it can prove.
-- **From then on, the row values again.** Only what cannot be read counts at **0**: an `unknown` band's holdings, idle balances that cannot be read, or a band part whose database read fails. **A position whose liquidity is stored is never zeroed.** This is the careful lower bound, taken with no baseline shift, since a real loss may hide there. The loss limits run again, and if they trip they stop the agent, which is the safe outcome.
+- **From then on, the row values again.** Only what cannot be read counts at **0**: uncollected fees that cannot be read (with the shift above), idle balances that cannot be read, and the positions of a band collection that cannot be read.
+  - **A position's principal is computed** from its recorded liquidity and the pool price.
+  - **On paper that includes an `unknown` band's principal** (plan ruling 2). Its capital sits in the paper ledger's `marks`, never in idle, so nothing is counted twice. Its fees count 0.
+  - **Live (Part B), an `unknown` band counts at 0.** Its funds may already be back in the band wallet's idle balance, which is read from the chain, so counting its recorded liquidity too could count them twice (§B7.2). This is the careful lower bound, taken with no baseline shift, since a real loss may hide there. The loss limits run again, and if they trip they stop the agent, which is the safe outcome.
 - the alert repeats every 10 min, and placements stay held until the book values normally.
 
 So the limits are never off for more than 600 s, unless the pool itself cannot be read, which stops all trading anyway (stage 1).
@@ -771,12 +790,13 @@ A paper example, on a HYPE pool at tick 105,004:
 - **`status`** is `pending_mint`, `live`, `pending_burn`, `unknown`, `removed` or `failed`. Only counted and open bands are listed.
 - **`pool.lpStage`** is `config.stage`, 0 to 4 (docs 1480-1486). `lpFeeOn` is `poolLpFee > 0`.
 - **`valueQuote`** values tokens at `ρ`.
+- **How it is built.** The server builds this view from the database: the band documents, the posts, the paper row, and the latest snapshot. The snapshot carries `lp` (stage, LP fee and line) and `valuation.bands.capPct` (plan rulings 13, 31).
 - **Part B adds** `switches.bandsLive`, `switches.liveAllowed`, `tokenId`, `bandWallet` and `gas` (§B10).
 
 ### A10.2 Other routes
 
 - **`GET /api/bands/posts?mode=&limit=&before=`**: `band_posts`, newest first: purpose, status, revert, gas, bands in and out, times, and (live) the transaction hash and nonce. It never returns raw bytes.
-- **`GET /api/status`** gains `bands: { mode, why, count, pending, lpStage, lpStageName, removeDue, hold, unvaluedSince }`. `paper_bias` gains the band sentence.
+- **`GET /api/status`** gains `bands: { mode, why, count, pending, lpStage, lpStageName, removeDue, hold, unvaluedSince }`, read from `state.bands.summary` and `state.bands`. `paper_bias` gains the band sentence.
 - **`GET /api/pnl?mode=`** gains `tradingCapitalQuote`, `bands { valueQuote, sharePct, capPct, idle, fees, gasHype, adjustQuote, fills }` and `valuationMethod`.
 - **`GET /api/performance?mode=`** gains:
 
@@ -818,7 +838,7 @@ Part B adds `band_gas_low` (§B10).
 | `POST /api/operator/pause` | `{ "reason": "…", "removeBands": true }`, new and optional | `pause`; with `removeBands`, also sets `removeDue` |
 
 - **Results:**
-  - `bands_off` and `bands_remove_all`: `{ "removal": "posted" | "due" | "nothing_to_remove" }`;
+  - `bands_off` and `bands_remove_all`: `{ "removal": "posted" | "due" | "nothing_to_remove" }`. `applyCommands` calls the tick's `bandRemoval(reason)` hook, the runtime's `removeNow`. It posts the removal at once when nothing is in flight (`posted`), leaves it in `removeDue` otherwise (`due`), and answers `nothing_to_remove` when nothing is counted. Without the hook the answer is `due` (plan ruling 12);
   - `bands_on`: `{ "cleared": [...] }`.
 - **Under a kill.** Commands still apply under a kill.
 - **Part B** adds `POST /api/operator/live {"bands": true|false}`.
@@ -831,34 +851,41 @@ Part B adds `band_gas_low` (§B10).
 | `band_posts` | one per band transaction: purpose, bands in and out, deadline, status; live rows point at their `sends` row | forever |
 | `band_fills` | net conversions per band per tick | forever |
 | `band_moves` | internal moves (live: with their `sends` key) | forever |
-| `portfolio` | gains `bands` and `trading`; `avgCost` over the total | as stage 1 |
+| `portfolio` | gains `bands` and `trading`; `avgCost` over the total; `today.bandFills`, not carried into `pnl_daily` | as stage 1 |
 | `trades` | paper fills gain `startSqrtPriceX96`, `endSqrtPriceX96` and `selfCross` | as stage 1 |
-| `snapshots` | `valuation.bands`, `ownActiveLiquidity` | TTL 7 d |
+| `snapshots` | `valuation.bands` (with `capPct`), `ownActiveLiquidity`, `lp` (stage, LP fee, line; plan ruling 31) | TTL 7 d |
 | `state` | `switches.bands`, `limits.bandsMaxPct`, `bands` | as stage 1 |
 | `counters` | `band`, `band_post`, `band_fill`, `band_ladder`, `band_move` | n/a |
 
 **A band document:**
 
 ```
-{ id, mode, ladderId, side, index, tickLower, tickUpper, liquidity, holds, amountRaw, amount0Max, amount1Max,
+{ id, mode, ladderId, side: 'ask' | 'bid', index, tickLower, tickUpper, liquidity /* string */, holds: 'currency0' | 'currency1', amountRaw, amount0Max, amount1Max,
   status: 'pending_mint' | 'live' | 'pending_burn' | 'unknown' | 'removed' | 'failed',
   tokenId, mintPostId, burnPostId, decidedAt, liveAt, liveAtPos, removedAt, removedAtPos, convertedAt,
   last: { sqrtPriceX96, quoteRaw, tokenRaw }, feesQuoteRaw, feesTokenRaw, returned, reason }
 ```
+
+- **`tokenId`** is a decimal string (live) or null (paper).
+- **`returned`** is falsy (`false` or `null`) until the band is removed. Then it is `{ quoteRaw, tokenRaw, feesQuoteRaw, feesTokenRaw }`, what its burn returned to idle, kept for the record and for `bands:check`.
+- **`side`** says what the band holds in the pool's terms: an ask holds the token, a bid the quote. `holds` names the currency (plan ruling 20).
 
 **A band post:**
 
 ```
 { id, mode, purpose: 'place' | 'recentre' | 'remove' | 'erc20_approve' | 'permit2_approve' | 'return',
   ladderId, bandsIn, bandsOut, decidedAt, deadline, landsAt /* paper */, sendKey /* live: { cycleId: 'band:<id>', leg: 'band', step: purpose } */,
-  status: 'pending' | 'landed' | 'reverted' | 'dropped' | 'refused' | 'unresolved', txHash, nonce, gasWei, revert, resolvedAt, error }
+  status: 'pending' | 'landed' | 'reverted' | 'dropped' | 'refused' | 'unresolved', txHash, nonce, gasWei, revert, resolvedAt, error,
+  reason, decidedSec, decidedSqrtPriceX96, budget, prevLadder }
 ```
 
+The trailing fields are the plan's (Task 9). Paper reverts are `MaximumAmountExceeded` or `shortfall`.
+
 **Indexes:**
-- `bands`: `{mode:1, status:1}`, `{id:-1}`, `{mode:1, liveAt:1}`, and `{tokenId:1}` (unique, partial on live);
-- `band_posts`: `{id:-1}`, `{mode:1, status:1}`;
+- `bands`: `{id:-1}` (unique), `{mode:1, status:1}`, `{mode:1, liveAt:1}`, and `{tokenId:1}` (unique, partial on `mode: 'live'` with `tokenId` of type string);
+- `band_posts`: `{id:-1}` (unique), `{mode:1, status:1}`;
 - `band_fills`: `{mode:1, blockTime:-1}`, `{bandId:1}`;
-- `band_moves`: `{id:-1}`, `{status:1}`.
+- `band_moves`: `{id:-1}` (unique), `{status:1}`.
 
 ## A12. Config (Part A)
 
@@ -947,7 +974,7 @@ Everything runs on stage 1's fakes, with no network.
 4. **Removals.** Every removal trigger was followed by a removal or the alert path.
 5. **The report:**
    - posts by outcome, and the mint revert share;
-   - fills, and fees by LP stage;
+   - fills and fees, with the pool's LP stage alongside (fees are booked only at stage 4);
    - re-centres an hour;
    - swaps shrunk, skipped and blocked;
    - fills that coincided with `ours` swaps (`oursMoved`).
@@ -1183,6 +1210,7 @@ On a `LIVE_BANDS_ALLOWED` deployment, the one liquidation figure (§A8.1) is the
 - **Positions' amounts** come from `holdingsAt` at the current price.
 - **Uncollected fees** come from StateView: `getPositionInfo` against `getFeeGrowthInside` (facts §1.6), batched every tick.
 - **Idle balances** are read every tick. `ownActiveLiquidity` is the liquidity of live bands that contain the tick.
+- **A live `unknown` band counts at 0** in valuation, unlike a paper one (§A8.6). Its mint or burn may have landed differently from the record, so its funds may already be in idle.
 - **Reconciliation.** When a burn lands, `idle now − idle before − what the book says it returned` should be zero up to rounding. Any residual goes to `bands.adjustQuote` and is shown.
 - **Gas** is each post's `gasUsed × effectiveGasPrice` from its receipt, reverted posts included.
 
