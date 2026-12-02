@@ -25,7 +25,9 @@ const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // send from an address waits for the previous one's receipt), every
 // transaction fully specified (type 2, tip 0), and the signed bytes persisted
 // before they go out so a restart can reconcile instead of guessing.
-function createSender({ rpc, feeRpc = rpc, scheduler, receipts, nonces, chainId = 99901, dryRun = true, sleep = defaultSleep, maxAttempts = 8, confirmWaitMs = 60_000 }) {
+// `nonceCheckWaitMs`: how long a refusal naming a higher next nonce waits for a receipt of the bytes
+// already tried before it signs at that nonce.
+function createSender({ rpc, feeRpc = rpc, scheduler, receipts, nonces, chainId = 99901, dryRun = true, sleep = defaultSleep, maxAttempts = 8, confirmWaitMs = 60_000, nonceCheckWaitMs = 5_000 }) {
   const chains = new Map(); // lowercased address -> tail promise
 
   function serial(address, fn) {
@@ -109,8 +111,8 @@ function createSender({ rpc, feeRpc = rpc, scheduler, receipts, nonces, chainId 
 
     // Bounded wait for any tried hash (a send the sequencer took lands in
     // seconds, docs 2026-12-03 136; this bound is generous).
-    async function confirmWait() {
-      const waits = [...tried].map(([h, t]) => receipts.wait(h, { timeoutMs: confirmWaitMs }).then(() => ({ hash: h, raw: t.raw, nonce: t.nonce })));
+    async function confirmWait(timeoutMs = confirmWaitMs) {
+      const waits = [...tried].map(([h, t]) => receipts.wait(h, { timeoutMs }).then(() => ({ hash: h, raw: t.raw, nonce: t.nonce })));
       try { return await Promise.any(waits); } catch { return null; }
     }
 
@@ -150,6 +152,10 @@ function createSender({ rpc, feeRpc = rpc, scheduler, receipts, nonces, chainId 
         case 'reconcile': {
           const found = await settled();
           if (found) return finish({ address, persist, ...found });
+          // "already known": the sequencer has these bytes. Sending them again only repeats that
+          // answer (eight bounded waits, minutes in one call), so the step is held instead: the
+          // next tick's receipt and drop checks settle it.
+          if (r.code === 'already-known') throw unconfirmed(address, { hash, nonce }, 'The sequencer already has these bytes and no receipt appeared in time; it may still land.');
           continue; // nothing after the bounded wait: resend the identical bytes
         }
         case 'never-resend': {
@@ -170,6 +176,14 @@ function createSender({ rpc, feeRpc = rpc, scheduler, receipts, nonces, chainId 
             const found = await settled();
             if (found) return finish({ address, persist, ...found });
             throw unconfirmed(address, { hash, nonce }, 'An earlier send may have landed and no receipt appeared in time; not signing a second transaction.');
+          }
+          if (r.action === 'use-next' && r.next > nonce) {
+            // A higher next nonce can mean these very bytes were taken: an RPC that passed them on
+            // again after a timeout (a provider failing over) gets "nonce too low" for our own
+            // nonce. So look for a receipt first, with a short wait, and sign at the higher nonce
+            // only when none shows.
+            const found = (await landed()) || (await confirmWait(nonceCheckWaitMs));
+            if (found) return finish({ address, persist, ...found });
           }
           ({ raw, hash, nonce } = await resign(r));
           await persist({ status: 'signed', raw, hash, nonce });
