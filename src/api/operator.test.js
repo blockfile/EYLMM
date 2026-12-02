@@ -214,3 +214,31 @@ test('POST /trades/:id/settle answers at once for a trade it cannot settle, a sw
     assert.equal((await op('POST', `/trades/${stuck.id}/settle`, { ...good, amountOutRaw: '9899' })).status, 202);
   });
 });
+
+test('item 6.8: an operator route that throws answers a clean JSON 500', async () => {
+  const express = require('express');
+  const { requireOperator } = require('./auth');
+  const config = liveConfig({ OPERATOR_API_KEY: KEY });
+  const operator = express.Router();
+  operator.use(requireOperator(config));
+  operator.post('/boom', () => { throw new Error('boom https://node.example/KEY'); });
+  const server = await listen(createApp({ db, config, now: () => NOW, operator }));
+  try {
+    const r = await request(server.base, '/api/operator/boom', { method: 'POST', headers: { 'x-api-key': KEY }, body: {} });
+    assert.equal(r.status, 500);
+    assert.equal(r.body.error.code, 'internal');
+    assert.ok(!/KEY|node\.example/.test(r.text), r.text);
+  } finally { await server.close(); }
+});
+
+test('item 6.9: path variants and other methods cannot reach an operator handler without a key', async () => {
+  await withApp({}, async ({ base }) => {
+    const before = await db.collection('commands').countDocuments();
+    for (const [method, path] of [['POST', '//api/operator/pause'], ['POST', '/api/operator/pause/'], ['POST', '/API/OPERATOR/PAUSE'], ['PUT', '/api/operator/pause'], ['OPTIONS', '/api/operator/pause']]) {
+      const r = await request(base, path, { method, body: method === 'OPTIONS' ? undefined : { reason: 'x' } });
+      assert.ok([401, 404, 204].includes(r.status), `${method} ${path} -> ${r.status}`);
+      if (method !== 'OPTIONS') assert.notEqual(r.status, 204);
+    }
+    assert.equal(await db.collection('commands').countDocuments(), before, 'no command was stored');
+  });
+});
