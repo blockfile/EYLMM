@@ -83,7 +83,7 @@ npm run check   # checks both RPCs answer Elysium's chain id, resolves the pool,
 npm test        # every test, on a fake chain and an in-memory MongoDB
 ```
 
-The tests never touch the chain, Anthropic or a real database: `npm test` preloads a guard (`test/helpers/noNetwork.js`) that refuses any fetch or http(s) request to a host that is not loopback, so a test that forgets its fake fails instead of reaching an RPC. The one exception is `mongodb-memory-server`'s download host: on its first run it downloads MongoDB 7.0.24 (pinned in `test/helpers/mongo.js`, about 100 MB) into its cache (`~/.cache/mongodb-binaries`), and later runs use the cached copy. In CI, cache that directory and set `MONGOMS_RUNTIME_DOWNLOAD=false`, so a missing binary fails at once instead of downloading. On a machine without internet access, point `MONGOMS_SYSTEM_BINARY` at a local `mongod` instead.
+The tests never touch the chain, Anthropic or a real database: `npm test` preloads a guard (`test/helpers/noNetwork.js`) that refuses any fetch, http(s) request or raw net, tls or http2 connection to a host that is not loopback, so a test that forgets its fake fails instead of reaching an RPC (a test fails if the preload is dropped from the script). The one exception is `mongodb-memory-server`'s download host: on its first run it downloads MongoDB 7.0.24 (pinned in `test/helpers/mongo.js`, about 100 MB) into its cache (`~/.cache/mongodb-binaries`), and later runs use the cached copy. In CI, cache that directory and set `MONGOMS_RUNTIME_DOWNLOAD=false`, so a missing binary fails at once instead of downloading. On a machine without internet access, point `MONGOMS_SYSTEM_BINARY` at a local `mongod` instead.
 
 ## Running
 

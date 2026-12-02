@@ -1,7 +1,8 @@
 'use strict';
 // The test network guard (final review M14). `npm test` preloads this file (`node --import`) into
-// every test process: a fetch, or an http or https request, to a host that is not loopback throws
-// at once, before any connection is made. Tests use the fakes (fakeChain, liveWorld, fakeRpc,
+// every test process: a fetch, an http or https request, or a raw net, tls or http2 connection
+// (final re-review N5) to a host that is not loopback throws at once, before any connection is
+// made. A local IPC path (a socket file, a named pipe) is local. Tests use the fakes (fakeChain, liveWorld, fakeRpc,
 // fakeAnthropic) and local servers; a test that forgot its fake (createSendContext, createRpc and
 // createLearnerRpc default to globalThis.fetch and the real RPC URL) fails here instead of reaching
 // Montra. The one other host allowed is mongodb-memory-server's download host, used only when its
@@ -9,6 +10,9 @@
 // twice changes nothing.
 const http = require('http');
 const https = require('https');
+const http2 = require('http2');
+const net = require('net');
+const tls = require('tls');
 
 const INSTALLED = Symbol.for('elymm.test.networkGuard');
 const DOWNLOAD_HOSTS = new Set(['fastdl.mongodb.org']);
@@ -33,6 +37,15 @@ function hostOfRequest(args) {
   return 'localhost'; // Node's own default
 }
 
+// The host a net.connect / tls.connect call names: (options), (port[, host]) or (path). An options
+// object with a `path`, or a bare path, is IPC: local.
+function hostOfSocket(args) {
+  const [first, second] = args;
+  if (first && typeof first === 'object') return first.path ? 'localhost' : (first.host || first.hostname || 'localhost');
+  if (typeof first === 'number' || (typeof first === 'string' && /^\d+$/.test(first))) return typeof second === 'string' ? second : 'localhost';
+  return 'localhost';
+}
+
 function refused(what, host) {
   return new Error(`test network guard: ${what} to ${host} refused; tests use the fakes in test/helpers or a loopback server`);
 }
@@ -55,6 +68,23 @@ function install() {
       };
     }
   }
+  const guardSocket = (mod, fn, what) => {
+    const real = mod[fn];
+    mod[fn] = function guardedConnect(...args) {
+      const host = hostOfSocket(args);
+      if (!isAllowedHost(host)) throw refused(`${what} connection`, host);
+      return real.apply(this, args);
+    };
+  };
+  guardSocket(net, 'connect', 'net');
+  guardSocket(net, 'createConnection', 'net');
+  guardSocket(tls, 'connect', 'tls');
+  const realHttp2 = http2.connect;
+  http2.connect = function guardedHttp2(authority, ...rest) {
+    const host = new URL(String(authority)).hostname;
+    if (!isAllowedHost(host)) throw refused('http2 connection', host);
+    return realHttp2.call(this, authority, ...rest);
+  };
   globalThis[INSTALLED] = true;
 }
 
