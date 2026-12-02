@@ -189,17 +189,17 @@ function createStrategyRuntime({ db, config, log, now }) {
     };
     let out = await attempt(null);
     if (!out) return getState(db, config);
-    const refusal = (to, too = '') => `${what}: the rollback to ${to} was refused${too} (${out.result.code}): ${out.result.message}`;
+    const refusal = (outcome, to, too = '') => `${what}: the rollback to ${to} was refused${too} (${outcome.result.code}): ${outcome.result.message}`;
     if (out.status !== 'applied' && out.result.code === 'invalid_params' && activeId !== BASELINE_ID && probation.previousId !== BASELINE_ID) {
-      log.error(`${refusal(probation.previousId)}; rolling back to ${BASELINE_ID} instead`);
+      log.error(`${refusal(out, probation.previousId)}; rolling back to ${BASELINE_ID} instead`);
       out = await attempt(BASELINE_ID);
       if (!out) return getState(db, config);
       if (out.status !== 'applied') {
-        log.error(refusal(BASELINE_ID, ' too'));
+        log.error(refusal(out, BASELINE_ID, ' too'));
         return patchState(db, { 'strategy.rollbackDue': null });
       }
     } else if (out.status !== 'applied') {
-      log.error(refusal(probation.previousId));
+      log.error(refusal(out, probation.previousId));
       return patchState(db, { 'strategy.rollbackDue': null });
     }
     let after = await getState(db, config);
