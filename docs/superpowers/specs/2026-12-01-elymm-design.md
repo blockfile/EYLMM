@@ -141,7 +141,9 @@ A snapshot of every tick goes to `snapshots`, with a TTL of 7 days. These snapsh
 - the last 5 decisions;
 - the current engine settings and the operator's limits.
 
-It contains no keys and no addresses other than the pool's public ones. A trader appears as a short hash, never a full address.
+It contains no keys and no addresses other than the pool's public ones. A trader appears as a short hash, never a full address. An address is hidden wherever it appears: in a value, as an object key, left-padded to 32 bytes (a log topic), or bare without `0x`. A 64-hex hash is left alone.
+
+Each message also carries `Confidence floor: <INTEL_MIN_CONFIDENCE>`; the fixed system prompt only says a read below "the confidence floor given in the message" is ignored.
 
 **Call.**
 - The official `@anthropic-ai/sdk`, model `INTEL_MODEL` (default `claude-opus-5-5`).
@@ -168,6 +170,8 @@ It contains no keys and no addresses other than the pool's public ones. A trader
   }
 }
 ```
+
+**Reply bounds.** A reply that passes the schema is stored with `reasons` cut to 5 and `risk_flags` to 10, each string to 300 characters (truncated, not rejected, so a careful read is kept). A refusal is stored as `refusal`, with its category and the first 200 characters of its explanation when the API gives them, e.g. `refusal (cyber): ...`.
 
 **Rules that keep Claude advisory:**
 
