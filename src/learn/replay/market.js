@@ -62,7 +62,7 @@ function feePipsOf(swap) {
 function lpFeePipsOf(swap) {
   if (swap.lpFeePips === undefined || swap.lpFeePips === null) return null;
   const lp = swap.lpFeePips;
-  if (!(Number.isInteger(lp) && lp >= 0 && lp <= 1_000_000)) throw new Error(`lpFeePipsOf: swap ${swap.txHash}:${swap.logIndex} has lpFeePips ${lp}`);
+  if (!(Number.isInteger(lp) && lp >= 0 && lp < 1_000_000)) throw new Error(`lpFeePipsOf: swap ${swap.txHash}:${swap.logIndex} has lpFeePips ${lp}, not a whole number from 0 to 999999`);
   return lp;
 }
 

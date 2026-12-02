@@ -134,6 +134,9 @@ test('steps carry the last swap\'s LP fee: 0 before any is known, the tier\'s on
   const { steps } = buildSteps({ swaps: [unfilled, past, below, stage1], poolMeta: meta(), fromSec: D, toSec: D + 60, stepSec: 15, warmupSec: 60 });
   assert.deepEqual(steps.map((s) => [s.t - D, s.lpFeePips]), [[-45, 0], [-30, 0], [-15, 0], [0, 0], [15, 0], [30, 3000], [45, 3000]]);
   assert.throws(() => buildSteps({ swaps: [swap(D, { lpFeePips: 2.5 })], poolMeta: meta(), fromSec: D, toSec: D + 60, stepSec: 15 }), /lpFeePips/);
+  for (const bad of [1_000_000, 1_000_001, -1]) {
+    assert.throws(() => buildSteps({ swaps: [swap(D, { lpFeePips: bad })], poolMeta: meta(), fromSec: D, toSec: D + 60, stepSec: 15 }), /lpFeePips .* 0 to 999999/, String(bad));
+  }
 });
 
 test('a dust swap paired fee is not a rate (under 1,000,000 raw units one pip cannot be resolved): the step keeps the last resolvable fee', () => {
