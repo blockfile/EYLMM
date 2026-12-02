@@ -1,0 +1,247 @@
+'use strict';
+const { readPool, readBalances, quoteExactInAt } = require('../market/pool');
+const { probeDepth } = require('../market/depth');
+const { ingestSwaps } = require('../market/ingest');
+const { computeMetrics } = require('../market/metrics');
+const { detectAnomalies } = require('../market/anomalies');
+const { toRaw } = require('../market/price');
+const { classifyByRules } = require('../intel/rules');
+const { mergeStates } = require('../intel/merge');
+const { createIntel } = require('../intel/claude');
+const { buildSummary } = require('../intel/summary');
+const { updateRef } = require('../engine/reference');
+const { newPortfolio, valuation, rollDay, utcDay } = require('../exec/portfolio');
+const { patchState } = require('../db/state');
+const { emitEvent } = require('../db/events');
+const { insertSnapshot, latestSnapshot, snapshotsSince, insertAnomalies, liveAnomalies } = require('../db/market');
+const { swapsSince } = require('../db/swaps');
+const { latestIntel } = require('../db/intel');
+const { latestTrackRecord } = require('../learn/trackRecord');
+const { hasPendingTrade } = require('../db/trades');
+const { decisionsPage } = require('../db/decisions');
+const { getPortfolio, savePortfolio, upsertDaily } = require('../db/portfolio');
+const { emitStatus } = require('./commands');
+const { paperBalances } = require('./checkContext');
+
+// Steps 3-10 of the tick, for tick.js: the pool read and balances, the swaps since the cursor,
+// depth, metrics and anomalies, the reference price, Claude's read and the merge, the valuation
+// with the loss limits, and the snapshot. What one tick leaves for the next is kept here.
+
+const DAY_MS = 86_400_000;
+
+const strip = (doc) => {
+  if (!doc) return doc;
+  const { _id, ...rest } = doc;
+  return rest;
+};
+// The engine settings Claude is shown: config.engine with the active version's knobs in place of
+// the environment's (stage 2 spec 3.2). Same keys as stage 1, so the baseline's input is unchanged.
+const engineFor = (engine, view) => ({ ...engine, refHalflifeMin: view.refHalflifeMin, edgeBps: view.edgeBps, targetTokenPct: view.targetTokenPct });
+
+// One per agent. init() seeds the history (seedHistory) and gives it the pool (setPool); tick()
+// passes its tick count to market(). → the functions tick.js calls.
+function createMarketStep({ config, db, readRpc, anthropicClient, now, log, tradingAddress, rebaseline, lossLimits }) {
+  const intel = createIntel({ client: anthropicClient, db, config, now, log });
+  let poolInfo = null;
+  let depth = null; // the latest depth probe
+  let points = []; // { at, blockTime, mid } of the last 24 h, for computeMetrics
+  let prevSnapshot = null;
+  let lastCapital = null;
+  let lastView = null; // inventory and P&L of the last valuation, for Claude's input (numbers only)
+
+  function setPool(info) {
+    poolInfo = info;
+  }
+
+  // init(): the last snapshot, and the mids of the last 24 h for computeMetrics.
+  async function seedHistory() {
+    prevSnapshot = await latestSnapshot(db);
+    points = await snapshotsSince(db, new Date(now() - DAY_MS), { projection: { _id: 0, at: 1, blockTime: 1, mid: 1 } });
+  }
+
+  async function recordAnomalies(found) {
+    const inserted = await insertAnomalies(db, found);
+    for (const a of inserted) await emitEvent(db, 'anomaly', a);
+    return inserted;
+  }
+
+  // Paper: the paper portfolio stands in for the wallet; paper trades spend no HYPE (Task 10).
+  async function balancesFor(mode, read) {
+    if (mode === 'live') return readBalances(readRpc, poolInfo, tradingAddress, { blockTag: read.blockNumber });
+    let p = await getPortfolio(db, 'paper');
+    if (!p) {
+      p = newPortfolio({
+        startQuoteRaw: toRaw(config.paper.startQuote, poolInfo.quoteDecimals), startTokenRaw: toRaw(config.paper.startToken, poolInfo.tokenDecimals),
+        day: utcDay(now()), avgCost: read.mid,
+      });
+      await savePortfolio(db, 'paper', p);
+    }
+    return paperBalances(p, { poolInfo, config });
+  }
+
+  // Live: the wallet is the truth for balances; the stored row keeps cost basis and P&L.
+  // → { portfolio, stored }: the row to value, and the row as stored (null when there is none).
+  async function portfolioFor(mode, balances, nowMs) {
+    const found = strip(await getPortfolio(db, mode));
+    if (mode === 'paper') return { portfolio: found, stored: found };
+    const p = found || newPortfolio({ startQuoteRaw: balances.quoteRaw, startTokenRaw: balances.tokenRaw, day: utcDay(nowMs) });
+    return { portfolio: { ...p, quoteRaw: String(balances.quoteRaw), tokenRaw: String(balances.tokenRaw) }, stored: found };
+  }
+
+  // Steps 3-10. Returns null when the read failed (no snapshot this tick). `strategy` is
+  // loadStrategy's { id, view }: its half-life drives the reference price and its thresholds the rules.
+  async function market({ state, mode, nowMs, strategy, ticks }) {
+    let read;
+    let readAt; // when the pool read succeeded (now()): what stale_data measures at check time
+    let balances;
+    try {
+      read = await readPool(readRpc, poolInfo, {});
+      readAt = now();
+      balances = await balancesFor(mode, read);
+    } catch (err) {
+      log.warn(`pool read failed: ${err.message}`);
+      await recordAnomalies(detectAnomalies({ newSwaps: [], recentSwaps: [], prevSnapshot: null, snapshot: null, lastGoodReadAt: state.lastGoodReadAt, nowMs }));
+      return null;
+    }
+
+    // 4. The pool's swaps since the cursor. A first start begins at the current block. The cursor
+    // stored is only ever the one ingestSwaps returns.
+    let newSwaps = [];
+    let cursor = state.ingestCursor;
+    const fromBlock = cursor === null || cursor === undefined ? read.blockNumber : cursor + 1;
+    if (fromBlock <= read.blockNumber) {
+      try {
+        const ing = await ingestSwaps({ rpc: readRpc, db, poolInfo, ourAddress: tradingAddress, fromBlock, toBlock: read.blockNumber });
+        newSwaps = ing.swaps;
+        cursor = ing.cursor;
+        // Short of fromBlock: block fromBlock has swaps whose trader the node did not return.
+        if (ing.cursor < fromBlock) log.warn(`swap ingest: the cursor is stuck at block ${ing.cursor}: block ${fromBlock} has swaps whose trader could not be looked up`);
+      } catch (err) {
+        log.warn(`swap ingest failed: ${err.message}`);
+      }
+    }
+
+    // 5. Depth every DEPTH_EVERY_TICKS, probed at the largest trade the limits allow.
+    let probed = null;
+    if ((ticks - 1) % config.depthEveryTicks === 0) {
+      const capital = lastCapital ?? Number(config.paper.startQuote);
+      let probeQuote = (capital * state.limits.maxTradePct) / 100;
+      if (state.limits.maxTradeQuote !== null && state.limits.maxTradeQuote !== undefined) probeQuote = Math.min(probeQuote, state.limits.maxTradeQuote);
+      if (probeQuote > 0) {
+        try {
+          probed = await probeDepth(readRpc, poolInfo, { probeQuote, mid: read.mid, totalFee: read.totalFee, blockTag: read.blockNumber });
+          depth = probed;
+        } catch (err) {
+          log.warn(`depth probe failed: ${err.message}`);
+        }
+      }
+    }
+
+    // 6. Metrics and anomalies.
+    const nowSec = read.blockTime;
+    const swaps = await swapsSince(db, nowSec - 86400);
+    const current = { at: new Date(nowMs), blockNumber: read.blockNumber, blockTime: read.blockTime, mid: read.mid, tick: read.tick, activeLiquidity: String(read.activeLiquidity) };
+    const metrics = computeMetrics({ swaps, snapshots: [...points, current], nowSec, ourAddress: tradingAddress });
+    const inserted = await recordAnomalies(detectAnomalies({
+      newSwaps, recentSwaps: swaps.filter((s) => s.blockTime >= nowSec - 3600), prevSnapshot, snapshot: current, lastGoodReadAt: state.lastGoodReadAt, nowMs,
+    }));
+
+    // 7. The reference price, with the active version's half-life.
+    const ref = updateRef(state.ref, read.mid, read.blockTime, strategy.view.refHalflifeMin);
+
+    // 8. The rules' state (the active version's thresholds), Claude's read (never awaited: at most
+    // one in flight), the merge.
+    const anomalies = await liveAnomalies(db, new Date(nowMs));
+    const rules = classifyByRules({ metrics, anomalies, depth, intelConfig: { ...config.intel, ...strategy.view.classifier } });
+    if (intel.enabled && !intel.inFlight()) {
+      const trigger = state.intelRequested ? 'operator' : inserted.some((a) => a.severity !== 'info') ? 'anomaly' : 'schedule';
+      // Claude sees buildSummary's output only: traders as short hashes, no full address. None of
+      // metrics, limits, engine or portfolioView is keyed by an address (the sanitizer rewrites
+      // values, not keys). portfolioView is the last valuation's inventory and P&L (step 9 comes
+      // after this step), numbers only.
+      // Claude's own track record from the latest finished learning cycle (read-only; null when
+      // there is none, which leaves the input exactly as stage 1 built it).
+      let trackRecord = null;
+      try {
+        trackRecord = await latestTrackRecord(db);
+      } catch (err) {
+        log.warn(`track record unavailable for the intel read: ${err.message}`);
+      }
+      const summaryInput = buildSummary({
+        poolInfo,
+        snapshot: {
+          ...current, ref: ref ? ref.value : null, d: ref && ref.value > 0 ? (read.mid - ref.value) / ref.value : null,
+          totalFee: read.totalFee, buyFee: read.buyFee, earlyBuyFeeUntil: read.earlyBuyFeeUntil, depth,
+        },
+        metrics, anomalies, recentSwaps: swaps.slice(-20),
+        portfolioView: lastView, decisions: await decisionsPage(db, { limit: 5 }),
+        limits: state.limits, engine: engineFor(config.engine, strategy.view), trackRecord,
+      });
+      const pending = intel.maybeRead({ trigger, summaryInput, rulesState: rules.state, nowMs });
+      if (pending) Promise.resolve(pending).catch((err) => log.warn(`intel read failed: ${err.message}`));
+      if (trigger === 'operator') await patchState(db, { intelRequested: false });
+    }
+    const latest = await latestIntel(db);
+    const effective = mergeStates({ rules, intel: latest, nowMs, intelConfig: config.intel });
+    const pauseMin = effective.suggest.pause_minutes;
+    if (pauseMin > 0 && latest) {
+      const at = new Date(latest.at);
+      const cur = state.pauses && state.pauses.claude;
+      if (!cur || new Date(cur.at).getTime() !== at.getTime()) {
+        await patchState(db, { 'pauses.claude': { reason: `Claude suggested a ${pauseMin} min pause (read #${latest.id})`, at, until: new Date(at.getTime() + pauseMin * 60_000) } });
+        await emitStatus(db, config, { reason: 'claude_pause' });
+      }
+    }
+
+    // 9. Valuation at liquidation value (never at mid), and the UTC day.
+    const found = await portfolioFor(mode, balances, nowMs);
+    let portfolio = found.portfolio;
+    const tokenRaw = BigInt(portfolio.tokenRaw);
+    let liquidationQuoteRaw;
+    try {
+      liquidationQuoteRaw = tokenRaw > 0n ? await quoteExactInAt(readRpc, poolInfo, { side: 'sell', amountInRaw: tokenRaw, blockTag: read.blockNumber }) : 0n;
+    } catch (err) {
+      log.warn(`valuation quote failed: ${err.message}`);
+      return null;
+    }
+    const val = valuation(portfolio, { liquidationQuoteRaw, poolInfo });
+    const rolled = rollDay(portfolio, { day: utcDay(nowMs), capitalQuote: val.capitalQuote });
+    portfolio = rolled.portfolio;
+    if (rolled.closedDay) await upsertDaily(db, mode, rolled.closedDay);
+    portfolio = await rebaseline({ state, mode, portfolio, val, nowMs });
+    // While a live trade is pending, the wallet already shows what its fill will book when it
+    // settles: the stored row keeps its own balances, and only rollDay's fields (and a re-baseline)
+    // are saved, so the fill is counted once. This is also the row step 12 books onto.
+    if (mode === 'live' && found.stored && (await hasPendingTrade(db, 'live'))) {
+      portfolio = {
+        ...found.stored, day: portfolio.day, dayStartCapitalQuote: portfolio.dayStartCapitalQuote, peakCapitalQuote: portfolio.peakCapitalQuote, today: portfolio.today,
+      };
+    }
+    lastCapital = val.capitalQuote;
+    lastView = { mode, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, unrealizedQuote: val.unrealizedQuote, realizedQuote: Number(portfolio.realizedQuote) || 0 };
+    // Saved before step 11: runFunding books into the stored live row, and must find this one.
+    await savePortfolio(db, mode, portfolio);
+    await lossLimits({ state, mode, portfolio, val, nowMs });
+
+    // 10. The snapshot and the tick event. `effective` and `valuation` are kept for the API.
+    const snapshot = {
+      at: new Date(nowMs), blockNumber: read.blockNumber, blockTime: read.blockTime, mid: read.mid,
+      ref: ref ? ref.value : null, d: ref && ref.value > 0 ? (read.mid - ref.value) / ref.value : null,
+      totalFee: read.totalFee, buyFee: read.buyFee, earlyBuyFeeUntil: read.earlyBuyFeeUntil, tick: read.tick,
+      activeLiquidity: String(read.activeLiquidity), depth: probed, metrics, rulesState: rules.state, effectiveState: effective.state,
+      effective: { source: effective.source, reasons: effective.reasons, suggest: effective.suggest, intelId: effective.intelId },
+      valuation: { mode, ...val, liquidationQuoteRaw: String(liquidationQuoteRaw) },
+    };
+    await insertSnapshot(db, snapshot);
+    await emitEvent(db, 'tick', snapshot);
+    prevSnapshot = snapshot;
+    points = points.filter((p) => p.blockTime >= nowSec - 86400);
+    points.push({ at: snapshot.at, blockTime: snapshot.blockTime, mid: snapshot.mid });
+    await patchState(db, { ref, ingestCursor: cursor, lastGoodReadAt: new Date(readAt) });
+    return { read, readAt, balances, portfolio, val, effective, ref, snapshot };
+  }
+
+  return { setPool, seedHistory, market };
+}
+
+module.exports = { createMarketStep };
