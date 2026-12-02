@@ -145,7 +145,8 @@ test('the ingest cursor moves only with what ingestSwaps returns, and a cursor s
   const stuck = () => a.log.lines.filter((l) => l.level === 'warn' && /cursor/.test(l.message)).length;
   await lock(a);
   await a.agent.tick();
-  assert.equal(await cursor(), a.world.head());
+  // A block short of the pool read's: the head block is read again next tick (M12).
+  assert.equal(await cursor(), a.world.head() - 1);
   a.clock.advance(5000);
   a.world.externalSwap({ trader: traderA, side: 'buy', quote: 150 });
   const swapBlock = a.world.head();
@@ -162,7 +163,7 @@ test('the ingest cursor moves only with what ingestSwaps returns, and a cursor s
   a.clock.advance(5000);
   await a.agent.tick();
   assert.equal(await db.collection('swaps').countDocuments(), 1);
-  assert.equal(await cursor(), a.world.head());
+  assert.equal(await cursor(), a.world.head() - 1);
 });
 
 test('Claude\'s input carries inventory and P&L from the last valuation: numbers only', async () => {
@@ -359,4 +360,23 @@ test('M5: a restart after a 2 h gap, at a price that moved meanwhile, is unknown
   assert.equal(latest.rulesState, 'unknown');
   assert.ok(latest.effective.reasons.some((r) => /without a price, over half of it/.test(r)), latest.effective.reasons.join('; '));
   assert.equal(await db.collection('trades').countDocuments(), 0, 'no buy on the unread hour');
+});
+
+// M12 (final review): reads come from nodes a block apart (docs 2026-12-03 2505), and a node that
+// clamps a log range past its own head (older geth stops at a missing header with no error) would
+// let the ingest cursor pass a block it never read. Ingest stops a block short of the pool read.
+test('M12: a log node a block behind the pool read never lets the ingest cursor pass a swap it did not return', async () => {
+  let world = null;
+  const a = await agentFor({ readRpc: (rpc) => overlayRpc(rpc, { eth_getLogs: async (p, next) => (await next()).filter((l) => Number(BigInt(l.blockNumber)) < world.head()) }) });
+  world = a.world;
+  await lock(a);
+  await a.agent.tick();
+  a.clock.advance(5000);
+  const hash = a.world.externalSwap({ trader: traderA, side: 'buy', quote: 50 }); // in the head block
+  await a.agent.tick();
+  const { ingestCursor } = await getState(db, a.config);
+  assert.ok(ingestCursor < a.world.head(), `the cursor ${ingestCursor} stays short of the head ${a.world.head()}`);
+  a.clock.advance(5000);
+  await a.agent.tick();
+  assert.equal((await db.collection('swaps').find({ txHash: hash }).toArray()).length, 1, 'ingested once the node has the block');
 });

@@ -41,6 +41,7 @@ const engineFor = (engine, view) => ({ ...engine, refHalflifeMin: view.refHalfli
 function createMarketStep({ config, db, readRpc, anthropicClient, now, log, tradingAddress, rebaseline, lossLimits }) {
   const intel = createIntel({ client: anthropicClient, db, config, now, log });
   let poolInfo = null;
+  let reread = new Set(); // the swaps (txHash:logIndex) of the block the cursor stopped short of (M12)
   let depth = null; // the latest depth probe
   let depthAt = null; // when it was made (ms): one too old reads as unknown (final review M5)
   let points = []; // { at, blockTime, mid } of the last 24 h (and the one before), for computeMetrics
@@ -113,15 +114,21 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     }
 
     // 4. The pool's swaps since the cursor. A first start begins at the current block. The cursor
-    // stored is only ever the one ingestSwaps returns.
+    // stored is the one ingestSwaps returns, but never past the block before the pool read's (final
+    // review M12): reads come from nodes a block apart (docs 2026-12-03 2505), and a node that
+    // clamps a log range past its own head with no error would let the cursor pass a block it never
+    // read. So the head block is read again on the next tick; its swaps already seen are not new
+    // again (`reread`), and a swap stored twice is stored once (insertSwaps).
     let newSwaps = [];
     let cursor = state.ingestCursor;
     const fromBlock = cursor === null || cursor === undefined ? read.blockNumber : cursor + 1;
     if (fromBlock <= read.blockNumber) {
       try {
         const ing = await ingestSwaps({ rpc: readRpc, db, poolInfo, ourAddress: tradingAddress, fromBlock, toBlock: read.blockNumber });
-        newSwaps = ing.swaps;
-        cursor = ing.cursor;
+        const keyOf = (s) => `${s.txHash}:${s.logIndex}`;
+        newSwaps = ing.swaps.filter((s) => !reread.has(keyOf(s)));
+        cursor = Math.min(ing.cursor, read.blockNumber - 1);
+        reread = new Set(ing.swaps.filter((s) => s.blockNumber > cursor).map(keyOf));
         // Short of fromBlock: block fromBlock has swaps whose trader the node did not return.
         if (ing.cursor < fromBlock) log.warn(`swap ingest: the cursor is stuck at block ${ing.cursor}: block ${fromBlock} has swaps whose trader could not be looked up: ${ing.stuck ? ing.stuck.reason : 'unknown'}`);
       } catch (err) {
