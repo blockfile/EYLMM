@@ -121,8 +121,10 @@ test('the API never loads a wallet, a sender or the funding code', () => {
 
 test('item 6.6: a body-parser 4xx other than a parse error is that 4xx, not a 500', async () => {
   await withApp({}, async (base) => {
-    const r = await request(base, '/api/operator/pause', { method: 'POST', headers: { 'content-type': 'application/json; charset=utf-16' }, body: '{}' });
-    assert.equal(r.status, 415);
-    assert.equal(r.body.error.code, 'bad_request');
+    // body-parser decodes utf-8 and utf-16 itself, so an unsupported charset or encoding is the 415 to test.
+    const charset = await request(base, '/api/operator/pause', { method: 'POST', headers: { 'content-type': 'application/json; charset=latin1' }, body: '{}' });
+    assert.deepEqual([charset.status, charset.body.error.code], [415, 'bad_request']);
+    const encoding = await request(base, '/api/operator/pause', { method: 'POST', headers: { 'content-encoding': 'compress' }, body: '{}' });
+    assert.deepEqual([encoding.status, encoding.body.error.code], [415, 'bad_request']);
   }, db, { operator: express.Router().post('/pause', (req, res) => res.json({})) });
 });
