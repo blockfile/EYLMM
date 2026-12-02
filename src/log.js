@@ -22,28 +22,33 @@ const FREE_TEXT = new Set(['tokenSymbol', 'keystoreName', 'authority', 'authorit
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
 const SAFE_LEAF_DEPTH = 6;
 const NUMERIC = /^\d+(\.\d+)?$/;
+// A decimal string is a raw amount only under these names; under any other allowlisted name it could be a PIN or a code.
+const NUMERIC_NAMES = new Set(['starttoken']);
+const numericOk = (k) => /raw$/i.test(k) || NUMERIC_NAMES.has(k.toLowerCase());
 
 // An allowlisted name is shown only when its value is a boolean, a number, a decimal string (a raw
-// amount) or a 0x address, or a container whose leaves are all such values. A string such as
-// { pass: 'hunter2' } is redacted: the name alone does not make a value safe.
-const safeScalar = (v) => v === null || typeof v === 'boolean' || typeof v === 'number' || typeof v === 'bigint'
-  || (typeof v === 'string' && (ADDRESS.test(v) || NUMERIC.test(v)));
+// amount, only under a raw-amount name) or a 0x address, or a container whose leaves are all such
+// values. A string such as { pass: 'hunter2' } or { pass: '123456' } is redacted: the name alone
+// does not make a value safe.
+const safeScalar = (k, v) => v === null || typeof v === 'boolean' || typeof v === 'number' || typeof v === 'bigint'
+  || (typeof v === 'string' && (ADDRESS.test(v) || (NUMERIC.test(v) && numericOk(k))));
 // A container is safe when every leaf inside it is (so { pass: ['hunter2'] } is not).
-function safeLeaves(v, depth = 0) {
-  if (safeScalar(v)) return true;
+function safeLeaves(k, v, depth = 0) {
+  if (safeScalar(k, v)) return true;
   if (v === undefined || typeof v !== 'object' || depth >= SAFE_LEAF_DEPTH) return false;
-  return Object.values(v).every((x) => safeLeaves(x, depth + 1));
+  return Object.values(v).every((x) => safeLeaves(k, x, depth + 1));
 }
 function allowedValue(k, v) {
   if (FREE_TEXT.has(k.toLowerCase())) return true;
-  return v === undefined || safeLeaves(v);
+  return v === undefined || safeLeaves(k, v);
 }
 
 const isSecretName = (k, v) => SECRET.test(k) && (!SAFE_NAMES.has(k.toLowerCase()) || !allowedValue(k, v));
 
-// A 64-hex 0x value (a private key is one) with the word "key" or "private" within a few characters of
-// it. A bare 64-hex string is a tx hash or pool id and stays.
-const HEX64 = /0x[0-9a-f]{64}(?![0-9a-f])/gi;
+// A 64-hex value, with or without 0x (a private key is one), with the word "key" or "private" within
+// a few characters of it. A 64-hex string with no such word near it is a tx hash or pool id and stays;
+// a pool id near "key" is over-redacted, which fails closed.
+const HEX64 = /(?<![0-9a-z])(?:0x)?[0-9a-f]{64}(?![0-9a-f])/gi;
 const KEY_WORD = /(key|private)/i;
 function redactKeys(s) {
   return s.replace(HEX64, (m, at) => {

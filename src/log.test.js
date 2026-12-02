@@ -127,8 +127,8 @@ test('an allowlisted name holding a container shows it only when every leaf is a
   assert.equal((lines[0].match(/\[redacted\]/g) || []).length, 3);
   const addr = `0x${'cd'.repeat(20)}`;
   const { log: l2, lines: out } = capture('info');
-  l2.info('y', { corpusTokens: [addr, addr], tokens: { a: 1, b: '5', c: false } });
-  assert.ok(out[0].includes(`"corpusTokens":["${addr}","${addr}"]`) && out[0].includes('"tokens":{"a":1,"b":"5","c":false}'), out[0]);
+  l2.info('y', { corpusTokens: [addr, addr], tokens: { a: 1, b: 5, c: false } });
+  assert.ok(out[0].includes(`"corpusTokens":["${addr}","${addr}"]`) && out[0].includes('"tokens":{"a":1,"b":5,"c":false}'), out[0]);
 });
 
 // Final review of stage 2.1, item 6: the entry files' last line went to stderr with a raw err.message,
@@ -143,4 +143,24 @@ test('exitOnFailure: the line an entry file prints as it stops is redacted as a 
   const other = [];
   exitOnFailure('API', { stderr: { write: (s) => other.push(s) }, exit: () => {} })('not an Error');
   assert.deepEqual(other, ['ELYMM API stopped: not an Error\n']);
+});
+
+test('item 6.1: a bare 64-hex key next to "key" or "private" is redacted, a bare tx hash is not', () => {
+  const { redactText } = require('./log');
+  const hex = 'ab'.repeat(32);
+  assert.ok(!redactText(`privateKey ${hex}`).includes('abab'));
+  assert.ok(!redactText(`key=0x${hex}`).includes('abab'));
+  assert.equal(redactText(`tx ${hex}`), `tx ${hex}`);
+  assert.equal(redactText(`tx 0x${hex}`), `tx 0x${hex}`);
+});
+
+test('item 6.3: a decimal string is shown only under a raw name or startToken; hostOnly keeps the punctuation after a URL', () => {
+  const { redactText } = require('./log');
+  const { log, lines } = capture('info');
+  log.info('x', { pass: '123456', token: '999' });
+  assert.equal((lines[0].match(/\[redacted\]/g) || []).length, 2, lines[0]);
+  const { log: l2, lines: out } = capture('info');
+  l2.info('y', { tokenRaw: '12345', startTokenRaw: '5', startToken: '7' });
+  assert.ok(out[0].includes('"tokenRaw":"12345"') && out[0].includes('"startTokenRaw":"5"') && out[0].includes('"startToken":"7"'), out[0]);
+  assert.equal(redactText('see (https://node.example/k).'), 'see (https://node.example).');
 });

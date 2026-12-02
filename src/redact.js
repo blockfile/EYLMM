@@ -16,8 +16,9 @@ const URL_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'`<>]+/g;
 // http(s) and ws(s) URLs inside free text, reduced to scheme://host (a log keeps the host to debug).
 const WEB_URL_RE = /\b(?:https?|wss?):\/\/[^\s"'`<>]+/gi;
 const hostOnly = (text) => String(text).replace(WEB_URL_RE, (u) => {
-  const out = redactUrl(u.replace(/[),.;\]}]+$/, ''));
-  return out === '[not a URL]' ? '[url]' : out;
+  const tail = u.match(/[),.;\]}]*$/)[0];
+  const out = redactUrl(u.slice(0, u.length - tail.length));
+  return (out === '[not a URL]' ? '[url]' : out) + tail;
 });
 
 module.exports = { redactUrl, hostOnly, URL_RE, WEB_URL_RE };
