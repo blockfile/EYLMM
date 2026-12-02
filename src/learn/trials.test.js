@@ -348,6 +348,19 @@ test('at the end of probation the learner rolls back, to the previous version by
   assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 48 * HOUR + 60_000 }), [], 'queued once');
 });
 
+test('a probation whose shadow row is not the previous version trial (another versionId, another startedAt) gets no comparison, and no pass or rollback is queued', async () => {
+  const config = testConfig();
+  await probation(config, { paper: [100n, 80n], shadow: [100n, 110n] });
+  for (const other of [{ versionId: 'v1.5' }, { startedAt: new Date(T0 - HOUR) }]) {
+    await db.collection('portfolio').updateOne({ _id: 'shadow' }, { $set: other });
+    assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 48 * HOUR }), [], JSON.stringify(other));
+    assert.equal(await db.collection('commands').countDocuments(), 0);
+    assert.equal(((await getVersion(db, 'v1.1')).evidence || {}).probation ?? null, null, 'no comparison kept');
+    await db.collection('portfolio').updateOne({ _id: 'shadow' }, { $set: { versionId: 'v1.0', startedAt: new Date(T0) } });
+  }
+  assert.deepEqual((await checkTrials({ db, config, nowMs: T0 + 48 * HOUR })).map((x) => x.type), ['strategy_rollback'], 'the right row is judged');
+});
+
 test('a probation the new version held, or one with no trades, passes', async () => {
   let config = testConfig();
   await probation(config, { paper: [100n, 110n], shadow: [100n, 80n] });
