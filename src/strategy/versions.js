@@ -68,8 +68,14 @@ async function baselineRanges(db, config) {
 // The agent's ranges as it writes them to state.learnRanges at every start, for the learner (stage
 // 2 parked item 4): plain JSON-safe data, an infinite bound stored as null (JSON has no Infinity).
 function learnRangesOf(ranges) {
-  const bound = (x) => (Number.isFinite(x) ? x : null);
-  return Object.fromEntries(Object.entries(ranges).map(([name, [lo, hi]]) => [name, [bound(lo), bound(hi)]]));
+  // Only the open end of a range is unbounded: -Infinity as a low bound, +Infinity as a high one.
+  // NaN, or an infinity on the wrong end, is a bug upstream and must not read back as "unbounded".
+  const bound = (name, x, open) => {
+    if (Number.isFinite(x)) return x;
+    if (x === open) return null;
+    throw new Error(`learnRangesOf: ${name} has a bound that is not a number`);
+  };
+  return Object.fromEntries(Object.entries(ranges).map(([name, [lo, hi]]) => [name, [bound(name, lo, -Infinity), bound(name, hi, Infinity)]]));
 }
 
 // state.learnRanges read back: a range for every number param, each [lo, hi] of numbers (null for
@@ -123,8 +129,13 @@ function checkVersionParams(version, ranges) {
 // against baselineRanges; nothing is written (and no number used) otherwise.
 async function insertCandidate(db, { config, params, parentId, cycleId = null, changes = [], evidence = {}, explanation = null } = {}) {
   if (!config) throw new Error('insertCandidate: config is required');
-  const check = validateParams(params, await baselineRanges(db, config));
+  const v1 = await getVersion(db, BASELINE_ID);
+  if (!v1) throw new Error('insertCandidate: no stored v1.0 (ensureBaseline first)');
+  const check = validateParams(params, rangesAround(config, v1));
   if (!check.ok) throw new Error(`insertCandidate: invalid params: ${check.errors.join('; ')}`);
+  for (const k of Object.keys(evidence ?? {})) {
+    if (!EVIDENCE_KEYS.includes(k)) throw new Error(`insertCandidate: unknown evidence field "${k}"`);
+  }
   const seq = await nextSeq(db, 'strategy');
   const label = `v1.${seq - 1}`;
   const now = new Date();
@@ -151,6 +162,7 @@ async function setVersionStatus(db, id, status, extra = {}) {
   }
   const keepsReason = REASON_STATUSES.includes(status);
   if (!keepsReason && extra.reason !== undefined && extra.reason !== null) throw new Error(`setVersionStatus: a ${status} version has no reason`);
+  if (extra.at !== undefined && !(extra.at instanceof Date && Number.isFinite(extra.at.getTime()))) throw new Error('setVersionStatus: at must be a valid Date');
   const at = extra.at ?? new Date();
   const $set = { status, statusAt: at };
   if (status === 'active') { $set.activatedAt = at; $set.retiredAt = null; }

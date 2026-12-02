@@ -361,3 +361,37 @@ test('learnerRanges is the per-param overlap of the learner and the agent ranges
   assert.deepEqual(Object.keys(out), Object.keys(own));
   for (const [name, [lo, hi]] of Object.entries(out)) assert.ok(lo <= hi, `${name} is never empty`);
 });
+
+test('learnRangesOf: only -Infinity (low) and +Infinity (high) mean unbounded; any other non-finite bound throws', () => {
+  assert.deepEqual(learnRangesOf({ edgeBps: [-Infinity, Infinity] }), { edgeBps: [null, null] });
+  assert.deepEqual(learnRangesOf({ edgeBps: [1, 5] }), { edgeBps: [1, 5] });
+  const msg = /learnRangesOf: edgeBps has a bound that is not a number/;
+  assert.throws(() => learnRangesOf({ edgeBps: [NaN, 5] }), msg);
+  assert.throws(() => learnRangesOf({ edgeBps: [1, NaN] }), msg);
+  assert.throws(() => learnRangesOf({ edgeBps: [Infinity, 5] }), msg);
+  assert.throws(() => learnRangesOf({ edgeBps: [1, -Infinity] }), msg);
+});
+
+test('insertCandidate before ensureBaseline throws and uses no number; after it the first candidate is v1.1', async () => {
+  await assert.rejects(candidate(), /insertCandidate: no stored v1.0 \(ensureBaseline first\)/);
+  assert.equal(await db.collection('counters').countDocuments({ _id: 'strategy' }), 0, 'the strategy counter is untouched');
+  assert.equal(await db.collection('strategies').countDocuments(), 0);
+  await ensureBaseline(db, config);
+  assert.equal((await candidate())._id, 'v1.1');
+});
+
+test('insertCandidate refuses an unknown evidence key and writes nothing', async () => {
+  await ensureBaseline(db, config);
+  await assert.rejects(candidate({ evidence: { bogus: 1 } }), /insertCandidate: unknown evidence field "bogus"/);
+  assert.equal(await db.collection('strategies').countDocuments({ source: 'learned' }), 0);
+  assert.equal((await candidate({ evidence: { replay: { a: 1 } } }))._id, 'v1.1', 'no number was used by the refusal');
+});
+
+test('setVersionStatus: extra.at must be a valid Date', async () => {
+  await ensureBaseline(db, config);
+  const v = await candidate();
+  await assert.rejects(setVersionStatus(db, v._id, 'shadow', { at: 'x' }), /setVersionStatus: at must be a valid Date/);
+  await assert.rejects(setVersionStatus(db, v._id, 'shadow', { at: new Date(NaN) }), /setVersionStatus: at must be a valid Date/);
+  const at = new Date('2026-12-01T00:00:00Z');
+  assert.deepEqual((await setVersionStatus(db, v._id, 'shadow', { at })).statusAt, at);
+});
