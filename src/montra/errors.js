@@ -55,7 +55,7 @@ function parseOne(hex) {
 }
 
 // Unwraps UnexpectedRevert / UnexpectedRevertBytes (arg 0) and WrappedError (arg 2,
-// facts ง8.3), at most 4 layers. Returns the innermost decodable error, or the
+// facts ยง8.3), at most 4 layers. Returns the innermost decodable error, or the
 // last decodable wrapper when the bytes inside it do not decode.
 function decodeRevert(data) {
   let hex = hexFrom(data);
