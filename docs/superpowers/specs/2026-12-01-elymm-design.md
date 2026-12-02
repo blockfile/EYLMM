@@ -12,7 +12,7 @@ Montra is not an order book. Each token trades in one Uniswap v4 pool, a swap fi
 - **Swaps.** It buys dips and sells rises around a reference price.
 - **Range bands** (stage 3). These are resting liquidity positions.
 
-The research behind every Montra fact here is in `D:\projects\montra\research\` (`market-maker/`, `fee-claim/`), checked read-only on 2026-11-27. `docs NNNN` means line NNNN of `D:\projects\montra\docs\montra\llms-full.txt`.
+The research behind every Montra fact here is in `D:\projects\montra\research\` (`market-maker/`, `fee-claim/`), checked read-only on 2026-11-27. `docs NNNN` means line NNNN of `D:\projects\montra\docs\montra\llms-full.txt`. `docs 2026-12-03 NNNN` means line NNNN of Montra's docs as downloaded on 2026-12-03 (`D:\projects\EYLMM\.superpowers\montra-docs-2026-12-03.txt`, outside git; the summary is beside it; the same file is filed as `D:\projects\montra\docs\montra\llms-full-2026-12-03.txt`). Citations into the rewritten "The Montra RPC" page use it.
 
 ELYMM is its own project. It shares no runtime with `moontra`. It copies moontra's tested Montra transport (`D:\projects\moontra\src\{rpc,montra,send}`), with those modules' tests, and adapts them.
 
@@ -21,7 +21,7 @@ ELYMM is its own project. It shares no runtime with `moontra`. It copies moontra
 | Question | Decision |
 | --- | --- |
 | First build | **Paper trading, with a live switch that is off by default.** |
-| Strategy | **Swaps through LaunchRouter** on the Montra RPC (stage 1), plus **Uniswap v4 range bands** posted through the HyperEVM inbox (stage 3). |
+| Strategy | **Swaps through LaunchRouter** on the Montra RPC (stage 1), plus **Uniswap v4 range bands** posted through the HyperEVM inbox (stage 3; the route was decided again after Montra's docs of 2026-12-03, and bands are now sent directly: stage 3 spec, Status). |
 | Frontend | **None.** Another developer builds it. ELYMM serves a JSON API, a live event stream (SSE) and `docs/API.md`. |
 | API access | **Public read endpoints, no key. Operator controls behind an API key.** |
 | Funding | **Automatic.** ELYMM claims the token's creator fees itself and funds its own trading wallet (section 6). |
@@ -35,7 +35,7 @@ ELYMM is its own project. It shares no runtime with `moontra`. It copies moontra
 | --- | --- | --- |
 | **1** | Market data, anomaly flags, Claude's market read, the swap engine, risk checks, paper fills, the live swap sender (off), automatic funding (off), the API, SSE and `docs/API.md` | `docs/superpowers/plans/2026-12-01-elymm-stage-1.md` |
 | **2** | Learning: replay recorded swaps, search engine settings against them, propose changes the operator approves | its own plan, later |
-| **3** | Range bands: band engine, paper bands, the inbox sender, the band wallet, a live band switch (off) | its own plan, later |
+| **3** | Range bands: band engine, paper bands, the inbox sender (the route was decided again after Montra's docs of 2026-12-03, and bands are now sent directly: stage 3 spec, Status), the band wallet, a live band switch (off) | its own plan, later |
 
 Everything below is stage 1 unless it says otherwise. Stages 2 and 3 are described only as far as stage 1 must leave room for them.
 
@@ -91,7 +91,7 @@ Each file has one job and is tested on its own (`*.test.js` beside it).
 4. **Swap logs** from the last processed block to the latest:
    - The PoolManager's `Swap` filtered by `poolId` (topic 1).
    - The hook's `FeeAccrued` filtered by `poolId`, paired one-to-one with `Swap` (docs 1445).
-   - A query names a contract and an indexed topic, so it may span 100,000 blocks (docs 2192), and the node answers at most 10,000 logs: a range it refuses for holding more is split in two and asked again (`scanLogs`, `src/learn/rpc.js`). Callers such as the corpus window their calls at 10,000 blocks; the live agent passes the whole gap since its cursor, which `scanLogs` reads in 100,000-block queries (legal because every ingest query names a contract and the indexed `poolId` topic; Montra docs of 2026-12-03, `.superpowers/montra-docs-2026-12-03.txt` L2519).
+   - A query names a contract and an indexed topic, so it may span 100,000 blocks (docs 2026-12-03 2519), and the node answers at most 10,000 logs: a range it refuses for holding more is split in two and asked again (`scanLogs`, `src/learn/rpc.js`). A range the node is too busy for (Montra's `-32005` busy answer, with no `data.montra`; not retried by the client for a log query) is halved too, and the fresh ranges after it are read at that size; a single block too busy to read is an error. Callers such as the corpus window their calls at 10,000 blocks; the live agent passes the whole gap since its cursor, which `scanLogs` reads in 100,000-block queries (legal because every ingest query names a contract and the indexed `poolId` topic; docs 2026-12-03 2519).
    - Each swap is stored once (unique on `txHash + logIndex`) with:
      - block, time, side (buy = quote in: the same direction rule that pairs its `FeeAccrued`), quote and token amounts, price after;
      - `fee` and `protocolPart` from `FeeAccrued`;
@@ -283,11 +283,11 @@ Each one has a test that tries to break it.
 - **Approvals.** For an ERC-20 quote or a sell, the token is approved to LaunchRouter once, for exactly what this trade needs or `APPROVE_UNLIMITED=true`.
 - **Sending.** Through moontra's `runStep` ledger and sender:
   - `maxPriorityFeePerGas: 0`;
-  - the scheduler's Montra lanes (10 sends a minute, 4 in flight, approvals lane);
+  - ELYMM's own send pacing (`SEND_PER_MIN` 9, a 6.5 s gap, approvals 4 and plain transfers 9 a minute, one send at a time per account). Montra's per-account limits and lanes are gone (docs 2026-12-03 2520);
   - the two-phase drop rule;
-  - `explainRefusal` for RPC refusal codes.
+  - `explainRefusal` reads Montra's 2026-11-27 refusal codes (old docs 2220-2239), the sequencer's own refusals passed on in its words (docs 2026-12-03 2507: a nonce too low or too high, a fee cap under the base fee, too little HYPE, too little gas, "already known"), an RPC that does not send (nothing sent; the message names `MONTRA_RPC_URL`) and a provider's rate limit (`-32017`, `-32007`), and anything else as maybe sent (2509).
 - **The fill** is read from the receipt's `Swap` and `FeeAccrued` logs, never from balance changes.
-- **When the account is barred,** after 3 drops of its own doing (`-32010`-class refusal), live trading auto-pauses for 1 h and an event is emitted.
+- **When the send RPC bars the account** (`-32005`, `data.montra: "barred"`; Montra's 2026-11-27 RPC did after 3 drops of its own doing, and its 2026-12-03 docs have no such answer), live trading auto-pauses for 1 h and an event is emitted.
 - **Recovery comes first.** Before any new trade, unsettled sends are settled.
 
 **Portfolio and P&L** (`portfolio.js`, one row per mode). Everything is in the quote asset, the single P&L currency:
@@ -309,7 +309,7 @@ Each one has a test that tries to break it.
 | **Trading wallet** (`TRADING_KEY`) | yes | Swaps on the token's pool. It is the only wallet that trades. |
 | **Fee wallet** (`FEE_KEY`) | only in `recipient` mode | The pool's creator-fee recipient. It claims and forwards, and never trades. |
 | **Owner wallet** (`OWNER_ADDRESS`) | **no**, an address only | Receives the owner's share and anything over the trading wallet's cap |
-| **Band wallet** (stage 3) | yes | Only holds liquidity bands. Its own nonce path through the inbox. |
+| **Band wallet** (stage 3) | yes | Only holds liquidity bands. Its own nonce path through the inbox (the route was decided again after Montra's docs of 2026-12-03, and bands are now sent directly: stage 3 spec, Status). |
 
 **How keys load.** Keys are read from encrypted JSON keystores (`TRADING_KEYSTORE`, `FEE_KEYSTORE`) with `KEYSTORE_PASSPHRASE`, or from raw hex env vars when no keystore is set. In paper mode no key is needed and none is read. The server process never reads a key.
 
@@ -474,13 +474,14 @@ Indexes are created at startup.
 ## 10. Errors and recovery
 
 - **Reads.**
-  - moontra's RPC client retries rate limits with backoff, including Montra's per-item `-32005` busy reply.
+  - moontra's RPC client retries rate limits with backoff, including Montra's per-item `-32005` busy reply (but not on a log query, whose range is halved, nor on a `-32005` that names a log limit). A read waits a 429's `retry-after`, at most 60 s.
   - A tick whose reads fail writes no snapshot. Stale data follows section 3's rule: no successful pool read for 30 s emits the `stale_data` anomaly. The `stale_data` risk check (section 5.2) blocks a trade when more than 30 s have passed between the tick's successful pool read and the check itself, so a tick whose later steps were slow cannot trade on its old read.
-  - An optional `READ_RPC_URL` (for example a dedicated Elysium endpoint) takes the read load; sends always go to `MONTRA_RPC_URL`.
+  - An optional `READ_RPC_URL` (for example a dedicated Elysium endpoint) takes the read load; sends always go to `MONTRA_RPC_URL`, which may be any Elysium RPC (docs 2026-12-03 2527). `npm run check` refuses either RPC when it answers another chain id.
 - **Claude.** Section 4, rule 4.
 - **Sends.**
   - A refusal before broadcast is recorded and blocks only that trade.
-  - A maybe-sent failure leaves the step unsettled. The next tick settles it before anything else, by receipt or the two-phase drop rule.
+  - A maybe-sent failure leaves the step unsettled. The next tick settles it before anything else, by receipt or the two-phase drop rule. A maybe-sent failure is what Montra calls "may have" (docs 2026-12-03 2509). Its 30 s hold after five such answers is waited out when it says when (a `limit` with `retryAfter`), and is otherwise settled like any maybe-sent send.
+  - A send answered with a rate limit, Montra's or a provider's, waits and sends the same bytes again.
   - The agent never builds a new trade while a send is unsettled.
 - **Crash or restart.** `recover.js` runs before the first tick:
   - settle unsettled sends;

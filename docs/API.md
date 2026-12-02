@@ -183,7 +183,7 @@ What the agent is doing and why.
 - `paused` and `pauses`: what stops trading now. `by` is one of:
   - `"operator"`, until it is resumed;
   - `"daily_loss"`, until 00:00 UTC;
-  - `"barred"`, for an hour, when Montra holds the account's sends after repeated drops;
+  - `"barred"`, for an hour, when the send RPC holds the account's sends (Montra's no longer does);
   - `"claude"`, Claude's suggested pause, until `until`;
   - `"limits_corrupt"`, set by the agent at start when a stored runtime limit is not a valid number (`reason` names it, and [`GET /api/limits`](#get-apilimits) shows it as `corrupt`). It is never replaced by the deployment's value, which may be less careful than yours. A `resume` does not clear this pause: only a [`PUT /api/operator/limits`](#put-apioperatorlimits) that leaves every limit valid does. Meanwhile the learner does not measure either.
 
@@ -1486,7 +1486,7 @@ In a `status` event:
 - `reason` is set when the agent caused it:
   - `"started"`: the agent started;
   - `"risk"`: the daily-loss limit paused it, or the drawdown limit killed it;
-  - `"barred"`: Montra barred the account, a pause for an hour;
+  - `"barred"`: the send RPC barred the account (Montra's no longer does), a pause for an hour;
   - `"claude_pause"`: Claude suggested a pause;
   - `"rebaseline"`: a resume re-baselined a limit. `command.result` carries `rebaselined` (see [`POST /api/operator/resume`](#post-apioperatorresume));
   - `"limits_clamped"`: at start, stored limits were brought within this deployment's ceilings and floors, or a missing one was filled (`GET /api/limits` shows the values);
