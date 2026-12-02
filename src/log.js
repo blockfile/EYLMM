@@ -1,5 +1,7 @@
 'use strict';
 
+const { hostOnly } = require('./redact');
+
 const LEVELS = { debug: 10, info: 20, warn: 30, error: 40 };
 
 // A last fence for "no key material in logs": a field whose name smells of a secret is never written.
@@ -15,7 +17,21 @@ const SAFE_NAMES = new Set([
   'seeded', 'seededAt', 'seeds', 'seedBalances', 'seedShadow', 'keystoreName', 'authority', 'authoritative', 'unauthorized',
 ].map((n) => n.toLowerCase()));
 
-const isSecretName = (k) => SECRET.test(k) && !SAFE_NAMES.has(k.toLowerCase());
+// Names whose value is free text, so the name alone says nothing: these stay as they are.
+const FREE_TEXT = new Set(['tokenSymbol', 'keystoreName', 'authority', 'authoritative', 'unauthorized'].map((n) => n.toLowerCase()));
+const ADDRESS = /^0x[0-9a-f]{40}$/i;
+const NUMERIC = /^\d+(\.\d+)?$/;
+
+// An allowlisted name is shown only when its value is a boolean, a number, a decimal string (a raw
+// amount) or a 0x address, or a container (its own keys are checked on the way in). A string such as
+// { pass: 'hunter2' } is redacted: the name alone does not make a value safe.
+function allowedValue(k, v) {
+  if (FREE_TEXT.has(k.toLowerCase())) return true;
+  if (v === null || typeof v === 'boolean' || typeof v === 'number' || typeof v === 'bigint' || typeof v === 'object') return true;
+  return typeof v === 'string' && (ADDRESS.test(v) || NUMERIC.test(v));
+}
+
+const isSecretName = (k, v) => SECRET.test(k) && (!SAFE_NAMES.has(k.toLowerCase()) || !allowedValue(k, v));
 
 // A 64-hex 0x value (a private key is one) with the word "key" or "private" within a few characters of
 // it. A bare 64-hex string is a tx hash or pool id and stays.
@@ -29,13 +45,16 @@ function redactKeys(s) {
   });
 }
 
+// A string as it may be written: URLs cut to scheme and host, key-like hex redacted.
+const redactText = (v) => redactKeys(hostOnly(v));
+
 function serialize(data) {
   try {
     return JSON.stringify(data, (k, v) => {
-      if (k && isSecretName(k)) return '[redacted]';
+      if (k && isSecretName(k, v)) return '[redacted]';
       if (typeof v === 'bigint') return v.toString();
       if (v instanceof Error) return { name: v.name, message: v.message, ...(v.code !== undefined ? { code: v.code } : {}) };
-      if (typeof v === 'string') return redactKeys(v);
+      if (typeof v === 'string') return redactText(v);
       return v;
     });
   } catch {
@@ -51,9 +70,9 @@ function createLog({ name, level = 'info', write = (line) => process.stdout.writ
   const at = (lvl) => (message, data) => {
     if (LEVELS[lvl] < floor) return;
     const tail = data === undefined ? '' : ` ${serialize(data)}`;
-    write(`${now().toISOString()} ${lvl.toUpperCase()} [${name}] ${redactKeys(String(message))}${tail}`);
+    write(`${now().toISOString()} ${lvl.toUpperCase()} [${name}] ${redactText(message)}${tail}`);
   };
   return { debug: at('debug'), info: at('info'), warn: at('warn'), error: at('error') };
 }
 
-module.exports = { createLog, LEVELS };
+module.exports = { createLog, LEVELS, redactText };

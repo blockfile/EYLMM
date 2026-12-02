@@ -10,6 +10,7 @@ const { guardSends } = require('../src/send/dryrun');
 const { resolvePool, readPool, quoteExactInAt } = require('../src/market/pool');
 const { toNum, toRaw } = require('../src/market/price');
 const { loadConfig, redactUrl } = require('../src/config');
+const { redactText } = require('../src/log');
 
 // Required settings the check does not use: it can run before the database and paper settings exist.
 const PLACEHOLDERS = { MONGODB_URI: 'mongodb://unused.invalid', PAPER_START_QUOTE: '1', MIN_TRADE_QUOTE: '1' };
@@ -48,6 +49,9 @@ async function runCheck({ config, rpc, print = (line) => process.stdout.write(`$
   return report;
 }
 
+// An RPC error can carry the request URL (and its API key): the failure line is redacted like a log line.
+const failureLine = (err) => `check failed: ${redactText(err && err.message)}`;
+
 async function main() {
   require('dotenv').config();
   const env = { ...process.env };
@@ -63,4 +67,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { runCheck, PLACEHOLDERS };
+module.exports = { runCheck, failureLine, PLACEHOLDERS };

@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { SEND_METHODS } = require('../src/rpc/client');
-const { runCheck } = require('./check');
+const { runCheck, failureLine } = require('./check');
 const { liveWorld, liveConfig } = require('../test/helpers/liveWorld');
 
 const E18 = 10n ** 18n;
@@ -43,4 +43,9 @@ test('check reports an anti-snipe window', async () => {
   const report = await runCheck({ config: liveConfig(), rpc: world.rpc, print: () => {} });
   assert.equal(report.quoteSymbol, 'HYPE');
   assert.equal(report.antiSnipe, true);
+});
+
+test('the failure line redacts an RPC URL in the error: host kept, key gone', () => {
+  const line = failureLine(new Error('request to https://node.example/v2/KEY123?apikey=s3cret failed'));
+  assert.equal(line, 'check failed: request to https://node.example failed');
 });

@@ -27,23 +27,14 @@ const LIMIT_ENV = {
   maxDailyLossPct: 'MAX_DAILY_LOSS_PCT', maxDrawdownPct: 'MAX_DRAWDOWN_PCT',
 };
 
+const { redactUrl } = require('./redact');
+
 class ConfigError extends Error {
   constructor(name, why) { super(`${name}: ${why}`); this.name = 'ConfigError'; this.envName = name; }
 }
 const fail = (name, why) => { throw new ConfigError(name, why); };
 const blank = (v) => v === undefined || v === null || String(v).trim() === '';
 const OPERATOR_KEY_MIN = 24;
-
-// A URL as it may be printed or echoed: its scheme and host only. Its path, query and userinfo
-// (where an RPC provider puts the API key) are dropped; anything that is not a URL is not echoed.
-function redactUrl(v) {
-  try {
-    const u = new URL(String(v));
-    return u.host ? `${u.protocol}//${u.host}` : '[not a URL]';
-  } catch {
-    return '[not a URL]';
-  }
-}
 
 function rangeWhy({ min = -Infinity, max = Infinity, gt }) {
   if (gt !== undefined) return max === Infinity ? `must be above ${gt}` : `must be above ${gt} and at most ${max}`;

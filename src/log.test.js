@@ -41,9 +41,9 @@ test('errors are written as name and message', () => {
 
 test('fields that name key material are redacted at any depth', () => {
   const { log, lines } = capture('info');
-  log.info('cfg', { keys: { tradingPrivateKey: '0xsecret', keystorePassphrase: 'pw' }, operatorApiKey: 'k', privateKey: '0xabc', token: '0x7a11' });
+  log.info('cfg', { keys: { tradingPrivateKey: '0xsecret', keystorePassphrase: 'pw' }, operatorApiKey: 'k', privateKey: '0xabc', token: '0x7a11000000000000000000000000000000007a11' });
   assert.ok(!/0xsecret|"pw"|"k"|0xabc/.test(lines[0]), lines[0]);
-  assert.match(lines[0], /"token":"0x7a11"/);
+  assert.match(lines[0], /"token":"0x7a11000000000000000000000000000000007a11"/);
 });
 
 test('an unknown level is refused', () => {
@@ -62,11 +62,12 @@ test('redaction is by pattern: names that smell of a secret are redacted at any 
 
 test('known-safe names with "token", "pass" or "seed" in them are not redacted', () => {
   const { log, lines } = capture('info');
+  const ADDR = (b) => `0x${b.repeat(20)}`;
   const safe = {
-    token: '0x7a11', tokens: 3, tokenAddress: '0xaa', tokenAddr: '0xab', tokenPct: 50, targetTokenPct: 40, startTokenPct: 10, tokenRaw: '12', startTokenRaw: '5',
-    tokenDecimals: 18, tokenSymbol: 'ELY', tokenValueShare: 0.4, tokenValue: 1, tokenAmt: 2, tokenAt: 3, tokensBefore: 4, ownToken: '0xac', storedToken: '0xad',
-    corpusTokens: ['0xae'], corpus_tokens: 2, own_token: '0xaf', max_tokens: 100, input_tokens: 7, output_tokens: 8, cache_read_input_tokens: 9,
-    cache_creation_input_tokens: 10, inputTokens: 11, toToken: '0xb0', tokenDec: 18,
+    token: ADDR('a1'), tokens: 3, tokenAddress: ADDR('aa'), tokenAddr: ADDR('ab'), tokenPct: 50, targetTokenPct: 40, startTokenPct: 10, tokenRaw: '12', startTokenRaw: '5',
+    tokenDecimals: 18, tokenSymbol: 'ELY', tokenValueShare: 0.4, tokenValue: 1, tokenAmt: 2, tokenAt: 3, tokensBefore: 4, ownToken: ADDR('ac'), storedToken: ADDR('ad'),
+    corpusTokens: ['0xae'], corpus_tokens: 2, own_token: ADDR('af'), max_tokens: 100, input_tokens: 7, output_tokens: 8, cache_read_input_tokens: 9,
+    cache_creation_input_tokens: 10, inputTokens: 11, toToken: ADDR('b0'), tokenDec: 18,
     pass: true, passes: 2, passed: 3, passing: 1, passthrough: 0, seeded: true, seededAt: 5, seedBalances: 1, seedShadow: 2, keystoreName: 'TRADING_KEYSTORE',
     probation_passed: 1, strategy_probation_pass: 1, authority: 'a', unauthorized: 'u',
   };
@@ -99,4 +100,22 @@ test('a circular structure does not throw: a placeholder is written', () => {
   assert.match(lines[0], /^2026-12-01T00:00:00.000Z INFO \[agent\] loop /);
   assert.match(lines[0], /\[unserializable\]/);
   assert.equal(lines.length, 1);
+});
+
+test('a URL in a message or a value keeps its host and loses its path, query and userinfo', () => {
+  const { log, lines } = capture('info');
+  log.error('read failed: https://node.example/v2/KEY123?apikey=s3 and wss://u:pw@ws.example:8546/KEY456', { err: new Error('failed https://node.example/v2/KEY123'), url: 'http://h.example/x/KEY789' });
+  assert.ok(!/KEY\d|s3|pw@/.test(lines[0]), lines[0]);
+  for (const host of ['node.example', 'ws.example:8546', 'h.example']) assert.ok(lines[0].includes(host), lines[0]);
+});
+
+test('an allowlisted name shows only a boolean, a number or an address: other values are redacted', () => {
+  const { log, lines } = capture('info');
+  log.info('x', { pass: 'hunter2', token: 'abc', tokenRaw: 'sk-live-xyz' });
+  assert.ok(!/hunter2|abc|sk-live/.test(lines[0]), lines[0]);
+  assert.equal((lines[0].match(/\[redacted\]/g) || []).length, 3);
+  const addr = '0x' + 'ab'.repeat(20);
+  const { log: l2, lines: out } = capture('info');
+  l2.info('y', { token: addr, pass: false, tokenRaw: '12345', tokensBefore: 7n });
+  assert.ok(out[0].includes(addr) && out[0].includes('"pass":false') && out[0].includes('"tokenRaw":"12345"') && out[0].includes('"tokensBefore":"7"'), out[0]);
 });

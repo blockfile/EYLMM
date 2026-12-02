@@ -1,5 +1,6 @@
 'use strict';
 const { formatUnits } = require('ethers');
+const { URL_RE } = require('../redact');
 const { shortHash } = require('../market/price');
 const { activePauses } = require('../db/state');
 const { modeOf, fundingLive, limitBounds, clampLimits } = require('../agent/commands');
@@ -49,7 +50,6 @@ function scrub(v) {
 // Free text the agent stored from an exception (ethers messages embed request URLs, which may carry
 // an API key, and signed transaction bytes): URLs and long hex runs are replaced, addresses hashed,
 // the length capped. A tx hash (64 hex) is left alone.
-const URL_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'`<>]+/g;
 const LONG_HEX = /(?:0x)?[0-9a-fA-F]{65,}/g;
 // Node's DNS and socket errors name the host they could not reach, which may be a private RPC node.
 // ENOTFOUND and EAI_AGAIN are followed by a host; the others only when the token looks like host:port or a dotted name.
