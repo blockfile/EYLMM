@@ -13,7 +13,7 @@ async function startMongo({ indexes = true } = {}) {
     const out = await connect(uri, 'elymm_test');
     client = out.client;
     if (indexes) await ensureIndexes(out.db);
-    return { db: out.db, uri, stop: async () => { await client.close(); await mongod.stop(); } };
+    return { db: out.db, uri, stop: async () => { try { await client.close(); } finally { await mongod.stop(); } } };
   } catch (err) {
     // A failing setup must not leave mongod running and hang the suite.
     if (client) await client.close().catch(() => {});

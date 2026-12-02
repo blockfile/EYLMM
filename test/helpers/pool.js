@@ -31,11 +31,19 @@ function fill(p) {
 function poolViewOf(s) {
   const out = LENS.getFunction('poolView').outputs[0];
   const v = fill(out);
-  const at = (name) => out.components.findIndex((c) => c.name === name);
+  const at = (name) => {
+    const i = out.components.findIndex((c) => c.name === name);
+    if (i === -1) throw new Error(`no field ${name} in poolView`);
+    return i;
+  };
   v[at('key')] = [s.key.currency0, s.key.currency1, s.key.fee, s.key.tickSpacing, s.key.hooks];
   const cfgType = out.components[at('config')];
   const cfg = fill(cfgType);
-  const ci = (name) => cfgType.components.findIndex((c) => c.name === name);
+  const ci = (name) => {
+    const i = cfgType.components.findIndex((c) => c.name === name);
+    if (i === -1) throw new Error(`no field ${name} in poolView config`);
+    return i;
+  };
   cfg[ci('exists')] = true;
   cfg[ci('quoteIsCurrency0')] = s.quoteIsCurrency0;
   cfg[ci('earlyBuyFeeUntil')] = BigInt(s.earlyBuyFeeUntil);
