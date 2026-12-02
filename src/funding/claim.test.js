@@ -81,7 +81,7 @@ test('splitter mode: what a collect brings over AI_MAX_CAPITAL_QUOTE goes to OWN
   const doc = await runFunding({ ctxTrading: s.ctxTrading, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
   assert.deepEqual(sentNames(s.world), ['splitter.distribute', 'splitter.collect', `hype->${W.owner}`, 'token.distribute']);
   assert.equal(doc.toOwnerRaw, String(3n * E18 / 2n));
-  assert.equal(doc.toTradingRaw, String(E18 / 2n));
+  assert.equal(doc.toTradingRaw, String(2n * E18), 'what reached the trading wallet: the collect');
   assert.equal(s.world.balanceOf(s.world.quoteAddr, W.owner), 3n * E18 / 2n);
   assert.equal((await getPortfolio(db, 'live')).fundingQuote, 0.5);
 });
@@ -254,7 +254,8 @@ test('recipient mode: to-owner failing after to-trading mined still books what r
   s.ctxFee.sender = guardAllowlist(s.ctxFee.sender, strict); // the owner is not on it: to-owner is refused
   const doc = await runFunding({ ctxTrading: s.ctxTrading, ctxFee: s.ctxFee, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
   assert.equal(doc.status, 'failed');
-  assert.deepEqual(doc.steps.map((x) => x.name), ['claim', 'to-trading']);
+  assert.deepEqual(doc.steps.map((x) => [x.name, x.status]), [['claim', 'mined'], ['to-trading', 'mined'], ['to-owner', 'failed']]);
+  assert.equal(doc.steps[2].hash, null, 'refused before signing: no hash');
   assert.equal(doc.claimedRaw, String(10n * E18));
   assert.equal(doc.toTradingRaw, String(7n * E18));
   assert.equal((await getPortfolio(db, 'live')).fundingQuote, 7);
@@ -332,3 +333,76 @@ test('s1b-36: bookFunding books a key once', async () => {
   assert.ok(!p.fundingBooked.includes('41:collect'));
 });
 
+// A read RPC whose first call or batch fails; every later one goes through.
+function failsOnce(rpc) {
+  let armed = true;
+  return new Proxy(rpc, {
+    get(target, key) {
+      const v = target[key];
+      if (typeof v !== 'function') return v;
+      if (key !== 'call' && key !== 'batch') return v.bind(target);
+      return async (...args) => {
+        if (armed) {
+          armed = false;
+          throw new Error('rpc down');
+        }
+        return v.apply(target, args);
+      };
+    },
+  });
+}
+
+test('s1b-35: recipient mode: a trading-wallet read that fails comes before the claim, so nothing is claimed and a later cycle claims it all', async () => {
+  const s = setup({ quote: 'erc20', env: { ...RECIPIENT_ENV, FUNDING_AI_PCT: '70' }, world: { recipient: fee.address, claimable: 10n * E18 } });
+  s.ctxTrading.read = failsOnce(s.ctxTrading.read);
+  const firstId = (nextId += 1);
+  const first = await runFunding({ ctxTrading: s.ctxTrading, ctxFee: s.ctxFee, db, poolInfo: s.poolInfo, config: s.config, fundingId: firstId });
+  assert.equal(first.status, 'failed');
+  assert.match(first.error, /rpc down/);
+  assert.equal(s.world.sent.length, 0, 'the cycle failed before any send');
+  assert.equal(await ledgerRow(firstId, 'claim'), null);
+  const second = await runFunding({ ctxTrading: s.ctxTrading, ctxFee: s.ctxFee, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+  assert.equal(second.status, 'done');
+  assert.equal(second.claimedRaw, String(10n * E18));
+  assert.equal(second.toTradingRaw, String(7n * E18));
+});
+
+test('s1b-37: a withdrawal booked past the day start or the peak leaves 0 there (unset), never a negative', async () => {
+  const s = setup({ env: SPLIT_ENV, world: splitWorld });
+  await savePortfolio(db, 'live', { ...newPortfolio({ startQuoteRaw: 0n, startTokenRaw: 0n, day: '2027-01-15' }), dayStartCapitalQuote: 100, peakCapitalQuote: 120 });
+  await bookFunding(db, s.poolInfo, -150n * E18, s.clock.now(), '42:to-owner');
+  const p = await getPortfolio(db, 'live');
+  assert.equal(p.fundingQuote, -150);
+  assert.equal(p.dayStartCapitalQuote, 0, 'not -50');
+  assert.equal(p.peakCapitalQuote, 0, 'not -30');
+});
+
+test('s1b-37: a splitter cycle that collects 2 and sweeps 5 records toTradingRaw 2 (the collect), toOwnerRaw 5', async () => {
+  const s = setup({ env: { ...SPLIT_ENV, AI_MAX_CAPITAL_QUOTE: '1' }, world: splitWorld });
+  s.world.setHype(trading.address, 4n * E18); // 6 after the collect; cap 1: 5 over
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+  assert.equal(doc.status, 'done');
+  assert.equal(doc.claimedRaw, String(2n * E18));
+  assert.equal(doc.toTradingRaw, String(2n * E18));
+  assert.equal(doc.toOwnerRaw, String(5n * E18));
+  assert.equal(doc.collectRaw, String(2n * E18), 'what the collect was built to take, recorded before it was sent');
+  assert.equal((await getPortfolio(db, 'live')).fundingQuote, -3);
+});
+
+test('s1b-30: a claim mined and reverted fails the cycle, saying so, instead of leaving it running', async () => {
+  const s = setup({ quote: 'erc20', env: RECIPIENT_ENV, world: { recipient: fee.address, claimable: 10n * E18 } });
+  s.world.state.next = { revert: true };
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, ctxFee: s.ctxFee, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+  assert.equal(doc.status, 'failed');
+  assert.match(doc.error, /mined and reverted/);
+  assert.doesNotMatch(doc.error, /may still land/);
+  assert.deepEqual(doc.steps, [{ name: 'claim', hash: s.world.sent[0].hash, status: 'reverted' }]);
+});
+
+test('s1b-29: a claim that may still land records its step as held, with its hash', async () => {
+  const s = setup({ quote: 'erc20', env: RECIPIENT_ENV, world: { recipient: fee.address, claimable: 10n * E18 } });
+  s.world.state.next = { hold: true };
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, ctxFee: s.ctxFee, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+  assert.equal(doc.status, 'running');
+  assert.deepEqual(doc.steps.at(-1), { name: 'claim', hash: s.world.sent[0].hash, status: 'held' });
+});

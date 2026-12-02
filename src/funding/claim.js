@@ -19,6 +19,8 @@ const { BarredError } = require('../exec/live');
 
 const LEG = 'funding';
 const keyOf = (fundingId, step) => ({ cycleId: `funding:${fundingId}`, leg: LEG, step });
+// The sender's error for a send that was mined and reverted (sender.js): maybeSent, but settled.
+const isReverted = (err) => err instanceof SendError && err.action === 'reverted';
 const same = (a, b) => Boolean(a && b) && getAddress(a) === getAddress(b);
 const isHoldersSlot = (address, poolInfo) => same(address, HOLDERS) || same(address, poolInfo.token);
 // A JS number of quote units as raw units, never in exponent notation.
@@ -174,25 +176,30 @@ async function splitterCycle({ ctx, poolInfo, config, step, record, book }) {
       toOwner = 0n;
     }
   }
+  // toTrading is what reached the trading wallet: the collect. The sweep returns the wallet's excess,
+  // not only this cycle's collect, so toOwner may be larger.
   if (toOwner > 0n) {
-    await record({ toTradingRaw: String(collected - toOwner), toOwnerRaw: String(toOwner) });
+    await record({ toTradingRaw: String(collected), toOwnerRaw: String(toOwner) });
     const sent = await step(ctx, 'to-owner', 'transfer', TRANSFER_CAP, async () => payment(poolInfo, config.ownerAddress, toOwner));
     if (sent) await book('to-owner', -toOwner);
   }
   await nudgeHolders({ ctx, poolInfo, splitter, step, record });
-  return { claimedRaw: collected, toTradingRaw: collected - toOwner, toOwnerRaw: toOwner };
+  return { claimedRaw: collected, toTradingRaw: collected, toOwnerRaw: toOwner };
 }
 
 async function recipientCycle({ ctxTrading, ctxFee, poolInfo, config, step, record, book }) {
   const fee = ctxFee.wallet.address;
   const trading = ctxTrading.wallet.address;
+  // The room under AI_MAX_CAPITAL_QUOTE is read before the claim: the claim pays the fee wallet, never
+  // the trading wallet, so its capital is the same either way, and a read that fails then fails the
+  // cycle before anything is claimed (rather than leave the claimed amount in the fee wallet).
+  const room = rawOfNumber(config.funding.aiMaxCapitalQuote, poolInfo.quoteDecimals) - (await capitalRaw(ctxTrading, poolInfo, trading)).capital;
   const claim = await step(ctxFee, 'claim', 'trade', 300_000n, async () => ({ to: poolInfo.hook, data: HOOK.encodeFunctionData('claim', [poolInfo.poolId, fee]), value: 0n }));
   const claimed = claim && claim.receipt ? claimedAmount(claim.receipt, { hook: poolInfo.hook, poolId: poolInfo.poolId, to: fee }) : 0n;
   if (claimed === 0n) return { claimedRaw: 0n, toTradingRaw: 0n, toOwnerRaw: 0n };
   await record({ claimedRaw: String(claimed) }); // before anything that can fail
   // FUNDING_AI_PCT to the trading wallet, never past AI_MAX_CAPITAL_QUOTE; the rest to OWNER_ADDRESS.
   let toTrading = (claimed * BigInt(Math.round(config.funding.aiPct * 100))) / 10000n;
-  const room = rawOfNumber(config.funding.aiMaxCapitalQuote, poolInfo.quoteDecimals) - (await capitalRaw(ctxTrading, poolInfo, trading)).capital;
   if (toTrading > room) toTrading = room > 0n ? room : 0n;
   const toOwner = claimed - toTrading;
   // The split is written before any transfer, so the record says what was meant even if one fails.
@@ -223,8 +230,11 @@ async function bookFunding(db, poolInfo, signedRaw, nowMs, key) {
   const out = {
     ...p, fundingQuote: (Number(p.fundingQuote) || 0) + amount, fundingBooked: [...booked, key].slice(-FUNDING_BOOKED_KEEP), updatedAt: new Date(nowMs),
   };
-  if (p.dayStartCapitalQuote > 0) out.dayStartCapitalQuote = p.dayStartCapitalQuote + amount;
-  if (p.peakCapitalQuote > 0) out.peakCapitalQuote = p.peakCapitalQuote + amount;
+  // A withdrawal larger than the day start or the peak leaves 0 there, never a negative: 0 is "unset",
+  // and the next valuation re-baselines it to the capital then (the more careful baseline: a later
+  // loss counts from there).
+  if (p.dayStartCapitalQuote > 0) out.dayStartCapitalQuote = Math.max(0, p.dayStartCapitalQuote + amount);
+  if (p.peakCapitalQuote > 0) out.peakCapitalQuote = Math.max(0, p.peakCapitalQuote + amount);
   await savePortfolio(db, 'live', out);
 }
 
@@ -248,8 +258,9 @@ async function bookLandedFunding({ db, poolInfo, doc, repo, nowMs }) {
 }
 
 // One funding cycle, recorded in `funding` and emitted as a `funding` event. Returns the document:
-// status 'done', 'empty' (nothing came in), 'failed' (a refusal; nothing of that step went out), or
-// still 'running' with an error when a send may yet land (step 2 of a later tick settles it).
+// status 'done', 'empty' (nothing came in), 'failed' (a refusal, or a send mined and reverted: that
+// step moved nothing but its gas), or still 'running' with an error when a send may yet land (step 2
+// of a later tick settles it, and books what landed).
 // Throws BarredError on Montra's bar so the tick can pause.
 async function runFunding({ ctxTrading, ctxFee = null, db, poolInfo, config, fundingId }) {
   const mode = config.funding.mode;
@@ -260,8 +271,17 @@ async function runFunding({ ctxTrading, ctxFee = null, db, poolInfo, config, fun
   let doc = await insertFunding(db, { id: fundingId, mode, at: new Date(nowMs) });
   const steps = [];
   const record = async (patch) => { doc = await updateFunding(db, fundingId, patch); };
+  // A step that throws is recorded too, with its hash when it was sent: 'reverted' (mined and
+  // reverted), 'held' (it may still land) or 'failed'; the catch below writes `steps`.
   const step = async (ctx, name, kind, cap, build) => {
-    const r = await runStep(ctx, { ...keyOf(fundingId, name), kind, cap, build });
+    let r;
+    try {
+      r = await runStep(ctx, { ...keyOf(fundingId, name), kind, cap, build });
+    } catch (err) {
+      const status = isReverted(err) ? 'reverted' : err && err.maybeSent ? 'held' : 'failed';
+      steps.push({ name, hash: (err && err.hash) || null, status });
+      throw err;
+    }
     if (r) {
       steps.push({ name, hash: r.hash, status: 'mined' });
       await record({ steps });
@@ -278,10 +298,13 @@ async function runFunding({ ctxTrading, ctxFee = null, db, poolInfo, config, fun
       claimedRaw: String(out.claimedRaw), toTradingRaw: String(out.toTradingRaw), toOwnerRaw: String(out.toOwnerRaw), steps,
     });
   } catch (err) {
-    const maybeSent = Boolean(err && err.maybeSent);
+    // A send mined and reverted is settled (its ledger row says so): it moved nothing but its gas, and
+    // no later tick settles it, so the cycle fails now rather than wait to be abandoned.
+    const reverted = isReverted(err);
+    const maybeSent = Boolean(err && err.maybeSent) && !reverted;
     await record(maybeSent
       ? { error: `${err.message} (a send may still land; it is settled on a later tick)`, steps }
-      : { status: 'failed', error: err.message, steps });
+      : { status: 'failed', error: reverted ? `${err.message} (it was mined and reverted: it moved nothing but its gas)` : err.message, steps });
     await emitEvent(db, 'funding', doc);
     if (err instanceof SendError && err.code === 'barred') throw new BarredError(err.message);
     return doc;
