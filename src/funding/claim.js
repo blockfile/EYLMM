@@ -144,15 +144,18 @@ async function splitterCycle({ ctx, poolInfo, config, step, record, book }) {
   if (BigInt(claimable) > 0n) {
     await step(ctx, 'distribute', 'trade', 400_000n, async () => ({ to: splitter, data: SPLITTER.encodeFunctionData('distribute'), value: 0n }));
   }
-  // Exactly what is owed: the docs (1458) do not say collect(to, 0) means "all of it".
+  // Exactly what is owed: the docs (1458) do not say collect(to, 0) means "all of it". collect(me,
+  // owed) takes exactly that, so it is recorded before the send: what recovery books should the
+  // collect land after the cycle stopped (bookLandedFunding).
   const [owed] = await callView(ctx.read, { to: splitter, iface: SPLITTER, fn: 'owed', args: [me] });
+  if (BigInt(owed) > 0n) await record({ collectRaw: String(owed) });
   const collect = await step(ctx, 'collect', 'trade', 300_000n, async () => (BigInt(owed) > 0n
     ? { to: splitter, data: SPLITTER.encodeFunctionData('collect', [me, BigInt(owed)]), value: 0n }
     : null));
   const collected = collect && collect.receipt ? collectedAmount(collect.receipt, { splitter, me }) : 0n;
   // The money is in the trading wallet: record and book it before anything that can fail.
   await record({ claimedRaw: String(collected), toTradingRaw: String(collected), toOwnerRaw: '0' });
-  if (collected > 0n) await book(collected);
+  if (collected > 0n) await book('collect', collected);
   // Over AI_MAX_CAPITAL_QUOTE (spec 6.2): the wallet's whole excess goes to OWNER_ADDRESS, capped by its
   // quote less what it keeps to go on trading (sweepKeep), so a cycle that failed earlier is healed by
   // the next one and the sweep never strands the wallet without gas.
@@ -174,7 +177,7 @@ async function splitterCycle({ ctx, poolInfo, config, step, record, book }) {
   if (toOwner > 0n) {
     await record({ toTradingRaw: String(collected - toOwner), toOwnerRaw: String(toOwner) });
     const sent = await step(ctx, 'to-owner', 'transfer', TRANSFER_CAP, async () => payment(poolInfo, config.ownerAddress, toOwner));
-    if (sent) await book(-toOwner);
+    if (sent) await book('to-owner', -toOwner);
   }
   await nudgeHolders({ ctx, poolInfo, splitter, step, record });
   return { claimedRaw: collected, toTradingRaw: collected - toOwner, toOwnerRaw: toOwner };
@@ -196,7 +199,7 @@ async function recipientCycle({ ctxTrading, ctxFee, poolInfo, config, step, reco
   await record({ claimedRaw: String(claimed), toTradingRaw: String(toTrading), toOwnerRaw: String(toOwner) });
   if (toTrading > 0n) {
     const sent = await step(ctxFee, 'to-trading', 'transfer', TRANSFER_CAP, async () => payment(poolInfo, trading, toTrading));
-    if (sent) await book(toTrading);
+    if (sent) await book('to-trading', toTrading);
   }
   if (toOwner > 0n) await step(ctxFee, 'to-owner', 'transfer', TRANSFER_CAP, async () => payment(poolInfo, config.ownerAddress, toOwner));
   return { claimedRaw: claimed, toTradingRaw: toTrading, toOwnerRaw: toOwner };
@@ -204,16 +207,44 @@ async function recipientCycle({ ctxTrading, ctxFee, poolInfo, config, step, reco
 
 // What reaches (or, negative, leaves) the trading wallet as funding is booked into the live portfolio
 // (spec 5.3) as fundingQuote, and added to the day's starting capital and the peak, so that daily P&L
-// and drawdown compare like with like.
-async function bookFunding(db, poolInfo, signedRaw, nowMs) {
+// and drawdown compare like with like. Each step is booked once, by `key` ("<fundingId>:<step>"): the
+// live row keeps the keys it booked last (fundingBooked), written in the same save as the booking, so
+// a step booked at once is never booked again by recovery (bookLandedFunding), nor twice by either.
+const FUNDING_BOOKED_KEEP = 50;
+
+async function bookFunding(db, poolInfo, signedRaw, nowMs, key) {
+  if (typeof key !== 'string' || !key) throw new Error('bookFunding needs the step\'s key, "<fundingId>:<step>"');
   const day = new Date(nowMs).toISOString().slice(0, 10);
   const found = await getPortfolio(db, 'live');
   const { _id, ...p } = found || newPortfolio({ startQuoteRaw: 0n, startTokenRaw: 0n, day });
+  const booked = Array.isArray(p.fundingBooked) ? p.fundingBooked : [];
+  if (booked.includes(key)) return;
   const amount = (signedRaw < 0n ? -1 : 1) * toNum(signedRaw < 0n ? -signedRaw : signedRaw, poolInfo.quoteDecimals);
-  const out = { ...p, fundingQuote: (Number(p.fundingQuote) || 0) + amount, updatedAt: new Date(nowMs) };
+  const out = {
+    ...p, fundingQuote: (Number(p.fundingQuote) || 0) + amount, fundingBooked: [...booked, key].slice(-FUNDING_BOOKED_KEEP), updatedAt: new Date(nowMs),
+  };
   if (p.dayStartCapitalQuote > 0) out.dayStartCapitalQuote = p.dayStartCapitalQuote + amount;
   if (p.peakCapitalQuote > 0) out.peakCapitalQuote = p.peakCapitalQuote + amount;
   await savePortfolio(db, 'live', out);
+}
+
+// What each funding step moves into (+) or out of (-) the trading wallet, from what the cycle
+// recorded before that step was sent.
+const BOOKED_STEPS = {
+  recipient: { 'to-trading': (doc) => doc.toTradingRaw },
+  splitter: { collect: (doc) => doc.collectRaw, 'to-owner': (doc) => (doc.toOwnerRaw === null ? null : `-${doc.toOwnerRaw}`) },
+};
+
+// A cycle recovery is about to abandon (all its sends settled): each step of it that was mined
+// after the cycle stopped (a send held, then landed) is booked now, once (bookFunding's key).
+async function bookLandedFunding({ db, poolInfo, doc, repo, nowMs }) {
+  const steps = BOOKED_STEPS[doc.mode] || {};
+  for (const row of await repo.getSends({ cycleId: `funding:${doc.id}`, leg: 'funding' })) {
+    const amountOf = steps[row.step];
+    const raw = row.status === 'mined' && amountOf ? amountOf(doc) : null;
+    if (raw === null || raw === undefined || !/^-?\d+$/.test(String(raw))) continue;
+    await bookFunding(db, poolInfo, BigInt(raw), nowMs, `${doc.id}:${row.step}`);
+  }
 }
 
 // One funding cycle, recorded in `funding` and emitted as a `funding` event. Returns the document:
@@ -237,7 +268,7 @@ async function runFunding({ ctxTrading, ctxFee = null, db, poolInfo, config, fun
     }
     return r;
   };
-  const book = (signedRaw) => bookFunding(db, poolInfo, signedRaw, nowMs);
+  const book = (step, signedRaw) => bookFunding(db, poolInfo, signedRaw, nowMs, `${fundingId}:${step}`);
   try {
     const out = mode === 'splitter'
       ? await splitterCycle({ ctx: ctxTrading, poolInfo, config, step, record, book })
@@ -259,4 +290,4 @@ async function runFunding({ ctxTrading, ctxFee = null, db, poolInfo, config, fun
   return doc;
 }
 
-module.exports = { runFunding, fundingDue, checkFundingSetup, claimedAmount, collectedAmount, RECIPIENT_RISK };
+module.exports = { runFunding, fundingDue, checkFundingSetup, claimedAmount, collectedAmount, bookFunding, bookLandedFunding, RECIPIENT_RISK };

@@ -279,7 +279,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   }
 
   // Step 11: funding when due, and the gas top-up when live. Pause and kill stop both, and so does
-  // any unsettled send or a cycle still running. Funding is booked inside runFunding, never here.
+  // any unsettled send or a cycle still running. Funding is booked inside runFunding (a step that
+  // landed after its cycle stopped, by step 2's recovery), never here.
   // The lock is renewed just before each (outside the try: a lost lock stops the tick, it is never
   // a funding failure). Returns true when money may have moved in or out of the trading wallet.
   async function funding({ state, mode, nowMs, m, sendsBlocked }) {
@@ -440,7 +441,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     let sendsBlocked = false;
     let settleFailed = false;
     if (mode === 'live' || fundingLive({ config, state })) {
-      const r = await recover({ db, ctxs, log, mayResend: recipientKnown ? mayResendFor(state) : () => false });
+      const r = await recover({ db, ctxs, log, mayResend: recipientKnown ? mayResendFor(state) : () => false, poolInfo, now });
       sendsBlocked = r.unsettled > 0;
       if (!sendsBlocked && ctxs.trading) {
         try {
@@ -567,7 +568,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       if (stopping) return stopped();
       const state = await getState(db, config);
       if (stopping) return stopped();
-      await recover({ db, ctxs, log, mayResend: mayResendFor(state) });
+      await recover({ db, ctxs, log, mayResend: mayResendFor(state), poolInfo, now });
       if (stopping) return stopped();
       await patchState(db, { startedAt: new Date(now()) });
       await emitStatus(db, config, { reason: 'started' });

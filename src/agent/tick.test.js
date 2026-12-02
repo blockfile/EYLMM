@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { Wallet, keccak256 } = require('ethers');
-const { HOLDERS, HOOK, LENS } = require('../montra/abi');
+const { HOLDERS, HOOK, LENS, SPLITTER } = require('../montra/abi');
 const { RpcError } = require('../rpc/client');
 const { buildHypeTransfer } = require('../montra/trade');
 const { shortHash } = require('../market/price');
@@ -391,6 +391,32 @@ test('no funding cycle starts while a funding send may still land', async () => 
   assert.equal(await db.collection('funding').countDocuments(), 1);
   assert.equal((await db.collection('funding').findOne({ id: 1 })).status, 'running');
   assert.equal(a.world.sent.length, 1, 'nothing new was signed');
+});
+
+test('s1b-36: a funding collect that lands after its cycle stopped is booked by the next tick\'s recovery, once', async () => {
+  const COLLECT = SPLITTER.getFunction('collect').selector;
+  let held = null;
+  const onSend = (rec) => {
+    if (held || !String(rec.tx.data).startsWith(COLLECT)) return null;
+    held = rec.hash;
+    return { receipt: false };
+  };
+  const a = await agentFor({ env: FUND_ENV, world: { ...FUND_WORLD, onSend }, switches: { swaps: false, funding: true } });
+  a.world.setHype(trading.address, 1000n * E18);
+  await lock(a);
+  await a.agent.tick();
+  assert.equal((await db.collection('funding').findOne()).status, 'running', 'the collect may still land');
+  assert.equal(await getPortfolio(db, 'live'), null);
+  a.world.land(held);
+  a.clock.advance(5000);
+  await a.agent.tick();
+  const f = await db.collection('funding').findOne();
+  assert.equal(f.status, 'failed');
+  assert.match(f.error, /abandoned/);
+  assert.equal((await getPortfolio(db, 'live')).fundingQuote, 2);
+  a.clock.advance(5000);
+  await a.agent.tick();
+  assert.equal((await getPortfolio(db, 'live')).fundingQuote, 2, 'booked once');
 });
 
 test('every live send context, trading and fee, is behind the allowlist: a transaction off it is refused before signing', async () => {

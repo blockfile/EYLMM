@@ -7,8 +7,10 @@ const { buildAllowlist } = require('../send/allowlist');
 const { runStep } = require('../send/steps');
 const { buildHypeTransfer } = require('../montra/trade');
 const { createSendsRepo } = require('../db/sends');
-const { insertFunding } = require('../db/funding');
+const { insertFunding, updateFunding } = require('../db/funding');
+const { getPortfolio } = require('../db/portfolio');
 const { ensureIndexes } = require('../db/index');
+const { bookLandedFunding } = require('../funding/claim');
 const { recover } = require('./recover');
 const { startMongo } = require('../../test/helpers/mongo');
 const { fakeClock } = require('../../test/helpers/clock');
@@ -137,4 +139,40 @@ test('without leave to re-send, bytes whose nonce is unused are never broadcast;
   assert.equal(r.settled, 1);
   assert.equal(resends.length, 1);
   assert.equal(s.world.sent[0].hash, hash, 'the same bytes, broadcast once leave was given');
+});
+
+// ---- cleanup Task 4 (s1b-36) ----
+
+test('an abandoned splitter cycle whose to-owner send landed late books -toOwnerRaw, once', async () => {
+  const s = setup();
+  const poolInfo = s.world.poolInfo();
+  await insertFunding(db, { id: 11, mode: 'splitter' });
+  // The sweep was recorded before its send (claim.js), then the send was held.
+  await updateFunding(db, 11, { claimedRaw: '0', toTradingRaw: '0', toOwnerRaw: String(15n * 10n ** 17n), error: 'held (a send may still land; it is settled on a later tick)' });
+  const hash = await heldSend(s, trading, 'funding:11');
+  s.world.land(hash);
+  const r = await recover({ db, ctxs: { trading: s.ctx(trading) }, log: quietLog(), poolInfo, now: s.clock.now });
+  assert.deepEqual(r, { settled: 1, unsettled: 0, abandoned: [11] });
+  let live = await getPortfolio(db, 'live');
+  assert.equal(live.fundingQuote, -1.5);
+  assert.deepEqual(live.fundingBooked, ['11:to-owner']);
+  // Booking the abandoned cycle again changes nothing.
+  const f = await db.collection('funding').findOne({ id: 11 });
+  assert.equal(f.status, 'failed');
+  await bookLandedFunding({ db, poolInfo, doc: f, repo: createSendsRepo(db), nowMs: s.clock.now() });
+  live = await getPortfolio(db, 'live');
+  assert.equal(live.fundingQuote, -1.5);
+});
+
+test('without the pool, recovery abandons a cycle whose send landed late but books nothing, and says so', async () => {
+  const s = setup();
+  await insertFunding(db, { id: 12, mode: 'splitter' });
+  await updateFunding(db, 12, { toOwnerRaw: '1' });
+  const hash = await heldSend(s, trading, 'funding:12');
+  s.world.land(hash);
+  const log = quietLog();
+  const r = await recover({ db, ctxs: { trading: s.ctx(trading) }, log });
+  assert.deepEqual(r.abandoned, [12]);
+  assert.equal(await getPortfolio(db, 'live'), null);
+  assert.ok(log.lines.some((l) => l.level === 'warn' && /funding cycle 12/.test(l.message) && /not booked/.test(l.message)));
 });

@@ -3,6 +3,7 @@ const { settleSend, observeSend } = require('../send/steps');
 const { createSendsRepo } = require('../db/sends');
 const { runningFunding, updateFunding } = require('../db/funding');
 const { emitEvent } = require('../db/events');
+const { bookLandedFunding } = require('../funding/claim');
 
 const ABANDONED = 'interrupted before it finished; abandoned once its sends were settled. Anything claimed but not forwarded stays in the wallet that claimed it.';
 
@@ -12,10 +13,13 @@ const ABANDONED = 'interrupted before it finished; abandoned once its sends were
 //    bytes are re-broadcast only when `mayResend(row)` says so (the agent passes: the row's own
 //    switch is fully on and the agent is not killed). Otherwise the row is only observed: its
 //    receipt, or a confirmed drop, settles it, and nothing is ever re-sent;
-// 2. a funding cycle still 'running' whose sends are all settled is marked failed (abandoned).
+// 2. a funding cycle still 'running' whose sends are all settled is marked failed (abandoned). First,
+//    each of its steps that landed after the cycle stopped (held, then mined) is booked on the live
+//    row, once (bookLandedFunding): that needs the pool (`poolInfo`); without it nothing is booked,
+//    and a warning says so.
 // Pause and kill are left as stored. Returns { settled, unsettled, abandoned }: the tick trades
 // only when `unsettled` is 0.
-async function recover({ db, ctxs = {}, log, mayResend = () => false }) {
+async function recover({ db, ctxs = {}, log, mayResend = () => false, poolInfo = null, now = Date.now }) {
   const repo = createSendsRepo(db);
   const byAddress = new Map();
   for (const c of [ctxs.trading, ctxs.fee]) if (c && c.wallet) byAddress.set(c.wallet.address.toLowerCase(), c);
@@ -47,6 +51,8 @@ async function recover({ db, ctxs = {}, log, mayResend = () => false }) {
   const abandoned = [];
   for (const f of await runningFunding(db)) {
     if (left.some((r) => r.cycle_id === `funding:${f.id}`)) continue;
+    if (poolInfo) await bookLandedFunding({ db, poolInfo, doc: f, repo, nowMs: now() });
+    else log.warn(`funding cycle ${f.id}: the pool is not known here, so a step of it that landed late is not booked`);
     const doc = await updateFunding(db, f.id, { status: 'failed', error: f.error ? `${f.error}; ${ABANDONED}` : ABANDONED });
     await emitEvent(db, 'funding', doc);
     abandoned.push(f.id);

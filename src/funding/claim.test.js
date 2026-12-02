@@ -10,11 +10,12 @@ const { createSendsRepo } = require('../db/sends');
 const { getPortfolio, savePortfolio } = require('../db/portfolio');
 const { newPortfolio } = require('../exec/portfolio');
 const { eventsAfter } = require('../db/events');
-const { runFunding, fundingDue, checkFundingSetup, collectedAmount, RECIPIENT_RISK } = require('./claim');
+const { runFunding, fundingDue, checkFundingSetup, collectedAmount, bookFunding, RECIPIENT_RISK } = require('./claim');
+const { recover } = require('../agent/recover');
 const { BarredError } = require('../exec/live');
 const { startMongo } = require('../../test/helpers/mongo');
 const { fakeClock } = require('../../test/helpers/clock');
-const { W, TRADING_KEY, FEE_KEY, liveWorld, liveConfig } = require('../../test/helpers/liveWorld');
+const { W, TRADING_KEY, FEE_KEY, liveWorld, liveConfig, quietLog } = require('../../test/helpers/liveWorld');
 
 const trading = new Wallet(TRADING_KEY);
 const fee = new Wallet(FEE_KEY);
@@ -23,7 +24,8 @@ let mongo;
 let db;
 let nextId = 0;
 test.before(async () => { mongo = await startMongo(); db = mongo.db; });
-test.beforeEach(async () => { await db.collection('portfolio').deleteMany({}); });
+// The funding cycles and the send ledger too: recover() reads every running cycle and unsettled send.
+test.beforeEach(async () => { await Promise.all(['portfolio', 'funding', 'sends'].map((c) => db.collection(c).deleteMany({}))); });
 test.after(async () => { await mongo.stop(); });
 
 const SPLIT_ENV = { LIVE_FUNDING_ALLOWED: 'true', FUNDING_MODE: 'splitter', SPLITTER: W.splitter, AI_MAX_CAPITAL_QUOTE: '1000000', OWNER_ADDRESS: W.owner };
@@ -280,3 +282,53 @@ test('funding is added to the starting capital of the day and the peak, so it hi
   assert.equal(p.dayStartCapitalQuote, 102);
   assert.equal(p.peakCapitalQuote, 122);
 });
+
+// ---- cleanup Task 4 ----
+
+// The world's onSend, holding the receipt of the n-th send (1-based) until the test lands it.
+const holdSend = (n) => {
+  let count = 0;
+  return () => ((count += 1) === n ? { receipt: false } : null);
+};
+const ledgerRow = (fundingId, step) => createSendsRepo(db).findSend({ cycleId: `funding:${fundingId}`, leg: 'funding', step });
+
+test('s1b-36: a recipient to-trading transfer held at first and landed later is booked once, by recovery', async () => {
+  const s = setup({ quote: 'erc20', env: { ...RECIPIENT_ENV, FUNDING_AI_PCT: '70' }, world: { recipient: fee.address, claimable: 10n * E18, onSend: holdSend(2) } });
+  const fundingId = (nextId += 1);
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, ctxFee: s.ctxFee, db, poolInfo: s.poolInfo, config: s.config, fundingId });
+  assert.equal(doc.status, 'running', 'the to-trading transfer may still land');
+  assert.equal(doc.toTradingRaw, String(7n * E18));
+  assert.equal(await getPortfolio(db, 'live'), null, 'nothing booked while it may still land');
+
+  s.world.land(s.world.sent[1].hash);
+  const ctxs = { trading: s.ctxTrading, fee: s.ctxFee };
+  const r = await recover({ db, ctxs, log: quietLog(), poolInfo: s.poolInfo, now: s.clock.now });
+  assert.deepEqual(r, { settled: 1, unsettled: 0, abandoned: [fundingId] });
+  assert.equal((await ledgerRow(fundingId, 'to-trading')).status, 'mined');
+  const live = await getPortfolio(db, 'live');
+  assert.equal(live.fundingQuote, 7, 'what reached the trading wallet is booked');
+  assert.deepEqual(live.fundingBooked, [`${fundingId}:to-trading`]);
+
+  await recover({ db, ctxs, log: quietLog(), poolInfo: s.poolInfo, now: s.clock.now });
+  assert.equal((await getPortfolio(db, 'live')).fundingQuote, 7, 'a second recovery books nothing');
+});
+
+test('s1b-36: bookFunding books a key once', async () => {
+  const s = setup({ env: SPLIT_ENV, world: splitWorld });
+  const nowMs = s.clock.now();
+  await bookFunding(db, s.poolInfo, 2n * E18, nowMs, '41:collect');
+  await bookFunding(db, s.poolInfo, 2n * E18, nowMs, '41:collect');
+  let p = await getPortfolio(db, 'live');
+  assert.equal(p.fundingQuote, 2);
+  assert.deepEqual(p.fundingBooked, ['41:collect']);
+  await bookFunding(db, s.poolInfo, -E18, nowMs, '41:to-owner');
+  p = await getPortfolio(db, 'live');
+  assert.equal(p.fundingQuote, 1, 'another step of the same cycle is its own key');
+  // The row remembers its last 50 keys: 49 more push out only the oldest.
+  for (let i = 0; i < 49; i += 1) await bookFunding(db, s.poolInfo, 0n, nowMs, `${100 + i}:collect`);
+  p = await getPortfolio(db, 'live');
+  assert.equal(p.fundingBooked.length, 50);
+  assert.equal(p.fundingBooked[0], '41:to-owner');
+  assert.ok(!p.fundingBooked.includes('41:collect'));
+});
+
