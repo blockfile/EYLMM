@@ -1,6 +1,13 @@
 'use strict';
 const repo = require('../db/bands');
+const { patchState } = require('../db/state');
+const { emitEvent } = require('../db/events');
+const { swapAtOrBefore } = require('../db/swaps');
+const { markSelfCross } = require('../db/trades');
+const { tickAtSqrt } = require('../market/v4math');
+const { crossedBands } = require('./selfCross');
 const { createBookValuer } = require('./valueBook');
+const { createBandStep } = require('./step');
 
 // The band runtime (stage 3 spec §A1.3, §A6): what the tick calls. It reads no key and builds no
 // send context. Part B's live work goes through `live`; Part A's is createLiveStub().
@@ -27,6 +34,7 @@ function createBandRuntime({ config, db, readRpc, now, log, live = createLiveStu
   let v1Table = null;
   let loaded = false;
   const valuer = createBookValuer({ config, db, now, log, live });
+  const stepper = createBandStep({ config, db, readRpc, now, log });
 
   // Step 0 (spec §A6): the band state can be read, then Part B's checks. The guard stays unknown
   // until this has run (spec §A5.2).
@@ -37,7 +45,49 @@ function createBandRuntime({ config, db, readRpc, now, log, live = createLiveStu
     poolInfo = info;
     v1Table = table;
     valuer.setPool(info);
+    stepper.setPool(info, table);
     loaded = true;
+  }
+
+  // A self-cross (spec §A5.8): the event, the trade marked, every band of the mode removed (removeDue)
+  // and held until bands_on.
+  async function selfCross({ mode, tradeId, txHash, start, end, bandIds, nowMs }) {
+    const at = new Date(nowMs);
+    if (tradeId !== null) await markSelfCross(db, tradeId, { bandIds, at });
+    await patchState(db, {
+      'bands.hold': { reason: 'self_cross', at, by: 'agent' },
+      'bands.removeDue': { reason: 'self_cross', at, alertedAt: null, returnCapital: false },
+    });
+    await emitEvent(db, 'band_self_cross', { mode, tradeId, txHash: txHash ?? null, startTick: tickAtSqrt(BigInt(start)), endTick: tickAtSqrt(BigInt(end)), bandIds });
+    log.error(`self-cross: a ${mode} swap crossed own band(s) #${bandIds.join(', #')}; every band is removed and held until bands_on`);
+  }
+
+  // Step 12b (spec §A5.8, Plan ruling 17): a paper fill's stored path against the bands of its mode
+  // live at its time. Bands decided at this tick's 12a are not live yet; bands:check re-checks them.
+  async function detectFill({ mode, trade, nowMs }) {
+    if (!trade || trade.status !== 'filled' || !trade.startSqrtPriceX96 || !trade.endSqrtPriceX96) return { crossed: [] };
+    const bands = await repo.bandsLiveAt(db, { mode, atSec: trade.blockTime });
+    const crossed = crossedBands({ startSqrtX96: trade.startSqrtPriceX96, endSqrtX96: trade.endSqrtPriceX96, bands });
+    if (crossed.length) await selfCross({ mode, tradeId: trade.id, txHash: trade.txHash, start: trade.startSqrtPriceX96, end: trade.endSqrtPriceX96, bandIds: crossed, nowMs });
+    return { crossed };
+  }
+
+  // Step 4 (spec §A5.8): each new `ours` swap's path, from the swap before it to its own price. With a
+  // trading key it is checked against live bands (Part B gives it some) and acted on; marked ours
+  // through OURS_ADDRESS (no key) it is checked against the paper bands and reported only (N8).
+  async function detectSwaps({ swaps, tradingKey, nowMs }) {
+    const out = [];
+    for (const s of swaps.filter((x) => x.ours)) {
+      const prev = await swapAtOrBefore(db, { blockNumber: s.blockNumber, logIndex: s.logIndex - 1 });
+      if (!prev) continue;
+      const mode = tradingKey ? 'live' : 'paper';
+      const bandIds = crossedBands({ startSqrtX96: prev.sqrtPriceX96, endSqrtX96: s.sqrtPriceX96, bands: await repo.bandsLiveAt(db, { mode, atSec: s.blockTime }) });
+      if (!bandIds.length) continue;
+      if (tradingKey) await selfCross({ mode, tradeId: null, txHash: s.txHash, start: prev.sqrtPriceX96, end: s.sqrtPriceX96, bandIds, nowMs });
+      else log.warn(`an OURS_ADDRESS swap (${s.txHash}) crossed paper band(s) #${bandIds.join(', #')}: reported only`);
+      out.push({ txHash: s.txHash, logIndex: s.logIndex, bandIds, acted: Boolean(tradingKey) });
+    }
+    return out;
   }
 
   // The guard for a swap in `swapMode` (spec §A5.2): every counted band of that row and every
@@ -74,6 +124,10 @@ function createBandRuntime({ config, db, readRpc, now, log, live = createLiveStu
     guardFor,
     ownActiveLiquidity,
     valueBook: (args) => valuer.valueBook(args),
+    step: (args) => stepper.step(args),
+    removeNow: (args) => stepper.removeNow(args),
+    detectFill,
+    detectSwaps,
     poolInfo: () => poolInfo,
     v1Table: () => v1Table,
   };

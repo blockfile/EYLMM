@@ -59,7 +59,8 @@ function landingWait({ post, read, ingestCursor, swaps }) {
 
 // What each burn of a landed post returns to idle (the band document's `returned`, spec §A11): its
 // holdings at the landing price (what markBand moves its mark to) and its fees from its mark just
-// before the landing. A band with no mark returns nothing: burnBand books nothing for it.
+// before the landing. A band with no mark returns nothing: burnBand books nothing for it. The band
+// step's paper close (src/bands/step.js) books its burns with this too, at the read's price.
 function returnedOf(p, burning, landing, poolInfo) {
   const marks = bandsOf(p).marks;
   return burning.map((band) => {
@@ -327,4 +328,4 @@ function createBookValuer({ config, db, now, log, live }) {
   return { setPool, valueBook };
 }
 
-module.exports = { createBookValuer };
+module.exports = { createBookValuer, returnedOf };

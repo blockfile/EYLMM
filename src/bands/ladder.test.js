@@ -173,6 +173,11 @@ test('a removal comes ahead of everything, even with no read and under every hol
   assert.deepEqual(decide({ removal: { reason: 'bands_off', returnCapital: true }, counted: [] }), { action: 'none', reason: 'nothing_to_remove' });
 });
 
+test('a removal waits for a post in flight even when nothing is counted: the post may yet land bands (Task 11 amendment)', () => {
+  assert.deepEqual(decide({ removal: { reason: 'operator_pause', returnCapital: false }, counted: [], inFlight: true }), { action: 'none', reason: 'removal_waits_for_post' });
+  assert.deepEqual(decide({ removal: { reason: 'bands_off', returnCapital: true }, counted: [], inFlight: true }), { action: 'none', reason: 'removal_waits_for_post' }, 'no return while a post can still land');
+});
+
 test('holds, then a post in flight, keep the bands and decide nothing (steps 2 and 3)', () => {
   assert.deepEqual(decide({ holds: ['trade_pending'], read: readAt(105404) }), { action: 'none', reason: 'hold:trade_pending' });
   assert.deepEqual(decide({ inFlight: true, read: readAt(105404) }), { action: 'none', reason: 'in_flight' });

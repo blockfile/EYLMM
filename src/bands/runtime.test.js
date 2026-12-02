@@ -104,3 +104,73 @@ test('init takes its options as optional (review Minor 8)', async () => {
   assert.equal(rt.loaded(), true);
   assert.equal(rt.v1Table(), null);
 });
+
+{
+  const { sqrtAtTick } = require('../market/v4math');
+  const { insertTrade } = require('../db/trades');
+  const { insertSwaps } = require('../db/swaps');
+  const { getState } = require('../db/state');
+  const D = 1_800_000_000;
+  const bid = { id: 74, mode: 'paper', status: 'live', side: 'bid', tickLower: 105600, tickUpper: 105800, liquidity: '1', liveAt: new Date((D - 10) * 1000), removedAt: null };
+
+  test('a paper fill whose stored path crossed a live band raises band_self_cross, removes and holds every band (spec §A5.8)', async () => {
+    const rt = make();
+    await rt.init(poolInfoFixture(), { v1Table: STATE_TABLE });
+    await getState(db, config);
+    await insertBands(db, [bid]);
+    const crossing = await insertTrade(db, { mode: 'paper', status: 'filled', side: 'sell', blockTime: D, txHash: null, startSqrtPriceX96: sqrtAtTick(105500).toString(), endSqrtPriceX96: sqrtAtTick(105700).toString() });
+    const touching = await insertTrade(db, { mode: 'paper', status: 'filled', side: 'sell', blockTime: D, startSqrtPriceX96: sqrtAtTick(105500).toString(), endSqrtPriceX96: sqrtAtTick(105600).toString() });
+    assert.deepEqual(await rt.detectFill({ mode: 'paper', trade: touching, nowMs: D * 1000 }), { crossed: [] });
+    assert.deepEqual(await rt.detectFill({ mode: 'paper', trade: crossing, nowMs: D * 1000 }), { crossed: [74] });
+    const st = await getState(db, config);
+    assert.deepEqual([st.bands.hold.reason, st.bands.hold.by, st.bands.removeDue.reason], ['self_cross', 'agent', 'self_cross']);
+    assert.deepEqual((await db.collection('trades').findOne({ id: crossing.id })).selfCross.bandIds, [74]);
+    const [ev] = (await db.collection('events').find({ type: 'band_self_cross' }).toArray()).map((e) => e.data);
+    assert.deepEqual(ev, { mode: 'paper', tradeId: crossing.id, txHash: null, startTick: 105500, endTick: 105700, bandIds: [74] });
+  });
+
+  test('a fill is checked against the bands live at its time: one removed since counts, one live since or removed at it does not (Plan ruling 17)', async () => {
+    const rt = make();
+    await rt.init(poolInfoFixture(), { v1Table: STATE_TABLE });
+    await getState(db, config);
+    await insertBands(db, [
+      { ...bid, id: 80, status: 'removed', removedAt: new Date((D + 5) * 1000) },
+      { ...bid, id: 81, liveAt: new Date((D + 1) * 1000) },
+      { ...bid, id: 82, status: 'removed', removedAt: new Date(D * 1000) },
+    ]);
+    const trade = await insertTrade(db, { mode: 'paper', status: 'filled', side: 'sell', blockTime: D, txHash: null, startSqrtPriceX96: sqrtAtTick(105500).toString(), endSqrtPriceX96: sqrtAtTick(105700).toString() });
+    assert.deepEqual(await rt.detectFill({ mode: 'paper', trade, nowMs: D * 1000 }), { crossed: [80] });
+  });
+
+  test('an OURS_ADDRESS swap that crossed a paper band is reported only: no hold, no removal (re-review N8)', async () => {
+    const rt = make();
+    await rt.init(poolInfoFixture(), { v1Table: STATE_TABLE });
+    await getState(db, config);
+    await insertBands(db, [bid]);
+    const sw = (logIndex, tick, o = {}) => ({ txHash: `0x${String(logIndex).padStart(64, '0')}`, logIndex, blockNumber: 50, blockTime: D, side: 'sell', quote: 1, sqrtPriceX96: sqrtAtTick(tick).toString(), ours: false, ...o });
+    await insertSwaps(db, [sw(0, 105500), sw(1, 105700, { ours: true })]);
+    const out = await rt.detectSwaps({ swaps: [sw(1, 105700, { ours: true })], tradingKey: false, nowMs: D * 1000 });
+    assert.deepEqual(out.map((x) => [x.bandIds, x.acted]), [[[74], false]]);
+    const st = await getState(db, config);
+    assert.equal(st.bands.hold, null);
+    assert.equal(st.bands.removeDue, null);
+  });
+
+  test('with a trading key, an own swap that crossed a live-mode band is acted on; a swap not ours, or with no swap before it, is not checked (spec §A5.8)', async () => {
+    const rt = make();
+    await rt.init(poolInfoFixture(), { v1Table: STATE_TABLE });
+    await getState(db, config);
+    await insertBands(db, [bid, { ...bid, id: 75, mode: 'live' }]);
+    const sw = (blockNumber, logIndex, tick, o = {}) => ({ txHash: `0x${String(blockNumber * 10 + logIndex).padStart(64, '0')}`, logIndex, blockNumber, blockTime: D, side: 'sell', quote: 1, sqrtPriceX96: sqrtAtTick(tick).toString(), ours: true, ...o });
+    const first = sw(40, 0, 105700);
+    const theirs = sw(50, 0, 105500, { ours: false });
+    const ours = sw(50, 1, 105700);
+    await insertSwaps(db, [first, theirs, ours]);
+    const out = await rt.detectSwaps({ swaps: [first, theirs, ours], tradingKey: true, nowMs: D * 1000 });
+    assert.deepEqual(out, [{ txHash: ours.txHash, logIndex: 1, bandIds: [75], acted: true }], 'checked against live-mode bands only');
+    const st = await getState(db, config);
+    assert.deepEqual([st.bands.hold.reason, st.bands.removeDue.reason], ['self_cross', 'self_cross']);
+    const [ev] = (await db.collection('events').find({ type: 'band_self_cross' }).toArray()).map((e) => e.data);
+    assert.deepEqual(ev, { mode: 'live', tradeId: null, txHash: ours.txHash, startTick: 105500, endTick: 105700, bandIds: [75] });
+  });
+}
