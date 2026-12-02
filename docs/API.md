@@ -972,7 +972,7 @@ The strategy the agent trades now, and what is being tried. A strategy is a set 
     - `rejected`: failed its trial, was rejected by the operator, or was in its trial or proposed when the active version was rolled back;
     - `rolled_back`: it was active, and an earlier version replaced it.
   - `explanation`: Claude's plain-language reason, at most about 120 words. It is a fixed template listing the changes when Claude was not available, and `null` on the baseline.
-  - `reason`: why a version was rejected or rolled back, `null` otherwise.
+  - `reason`: why a version was rejected or rolled back, `null` otherwise: a version that moves to any other status loses it. A version the agent found still `active` at start, after a rollback to the active version was cut short, is `rolled_back` with `"reconciled at start: a rollback to <id> was cut short"`.
   - `evidence`: what the learner measured. Its fields vary, and any can be `null` (all are on the baseline). The scores are in percent of capital over one recorded day: return, less the worst drawdown, less a small penalty for straying from `targetTokenPct`. Every version starts each day from the same position (the capital split at the active version's `targetTokenPct`), and a shadow trial from the balances of the row it is compared against, so a different target is reached only by trading.
     - `replay`: the version's mean scores on recorded markets.
       - `training` covers the days it was searched on. `validation` covers held-out days: `winPct` is the share of those days on which it beat the version it was measured against. `baseline` is that version, on the same days.
@@ -985,15 +985,15 @@ The strategy the agent trades now, and what is being tried. A strategy is a set 
       - Each side has `returnPct`, `maxDrawdownPct`, `inventoryDevPct`, `score`, `fills`, and whether it `breached` a loss limit. `maxDrawdownPct` is the worst fall from the running peak in percent of the starting capital, as in the replay's scores; `breached` uses the drawdown limit's own measure, the fall in percent of the peak.
       - `points` is how many snapshot marks valued them, and `agentTrial` is the agent's own running measure of the shadow.
       - `pass` says how it ended, with a `reason` when it failed, or a `note` (for example, a trial with no trades on either side passes on the replay evidence alone).
-    - `probation`: set once a probation is judged, in the same shape. Here `shadow` is the previous version and `main` this one. When no snapshot marked its hours, it passes with `unjudged: true` and a `note`.
+    - `probation`: set once a probation is judged, in the same shape. Here `shadow` is the previous version and `main` this one. When no snapshot marked its hours, it passes with `unjudged: true` and a `note`. When it calls for a rollback that the agent would refuse for every version it could name (see `probation` below), it has `noTarget: true` and a `note` saying why, and no rollback is queued.
 - `shadow`: the version running beside the active one, on paper with its own portfolio, or `null`.
   - `kind` is `"trial"` or `"probation"`. A `"trial"` is a candidate being tested for `LEARN_SHADOW_HOURS`. A `"probation"` is the version that was just replaced, kept running for `LEARN_PROBATION_HOURS` after an activation.
   - `version` is `null` if that version's document is missing.
   - `endsAt` and `hoursLeft` say when the trial or probation is due to be judged. The learner judges it on its next check after that. Without a running learner, a trial or probation simply continues.
 - `probation`: set for the hours after an activation, and `null` otherwise.
-  - The agent rolls back by itself when the daily-loss pause or the drawdown kill trips during it.
-  - The learner rolls back at its end when the previous version did better by more than `LEARN_ROLLBACK_MARGIN`.
-- `rollbackDue`: set when a loss limit tripped during probation and the agent's own rollback has not been applied yet, for example `{"reason": "loss_limit: daily_loss on the paper row", "at": "2026-12-01T11:59:55.000Z"}`. The agent applies it on its next tick, and tries again on each later tick if that fails. Until then the agent does not trade, the shadow does not decide, and a probation pass or an approval is rejected (`"rollback_due"`). `null` otherwise.
+  - The agent rolls back by itself when the daily-loss pause or the drawdown kill trips during it. It goes back to `previousId`, or to `v1.0` when `previousId` fails the agent's ranges (a `LEARN_RANGE_*` narrowed during the probation; `v1.0` always passes them).
+  - The learner rolls back at its end when the previous version did better by more than `LEARN_ROLLBACK_MARGIN`. It names a version the agent accepts, judged by the agent's own ranges: `previousId`, else `v1.0`. When the agent would accept neither, it queues nothing (see `evidence.probation.noTarget`) and the probation goes on until the operator acts.
+- `rollbackDue`: set when a loss limit tripped during probation and the agent's own rollback has not been applied yet, for example `{"reason": "loss_limit: daily_loss on the paper row", "at": "2026-12-01T11:59:55.000Z"}`. The agent applies it on its next tick, and tries again on each later tick if that fails. Until then the agent does not trade, the shadow does not decide, and a probation pass or an approval is rejected (`"rollback_due"`). If the rollback is refused (and, when `previousId` failed the agent's ranges, the one to `v1.0` too), the agent drops it with an error in its log; the pause or kill that made it due still holds. `null` otherwise.
 - `proposed`: a version that passed its trial and waits for the operator (`POST /api/operator/strategy/approve`), or `null`. In auto mode the learner activates it without waiting, unless it switches a side back on for a state.
 - `auto`: auto mode's two keys, as in `GET /api/status` → `switches.learning`.
   - A version is activated without the operator only when both are on (`live`).
@@ -1072,7 +1072,7 @@ Every version, newest first, paged by `seq`. Each item is a version as in `activ
 ```
 
 - **Labels.** `v1.0` is the baseline. Each version the learner writes takes the next number, so a rejected candidate leaves a gap among the versions that were active. A rollback activates an existing version again and creates nothing.
-- `reason` says why a version was rejected or rolled back (`null` otherwise). It is cleaned like any stored text.
+- `reason` says why a version was rejected or rolled back (`null` otherwise, and cleared when a version moves to any other status). It is cleaned like any stored text.
 
 ### `GET /api/strategy/versions/:id`
 
