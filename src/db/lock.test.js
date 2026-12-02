@@ -66,3 +66,10 @@ test('a lock id keeps leases apart: the learner\'s lease neither blocks, renews 
   assert.equal(await db.collection('locks').findOne({ _id: 'learner' }), null);
   assert.deepEqual(await lock(), { _id: 'agent', owner: 'agent-1', expiresAt: new Date(T0 + 60_000) });
 });
+
+test('an expired lease is still renewed by its owner until another process takes it', async () => {
+  const { db } = mongo;
+  assert.equal(await acquireLock(db, 'aaa', 60_000, { nowMs: T0 }), true);
+  assert.equal(await renewLock(db, 'aaa', 60_000, { nowMs: T0 + 120_000 }), true);
+  assert.equal((await lock()).expiresAt.getTime(), T0 + 180_000);
+});

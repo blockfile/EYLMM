@@ -22,7 +22,9 @@ async function acquireLock(db, owner, leaseMs = 60_000, { nowMs = Date.now(), id
   }
 }
 
-// Extends our lease. False when another owner has taken it: the process must stop at once.
+// Extends our lease. False when another owner has taken it: the process must stop at once. An expired
+// lease is still renewed by its owner until another process takes it; the agent stops on its own once a
+// renewal fails.
 async function renewLock(db, owner, leaseMs = 60_000, { nowMs = Date.now(), id = LOCK_ID } = {}) {
   const r = await db.collection('locks').updateOne({ _id: id, owner }, { $set: { expiresAt: new Date(nowMs + leaseMs) } });
   return r.matchedCount === 1;

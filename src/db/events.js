@@ -13,8 +13,9 @@ async function emitEvent(db, type, data) {
   return seq;
 }
 
-// Events with seq > `seq`, oldest first, at most `limit`.
-async function eventsAfter(db, seq, limit = 100) {
+// Events with seq > `seq`, oldest first, at most `limit` (clamped to 1..1000; not a whole number: 100).
+async function eventsAfter(db, seq, rawLimit = 100) {
+  const limit = Math.min(1000, Math.max(1, Number.isInteger(rawLimit) ? rawLimit : 100));
   return db.collection('events')
     .find({ seq: { $gt: Number(seq) || 0 } }, { projection: { _id: 0 } })
     .sort({ seq: 1 })

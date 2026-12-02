@@ -19,3 +19,8 @@ test('concurrent calls never hand out the same number', async () => {
   const got = await Promise.all(Array.from({ length: 25 }, () => nextSeq(mongo.db, 'events')));
   assert.deepEqual([...got].sort((a, b) => a - b), Array.from({ length: 25 }, (_, i) => i + 1));
 });
+
+test('a missing sequence document is an error, not undefined', async () => {
+  const stub = { collection: () => ({ findOneAndUpdate: async () => null }) };
+  await assert.rejects(nextSeq(stub, 'decisions'), /nextSeq: no sequence for "decisions"/);
+});

@@ -34,3 +34,16 @@ test('learning is an event type: a version or a cycle that moved on', async () =
   const [e] = await eventsAfter(db, seq - 1);
   assert.deepEqual([e.seq, e.type, e.data], [seq, 'learning', { reason: 'proposed', versionId: 'v1.2', cycleId: null, detail: null }]);
 });
+
+test('eventsAfter clamps the limit to 1..1000, and a non-integer to 100', async () => {
+  const { db } = mongo;
+  await db.collection('events').deleteMany({});
+  await db.collection('events').insertMany(Array.from({ length: 1100 }, (_, i) => ({ seq: i + 1, type: 'tick', data: {}, at: new Date() })));
+  assert.equal((await eventsAfter(db, 0, 'x')).length, 100);
+  assert.equal((await eventsAfter(db, 0, NaN)).length, 100);
+  assert.equal((await eventsAfter(db, 0, 5000)).length, 1000);
+  assert.equal((await eventsAfter(db, 0, 0)).length, 1);
+  assert.equal((await eventsAfter(db, 0, 2.5)).length, 100);
+  assert.equal((await eventsAfter(db, 0, 7)).length, 7);
+  await db.collection('events').deleteMany({});
+});

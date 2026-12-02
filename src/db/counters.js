@@ -8,8 +8,8 @@ async function nextSeq(db, name) {
     { $inc: { seq: 1 } },
     { upsert: true, returnDocument: 'after' },
   );
-  // mongodb v6 returns the document; older drivers nested it under .value.
-  return (doc && doc.seq) ?? (doc && doc.value && doc.value.seq);
+  if (!doc || !Number.isSafeInteger(doc.seq)) throw new Error(`nextSeq: no sequence for "${name}"`);
+  return doc.seq;
 }
 
 module.exports = { nextSeq };
