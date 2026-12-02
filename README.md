@@ -139,7 +139,7 @@ Every live action needs two keys turned on: one in the environment and one at ru
   - **Risk.** A stolen trading key can take only that slot's future fees.
 - **`recipient`.**
   - **Setup.** The fee wallet is the pool's sole recipient.
-  - **Each cycle.** ELYMM claims, then splits the claimed amount, read from the claim's own event: `FUNDING_AI_PCT` to the trading wallet and the rest to `OWNER_ADDRESS`.
+  - **Each cycle.** ELYMM reads the trading wallet's room under the cap, claims, then splits the claimed amount, read from the claim's own event: `FUNDING_AI_PCT` to the trading wallet and the rest to `OWNER_ADDRESS`. The room is read first, so a read that fails there claims nothing.
   - **Risk.** The fee wallet's key on the server could redirect the fee stream. ELYMM never sends such a call, but a stolen key is not bound by that. The agent logs this risk at start.
   - **The fee wallet needs its own HYPE.** It pays the gas of each claim and of the two transfers after it. ELYMM forwards the whole claimed amount and never tops the fee wallet up, so keep some HYPE in it.
   - **Funds can be stranded in the fee wallet.** If a cycle is abandoned after its claim lands but before both transfers do (a crash, a refusal, a read that fails), whatever was claimed and not forwarded stays in the fee wallet. Later cycles split only what they claim themselves, so move it by hand. `GET /api/funding` shows such a cycle as `failed`, with `claimed` set and `toTrading` or `toOwner` missing.
@@ -152,7 +152,14 @@ Every live action needs two keys turned on: one in the environment and one at ru
   - If nothing is left to send after that, the transfer is skipped and the cycle's `error` says why.
 - **Set `GAS_TOPUP_MAX_QUOTE` when the quote is not HYPE.** With live swaps allowed, the agent refuses to start without it. Left blank, a top-up may spend only 1% of the wallet's quote, which a small wallet's 1% may not cover, so the wallet could run out of HYPE and stop trading.
 
+**What funding books.** What reaches the trading wallet, and what the splitter-mode sweep returns to `OWNER_ADDRESS`, is booked on the live P&L row (`fundingQuote`). It is added to (or taken from) the day's starting capital and the peak, so it never counts as profit or loss.
+- **Each step is booked once.** A send held when its cycle stopped and mined later is booked when a later tick settles it. `GET /api/funding` then shows that cycle as `failed` (abandoned), and its step is booked all the same.
+- **A send that is mined and reverts** fails its cycle at once. It moved nothing but its gas.
+- **Each cycle lists every send it tried** in `steps`, with its hash and a status: `mined`, `held` (it may still land), `reverted` or `failed`.
+- **In splitter mode, `toTrading` is the collect.** `toOwner` may be larger, since the sweep returns the wallet's whole excess over the cap.
+
 **The gas top-up** (only when the quote is not HYPE). When the trading wallet's HYPE falls under `GAS_RESERVE_HYPE`, the agent swaps quote for `GAS_TOPUP_HYPE` through `GAS_ROUTE`, at most once an hour.
+- **The default route.** With `GAS_ROUTE` blank, a MONTRA quote goes MONTRA → KNTQ → HYPE. A quote that is not itself a Montra token has no default route: set `GAS_ROUTE`. A failed read of the route at start fails the start, which is retried.
 - **It belongs to the live swaps switch, not the funding one.** It runs only while swaps are live: `LIVE_SWAPS_ALLOWED`, the runtime swaps switch and a trading key. `FUNDING_MODE` and the funding switch make no difference.
 - **When it does not run.** Never while the agent is paused or killed, or while a send is still unsettled.
 - **The spend cap.** One top-up may spend at most `GAS_TOPUP_MAX_QUOTE` in quote units. Left blank, the cap is 1% of the trading wallet's quote balance. A top-up that would cost more is refused, sends nothing, and is tried again an hour later.

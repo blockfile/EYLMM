@@ -330,11 +330,19 @@ While it runs, the agent reads `recipientOf(poolId)` again at least every 10 min
   - **Recipient mode,** at the split: the trading wallet gets only the room under the cap.
   - **Splitter mode,** by a transfer after collecting. As built, the transfer is the trading wallet's **whole excess** over the cap: its capital, valued as section 5.3 values it, less the cap. It is not just what this cycle collected, so a cycle that failed earlier is made good by the next one.
   - **What the sweep keeps.** The transfer is capped by the wallet's quote less what the wallet keeps to go on trading. With a HYPE quote that is `GAS_RESERVE_HYPE` plus the transfer's own gas (its gas cap at the latest max fee). With an ERC-20 quote it is one gas top-up's worth: `GAS_TOPUP_MAX_QUOTE` when set, else 1% of its quote. When nothing is left to send, the transfer is skipped and the cycle's `error` says why.
+  - **Recipient mode reads the room before the claim** (cleanup s1b-35). The claim pays the fee wallet, never the trading wallet, so the trading wallet's capital is the same either way. A read that fails then fails the cycle before anything is claimed, instead of leaving the claimed amount in the fee wallet.
 - **Ledger.** Each step is a `runStep` with its own ledger key (`funding:<cycleId>:<step>`), so a crash mid-cycle resumes instead of repeating.
+- **The record** (cleanup s1b-29, s1b-30, s1b-37). The cycle's document lists every step it tried, with its hash (`null` when nothing was sent) and a status: `mined`, `held` (it may still land), `reverted` or `failed`. A send mined and reverted fails the cycle at once (it moved nothing but its gas), rather than leave it running. `toTrading` is what reached the trading wallet: in splitter mode the collect. `toOwner` may exceed it there, since the sweep returns the wallet's excess, not only this cycle's collect.
+- **Booking** (section 5.3; cleanup s1b-36, s1b-37). What reaches the trading wallet (the collect, `to-trading`) and what leaves it (splitter mode's `to-owner`) is booked on the live row as `fundingQuote`, and added to (or taken from) the day's starting capital and the peak, so it is never counted as profit or loss.
+  - **Once per step.** The live row keeps the last 50 keys it booked (`fundingBooked`, `"<cycleId>:<step>"`), written in the same save as the booking.
+  - **A step that lands late.** A send held when its cycle stopped, and mined later, is booked from what the cycle recorded before that send (`toTradingRaw`, `collectRaw`, `toOwnerRaw`) by the recovery that settles it, just before it abandons the cycle (section 10).
+  - **A return larger than the day start or the peak** leaves it 0 (unset), never a negative. The next valuation sets it to the capital then, the more careful baseline: a later loss counts from there.
+- **One cycle at a time.** No cycle starts while one is still running, or while the running cycles cannot be read (fail closed; cleanup s1b-39, s1b-45).
 
 **Gas top-up** (`gas.js`):
 - **When the quote is HYPE,** fees are already gas. Nothing to do.
 - **Otherwise,** when the trading wallet's HYPE < `GAS_RESERVE_HYPE`, it swaps quote for `GAS_TOPUP_HYPE` (default 0.2) through the Universal Router route `GAS_ROUTE`. moontra's `universal.js` encodes this. For a MONTRA quote the default route is MONTRA → KNTQ → HYPE.
+- **No route.** With `GAS_ROUTE` blank, a quote that is not itself a Montra token (the lens reverts for it) has no route, and a top-up is refused until `GAS_ROUTE` is set. Any other failure to read the route at start (a transport error) fails the start, which is retried, rather than leave the agent without a route for the process's life (cleanup s1b-27).
 - **Cap.** At most once per hour, counted from the attempt, so a refusal also waits the hour. One top-up may spend at most `GAS_TOPUP_MAX_QUOTE` in quote units, or 1% of the trading wallet's quote balance when that is blank. A top-up that would cost more is refused and sends nothing.
 - **Switch.** The top-up belongs to the live swaps switch. It runs only while swaps are live (both halves on, with a trading key), whatever the funding switch says. It never runs while the agent is paused or killed, or while a send is unsettled.
 
@@ -466,7 +474,7 @@ Indexes are created at startup.
   - The agent never builds a new trade while a send is unsettled.
 - **Crash or restart.** `recover.js` runs before the first tick:
   - settle unsettled sends;
-  - finish or abandon unfinished funding cycles from the ledger;
+  - finish or abandon unfinished funding cycles from the ledger, first booking each of their steps that landed after the cycle stopped (section 6.2, Booking);
   - re-read balances;
   - leave pause and kill as stored.
 - **A pending live trade whose fill cannot be read** (a receipt without its `Swap` log, a receipt the node does not return for a swap its send ledger has mined, a node error) never stops the tick. It stays pending, so no trade is made behind it, and its attempts are counted on the trade. After 10 failed attempts it is marked `stuck: true` with an `error`, and a `status` event follows (`reason: "trade_stuck"`). A swap its send ledger has reverted, whose receipt is still not returned on the 10th read, is booked reverted from the ledger row instead, with gas 0, and the decision's note says so (cleanup hd-1).

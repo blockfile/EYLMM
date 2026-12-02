@@ -729,9 +729,11 @@ One mode's portfolio, valued at the latest tick. `mode` (`paper` or `live`) defa
   These last three are `null` when the latest tick valued the other mode.
 - `feesQuote`, `gasWei` / `gasHype`: what trading cost.
 - `selfRebateQuote`: our share of the creator fees our own live trades paid. It is kept apart and never counted as profit.
-- `fundingQuote`: creator fees that funding moved into the trading wallet (live only).
+- `fundingQuote`: creator fees that funding moved into the trading wallet, less what it returned to `OWNER_ADDRESS` (live only). Each funding step is counted once. One that lands after its cycle stopped (its send was held) is counted when a later tick settles it (see [`GET /api/funding`](#get-apifundinglimitbefore)).
 - `peakCapitalQuote`: the highest capital, for the drawdown limit.
 - `dayStartCapitalQuote`: capital at 00:00 UTC, for the daily-loss limit.
+
+  Funding is added to both when it is booked, and a return is taken from both, so neither counts as profit or loss. A return larger than either leaves it `0` (unset), and the next valuation sets it to the capital then.
 - `today`: today's running totals.
 
 ### `GET /api/pnl/daily?mode=&limit=&before=`
@@ -818,14 +820,16 @@ Automatic funding cycles, newest first, paged by `id`. A cycle claims the token'
   - `"running"`: in progress, or a send may still land;
   - `"done"`;
   - `"empty"`: nothing came in;
-  - `"failed"`: see `error`.
+  - `"failed"`: see `error`. This includes a send that was mined and reverted (it moved nothing but its gas), and a cycle abandoned once its sends were settled.
 - `claimed`: what came in.
-- `toTrading`: what reached the trading wallet.
-- `toOwner`: what went to the owner, as the owner's share or because it was over the trading wallet's cap. In splitter mode the trading wallet keeps back what it needs to go on trading (its gas reserve when the quote is HYPE, one gas top-up's worth otherwise); when that leaves nothing to return, `toOwner` is `"0"` and `error` says why, on a cycle that is otherwise `"done"`.
+- `toTrading`: what reached the trading wallet. In splitter mode, that is the collect.
+- `toOwner`: what went to the owner, as the owner's share or because it was over the trading wallet's cap. In splitter mode it may exceed `claimed`: the sweep returns the trading wallet's whole excess over the cap, not only this cycle's collect. The trading wallet keeps back what it needs to go on trading (its gas reserve when the quote is HYPE, one gas top-up's worth otherwise); when that leaves nothing to return, `toOwner` is `"0"` and `error` says why, on a cycle that is otherwise `"done"`.
 - `steps`: each send, in order, with its Elysium transaction hash. The step names are:
   - `distribute`, `collect` and `holders` in splitter mode;
   - `claim` and `to-trading` in recipient mode;
   - `to-owner` in either mode.
+- `steps[].status`: `"mined"`, `"held"` (it may still land), `"reverted"` (mined and reverted) or `"failed"`. `hash` is `null` when nothing was sent (a refusal).
+- **What is booked.** What reaches the trading wallet (`collect`, `to-trading`) and what leaves it (`to-owner` in splitter mode) is booked on the live P&L row as `fundingQuote`, once per step. A step held when its cycle stopped, and mined later, is booked by a later tick when it settles the send: the cycle then shows `"failed"` (abandoned), and its step is booked all the same.
 
 ### `GET /api/limits`
 
