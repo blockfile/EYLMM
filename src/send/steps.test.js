@@ -369,6 +369,36 @@ test('receipt and transaction both read from a lagging node: suspect, then settl
   assert.equal(transfers().length, 1, 'paid once');
 });
 
+// An allowlist change since the bytes were signed: the guard refuses to re-send them, but a receipt
+// (or a confirmed drop) still settles the row, by reads only.
+const { NotAllowedError } = require('./allowlist');
+const REFUSING = Object.freeze({ check() { throw new NotAllowedError('LaunchRouter: only swapExactIn (got distribute)'); } });
+async function heldUnderRefusingList(cycleId) {
+  const { world, repo, clock } = setup();
+  const ctx = testContext({ world, wallet, repo, clock, allowlist: REFUSING });
+  const { raw, hash } = await signedRaw(0);
+  await repo.recordSend({ ...KEY(cycleId), status: 'sent', raw, hash, nonce: 0, dryRun: false });
+  return { world, repo, ctx, raw, hash };
+}
+
+test('a held row the current allowlist refuses is still settled by its receipt, and never broadcast', async () => {
+  const { world, repo, ctx, raw, hash } = await heldUnderRefusingList('trade:50');
+  await world.rpc.call('eth_sendRawTransaction', [raw]); // it landed long ago
+  const before = world.attempts.length;
+  const out = await settleSend(ctx, await row(repo, 'trade:50'));
+  assert.equal(out.hash, hash);
+  assert.ok(out.receipt);
+  assert.equal((await row(repo, 'trade:50')).status, 'mined');
+  assert.equal(world.attempts.length, before, 'nothing was broadcast');
+});
+
+test('a held row the allowlist refuses, with no receipt and no drop verdict, stays maybe-sent and broadcasts nothing', async () => {
+  const { world, repo, ctx } = await heldUnderRefusingList('trade:51');
+  await assert.rejects(settleSend(ctx, await row(repo, 'trade:51')), (e) => e.maybeSent === true && /only swapExactIn/.test(e.message));
+  assert.equal((await row(repo, 'trade:51')).status, 'sent');
+  assert.equal(world.attempts.length, 0);
+});
+
 // ---- the helpers beside runStep ----
 
 test('settleSend settles an orphaned held row by its own bytes and never builds', async () => {

@@ -2,6 +2,7 @@
 const { getAddress, toQuantity } = require('ethers');
 const { decodeRevert } = require('../montra/errors');
 const { SendError } = require('./sender');
+const { NotAllowedError } = require('./allowlist');
 
 class LegError extends Error {
   constructor(message) { super(message); this.name = 'LegError'; }
@@ -104,7 +105,15 @@ async function settleHeld(ctx, key, row, { kind = 'trade', persist }) {
   try {
     const r = await ctx.sender.resend({ address: ctx.wallet.address, raw: row.raw, hash: row.hash, nonce: row.nonce, kind, persist });
     return { hash: r.hash, receipt: r.receipt || null };
-  } catch (err) { throw unfinished(err); }
+  } catch (err) {
+    // The allowlist changed since these bytes were signed: they are never broadcast again, but a
+    // receipt or a confirmed drop still settles the row (observeSend: reads only).
+    if (err instanceof NotAllowedError) {
+      const seen = await observeSend(ctx, row).catch(() => null);
+      if (seen) return seen;
+    }
+    throw unfinished(err);
+  }
 }
 
 const persistFor = (ctx, key) => (p) => ctx.repo.recordSend({ ...key, status: p.status, raw: p.raw, hash: p.hash, nonce: p.nonce, dryRun: Boolean(p.dryRun), from: ctx.wallet.address });
