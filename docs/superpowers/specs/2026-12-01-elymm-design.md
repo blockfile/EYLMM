@@ -268,7 +268,9 @@ Each one has a test that tries to break it.
 **Paper** (default):
 - **Where the fill is priced.** Fill at the first block whose timestamp ≥ the decision block's time + `PAPER_LATENCY_SEC` (default 3). The tick waits for that block (`quoteExactIn` with `blockTag` = that block number).
 - **Reverts.** If that quote is below `minOut = expectedOut × (1 − SLIPPAGE_BPS/1e4)` (`SLIPPAGE_BPS`, default 50), the paper trade is recorded as reverted. It pays only the revert's gas: 60,000 gas at the block's base fee.
-- **Gas.** A filled paper trade pays the router's gas estimate for that swap at that block's base fee.
+- **Gas.** A filled paper trade pays the router's gas estimate for that swap at that block's base fee. Only the node's own answer to the estimate (a revert or an RPC error reply) falls back to the swap gas cap; a transport failure throws and the tick retries.
+- **What a fill refuses.** `paperFill` throws, and books nothing, when the landing block is earlier than the decision time + latency, when the block has no base fee (a missing one is never read as 0), or when the proposal's `feePips` is not a whole number in [0, 1,000,000).
+- **Balances never go negative.** A sell books at most the tokens held (its realized P&L is on those tokens; the quote received still adds in full), and a buy or native gas takes the quote to 0 at most. A day roll waits for a finite capital: `endCapitalQuote` is the capital at the first valuation after 00:00 UTC.
 - **Balances.** The paper portfolio (`portfolio` row `mode: "paper"`) starts from `PAPER_START_QUOTE` (required in paper mode) and `PAPER_START_TOKEN` (default 0).
 - **Known bias.** Paper fills don't move the real pool. The API says so (`paper_bias` in `/api/status`).
 
@@ -287,7 +289,7 @@ Each one has a test that tries to break it.
 **Portfolio and P&L** (`portfolio.js`, one row per mode). Everything is in the quote asset, the single P&L currency:
 - quote and token balances; average cost of the token held;
 - realised P&L (average-cost method); unrealised P&L at **liquidation value**: `quoteExactIn` of selling the whole token balance at the latest block, never at mid;
-- fees paid (`FeeAccrued.fee` on our trades); gas paid in HYPE, shown separately and also converted to quote at the HYPE/quote mid when the quote isn't HYPE;
+- fees paid (`FeeAccrued.fee` on our trades); gas in HYPE (`gasWei`, `gasHype`); a quote conversion is not built (no HYPE/quote price is read);
 - **self-rebate:** our share of the creator part of the fees our own trades paid, booked apart and never counted as profit;
 - funding received;
 - peak capital, for the drawdown check.
@@ -354,6 +356,8 @@ Before anything is signed, the sender checks the wallet, the contract, the selec
 | --- | --- |
 | trading | LaunchRouter `swapExactIn`; quote/token `approve(LaunchRouter, …)`; Permit2 `approve` and Universal Router `execute` (gas route only); FeeSplitter `distribute`, `collect(tradingWallet, …)`; token `distribute()`; quote `transfer(OWNER_ADDRESS, …)` and native HYPE to `OWNER_ADDRESS` (over-cap return) |
 | fee | LaunchHook `claim(poolId, feeWallet)`; quote `transfer` to the trading wallet or `OWNER_ADDRESS`; native HYPE to the same two |
+
+Every refusal starts with the label of its call (`LaunchRouter.swapExactIn`, `token.approve`, `quote.approve`, `quote.transfer`, `UniversalRouter.execute`, …). A held send whose stored bytes the current list refuses is never re-sent, but a receipt or a confirmed drop still settles its row (reads only), so a changed allowlist does not leave a landed send unsettled.
 
 No `updateRecipient`, fee lowering, `rotate`, or any other contract or call is ever on the list. The allowlist has its own tests, one per forbidden call.
 
