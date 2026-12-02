@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { ZeroAddress, getAddress } = require('ethers');
 const { scanLaunches, chooseCorpus, backfillCorpus, backfillOwn, pruneCorpus, TOKEN_LAUNCHED_TOPIC } = require('./corpus');
 const { activeCorpus } = require('../db/corpus');
+const { LENS } = require('../montra/abi');
 const { SWAP_TOPIC } = require('../market/ingest');
 const { resolvePool } = require('../market/pool');
 const { loadAddresses } = require('../montra/registry');
@@ -35,9 +36,10 @@ const cfg = (learn = {}) => ({ ...base, learn: { ...base.learn, windowDays: 2, c
 // n swaps from block `from`, every `step` blocks, buys and sells in turn.
 const swapsAt = (from, n, step = 10) => Array.from({ length: n }, (_, i) => ({ block: from + i * step, side: i % 2 ? 'sell' : 'buy' }));
 
-function market() {
+function market({ logCap } = {}) {
   return launchWorld({
     latest: 1_000_000,
+    ...(logCap ? { logCap } : {}),
     quoteDecimals: { [A.kntq]: 6 },
     launches: [
       // The own token: active today, never in the corpus. 100,500 was the trading wallet's swap. The
@@ -316,13 +318,16 @@ test('rows no Swap log holds are marked tried and skipped, so they do not starve
 });
 
 test('a span the scan did not finish marks nothing tried', async () => {
-  const w = market();
+  const w = market({ logCap: 1 }); // a query holding 2 logs is refused and split, one query more each time
   const poolInfo = await stage1(w);
-  await mongo.db.collection('swaps').deleteMany({});
-  await mongo.db.collection('swaps').insertOne({ txHash: '0x' + 'cd'.repeat(32), logIndex: 0, blockNumber: 250_000, blockTime: timeOf(250_000), trader: lower(WALLET), side: 'buy', ours: false });
-  const out = await backfillOwn({ rpc: w.rpc, db: mongo.db, config: cfg(), poolInfo, toBlock: T0, maxCalls: 0 });
-  assert.equal(out.filled, 0);
-  assert.equal(await mongo.db.collection('swaps').countDocuments({ fillTried: true }), 0, 'no query was made, so nothing is known about the row');
+  await mongo.db.collection('swaps').insertOne({ txHash: '0x' + 'cd'.repeat(32), logIndex: 0, blockNumber: 240_000, blockTime: timeOf(240_000), trader: lower(WALLET), side: 'buy', ours: false });
+  const out = await backfillOwn({ rpc: w.rpc, db: mongo.db, config: cfg(), poolInfo, toBlock: T0, maxCalls: 2 });
+  assert.equal(logQueries(w.rpc).length, 2, 'the span needed more than the 2 queries the budget allowed');
+  assert.equal(out.filled, 1, 'the half it read was filled');
+  assert.equal(await mongo.db.collection('swaps').countDocuments({ fillTried: true }), 0, 'unread rows are not marked: the span was not read completely');
+  w.rpc.calls.length = 0;
+  await backfillOwn({ rpc: w.rpc, db: mongo.db, config: cfg(), poolInfo, toBlock: T0 });
+  assert.deepEqual((await mongo.db.collection('swaps').find({ fillTried: true }).toArray()).map((r) => r.blockNumber), [240_000], 'a complete read marks the row no log holds');
 });
 
 test('a row stored with a liquidity but no LP fee gets its lpFeePips from the next backfillOwn', async () => {
@@ -359,8 +364,21 @@ test('an automatic choice skips a launch whose tokenView reverts, and a listed c
   const w = market();
   w.launches.find((l) => l.token === T3).revertView = true;
   await scanned(w);
-  assert.deepEqual(ids(await choose(w)), [T4, T2].map(lower), 'T3 is skipped, the others are chosen');
+  const warned = [];
+  const out = await chooseCorpus({ rpc: w.rpc, db: mongo.db, config: cfg(), ownToken: OWN, ownQuote: A.montra, nowSec: NOW, toBlock: T0, log: { warn: (m) => warned.push(m) } });
+  assert.deepEqual(ids(out), [T4, T2].map(lower), 'T3 is skipped, the others are chosen');
+  assert.equal(warned.length, 1);
+  assert.ok(warned[0].includes(lower(T3)), 'the skipped launch is logged');
   await assert.rejects(choose(w, cfg({ corpusTokens: [T3, T4].map(lower) })), /execution reverted/);
+});
+
+test('a launch whose read fails for any other reason than a revert fails the choice and leaves the corpus as it was', async () => {
+  const w = market();
+  await scanned(w);
+  assert.deepEqual(ids(await choose(w, cfg({ corpusTokens: [T6, T5].map(lower) }))), [T6, T5].map(lower));
+  w.launches.find((l) => l.token === T3).failView = true;
+  await assert.rejects(choose(w), /service unavailable/);
+  assert.deepEqual(ids(await activeCorpus(mongo.db)), [T6, T5].map(lower), 'the corpus was not rewritten or deactivated');
 });
 
 test('only 3 x corpusSize candidates are described and counted', async () => {
@@ -371,8 +389,8 @@ test('only 3 x corpusSize candidates are described and counted', async () => {
   assert.deepEqual(out, [], 'none has 200 swaps');
   assert.deepEqual([T4, T6].map((t) => naming(w.rpc, t).length > 0), [true, true]);
   assert.deepEqual([T3, T2, T7].map((t) => naming(w.rpc, t).length), [0, 0, 0], 'the 4th and 5th are not counted, the unknown hook never is');
-  const viewed = w.rpc.calls.filter((c) => c.method === 'eth_call' || c.method === 'batch').length;
-  assert.ok(viewed > 0);
+  const tokenViews = w.rpc.calls.filter((c) => c.method === 'eth_call' && c.params[0].data.startsWith(LENS.getFunction('tokenView').selector));
+  assert.equal(tokenViews.length, 3, 'exactly 3 x corpusSize candidates were described');
 });
 
 test('changing LEARN_CORPUS_TOKENS between two calls replaces the corpus, and the old tokens turn inactive', async () => {

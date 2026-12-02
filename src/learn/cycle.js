@@ -113,7 +113,7 @@ async function collectHistory({ db, rpc, config, poolInfo, log, heartbeat = asyn
   const launches = await part('launches', () => scanLaunches({ rpc: chain, db, addresses: poolInfo.addresses, toBlock }));
   let corpus = null;
   if (launches && launches.cursor >= toBlock) {
-    const chosen = await part('corpus_choice', () => chooseCorpus({ rpc: chain, db, config, ownToken: lower(poolInfo.token), ownQuote: lower(poolInfo.quote), nowSec, toBlock }));
+    const chosen = await part('corpus_choice', () => chooseCorpus({ rpc: chain, db, config, ownToken: lower(poolInfo.token), ownQuote: lower(poolInfo.quote), nowSec, toBlock, log }));
     corpus = chosen ? chosen.length : null;
   } else {
     const why = launches ? `the launch scan has read to block ${launches.cursor} of ${toBlock}` : 'the launch scan failed';

@@ -2,6 +2,7 @@
 const { ZeroAddress, getAddress } = require('ethers');
 const { ERC20, FACTORY, LENS, POOL_MANAGER } = require('../montra/abi');
 const { callMany } = require('../montra/call');
+const { RpcError } = require('../rpc/client');
 const { loadAddresses } = require('../montra/registry');
 const { ingestSwaps, MAX_BLOCKS: INGEST_BLOCKS, SWAP_TOPIC } = require('../market/ingest');
 const { fillSwapLiquidity } = require('../db/swaps');
@@ -22,6 +23,8 @@ const CANDIDATES_PER_SLOT = 3; // at most 3 × LEARN_CORPUS_SIZE active pools ar
 const LOOKUPS_PER_INGEST = 500; // traders looked up per ingestSwaps call (ten batches of 50)
 const PRUNE_GRACE_DAYS = 7; // spec 5.2: corpus swaps are kept for the window plus 7 days
 const num = (hex) => Number(BigInt(hex));
+// The node's own answer that a call reverted (an HTTP failure, a 5xx or a 429, is an RpcError too but no answer).
+const isRevert = (err) => err instanceof RpcError && (err.code === 3 || Boolean(err.revert) || /execution reverted/i.test(String(err.message)));
 const lower = (a) => String(a).toLowerCase();
 
 function decodeLaunch(log) {
@@ -53,9 +56,10 @@ async function scanLaunches({ rpc, db, addresses, toBlock, maxQueries = 5_000 })
 // tokenView for the pool's hook, the token's and the quote's decimals), in batched eth_calls. A
 // launch whose hook Montra's registry does not name comes back null (docs 451). With `skipErrors`
 // (the automatic choice) a throw from the batch is retried one launch at a time, and a launch whose
-// reads throw comes back null too, so one unreadable token does not fail the choice; without it
-// (a listed corpus) the throw stands.
-async function describeLaunches(rpc, addresses, launches, { skipErrors = false } = {}) {
+// reads revert comes back null too (logged), so one unreadable token does not fail the choice. Any
+// other error (a timeout, a rate limit) still throws, so a transient failure fails the collect step
+// and cannot empty the corpus; without `skipErrors` (a listed corpus) every throw stands.
+async function describeLaunches(rpc, addresses, launches, { skipErrors = false, log = null } = {}) {
   const known = new Set(addresses.hooks.map(lower));
   const describeBatch = async (batch) => {
     const calls = [];
@@ -78,9 +82,18 @@ async function describeLaunches(rpc, addresses, launches, { skipErrors = false }
   if (!skipErrors) return describeBatch(launches);
   try {
     return await describeBatch(launches);
-  } catch {
+  } catch (err) {
+    if (!isRevert(err)) throw err;
     const each = [];
-    for (const l of launches) each.push(await describeBatch([l]).then(([d]) => d, () => null));
+    for (const l of launches) {
+      try {
+        each.push((await describeBatch([l]))[0]);
+      } catch (e) {
+        if (!isRevert(e)) throw e;
+        if (log) log.warn(`corpus: skipping launch ${l.token}, its reads revert (${e.message})`);
+        each.push(null);
+      }
+    }
     return each;
   }
 }
@@ -135,7 +148,7 @@ async function chooseListed({ rpc, db, config, listed, current, chosenAt }) {
 // 3 × LEARN_CORPUS_SIZE of them, whose hook Montra's registry names, are examined in that order, and
 // each is taken when it has at least LEARN_CORPUS_MIN_SWAPS_DAY × LEARN_WINDOW_DAYS swaps in the
 // window, until LEARN_CORPUS_SIZE are taken. Writes corpus_tokens and returns the corpus.
-async function chooseCorpus({ rpc, db, config, ownToken, ownQuote, nowSec, toBlock }) {
+async function chooseCorpus({ rpc, db, config, ownToken, ownQuote, nowSec, toBlock, log = null }) {
   const learn = config.learn;
   const own = lower(ownToken);
   const chosenAt = new Date(nowSec * 1000);
@@ -156,7 +169,7 @@ async function chooseCorpus({ rpc, db, config, ownToken, ownQuote, nowSec, toBlo
     .slice(0, CANDIDATES_PER_SLOT * learn.corpusSize);
   const chosen = [];
   if (candidates.length) {
-    const described = await describeLaunches(rpc, addresses, candidates.map((c) => c.launch), { skipErrors: true });
+    const described = await describeLaunches(rpc, addresses, candidates.map((c) => c.launch), { skipErrors: true, log });
     const windowFrom = await blockAtTime(rpc, nowSec - learn.windowDays * DAY_SEC, toBlock);
     const bar = learn.corpusMinSwapsDay * learn.windowDays;
     for (let i = 0; i < candidates.length && chosen.length < learn.corpusSize; i++) {
@@ -225,6 +238,7 @@ async function fillOwnLiquidity({ rpc, db, poolInfo, maxCalls, maxRows }) {
     const found = [];
     const scan = await scanLogs(rpc, {
       address: poolInfo.addresses.poolManager, topics: [SWAP_TOPIC, poolInfo.poolId], fromBlock, toBlock: rows[j - 1].blockNumber, maxBlocks: MAX_BLOCKS_INDEXED,
+      maxQueries: Math.max(1, maxCalls - rpc.count),
       onRange: (logs) => {
         for (const log of logs) {
           const txHash = lower(log.transactionHash);
@@ -237,6 +251,7 @@ async function fillOwnLiquidity({ rpc, db, poolInfo, maxCalls, maxRows }) {
     });
     if (found.length) filled += await fillSwapLiquidity(db, found);
     if (scan.complete) {
+      // The $or has up to maxRows clauses, each served by the unique { txHash, logIndex } index on swaps.
       const got = new Set(found.map((f) => `${f.txHash}:${f.logIndex}`));
       const absent = rows.slice(i, j).filter((r) => !got.has(`${r.txHash}:${r.logIndex}`));
       if (absent.length) await db.collection('swaps').updateMany({ $or: absent.map((r) => ({ txHash: r.txHash, logIndex: r.logIndex })) }, { $set: { fillTried: true } });

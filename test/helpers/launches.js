@@ -41,7 +41,7 @@ function topicMatches(want, got) {
 //                        sqrtPriceX96 = 2^96, liquidity = 1e21, tick = 0, fee = quoteRaw / 100 (the hook's),
 //                        lpFee = 0 (the Swap event's own fee, the pool's LP fee in pips) }] }]
 // strays: Swap logs of pools no launch names: [{ poolId, block, side }]
-// A returned launch with `revertView = true` makes the lens's tokenView revert for it.
+// A returned launch with `revertView = true` makes the lens's tokenView revert for it, `failView = true` fail with a 503.
 // opts: latest (head block), logCap (10,000), knownHooks ([A.hook]), quoteDecimals ({ [quote]: n }, 18).
 // Returns { rpc, launches (each with token, quote, hook, poolId, quoteIsCurrency0, block, and its
 // swaps with txHash and logIndex), logs, latest, unknownTx (a Set: add a hash to make the node
@@ -113,6 +113,7 @@ function launchWorld({ latest, launches = [], strays = [], logCap = 10_000, know
     [A.lens]: { iface: LENS, fns: {
       tokenView: ([t]) => {
         const l = out.find((x) => same(x.token, t));
+        if (l && l.failView) throw new RpcError({ code: 503, message: 'service unavailable' });
         if (!l || l.revertView) throw new RpcError({ code: 3, message: 'execution reverted', data: '0x' });
         return poolViewOf({ key: l.key, quoteIsCurrency0: l.quoteIsCurrency0, sqrtPriceX96: SQRT_ONE, tick: 0, activeLiquidity: 10n ** 21n,
           totalFee: 10_000, creatorFee: 7_000, buyFee: 10_000, earlyBuyFeeUntil: 0 });
