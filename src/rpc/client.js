@@ -39,7 +39,8 @@ function isRateLimit(err) {
 
 function backoffMs(err, attempt) {
   const ra = err.data && typeof err.data === 'object' ? Number(err.data.retryAfter) : NaN;
-  if (Number.isFinite(ra) && ra > 0) return ra * 1000;
+  // At most a minute: every budget is a minute's (docs 2026-12-03 2517-2520).
+  if (Number.isFinite(ra) && ra > 0) return Math.min(60_000, ra * 1000);
   return Math.min(30_000, 1000 * 2 ** attempt);
 }
 
@@ -55,8 +56,17 @@ function createRpc({ url, fetchImpl = globalThis.fetch, sleep = defaultSleep, ma
       signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined,
     });
     if (res.status === 429) {
+      // The body is a JSON-RPC error naming montra: "limit", a scope and retryAfter (docs 2026-12-03
+      // 2523): kept, with the header's retry-after first. The code stays 429.
+      const out = await res.json().catch(() => null);
+      const error = out && typeof out === 'object' && out.error && typeof out.error === 'object' ? out.error : null;
+      const bodyData = error && error.data && typeof error.data === 'object' ? error.data : {};
       const ra = Number(res.headers.get('retry-after'));
-      throw new RpcError({ code: 429, message: 'rate limited (HTTP 429)', data: { retryAfter: Number.isFinite(ra) && ra > 0 ? ra : undefined } });
+      throw new RpcError({
+        code: 429,
+        message: (error && typeof error.message === 'string' && error.message) || 'rate limited (HTTP 429)',
+        data: { ...bodyData, retryAfter: Number.isFinite(ra) && ra > 0 ? ra : bodyData.retryAfter },
+      });
     }
     if (!res.ok) throw new RpcError({ code: res.status, message: `HTTP ${res.status} from RPC` });
     return res.json();

@@ -231,3 +231,28 @@ test('a send answered with another provider\'s rate limit is still never retried
   await assert.rejects(rpc.call('eth_sendRawTransaction', ['0x02']), (e) => e.code === -32007);
   assert.equal(n, 1);
 });
+
+test('an HTTP 429 keeps the body\'s message, scope and retryAfter', async () => {
+  const f = fakeFetch([() => ({
+    status: 429,
+    headers: { 'retry-after': '3' },
+    json: { jsonrpc: '2.0', id: 1, error: { code: -32005, message: 'too many requests from your connection this minute', data: { montra: 'limit', scope: 'client-minute', retryAfter: 3 } } },
+  })]);
+  const rpc = createRpc({ url: 'https://x.invalid', fetchImpl: f, maxReadRetries: 0 });
+  await assert.rejects(rpc.call('eth_blockNumber'), (e) => e instanceof RpcError && e.code === 429 && e.data.scope === 'client-minute' && e.data.retryAfter === 3 && /too many requests/.test(e.message));
+});
+
+test('a read\'s retry-after over 60 s waits 60 s', async () => {
+  const clock = fakeClock();
+  let n = 0;
+  const f = fakeFetch([(url, init) => {
+    n += 1;
+    if (n === 1) return { status: 429, headers: { 'retry-after': '3600' }, json: {} };
+    return rpcOk('0xabc')(url, init);
+  }]);
+  const rpc = createRpc({ url: 'https://x.invalid', fetchImpl: f, sleep: clock.sleep });
+  const t0 = clock.now();
+  assert.equal(await rpc.call('eth_blockNumber'), '0xabc');
+  assert.equal(clock.now() - t0, 60_000);
+});
+

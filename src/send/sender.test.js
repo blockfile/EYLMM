@@ -447,3 +447,13 @@ test('a may-have answer is never followed by different bytes', async () => {
   await assert.rejects(sender.send({ wallet, tx: { to: TO, gasLimit: 21000n } }), (e) => e instanceof SendError && e.action === 'unknown' && e.maybeSent === true);
   assert.equal(sent.length, 1);
 });
+
+test('a send answered with a provider\'s rate limit (-32017) waits 2 s and sends the identical bytes', async () => {
+  const conduit = () => new RpcError({ code: -32017, message: 'Rate Limit Exceeded. Please get an api key at https://app.conduit.xyz/nodes' });
+  const { sender, sent, sleeps, wallet } = setup({ sendHandler: (raw, n) => { if (n === 1) throw conduit(); return keccak256(raw); } });
+  const out = await sender.send({ wallet, tx: { to: TO, gasLimit: 21000n } });
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1], sent[0]);
+  assert.deepEqual(sleeps, [2000]);
+  assert.ok(out.receipt);
+});

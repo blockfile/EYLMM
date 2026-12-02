@@ -110,6 +110,9 @@ function explainRefusalUnsafe(err) {
   const d = data && typeof data === 'object' ? data : {};
   const code = d.montra;
   if (err && err.code === 429) return { action: 'wait', code: 'http-429', retryAfterSec: Number(d.retryAfter) || 2, message: 'The RPC is rate-limiting this server.' };
+  // A provider's limit (Conduit's -32017 on Elysium's public RPC, QuickNode's -32007): by code only; the
+  // message-based PROVIDER_LIMIT in rpc/client.js stays a rule for reads.
+  if (err && (err.code === -32017 || err.code === -32007)) return { action: 'wait', code: 'provider-limit', retryAfterSec: Number(d.retryAfter) || 2, message: 'The send RPC is rate-limiting this server; nothing was sent.' };
   if (WAIT.has(code)) return { action: 'wait', code, retryAfterSec: Number(d.retryAfter) || 5, message: `Montra RPC is holding sends (${code}).` };
   const said = String((err && err.message) || '').trim();
   if (code === 'read-only' || code === 'public-rpc' || (err && err.code === -32601) || (code === undefined && NO_SENDS.test(said))) {

@@ -172,3 +172,15 @@ test('an answer that may have been taken stays unknown, whatever it is called', 
     assert.equal(explainRefusal(err).action, 'unknown', err.message);
   }
 });
+
+test('a provider\'s rate limit on a send (Conduit\'s -32017, QuickNode\'s -32007) waits: nothing was sent', () => {
+  for (const err of [
+    new RpcError({ code: -32017, message: 'Rate Limit Exceeded. Please get an api key at https://app.conduit.xyz/nodes' }),
+    new RpcError({ code: -32007, message: '50/second request limit reached' }),
+  ]) {
+    const r = explainRefusal(err);
+    assert.equal(r.action, 'wait', err.message);
+    assert.equal(r.code, 'provider-limit');
+    assert.equal(r.retryAfterSec, 2);
+  }
+});
