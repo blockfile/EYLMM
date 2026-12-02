@@ -7,6 +7,7 @@ const { resolvePool } = require('./pool');
 const { POOL_MANAGER, HOOK } = require('../montra/abi');
 const { A } = require('../../test/helpers/montra');
 const { poolWorld, POOL_ID, TOKEN_ADDR, BLOCK0, timeOf } = require('../../test/helpers/pool');
+const { RpcError } = require('../rpc/client');
 const { startMongo } = require('../../test/helpers/mongo');
 
 let mongo;
@@ -103,16 +104,15 @@ test('two swaps in one transaction pair in order, and a transaction whose fees d
   assert.ok(swaps.every((s) => s.ours === false), 'no wallet given: nothing is ours');
 });
 
-test('a range over 10,000 blocks is read in chunks of at most 10,000 blocks', async () => {
+test('a range over 10,000 blocks is read whole, in queries within the indexed 100,000-block limit', async () => {
   const { rpc, poolInfo } = await world({ latest: 30_000 });
   const out = await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: 1, toBlock: 25_000 });
-  assert.deepEqual(out, { swaps: [], cursor: 25_000 });
+  assert.deepEqual(out, { swaps: [], cursor: 25_000, stuck: null });
   const ranges = (address) => rpc.calls.filter((c) => c.method === 'eth_getLogs' && getAddress(c.params[0].address) === address)
     .map((c) => [num(c.params[0].fromBlock), num(c.params[0].toBlock)]);
-  const want = [[1, 10_000], [10_001, 20_000], [20_001, 25_000]];
-  assert.deepEqual(ranges(A.poolManager), want);
-  assert.deepEqual(ranges(A.hook), want);
-  assert.equal(MAX_BLOCKS, 10_000);
+  assert.deepEqual(ranges(A.poolManager), [[1, 25_000]]);
+  assert.deepEqual(ranges(A.hook), [[1, 25_000]]);
+  assert.equal(MAX_BLOCKS, 10_000, 'the window callers ingest at once');
   const q = rpc.calls.find((c) => c.method === 'eth_getLogs').params[0];
   assert.equal(q.topics[1], POOL_ID, 'filtered by the pool id (topic 1)');
 });
@@ -164,6 +164,7 @@ test('a transaction the node does not return yet stops the cursor before its blo
   assert.deepEqual(out.swaps.map((s) => s.txHash), [tx(1)]);
   assert.equal(out.cursor, b);
   assert.equal(await mongo.db.collection('swaps').countDocuments(), 1);
+  assert.deepEqual(out.stuck, { block: b + 1, reason: `the node returned no transaction for ${tx(2)}` });
 });
 
 test('a block time on the log spares the block read', async () => {
@@ -177,7 +178,7 @@ test('a block time on the log spares the block read', async () => {
 
 test('fromBlock past toBlock reads nothing and keeps the cursor', async () => {
   const { rpc, poolInfo } = await world();
-  assert.deepEqual(await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: BLOCK0 + 6, toBlock: BLOCK0 + 5 }), { swaps: [], cursor: BLOCK0 + 5 });
+  assert.deepEqual(await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: BLOCK0 + 6, toBlock: BLOCK0 + 5 }), { swaps: [], cursor: BLOCK0 + 5, stuck: null });
   assert.equal(rpc.calls.length, 0);
 });
 
@@ -230,4 +231,102 @@ test('the same transaction and log index under two poolIds are two corpus rows',
   }
   const rows = await mongo.db.collection('corpus_swaps').find({}).sort({ poolId: 1 }).toArray();
   assert.deepEqual(rows.map((r) => r.poolId), ['0xaa', '0xbb']);
+});
+
+test('swaps at blocks 10,000 and 10,001 (either side of a chunk boundary) come back in order and are stored', async () => {
+  const { rpc, poolInfo } = await world({ logs: [sell(10_001, 0, tx(2)), buy(10_000, 0, tx(1))], from: { [tx(1)]: STRANGER, [tx(2)]: STRANGER }, latest: 20_000 });
+  const out = await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: 1, toBlock: 15_000 });
+  assert.deepEqual(out.swaps.map((s) => [s.blockNumber, s.side]), [[10_000, 'buy'], [10_001, 'sell']]);
+  assert.equal(out.cursor, 15_000);
+  assert.equal(await mongo.db.collection('swaps').countDocuments(), 2);
+});
+
+test('a lookup budget that cuts in a later chunk stops the cursor before the cut block', async () => {
+  const { rpc, poolInfo } = await world({ logs: [buy(10_000, 0, tx(1)), buy(10_001, 0, tx(2))], from: { [tx(1)]: STRANGER, [tx(2)]: STRANGER }, latest: 20_000 });
+  const out = await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: 1, toBlock: 15_000, maxTxLookups: 1 });
+  assert.deepEqual(out.swaps.map((s) => s.blockNumber), [10_000]);
+  assert.equal(out.cursor, 10_000);
+  assert.equal(out.stuck, null, 'a budget cut is not a stuck cursor');
+});
+
+test('a swap with a zero quote amount takes its side from the direction its FeeAccrued implies, for both pairings', async () => {
+  const b = BLOCK0 + 1;
+  // Quote is currency0 (the pool as built): amount0 0 and the token out is zeroForOne, a buy.
+  const first = await world({
+    logs: [feeLog({ block: b, index: 0, hash: tx(1), zeroForOne: true, fee: 1n, protocolPart: 0n }), swapLog({ block: b, index: 1, hash: tx(1), amount0: 0n, amount1: E18 })],
+    from: { [tx(1)]: STRANGER },
+  });
+  const out = await ingestSwaps({ rpc: first.rpc, db: mongo.db, poolInfo: first.poolInfo, fromBlock: b, toBlock: b });
+  assert.deepEqual(out.swaps.map((s) => [s.side, s.feeRaw]), [['buy', '1']]);
+  // Quote is currency1: amount1 0 and the token (currency0) out is oneForZero, a buy again.
+  await mongo.db.collection('swaps').deleteMany({});
+  const second = await world({
+    logs: [feeLog({ block: b, index: 0, hash: tx(2), zeroForOne: false, fee: 2n, protocolPart: 0n }), swapLog({ block: b, index: 1, hash: tx(2), amount0: E18, amount1: 0n })],
+    from: { [tx(2)]: STRANGER },
+  });
+  const flipped = { ...second.poolInfo, quoteIsCurrency0: false };
+  const out2 = await ingestSwaps({ rpc: second.rpc, db: mongo.db, poolInfo: flipped, fromBlock: b, toBlock: b });
+  assert.deepEqual(out2.swaps.map((s) => [s.side, s.feeRaw]), [['buy', '2']]);
+});
+
+test('an item error on a transaction lookup writes nothing for its block, stops the cursor and says why', async () => {
+  const b = BLOCK0 + 1;
+  const { rpc, poolInfo } = await world({ logs: [buy(b, 0, tx(1)), buy(b + 1, 0, tx(2))], from: { [tx(1)]: STRANGER, [tx(2)]: STRANGER } });
+  const inner = rpc.batch;
+  rpc.batch = async (reqs) => (await inner(reqs)).map((r, i) => (reqs[i].method === 'eth_getTransactionByHash' && reqs[i].params[0] === tx(2)
+    ? { error: { code: -32000, message: 'missing trie node' } } : r));
+  const out = await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: b, toBlock: b + 5 });
+  assert.deepEqual(out.swaps.map((s) => s.txHash), [tx(1)]);
+  assert.equal(out.cursor, b);
+  assert.equal(out.stuck.block, b + 1);
+  assert.match(out.stuck.reason, /missing trie node/);
+  assert.equal(await mongo.db.collection('swaps').countDocuments(), 1);
+});
+
+test('a range ingested again looks up no trader for swaps already stored', async () => {
+  const b = BLOCK0 + 1;
+  const { rpc, poolInfo } = await world({ logs: [buy(b, 0, tx(1)), sell(b + 1, 0, tx(2))], from: { [tx(1)]: STRANGER, [tx(2)]: STRANGER } });
+  const first = await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: b, toBlock: b + 1 });
+  assert.equal(lookups(rpc).length, 2);
+  rpc.calls.length = 0;
+  const again = await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: b, toBlock: b + 1 });
+  assert.deepEqual(lookups(rpc), []);
+  assert.deepEqual(again.swaps.map((s) => [s.txHash, s.trader]), first.swaps.map((s) => [s.txHash, s.trader]));
+  assert.equal(await mongo.db.collection('swaps').countDocuments(), 2);
+});
+
+test('the corpus read of stored traders names the poolId: another pool\'s row for the same transaction is not used', async () => {
+  const b = BLOCK0 + 1;
+  const { rpc, poolInfo } = await world({ logs: [buy(b, 0, tx(1))], from: { [tx(1)]: STRANGER } });
+  const opts = { rpc, db: mongo.db, poolInfo, fromBlock: b, toBlock: b, collection: 'corpus_swaps' };
+  await ingestSwaps({ ...opts, extra: { poolId: '0xaa' } });
+  rpc.calls.length = 0;
+  await ingestSwaps({ ...opts, extra: { poolId: '0xaa' } });
+  assert.deepEqual(lookups(rpc), [], 'the same pool: no lookup');
+  await ingestSwaps({ ...opts, extra: { poolId: '0xbb' } });
+  assert.deepEqual(lookups(rpc), [tx(1)], 'another pool: looked up');
+});
+
+test('extra never overwrites a swap\'s own fields, only adds the ones it lacks', async () => {
+  const b = BLOCK0 + 1;
+  const { rpc, poolInfo } = await world({ logs: [buy(b, 0, tx(1))], from: { [tx(1)]: STRANGER } });
+  const out = await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: b, toBlock: b, extra: { txHash: 'x', poolId: 'p' } });
+  assert.equal(out.swaps[0].txHash, tx(1));
+  assert.equal(out.swaps[0].poolId, 'p');
+});
+
+test('an answer of too many logs is split until the node takes it', async () => {
+  const b = BLOCK0 + 1;
+  const logs = Array.from({ length: 6 }, (_, i) => buy(b + i, 0, tx(i + 1)));
+  const from = Object.fromEntries(logs.map((l, i) => [tx(i + 1), STRANGER]));
+  const { rpc, poolInfo } = await world({ logs, from });
+  const inner = rpc.call;
+  rpc.call = async (method, params) => {
+    const found = await inner(method, params);
+    if (method === 'eth_getLogs' && found.length > 3) throw new RpcError({ code: -32602, message: 'query returned more than 3 results: ask for a smaller range' });
+    return found;
+  };
+  const out = await ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: b, toBlock: b + 20 });
+  assert.deepEqual(out.swaps.map((s) => s.txHash), logs.map((_, i) => tx(i + 1)));
+  assert.equal(out.cursor, b + 20);
 });

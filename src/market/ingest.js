@@ -3,6 +3,7 @@ const { toQuantity } = require('ethers');
 const { POOL_MANAGER, HOOK } = require('../montra/abi');
 const { insertSwaps } = require('../db/swaps');
 const { toNum, midFromSqrt } = require('./price');
+const { scanLogs, MAX_BLOCKS_INDEXED } = require('../learn/rpc');
 
 // PoolManager: Swap(bytes32 indexed id, address indexed sender, int128 amount0, int128 amount1,
 //                   uint160 sqrtPriceX96, uint128 liquidity, int24 tick, uint24 fee)
@@ -11,7 +12,7 @@ const { toNum, midFromSqrt } = require('./price');
 // Both ABIs are in src/montra/abis.json.
 const SWAP = POOL_MANAGER.getEvent('Swap');
 const FEE_ACCRUED = HOOK.getEvent('FeeAccrued');
-const MAX_BLOCKS = 10_000; // docs 2192: 10,000 blocks a log query
+const MAX_BLOCKS = 10_000; // the window callers ingest at once (a query may span more: MAX_BLOCKS_INDEXED)
 const BATCH = 50; // docs 2191: at most 50 calls a batch; a bigger one is refused whole
 
 const num = (hex) => Number(BigInt(hex));
@@ -24,14 +25,15 @@ async function batchAll(rpc, requests) {
   return out;
 }
 
-// One event's logs for the pool over [fromBlock, toBlock], at most MAX_BLOCKS blocks a query.
+// One event's logs for the pool over [fromBlock, toBlock]. Montra allows 100,000 blocks for a query
+// naming a contract and an indexed topic, and answers at most 10,000 logs (docs 2192); scanLogs
+// splits a range the node refuses for holding more.
 async function getLogs(rpc, { address, topic, poolId, fromBlock, toBlock }) {
   const out = [];
-  for (let from = fromBlock; from <= toBlock; from += MAX_BLOCKS) {
-    const to = Math.min(toBlock, from + MAX_BLOCKS - 1);
-    const logs = await rpc.call('eth_getLogs', [{ address, topics: [topic, poolId], fromBlock: toQuantity(from), toBlock: toQuantity(to) }]);
-    for (const l of logs || []) if (!l.removed) out.push(l);
-  }
+  await scanLogs(rpc, {
+    address, topics: [topic, poolId], fromBlock, toBlock, maxBlocks: MAX_BLOCKS_INDEXED,
+    onRange: (logs) => { for (const l of logs) if (!l.removed) out.push(l); },
+  });
   return out;
 }
 
@@ -92,7 +94,9 @@ function toSwap(sw, fee, poolInfo) {
     blockNumber: sw.blockNumber,
     blockTime: sw.blockTime,
     trader: null,
-    side: q < 0n ? 'buy' : 'sell', // a buy pays the quote in
+    // A buy pays the quote in: currency0 in when the quote is currency0. The same rule pairs the
+    // swap's fee (zeroForOneOf), so a swap with a zero quote amount gets one side from both.
+    side: zeroForOneOf(sw) === poolInfo.quoteIsCurrency0 ? 'buy' : 'sell',
     quoteRaw: abs(q).toString(),
     tokenRaw: abs(t).toString(),
     quote: toNum(abs(q), poolInfo.quoteDecimals),
@@ -123,15 +127,26 @@ function budgetCut(swaps, maxTxLookups) {
 }
 
 // The trader of each transaction: its `from`, lowercased, by batched eth_getTransactionByHash.
-// A transaction the node does not return (null or an item error) is left out.
+// A transaction the node does not return (null or an item error) is left out; `firstError` says
+// why the first such one was (the item's error message, or that the node returned nothing).
 async function lookupTraders(rpc, hashes) {
   const traders = new Map();
-  if (!hashes.length) return traders;
+  let firstError = null;
+  if (!hashes.length) return { traders, firstError };
   const res = await batchAll(rpc, hashes.map((h) => ({ method: 'eth_getTransactionByHash', params: [h] })));
   res.forEach((r, i) => {
     if (!r.error && r.result && r.result.from) traders.set(hashes[i], String(r.result.from).toLowerCase());
+    else if (firstError === null) firstError = r.error ? String(r.error.message || r.error.code) : `the node returned no transaction for ${hashes[i]}`;
   });
-  return traders;
+  return { traders, firstError };
+}
+
+// The trader already stored for each of these transactions (the corpus read stays on its unique
+// { poolId, txHash, logIndex } index by naming the poolId).
+async function storedTraders(db, collection, extra, hashes) {
+  const filter = { ...(extra.poolId ? { poolId: extra.poolId } : {}), txHash: { $in: hashes } };
+  const rows = hashes.length ? await db.collection(collection).find(filter, { projection: { _id: 0, txHash: 1, trader: 1 } }).toArray() : [];
+  return new Map(rows.filter((r) => typeof r.trader === 'string' && r.trader).map((r) => [r.txHash, r.trader]));
 }
 
 // Block times (unix seconds) for the swaps' blocks: from the log when the node gave it, else one
@@ -154,10 +169,11 @@ async function blockTimes(rpc, swaps) {
 // `collection` ('swaps' by default) with `extra` merged into every document (the corpus passes
 // { poolId }). Returns the swaps written this call (ascending) and the new cursor: the last block whose swaps
 // are all stored. Swaps whose trader is not known yet (past the lookup budget, or a transaction
-// the node did not return) are not written, and the cursor stops before their block.
+// the node did not return) are not written, and the cursor stops before their block: `stuck` is
+// then { block, reason }, else null.
 async function ingestSwaps({ rpc, db, poolInfo, ourAddress = null, fromBlock, toBlock, maxTxLookups = 50, collection = 'swaps', extra = {} }) {
   if (!Number.isInteger(fromBlock) || !Number.isInteger(toBlock)) throw new Error('ingestSwaps needs whole fromBlock and toBlock');
-  if (fromBlock > toBlock) return { swaps: [], cursor: fromBlock - 1 };
+  if (fromBlock > toBlock) return { swaps: [], cursor: fromBlock - 1, stuck: null };
   const range = { poolId: poolInfo.poolId, fromBlock, toBlock };
   const [swapLogs, feeLogs] = await Promise.all([
     getLogs(rpc, { ...range, address: poolInfo.addresses.poolManager, topic: SWAP.topicHash }),
@@ -169,11 +185,16 @@ async function ingestSwaps({ rpc, db, poolInfo, ourAddress = null, fromBlock, to
 
   let cut = budgetCut(all, maxTxLookups);
   let keep = cut === null ? all : all.filter((s) => s.blockNumber < cut);
-  const traders = await lookupTraders(rpc, [...new Set(keep.map((s) => s.txHash))]);
+  const hashes = [...new Set(keep.map((s) => s.txHash))];
+  const traders = await storedTraders(db, collection, extra, hashes);
+  const looked = await lookupTraders(rpc, hashes.filter((h) => !traders.has(h)));
+  for (const [h, t] of looked.traders) traders.set(h, t);
+  let stuck = null;
   const unknown = keep.find((s) => !traders.has(s.txHash));
   if (unknown) {
     cut = unknown.blockNumber;
     keep = keep.filter((s) => s.blockNumber < cut);
+    stuck = { block: cut, reason: looked.firstError };
   }
   const times = await blockTimes(rpc, keep);
   const ours = ourAddress ? String(ourAddress).toLowerCase() : null;
@@ -181,10 +202,10 @@ async function ingestSwaps({ rpc, db, poolInfo, ourAddress = null, fromBlock, to
     s.trader = traders.get(s.txHash);
     s.ours = ours !== null && s.trader === ours;
     s.blockTime = times.get(s.blockNumber);
-    Object.assign(s, extra);
+    for (const [k, v] of Object.entries(extra)) if (!(k in s)) s[k] = v;
   }
   await insertSwaps(db, keep, { collection });
-  return { swaps: keep, cursor: cut === null ? toBlock : cut - 1 };
+  return { swaps: keep, cursor: cut === null ? toBlock : cut - 1, stuck };
 }
 
 module.exports = { ingestSwaps, pairFees, MAX_BLOCKS, SWAP_TOPIC: SWAP.topicHash, FEE_ACCRUED_TOPIC: FEE_ACCRUED.topicHash };
