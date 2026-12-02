@@ -219,11 +219,13 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     // start and peak stay as stored (no roll, no re-baseline), and its loss limits wait: the
     // unsettled send stops every new trade and send meanwhile (step 2's sendsBlocked).
     const holdBaselines = mode === 'live' && (await fundingSendUnsettled());
+    let rb = null;
     if (!holdBaselines) {
       const rolled = rollDay(portfolio, { day: utcDay(nowMs), capitalQuote: val.capitalQuote });
       portfolio = rolled.portfolio;
       if (rolled.closedDay) await upsertDaily(db, mode, rolled.closedDay);
-      portfolio = await rebaseline({ state, mode, portfolio, val, nowMs });
+      rb = await rebaseline({ state, mode, portfolio, val, nowMs });
+      portfolio = rb.portfolio;
     }
     // While a live trade is pending, the wallet already shows what its fill will book when it
     // settles: the stored row keeps its own balances, and only rollDay's fields (and a re-baseline)
@@ -239,6 +241,9 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     lastView = { mode, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, unrealizedQuote: val.unrealizedQuote, realizedQuote: Number(portfolio.realizedQuote) || 0 };
     // Saved before step 11: runFunding books into the stored live row, and must find this one.
     await savePortfolio(db, mode, portfolio);
+    // The flag clears and the status goes out only now the re-baselined row is stored: a crash
+    // before this leaves the flag, and the next tick re-baselines again.
+    if (rb) await rb.commit();
     if (!holdBaselines) await lossLimits({ state, mode, portfolio, val, nowMs });
 
     // 10. The snapshot and the tick event. `effective` and `valuation` are kept for the API.

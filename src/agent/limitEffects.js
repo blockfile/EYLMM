@@ -7,6 +7,7 @@ const { emitStatus, corruptLimitsPause } = require('./commands');
 const { lossEffects, lossTrips } = require('./checkContext');
 const { strategyStateOf } = require('../strategy/versions');
 const { rollbackDueOf } = require('./strategyRuntime');
+const { rebaselineExpired, commandIdsOf } = require('./commandShared');
 
 // What the agent writes itself from its runtime limits, for tick.js: the stored limits re-clamped
 // to the environment at start, the pause or kill a loss limit trips (with the rollback it makes
@@ -69,34 +70,57 @@ function createLimitEffects({ db, config, log, now }) {
   // row there was (commands.js: `modes`). Each row is re-baselined at its own next valuation, here,
   // after rollDay and before the loss limits: its peak (drawdown) and/or day start (daily) become
   // its capital now, so the limit does not trip again on the same numbers. A mode not valued now
-  // keeps its place in the flag until it is; the flag clears once every row is done. Each change
-  // goes on the command's result under `rebaselined.<mode>` and out in a `status` event.
-  // → the portfolio, re-baselined.
+  // keeps its place in the flag until it is, for 24 h from the latest resume (REBASELINE_MAX_AGE_MS):
+  // a kind older than that is dropped, the rows it never reached keeping their old baseline. The
+  // flag clears once every row is done. Each change goes on the results of the commands the flag
+  // stands for (`commandIds`) under `rebaselined.<mode>`, and out in a `status` event.
+  // → { portfolio, commit }: the portfolio, re-baselined, and the async `commit` that clears the
+  // flag, notes the commands and sends the status. The caller runs it once the portfolio is saved:
+  // a crash before that leaves the flag, and the next tick re-baselines again (s1b-44).
   async function rebaseline({ state, mode, portfolio, val, nowMs }) {
     const asked = state.rebaseline || {};
-    const kinds = ['drawdown', 'daily'].filter((k) => asked[k] && Array.isArray(asked[k].modes) && asked[k].modes.includes(mode));
-    if (!kinds.length || !Number.isFinite(val.capitalQuote)) return portfolio;
+    const patch = {};
+    const expired = [];
+    const kinds = [];
+    for (const k of ['drawdown', 'daily']) {
+      const flag = asked[k];
+      if (!flag || !Array.isArray(flag.modes)) continue;
+      if (rebaselineExpired(flag, nowMs)) {
+        patch[`rebaseline.${k}`] = null;
+        expired.push({ kind: k, ids: commandIdsOf(flag), modes: flag.modes });
+      } else if (flag.modes.includes(mode)) kinds.push(k);
+    }
+    const dropExpired = () => {
+      for (const e of expired) {
+        log.warn(`dropped the ${e.kind} re-baseline asked by resume ${e.ids.map((id) => `#${id}`).join(', ')}: ${e.modes.join(', ')} not valued within 24 h of it, so that row keeps its old baseline`);
+      }
+    };
+    const valued = kinds.length && Number.isFinite(val.capitalQuote);
+    if (!valued && !expired.length) return { portfolio, commit: async () => {} };
     const at = new Date(nowMs);
     const out = { ...portfolio };
-    const patch = {};
     const byCommand = new Map();
-    for (const k of kinds) {
-      const field = k === 'drawdown' ? 'peakCapitalQuote' : 'dayStartCapitalQuote';
-      const change = { field, from: portfolio[field], to: val.capitalQuote, at };
-      out[field] = val.capitalQuote;
-      const rest = asked[k].modes.filter((x) => x !== mode);
-      patch[`rebaseline.${k}`] = rest.length ? { ...asked[k], modes: rest } : null;
-      const id = asked[k].commandId;
-      byCommand.set(id, { ...(byCommand.get(id) || {}), [k]: change });
-      log.info(`re-baselined the ${mode} ${field} from ${change.from} to ${change.to} after resume #${id}`);
+    if (valued) {
+      for (const k of kinds) {
+        const field = k === 'drawdown' ? 'peakCapitalQuote' : 'dayStartCapitalQuote';
+        const change = { field, from: portfolio[field], to: val.capitalQuote, at };
+        out[field] = val.capitalQuote;
+        const rest = asked[k].modes.filter((x) => x !== mode);
+        patch[`rebaseline.${k}`] = rest.length ? { ...asked[k], modes: rest } : null;
+        for (const id of commandIdsOf(asked[k])) byCommand.set(id, { ...(byCommand.get(id) || {}), [k]: change });
+      }
     }
-    await patchState(db, patch);
-    for (const [id, changes] of byCommand) {
-      const cmd = await noteCommand(db, id, { [`rebaselined.${mode}`]: changes });
-      const command = cmd ? { id: cmd.id, type: cmd.type, status: cmd.status, result: cmd.result } : { id, rebaselined: { [mode]: changes } };
-      await emitStatus(db, config, { command, reason: 'rebaseline' });
+    async function commit() {
+      dropExpired();
+      await patchState(db, patch);
+      for (const [id, changes] of byCommand) {
+        for (const k of Object.keys(changes)) log.info(`re-baselined the ${mode} ${changes[k].field} from ${changes[k].from} to ${changes[k].to} after resume #${id}`);
+        const cmd = await noteCommand(db, id, { [`rebaselined.${mode}`]: changes });
+        const command = cmd ? { id: cmd.id, type: cmd.type, status: cmd.status, result: cmd.result } : { id, rebaselined: { [mode]: changes } };
+        await emitStatus(db, config, { command, reason: 'rebaseline' });
+      }
     }
-    return out;
+    return { portfolio: out, commit };
   }
 
   return { clampStoredLimits, applyEffects, lossLimits, rebaseline };

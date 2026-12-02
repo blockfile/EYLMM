@@ -7,7 +7,7 @@ The API never trades and never signs anything. Three processes share one MongoDB
 - `server.js` serves this API;
 - `learner.js` measures results, tries changes to the strategy on recorded markets and proposes a better version. It holds no key and never sends. This API shows what it does (`/api/strategy`, `/api/learning`, `/api/performance`) and takes the operator's decision on a proposal.
 
-An operator command is stored, and the agent applies it on its next tick, about 5 seconds later. A request for a learning cycle is the learner's: it starts within about a minute, or once a cycle the learner is already running ends.
+An operator command is stored, and the agent applies it on its next tick, about 5 seconds later. A command posted a moment after another waits up to 2 seconds for it when the earlier one is not visible yet, so commands are applied in the order they were made. A request for a learning cycle is the learner's: it starts within about a minute, or once a cycle the learner is already running ends.
 
 - **Base URL.** Wherever `server.js` runs (default port `3200`), usually behind nginx. Every path below starts with `/api`.
 - **Format.** JSON in and out (`content-type: application/json`), UTF-8.
@@ -1840,6 +1840,8 @@ Body `{}`, or `{ "confirm": "resume-after-kill" }`.
   - nothing is re-baselined for a pause that was not in force.
 
   Each confirmed resume after a kill therefore allows a further `maxDrawdownPct` of loss.
+
+  A row not valued within 24 hours of the resume keeps its old baseline: the request is dropped, with a warning in the agent's log. A second resume before the first is done joins the first's request, and both commands get `rebaselined`; the 24 hours count from the later resume. The agent sends the `status` event, and clears the request, only after it has stored the re-baselined row.
 
 The command's `result` lists what was cleared (`cleared`) and which baselines were asked for (`rebaseline`: `"drawdown"` and/or `"daily"`). When the agent has done it, it adds `rebaselined`, per mode, with the field's old and new value, and sends a `status` event with `reason` `"rebaseline"`. Here is the command as `GET /api/operator/commands` shows it:
 

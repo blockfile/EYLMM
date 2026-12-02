@@ -198,7 +198,7 @@ test('kill holds until resume confirms it: a plain resume is rejected and change
   // Clearing a kill re-baselines the drawdown peak at the next valuation, so it does not come straight back.
   assert.deepEqual(confirmed.result, { cleared: ['kill'], rebaseline: ['drawdown'] });
   // Each portfolio row there is, at its own next valuation.
-  assert.deepEqual((await getState(db, config)).rebaseline, { drawdown: { commandId: confirmed.id, at: new Date(NOW), modes: ['paper', 'live'] } });
+  assert.deepEqual((await getState(db, config)).rebaseline, { drawdown: { commandIds: [confirmed.id], at: new Date(NOW), modes: ['paper', 'live'] } });
   assert.equal((await getState(db, config)).kill, null);
 });
 
@@ -302,10 +302,10 @@ test('a resume that clears the daily-loss pause asks for the day start to be re-
   await patchState(db, { 'pauses.daily_loss': { reason: 'the daily loss limit was reached', at: new Date(NOW), until: new Date(NOW + 3600_000) } });
   const [r] = await run(config, ['resume', {}]);
   assert.deepEqual(r.result, { cleared: ['daily_loss'], rebaseline: ['daily'] });
-  assert.deepEqual((await getState(db, config)).rebaseline, { daily: { commandId: r.id, at: new Date(NOW), modes: ['paper'] } });
+  assert.deepEqual((await getState(db, config)).rebaseline, { daily: { commandIds: [r.id], at: new Date(NOW), modes: ['paper'] } });
   const [plain] = await run(config, ['pause', { reason: 'x' }], ['resume', {}]).then((x) => x.slice(1));
   assert.deepEqual(plain.result, { cleared: ['operator'] });
-  assert.deepEqual((await getState(db, config)).rebaseline, { daily: { commandId: r.id, at: new Date(NOW), modes: ['paper'] } }, 'unchanged');
+  assert.deepEqual((await getState(db, config)).rebaseline, { daily: { commandIds: [r.id], at: new Date(NOW), modes: ['paper'] } }, 'unchanged');
 });
 
 test('a resume counts only pauses still in force: one whose time is up is nulled silently, never listed as cleared, never re-baselined', async () => {
@@ -330,6 +330,45 @@ test('with no portfolio row yet there is nothing to re-baseline: the first valua
   const [r] = await run(config, ['resume', { confirm: 'resume-after-kill' }]);
   assert.deepEqual(r.result, { cleared: ['kill'] });
   assert.equal((await getState(db, config)).rebaseline, undefined);
+});
+
+test('a second resume merges into the flag already there: both ids, the union of the modes, the later time', async () => {
+  const config = liveConfig();
+  await getState(db, config);
+  await seedRow('paper');
+  await patchState(db, { 'pauses.daily_loss': { reason: 'the daily loss limit was reached', at: new Date(NOW), until: new Date(NOW + 3600_000) } });
+  const [first] = await run(config, ['resume', {}]);
+  await seedRow('live');
+  const later = NOW + 3600_000;
+  await patchState(db, { 'pauses.daily_loss': { reason: 'the daily loss limit was reached', at: new Date(NOW), until: new Date(later + 3600_000) } });
+  await insertCommand(db, { type: 'resume', body: {}, by: 'ab12cd34' });
+  const [second] = await applyCommands({ db, config, nowMs: later });
+  assert.deepEqual((await getState(db, config)).rebaseline, { daily: { commandIds: [first.id, second.id], at: new Date(later), modes: ['paper', 'live'] } });
+});
+
+test('a resume merges into a flag of the old shape (one commandId), and leaves an expired flag behind', async () => {
+  const config = liveConfig();
+  await getState(db, config);
+  await seedRow('paper');
+  const flag = (at, commandId) => ({ 'rebaseline.daily': { commandId, at, modes: ['live'] } });
+  await patchState(db, { ...flag(new Date(NOW - 1000), 41), 'pauses.daily_loss': { reason: 'x', at: new Date(NOW), until: new Date(NOW + 3600_000) } });
+  const [r] = await run(config, ['resume', {}]);
+  assert.deepEqual((await getState(db, config)).rebaseline.daily, { commandIds: [41, r.id], at: new Date(NOW), modes: ['live', 'paper'] });
+  await patchState(db, { ...flag(new Date(NOW - 25 * 3600_000), 42), 'pauses.daily_loss': { reason: 'x', at: new Date(NOW), until: new Date(NOW + 3600_000) } });
+  const [r2] = await run(config, ['resume', {}]);
+  assert.deepEqual((await getState(db, config)).rebaseline.daily, { commandIds: [r2.id], at: new Date(NOW), modes: ['paper'] }, 'a flag past its 24 h is not revived');
+});
+
+test('a reason is trimmed before its length is checked: 150 characters and 60 trailing spaces are accepted, trimmed', () => {
+  const config = liveConfig();
+  const reason = `${'x'.repeat(150)}${' '.repeat(60)}`;
+  const trimmed = 'x'.repeat(150);
+  assert.deepEqual(validateCommand('pause', { reason }, config), { ok: true, body: { reason: trimmed } });
+  assert.deepEqual(validateCommand('kill', { reason }, config), { ok: true, body: { reason: trimmed } });
+  assert.deepEqual(validateCommand('strategy_reject', { versionId: 'v1.3', reason }, config), { ok: true, body: { versionId: 'v1.3', reason: trimmed } });
+  assert.deepEqual(validateCommand('trade_settle', { tradeId: 1, amountOutRaw: '100', reason }, config), { ok: true, body: { tradeId: 1, amountOutRaw: '100', reason: trimmed } });
+  assert.equal(validateCommand('pause', { reason: `${'x'.repeat(201)}  ` }, config).code, 'bad_request', 'still over 200 once trimmed');
+  assert.equal(validateCommand('kill', { reason: ' '.repeat(10) }, config).code, 'bad_request');
 });
 
 test('validateCommand limits: Object.prototype names, an empty body and bad values are all 400, never an empty or polluted command', () => {

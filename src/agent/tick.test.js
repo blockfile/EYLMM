@@ -15,7 +15,8 @@ const { getState, patchState } = require('../db/state');
 const { insertDecision } = require('../db/decisions');
 const { insertTrade } = require('../db/trades');
 const { getPortfolio, savePortfolio } = require('../db/portfolio');
-const { insertCommand, listCommands } = require('../db/commands');
+const { insertCommand, listCommands, finishCommand } = require('../db/commands');
+const { applyCommands } = require('./commands');
 const { insertFunding } = require('../db/funding');
 const { nextSeq } = require('../db/counters');
 const { liveSwap, STUCK_AFTER } = require('../exec/live');
@@ -880,6 +881,113 @@ test('a live row killed by its drawdown is re-baselined at its own next valuatio
   const status = (await db.collection('events').find({ type: 'status' }).toArray()).filter((e) => e.data.reason === 'rebaseline');
   assert.equal(status.length, 1);
   assert.equal(status[0].data.command.result.rebaselined.live.drawdown.to, 1000);
+});
+
+// s1b-44: the flag is cleared and its status sent only once the re-baselined row is saved.
+test('a re-baseline whose row could not be saved keeps its flag: the next tick re-baselines and clears it', async () => {
+  let failNext = false;
+  const agentDb = dbOverriding('portfolio', 'replaceOne', async (call, args) => {
+    if (failNext) { failNext = false; throw new Error('portfolio write failed'); }
+    return call(...args);
+  });
+  const a = await agentFor({ agentDb });
+  await lock(a);
+  await seedPaper({ dayStartCapitalQuote: 1000, peakCapitalQuote: 1250 });
+  await a.agent.tick();
+  assert.equal((await getState(db, a.config)).kill.by, 'agent');
+  const cmd = await insertCommand(db, { type: 'resume', body: { confirm: 'resume-after-kill' }, by: 'ab12cd34' });
+  a.clock.advance(5000);
+  failNext = true;
+  await assert.rejects(a.agent.tick(), /portfolio write failed/);
+  let state = await getState(db, a.config);
+  assert.deepEqual(state.rebaseline.drawdown.modes, ['paper'], 'the flag is still there');
+  assert.deepEqual(state.rebaseline.drawdown.commandIds, [cmd.id]);
+  assert.equal((await getPortfolio(db, 'paper')).peakCapitalQuote, 1250, 'the old row was kept');
+  assert.equal((await listCommands(db, { limit: 1 }))[0].result.rebaselined, undefined, 'no note yet');
+  assert.equal((await db.collection('events').find({ type: 'status' }).toArray()).filter((e) => e.data.reason === 'rebaseline').length, 0);
+
+  a.clock.advance(5000);
+  await a.agent.tick();
+  state = await getState(db, a.config);
+  assert.equal(state.rebaseline.drawdown, null);
+  assert.equal(state.kill, null);
+  assert.equal((await getPortfolio(db, 'paper')).peakCapitalQuote, 1000);
+  assert.equal((await listCommands(db, { limit: 1 }))[0].result.rebaselined.paper.drawdown.to, 1000);
+});
+
+// s1b-46: a mode not valued within 24 h of the resume keeps its old baseline.
+test('a re-baseline flag 25 h old is dropped with a warning, and no re-baseline is applied', async () => {
+  const a = await agentFor();
+  await lock(a);
+  await seedPaper({ dayStartCapitalQuote: 1000, peakCapitalQuote: 1100 });
+  const cmd = await insertCommand(db, { type: 'resume', body: {}, by: 'ab12cd34' });
+  await patchState(db, { 'rebaseline.drawdown': { commandIds: [cmd.id], at: new Date(a.clock.now() - 25 * 3_600_000), modes: ['paper', 'live'] } });
+  await a.agent.tick();
+  const state = await getState(db, a.config);
+  assert.equal(state.rebaseline.drawdown, null, 'cleared');
+  assert.equal((await getPortfolio(db, 'paper')).peakCapitalQuote, 1100, 'the old baseline stays');
+  const warn = a.log.lines.find((l) => l.level === 'warn' && /re-baseline/.test(l.message));
+  assert.ok(warn, 'warned');
+  assert.match(warn.message, new RegExp(`#${cmd.id}`));
+  assert.match(warn.message, /paper, live/);
+  assert.equal((await db.collection('events').find({ type: 'status' }).toArray()).filter((e) => e.data.reason === 'rebaseline').length, 0, 'nothing was re-baselined');
+});
+
+test('a flag just under 24 h old is still applied', async () => {
+  const a = await agentFor();
+  await lock(a);
+  await seedPaper({ dayStartCapitalQuote: 1000, peakCapitalQuote: 1100 });
+  await patchState(db, { 'rebaseline.drawdown': { commandIds: [999], at: new Date(a.clock.now() - 23 * 3_600_000), modes: ['paper'] } });
+  await a.agent.tick();
+  assert.equal((await getPortfolio(db, 'paper')).peakCapitalQuote, 1000);
+  assert.equal((await getState(db, a.config)).rebaseline.drawdown, null);
+});
+
+// s1b-47: two resumes before the next valuation are both noted.
+test('two confirmed resumes before the next valuation: both commands carry rebaselined.paper', async () => {
+  const a = await agentFor();
+  await lock(a);
+  await seedPaper({ dayStartCapitalQuote: 1000, peakCapitalQuote: 1250 });
+  await a.agent.tick();
+  assert.equal((await getState(db, a.config)).kill.by, 'agent');
+  const first = await insertCommand(db, { type: 'resume', body: { confirm: 'resume-after-kill' }, by: 'ab12cd34' });
+  await applyCommands({ db, config: a.config, nowMs: a.clock.now() });
+  await patchState(db, { kill: { reason: 'again', at: new Date(a.clock.now()), by: 'agent' } });
+  const second = await insertCommand(db, { type: 'resume', body: { confirm: 'resume-after-kill' }, by: 'ab12cd34' });
+  a.clock.advance(5000);
+  await a.agent.tick();
+  const state = await getState(db, a.config);
+  assert.equal(state.rebaseline.drawdown, null);
+  const rows = (await listCommands(db, { limit: 10 })).filter((c) => [first.id, second.id].includes(c.id));
+  assert.equal(rows.length, 2);
+  for (const row of rows) assert.equal(row.result.rebaselined.paper.drawdown.to, 1000, `command ${row.id}`);
+});
+
+// Task 4's hold: while a live funding send is unsettled the row is kept as stored and nothing is
+// re-baselined, so the flag stays and no note is made until a tick that is not held.
+test('while a live funding send is unsettled the re-baseline waits, flag and note both, and happens once it settles', async () => {
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner }, switches: { swaps: true, funding: false } });
+  a.world.setHype(trading.address, 1000n * E18);
+  await savePortfolio(db, 'live', { ...newPortfolio({ startQuoteRaw: 1000n * E18, day: '2026-12-01' }), dayStartCapitalQuote: 1000, peakCapitalQuote: 1100 });
+  const cmd = await insertCommand(db, { type: 'resume', body: {}, by: 'ab12cd34' });
+  await finishCommand(db, cmd.id, { status: 'applied', result: { cleared: ['kill'], rebaseline: ['drawdown'] } });
+  await patchState(db, { 'rebaseline.drawdown': { commandIds: [cmd.id], at: new Date(a.clock.now()), modes: ['live'] } });
+  const raw = await fee.signTransaction({ type: 2, chainId: 99901, nonce: 0, to: W.owner, value: 1n, data: '0x', gasLimit: 21000n, maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 0n });
+  await createSendsRepo(db).recordSend({ cycleId: 'funding:1', leg: 'collect', step: 'collect', status: 'sent', raw, hash: keccak256(raw), nonce: 0, dryRun: false, from: fee.address });
+  await lock(a);
+  await a.agent.tick();
+  let state = await getState(db, a.config);
+  assert.deepEqual(state.rebaseline.drawdown.modes, ['live'], 'the flag waits');
+  assert.equal((await getPortfolio(db, 'live')).peakCapitalQuote, 1100);
+  assert.equal((await listCommands(db, { limit: 1 }))[0].result.rebaselined, undefined, 'no note');
+
+  await db.collection('sends').deleteMany({ cycle_id: 'funding:1' });
+  a.clock.advance(5000);
+  await a.agent.tick();
+  state = await getState(db, a.config);
+  assert.equal(state.rebaseline.drawdown, null);
+  assert.equal((await getPortfolio(db, 'live')).peakCapitalQuote, 1000);
+  assert.equal((await listCommands(db, { limit: 1 }))[0].result.rebaselined.live.drawdown.to, 1000);
 });
 
 test('start() applies commands queued while the agent was down before recovery: a queued kill means nothing is re-sent', async () => {

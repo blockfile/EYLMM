@@ -6,7 +6,7 @@ const { latestSnapshot } = require('../db/market');
 const { getPortfolio } = require('../db/portfolio');
 const { setVersionStatus } = require('../strategy/versions');
 const { limitBounds, limitKindError, clampLimits, isPlainObject } = require('../risk/limits');
-const { STRATEGY_TYPES, LEARNER_TYPES, rawOf, refuse, actor } = require('./commandShared');
+const { STRATEGY_TYPES, LEARNER_TYPES, rawOf, refuse, actor, rebaselineExpired, commandIdsOf } = require('./commandShared');
 const { replayOf, keepRollbackDue, planStrategy, rollbackTargetOf, strategyContext } = require('./strategyCommands');
 const { settleRefusal, settleContext, settleOutcome } = require('./settleCommands');
 
@@ -62,10 +62,12 @@ const onlyKeys = (body, keys) => Object.keys(body).find((k) => !keys.includes(k)
 const isVersionId = (x) => typeof x === 'string' && VERSION_ID.test(x);
 const needVersionId = (key) => bad(`${key}: a version id like "v1.3" is required`);
 
-// A reason: a non-empty string of at most REASON_MAX characters. → what is wrong with it, or null.
+// A reason: a non-empty string of at most REASON_MAX characters once trimmed (the length checked is
+// the stored one). → what is wrong with it, or null.
 function reasonError(r) {
-  if (typeof r !== 'string' || !r.trim()) return 'reason: a non-empty string is required';
-  if (r.length > REASON_MAX) return `reason: at most ${REASON_MAX} characters`;
+  const t = typeof r === 'string' ? r.trim() : '';
+  if (!t) return 'reason: a non-empty string is required';
+  if (t.length > REASON_MAX) return `reason: at most ${REASON_MAX} characters`;
   return null;
 }
 
@@ -107,8 +109,8 @@ function validateCommand(type, body, config) {
     case 'kill': {
       const extra = onlyKeys(b, ['reason']);
       if (extra) return bad(`unknown field "${extra}"`);
-      if (typeof b.reason !== 'string' || !b.reason.trim()) return bad('reason: a non-empty string is required');
-      if (b.reason.length > REASON_MAX) return bad(`reason: at most ${REASON_MAX} characters`);
+      const why = reasonError(b.reason);
+      if (why) return bad(why);
       return { ok: true, body: { reason: b.reason.trim() } };
     }
     case 'resume': {
@@ -250,17 +252,24 @@ function planCommand(cmd, { state, config, nowMs, portfolioModes = [], versions 
       // resume therefore allows a further MAX_DRAWDOWN_PCT, and the tick records the old and new
       // values on this command. A row made later is seeded at its first valuation anyway.
       const rebaseline = [];
-      const flag = { commandId: cmd.id, at, modes: [...portfolioModes] };
+      // A resume merges into a flag already waiting (s1b-47): its ids and its modes stay, and the
+      // 24 h limit counts from this resume. A flag already past the limit is left behind, not revived.
+      const flagFor = (kind) => {
+        const old = state.rebaseline && state.rebaseline[kind];
+        const live = old && Array.isArray(old.modes) && !rebaselineExpired(old, nowMs) ? old : null;
+        const ids = live ? commandIdsOf(live) : [];
+        return { commandIds: [...ids.filter((id) => id !== cmd.id), cmd.id], at, modes: [...new Set([...(live ? live.modes : []), ...portfolioModes])] };
+      };
       if (portfolioModes.length && cleared.includes('daily_loss')) {
         rebaseline.push('daily');
-        patch['rebaseline.daily'] = flag;
+        patch['rebaseline.daily'] = flagFor('daily');
       }
       if (state.kill) {
         patch.kill = null;
         cleared.push('kill');
         if (portfolioModes.length) {
           rebaseline.push('drawdown');
-          patch['rebaseline.drawdown'] = flag;
+          patch['rebaseline.drawdown'] = flagFor('drawdown');
         }
       }
       return { patch, result: rebaseline.length ? { cleared, rebaseline } : { cleared } };
@@ -342,7 +351,9 @@ async function emitLearning(db, { reason, versionId = null, cycleId = null, deta
 // { result } or { reject } (settleOutcome). Without a settleTrade such a command stays pending.
 async function applyCommands({ db, config, nowMs, settleTrade = null, log = null }) {
   const done = [];
-  const pending = await pendingCommands(db, { excludeTypes: LEARNER_TYPES });
+  // A command posted a moment after another can be visible before it: one whose lower id is not
+  // there yet waits for it, up to 2 s (pendingCommands).
+  const pending = await pendingCommands(db, { excludeTypes: LEARNER_TYPES, holdGapMs: 2000, nowMs });
   if (!pending.length) return done;
   const portfolioModes = [];
   for (const mode of ['paper', 'live']) if (await getPortfolio(db, mode)) portfolioModes.push(mode);
