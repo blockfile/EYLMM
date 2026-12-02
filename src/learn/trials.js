@@ -184,6 +184,19 @@ function keptNoTarget(version, fromMs, untilMs) {
 
 // `log` (optional) gets the warning for a rollback with no target the agent would accept.
 // → [{ type, body, commandId, evidence }], one per command queued on this check.
+// Whether the learner's last activation of `versionId` was refused by the agent running now: after
+// `startedAt`, its last start. A state with no start time counts every refusal.
+// The probations already warned about with no shadow row (`${activeId}:${untilMs}`): warned once.
+const warnedNoShadow = new Set();
+
+async function refusedSinceStart(db, versionId, startedAt) {
+  const [last] = await db.collection('commands').find({ type: 'strategy_activate', by: 'learner', 'body.versionId': versionId, status: { $ne: 'pending' } })
+    .sort({ id: -1 }).limit(1).toArray();
+  if (!last || last.status !== 'rejected') return false;
+  const since = startedAt ? new Date(startedAt).getTime() : -Infinity;
+  return !(new Date(last.appliedAt).getTime() < since);
+}
+
 async function checkTrials({ db, config, nowMs, log = null }) {
   const state = await stateForLearner(db);
   if (!state) return [];
@@ -239,11 +252,15 @@ async function checkTrials({ db, config, nowMs, log = null }) {
   // every later check would queue it again; it waits for the operator instead. Nor while a stored
   // limit is corrupt (final review of stage 2.1, item 4): the agent is paused, so the new version's
   // probation would run with both rows paused and later pass unjudged, skipping the safety net.
+  // Nor one the running agent has already refused (final review M9: its own LEARN_AUTO_ALLOWED may
+  // be off while this process's is on, and each check would queue it again): after the agent's next
+  // start (state.startedAt; its environment may have changed) it is tried once more.
   if (limitsOk && L.autoAllowed && state.switches && state.switches.learning === true) {
     const active = await getVersion(db, s.activeId);
     const ranges = await agentRanges(db, config, state);
     for (const v of await versionsWithStatus(db, ['proposed'])) {
       if (!active || isQueued(['strategy_activate'], v._id)) continue;
+      if (await refusedSinceStart(db, v._id, state.startedAt)) continue;
       if (switchesSideOn(active.params, v.params)) continue;
       if (v.parentId !== s.activeId || !checkVersionParams(v, ranges).ok) continue;
       await queue('strategy_activate', { versionId: v._id });
@@ -271,6 +288,14 @@ async function checkTrials({ db, config, nowMs, log = null }) {
     const active = await getVersion(db, s.activeId);
     const kept = keptNoTarget(active, fromMs, untilMs);
     const cmp = kept || (await compareRows({ db, config, state, shadowVersion: previous, mainVersion: active, startedAt: s.shadowStartedAt, fromMs, toMs: untilMs }));
+    // No comparison: the shadow row is not the previous version's trial (final review M10: it could
+    // not load as the shadow, after a narrowed LEARN_RANGE_*), so there is nothing to judge, and the
+    // probation waits for the operator. Said once per probation (per learner process).
+    const key = `${s.activeId}:${untilMs}`;
+    if (!cmp && log && !warnedNoShadow.has(key)) {
+      warnedNoShadow.add(key);
+      log.warn(`the probation of ${s.activeId} ended at ${new Date(untilMs).toISOString()}, but there is no shadow row of ${s.probation.previousId} from this trial (or no pool or row known yet) to judge it on: nothing is queued; the operator passes or rolls it back`);
+    }
     if (cmp) {
       const lead = cmp.shadow.score - cmp.main.score;
       let command;

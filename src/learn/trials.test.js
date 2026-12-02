@@ -438,3 +438,42 @@ test('without a state document, or with nothing on trial, there is nothing to ch
   assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 100 * HOUR }), []);
   assert.equal(await db.collection('commands').countDocuments(), 0);
 });
+
+// M9 (final review): with LEARN_AUTO_ALLOWED on in the learner and off in the agent, the agent
+// refuses the activation (not_allowed_by_env) and the learner queued it again every minute. Once
+// the agent running now has refused a version's activation, the learner leaves it to the operator;
+// after the agent restarts (its environment may have changed) it is tried once more.
+test('M9: an activation the running agent refused is not queued again; after the agent restarts it is, once', async () => {
+  const { finishCommand } = require('../db/commands');
+  const config = testConfig({ LEARN_AUTO_ALLOWED: 'true' });
+  await versions(config);
+  await setVersionStatus(db, 'v1.1', 'proposed');
+  await patchState(db, { 'switches.learning': true, startedAt: new Date(Date.now() - HOUR) });
+  const [first] = await checkTrials({ db, config, nowMs: T0 });
+  assert.deepEqual([first.type, first.body], ['strategy_activate', { versionId: 'v1.1' }]);
+  const [cmd] = await db.collection('commands').find().toArray();
+  await finishCommand(db, cmd.id, { status: 'rejected', result: { code: 'not_allowed_by_env', message: 'auto activation needs LEARN_AUTO_ALLOWED=true' } });
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 60_000 }), [], 'refused by the agent running now');
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 120_000 }), []);
+  assert.equal(await db.collection('commands').countDocuments(), 1);
+  await patchState(db, { startedAt: new Date(Date.now() + 1000) }); // the agent restarted since
+  const again = await checkTrials({ db, config, nowMs: T0 + 180_000 });
+  assert.deepEqual(again.map((a) => [a.type, a.body]), [['strategy_activate', { versionId: 'v1.1' }]]);
+});
+
+// M10 (final review): a probation whose previous version cannot run as the shadow (a narrowed
+// LEARN_RANGE_*, say) has no shadow row, so no comparison, and waited for the operator in silence.
+test('M10: a probation past its end with no shadow row warns once, and waits for the operator', async () => {
+  const config = testConfig();
+  await probation(config, { paper: [100n, 80n], shadow: [100n, 110n] });
+  await db.collection('portfolio').deleteOne({ _id: 'shadow' });
+  const log = quietLog();
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 48 * HOUR - 60_000, log }), []);
+  assert.equal(log.lines.filter((l) => l.level === 'warn').length, 0, 'not before its end');
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 48 * HOUR, log }), []);
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 48 * HOUR + 60_000, log }), []);
+  const warned = log.lines.filter((l) => l.level === 'warn').map((l) => l.message);
+  assert.equal(warned.length, 1, 'once');
+  assert.match(warned[0], /probation of v1\.1 ended .* no shadow row of v1\.0 .*the operator passes or rolls it back/);
+  assert.equal(await db.collection('commands').countDocuments(), 0);
+});
