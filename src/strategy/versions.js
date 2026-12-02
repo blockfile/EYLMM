@@ -125,6 +125,19 @@ function checkVersionParams(version, ranges) {
   }
 }
 
+// The one rule for "the agent accepts this rollback target" (strategy_rollback's planner and the
+// probation-end check): it exists, is not the active version, was active before, and passes the
+// agent's ranges (checkVersionParams). `id` only names a missing target in the message.
+// → null, or { code, message } with the code unknown_version, already_active, never_active or
+// invalid_params.
+function rollbackRefusal(target, activeId, ranges, id = null) {
+  if (!target) return { code: 'unknown_version', message: `there is no version ${id}` };
+  if (target._id === activeId) return { code: 'already_active', message: `${target._id} is the active version` };
+  if (!target.activatedAt) return { code: 'never_active', message: `${target._id} was never active: a rollback only returns to settings that were active before` };
+  const check = checkVersionParams(target, ranges);
+  return check.ok ? null : { code: 'invalid_params', message: `${target._id} fails the agent's ranges: ${check.errors.join('; ')}` };
+}
+
 // A cycle's winner, as a `candidate` with the next label. The params must pass validateParams
 // against baselineRanges; nothing is written (and no number used) otherwise.
 async function insertCandidate(db, { config, params, parentId, cycleId = null, changes = [], evidence = {}, explanation = null } = {}) {
@@ -195,6 +208,13 @@ async function versionsWithStatus(db, statuses) {
   return coll(db).find({ status: { $in: statuses } }).sort({ seq: -1 }).toArray();
 }
 
+// The version retired last (the latest retiredAt, then the highest seq), leaving out `excludeId`
+// (the active version). → the document, or null.
+async function latestRetired(db, excludeId) {
+  const [v] = await coll(db).find({ status: 'retired', _id: { $ne: excludeId } }).sort({ retiredAt: -1, seq: -1 }).limit(1).toArray();
+  return v || null;
+}
+
 // The agent's strategy pointers. Stage 1 state documents lack them: every reader goes through here.
 function strategyStateOf(state) {
   const s = (state && state.strategy) || {};
@@ -207,6 +227,6 @@ function strategyStateOf(state) {
 }
 
 module.exports = {
-  ensureBaseline, baselineRanges, rangesAround, agentRanges, learnerRanges, learnRangesOf, checkVersionParams, getVersion, getVersions, insertCandidate,
+  ensureBaseline, baselineRanges, rangesAround, agentRanges, learnerRanges, learnRangesOf, checkVersionParams, rollbackRefusal, latestRetired, getVersion, getVersions, insertCandidate,
   setVersionStatus, versionsPage, versionsWithStatus, strategyStateOf, BASELINE_ID, STATUSES,
 };

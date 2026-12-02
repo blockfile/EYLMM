@@ -12,7 +12,7 @@ const { getPortfolio } = require('../db/portfolio');
 const { utcDay } = require('../exec/portfolio');
 const { big, toNum } = require('../market/price');
 const { switchesSideOn } = require('../strategy/params');
-const { getVersion, versionsWithStatus, strategyStateOf, agentRanges, checkVersionParams, BASELINE_ID } = require('../strategy/versions');
+const { getVersion, versionsWithStatus, strategyStateOf, agentRanges, checkVersionParams, rollbackRefusal, BASELINE_ID } = require('../strategy/versions');
 const { scoreOf } = require('./replay/run');
 const { stateForLearner, noteVersionEvidence, trialFills, midPoints, lossLimitBlocked, liveInWindow } = require('../db/learning');
 const { corruptLimitKeys, runtimeLimitsOf } = require('../risk/limits');
@@ -161,7 +161,7 @@ async function compareRows({ db, config, state, shadowVersion, mainVersion, star
 // which the agent's ranges are built around. → { toId, note } (note: why not the previous one), or
 // { toId: null, why } when the agent would accept neither.
 function rollbackTarget({ previous, v1, activeId, ranges }) {
-  const accepts = (v) => Boolean(v && v.activatedAt) && v._id !== activeId && checkVersionParams(v, ranges).ok;
+  const accepts = (v) => !rollbackRefusal(v, activeId, ranges);
   if (accepts(previous)) return { toId: previous._id, note: null };
   if (accepts(v1)) return { toId: BASELINE_ID, note: `${previous._id} fails the agent's ranges, so the rollback is to ${BASELINE_ID}` };
   return {

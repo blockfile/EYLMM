@@ -1,5 +1,5 @@
 'use strict';
-const { getVersions, versionsWithStatus, strategyStateOf, rangesAround, checkVersionParams, BASELINE_ID } = require('../strategy/versions');
+const { getVersions, versionsWithStatus, strategyStateOf, rangesAround, checkVersionParams, rollbackRefusal, BASELINE_ID } = require('../strategy/versions');
 const { switchesSideOn } = require('../strategy/params');
 const { STRATEGY_TYPES, refuse, actor } = require('./commandShared');
 
@@ -106,11 +106,8 @@ function planRollback(st, versions, body, by, at, ranges) {
   const toId = body.toId || rollbackTargetOf(st, versions.values());
   if (!toId) return refuse('no_rollback_target', 'there is no version to roll back to: no other version was active before');
   const target = versions.get(toId);
-  if (!target) return refuse('unknown_version', `there is no version ${toId}`);
-  if (toId === st.activeId) return refuse('already_active', `${toId} is the active version`);
-  if (!target.activatedAt) return refuse('never_active', `${toId} was never active: a rollback only returns to settings that were active before`);
-  const invalid = invalidParams(target, ranges);
-  if (invalid) return invalid;
+  const refusal = rollbackRefusal(target, st.activeId, ranges, toId);
+  if (refusal) return refuse(refusal.code, refusal.message);
   const reason = body.reason || null;
   const writes = [];
   const current = versions.get(st.activeId);

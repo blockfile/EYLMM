@@ -7,7 +7,7 @@ const { baselineParams, withParam, rangesFor, validateParams } = require('./para
 const { getState, patchState } = require('../db/state');
 const {
   ensureBaseline, getVersion, getVersions, insertCandidate, setVersionStatus,
-  versionsPage, versionsWithStatus, strategyStateOf, baselineRanges, agentRanges, learnerRanges, learnRangesOf, BASELINE_ID, STATUSES,
+  versionsPage, versionsWithStatus, strategyStateOf, baselineRanges, agentRanges, learnerRanges, learnRangesOf, rollbackRefusal, latestRetired, BASELINE_ID, STATUSES,
 } = require('./versions');
 
 const config = loadConfig({ MONGODB_URI: 'mongodb://x', PAPER_START_QUOTE: '1000', MIN_TRADE_QUOTE: '5', TOKEN: '0x7a11000000000000000000000000000000007a11', EDGE_BPS: '60' });
@@ -394,4 +394,38 @@ test('setVersionStatus: extra.at must be a valid Date', async () => {
   await assert.rejects(setVersionStatus(db, v._id, 'shadow', { at: new Date(NaN) }), /setVersionStatus: at must be a valid Date/);
   const at = new Date('2026-12-01T00:00:00Z');
   assert.deepEqual((await setVersionStatus(db, v._id, 'shadow', { at })).statusAt, at);
+});
+
+test('rollbackRefusal: null for a target the agent accepts, else one code per rule', async () => {
+  await ensureBaseline(db, config);
+  const ranges = await baselineRanges(db, config);
+  const old = await candidate();
+  await setVersionStatus(db, old._id, 'active');
+  await setVersionStatus(db, old._id, 'retired'); // was active before
+  const accepted = await getVersion(db, old._id);
+  assert.equal(rollbackRefusal(accepted, 'v1.0', ranges), null);
+  assert.equal(rollbackRefusal(null, 'v1.0', ranges).code, 'unknown_version');
+  assert.match(rollbackRefusal(undefined, 'v1.0', ranges, 'v1.7').message, /there is no version v1\.7/);
+  assert.equal(rollbackRefusal(accepted, accepted._id, ranges).code, 'already_active');
+  const never = await candidate();
+  assert.equal(rollbackRefusal(never, 'v1.0', ranges).code, 'never_active');
+  const bad = { ...accepted, params: { ...accepted.params, edgeBps: 5 } }; // under the 10 bps floor
+  const refusal = rollbackRefusal(bad, 'v1.0', ranges);
+  assert.equal(refusal.code, 'invalid_params');
+  assert.match(refusal.message, /^v1\.\d+ fails the agent's ranges: .*edgeBps/);
+  assert.equal(rollbackRefusal({ ...accepted, params: null }, 'v1.0', ranges).code, 'invalid_params');
+});
+
+test('latestRetired: the latest by retiredAt, then seq, leaving out excludeId; null when there is none', async () => {
+  await ensureBaseline(db, config);
+  assert.equal(await latestRetired(db, 'v1.0'), null);
+  const a = await candidate();
+  const b = await candidate();
+  const c = await candidate();
+  await setVersionStatus(db, a._id, 'retired', { at: new Date('2026-12-01T10:00:00Z') });
+  await setVersionStatus(db, b._id, 'retired', { at: new Date('2026-12-01T11:00:00Z') });
+  await setVersionStatus(db, c._id, 'retired', { at: new Date('2026-12-01T11:00:00Z') });
+  assert.equal((await latestRetired(db, 'v1.0'))._id, c._id, 'same retiredAt: the higher seq');
+  assert.equal((await latestRetired(db, c._id))._id, b._id);
+  assert.equal((await latestRetired(db, null))._id, c._id);
 });
