@@ -588,3 +588,43 @@ test('C1: a step 12 live fill whose decision update fails is booked by the next 
   assert.deepEqual([decision.outcome, decision.tradeId], ['live_filled', t.id]);
   assert.equal(a.world.sent.length, 1, 'nothing more was sent');
 });
+
+// M2 (final review): a held swap whose transaction the node returns in a block, but whose receipt it
+// never returns. Before, each tick re-sent it, waited out its confirm wait and held it again, so the
+// trade never became stuck and trade_settle could not reach it. Now each such answer is counted on
+// the send row (no re-send); at STUCK_AFTER the pool's Swap log from that transaction proves it
+// succeeded, the row is recorded mined, and the trade goes the stuck -> trade_settle way.
+test('M2: a swap mined in a block whose receipt never reads is handed to the stuck trade path, and the operator settles it', async () => {
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner }, switches: { swaps: true, funding: false } });
+  a.world.setHype(trading.address, 1000n * E18);
+  await dipAndTick(a);
+  a.world.state.next = { hold: true };
+  await a.agent.tick();
+  const t = await db.collection('trades').findOne();
+  assert.equal(t.status, 'pending');
+  // The swap lands, with its logs; this node returns the transaction with its block, never its receipt.
+  a.world.land(t.txHash);
+  const receiptOf = a.world.handlers.eth_getTransactionReceipt;
+  a.world.handlers.eth_getTransactionReceipt = ([h]) => (h === t.txHash ? null : receiptOf([h]));
+  const sentBefore = a.world.attempts.length;
+  for (let i = 0; i < 2 * STUCK_AFTER + 2; i += 1) {
+    a.clock.advance(5000);
+    await a.agent.tick();
+  }
+  assert.equal(a.world.attempts.length, sentBefore, 'a transaction in a block is never sent again');
+  const row = await swapRow(`trade:${t.decisionId}`);
+  assert.equal(row.status, 'mined');
+  assert.ok(row.included.count >= STUCK_AFTER);
+  const stuck = await db.collection('trades').findOne({ id: t.id });
+  assert.deepEqual([stuck.status, stuck.stuck], ['pending', true]);
+  const statuses = (await db.collection('events').find({ type: 'status' }).toArray()).map((e) => e.data.reason);
+  assert.ok(statuses.includes('trade_stuck'), 'a status event says so');
+
+  const amountOutRaw = a.world.outFor('buy', BigInt(t.amountInRaw));
+  await insertCommand(db, { type: 'trade_settle', body: { tradeId: t.id, amountOutRaw: String(amountOutRaw), reason: SETTLE_REASON }, by: 'ab12cd34' });
+  a.clock.advance(5000);
+  await a.agent.tick();
+  const settled = await db.collection('trades').findOne({ id: t.id });
+  assert.deepEqual([settled.status, settled.settledBy, settled.booked], ['filled', 'operator', true]);
+  assert.equal((await getPortfolio(db, 'live')).today.trades, 1);
+});

@@ -675,7 +675,7 @@ Fills and reverts, newest first, paged by `id`. `mode` (`paper`, `live` or `shad
 ```
 
 - `status`: `"filled"`, `"reverted"`, or `"pending"` (live: sent, with no receipt seen yet).
-- `stuck` and `error`: a live trade still `"pending"` whose fill could not be read after 10 tries (for example a receipt without its `Swap` log) is marked `stuck: true`, and `error` says why. A mined swap whose receipt the node does not return also counts as a failed read and becomes stuck; a reverted swap with no receipt after 10 reads is booked `"reverted"` with gas 0 instead, and its decision says so. A stuck trade stays pending, and no new trade is made until it settles. A `status` event with `reason` `"trade_stuck"` comes with it. Look up its `txHash` on the explorer: when the swap succeeded, settle the trade with what the wallet received ([`POST /api/operator/trades/:id/settle`](#post-apioperatortradesidsettle)), and it is `"filled"` after the agent's next tick. Every other trade has `stuck: false` and `error: null`.
+- `stuck` and `error`: a live trade still `"pending"` whose fill could not be read after 10 tries (for example a receipt without its `Swap` log) is marked `stuck: true`, and `error` says why. A mined swap whose receipt the node does not return also counts as a failed read and becomes stuck. So does a swap held unconfirmed whose transaction the node returns in a block, 10 times, but never its receipt: the agent never sends it again, and once the pool's `Swap` log from that transaction proves it succeeded, its send-ledger row is recorded mined and the trade then counts its reads (final review M2). A reverted swap with no receipt after 10 reads is booked `"reverted"` with gas 0 instead, and its decision says so. A stuck trade stays pending, and no new trade is made until it settles. A `status` event with `reason` `"trade_stuck"` comes with it. Look up its `txHash` on the explorer: when the swap succeeded, settle the trade with what the wallet received ([`POST /api/operator/trades/:id/settle`](#post-apioperatortradesidsettle)), and it is `"filled"` after the agent's next tick. Every other trade has `stuck: false` and `error: null`.
 - `settledBy`: `"operator"` on a stuck trade the operator settled, `null` on every other trade. The reason the operator gave is in the command (`GET /api/operator/commands`), not here.
 - `amountIn` and `amountOut`: what was paid and received. `quote` and `token` are the same two amounts by asset.
 - `price`: quote per token, fee included.
@@ -1476,7 +1476,7 @@ es.addEventListener('learning', () => reloadStrategy()); // then GET /api/strate
 | `anomaly` | a new anomaly | one `GET /api/anomalies` item |
 | `intel` | every Claude read, including failed ones | one `GET /api/intel` item |
 | `funding` | a funding cycle ends, fails, is left waiting on a send, or is abandoned | one `GET /api/funding` item |
-| `status` | at agent start, on each operator command, when the agent pauses, kills or is barred by itself, when a resume re-baselines a limit, when the stored limits are re-clamped at start or one is found corrupt, and when a pending live trade becomes stuck | a `GET /api/status` object plus `command` and `reason` |
+| `status` | at agent start, on each operator command, when the agent pauses, kills or is barred by itself, when a resume re-baselines a limit, when the stored limits are re-clamped at start or one is found corrupt, when a pending live trade becomes stuck, and when a held send stays in a block with no receipt (`send_stuck`) | a `GET /api/status` object plus `command` and `reason` |
 | `learning` | a learning cycle finishes, a shadow trial starts, a version is proposed, activated, rejected or rolled back, or a probation passes | `{ reason, versionId, cycleId, detail }` (below) |
 
 In a `tick` event, `depth` is that tick's probe, or `null` on a tick that did not probe. `GET /api/market` always shows the latest probe.
@@ -1492,7 +1492,8 @@ In a `status` event:
   - `"limits_clamped"`: at start, stored limits were brought within this deployment's ceilings and floors, or a missing one was filled (`GET /api/limits` shows the values);
   - `"limits_corrupt"`: at start, a stored limit was not a valid number. It is left as it is, and the agent pauses trading (`pauses` → `"limits_corrupt"`) until a `PUT /api/operator/limits` sets it;
   - `"recipient_is_trading"`: the pool's fee recipient became the trading wallet, and the agent killed itself;
-  - `"trade_stuck"`: a pending live trade's fill could not be read after 10 tries (the matching `trade` event has `stuck: true`).
+  - `"trade_stuck"`: a pending live trade's fill could not be read after 10 tries (the matching `trade` event has `stuck: true`);
+  - `"send_stuck"`: a send the node returns in a block, 10 times, but never with its receipt, that the agent cannot settle by itself (a funding send, or a swap whose `Swap` log is not there either). Nothing new is sent until it settles; it settles by its receipt once `MONTRA_RPC_URL` points at a node that returns it. Sent once per send.
 
 In a `learning` event, `reason` is one of:
 - `"cycle_finished"`: a cycle ended. `cycleId` names it and `detail` is its `outcome`, a string such as `"no_winner"`; `versionId` is the version it wrote, when it wrote one;

@@ -435,7 +435,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     let sendsBlocked = false;
     let settleFailed = false;
     if (mode === 'live' || fundingLive({ config, state })) {
-      const r = await recover({ db, ctxs, log, mayResend: recipientKnown ? mayResendFor(state) : () => false, poolInfo, now });
+      const r = await recover({ db, ctxs, log, mayResend: recipientKnown ? mayResendFor(state) : () => false, poolInfo, now, config });
       sendsBlocked = r.unsettled > 0;
       if (!sendsBlocked && ctxs.trading) {
         try {
@@ -567,7 +567,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       if (stopping) return stopped();
       const state = await getState(db, config);
       if (stopping) return stopped();
-      await recover({ db, ctxs, log, mayResend: mayResendFor(state), poolInfo, now });
+      await recover({ db, ctxs, log, mayResend: mayResendFor(state), poolInfo, now, config });
       if (stopping) return stopped();
       await patchState(db, { startedAt: new Date(now()) });
       await emitStatus(db, config, { reason: 'started' });

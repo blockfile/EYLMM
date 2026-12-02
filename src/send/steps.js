@@ -73,7 +73,18 @@ async function dropVerdict(ctx, key, row) {
   const count = Number(BigInt(await ctx.read.call('eth_getTransactionCount', [ctx.wallet.address, 'latest'])));
   if (count <= Number(row.nonce)) { await clear(); return { act: 'resend' }; }
   if (await ctx.read.call('eth_getTransactionReceipt', [row.hash])) { await clear(); return { act: 'resend' }; }
-  if (await ctx.read.call('eth_getTransactionByHash', [row.hash])) { await clear(); return { act: 'resend' }; }
+  const tx = await ctx.read.call('eth_getTransactionByHash', [row.hash]);
+  if (tx && tx.blockNumber !== null && tx.blockNumber !== undefined) {
+    // In a block, with no receipt (final review M2): it can never be dropped or replaced, so it is
+    // held, never sent again (a re-send only meets "nonce too low" and a confirm wait), and each
+    // such answer is counted on the row. recover() takes it from there once the count is high.
+    await clear();
+    const seen = row.included && row.included.hash === row.hash ? row.included : null;
+    const included = { hash: row.hash, blockNumber: Number(BigInt(tx.blockNumber)), count: (seen ? seen.count : 0) + 1, at: seen ? seen.at : new Date(ctx.now()).toISOString(), ...(seen && seen.reported ? { reported: true } : {}) };
+    await ctx.repo.markIncluded(key, included);
+    return { act: 'wait', included };
+  }
+  if (tx) { await clear(); return { act: 'resend' }; }
   if (!suspect) {
     const fresh = { at: new Date(ctx.now()).toISOString(), count, hash: row.hash };
     await ctx.repo.markDropSuspect(key, fresh);
@@ -89,6 +100,15 @@ async function dropVerdict(ctx, key, row) {
 async function settleHeld(ctx, key, row, { kind = 'trade', persist }) {
   let v;
   try { v = await dropVerdict(ctx, key, row); } catch (err) { throw unfinished(err); }
+  if (v.act === 'wait' && v.included) {
+    // One more look for its receipt (a node a block behind answers the next read), settled as a
+    // receipt settles it when it may not be re-sent; it is never broadcast again.
+    const seen = await receiptSettles(ctx, key, row).catch(() => null);
+    if (seen) return seen;
+    const err = new LegError(`${key.leg}/${key.step}: ${row.hash} is in block ${v.included.blockNumber}, but the node returns no receipt for it (seen ${v.included.count} times); it is never sent again`);
+    err.hash = row.hash;
+    throw unfinished(err);
+  }
   if (v.act === 'wait') {
     const err = new LegError(`${key.leg}/${key.step}: ${row.hash} at nonce ${row.nonce} looks dropped (its nonce is used, and the node has no receipt and no such transaction since ${v.suspect.at}); it is rebuilt only if that still holds ${DROP_CONFIRM_MS / 1000} s on`);
     err.hash = row.hash;
@@ -172,19 +192,25 @@ async function settleSend(ctx, row) {
   return settleHeld(ctx, key, row, { kind: 'trade', persist: persistFor(ctx, key) });
 }
 
+// A held row's receipt, when the node returns it: the row is recorded mined or reverted. → { hash,
+// receipt }, or null when there is none.
+async function receiptSettles(ctx, key, row) {
+  const receipt = await ctx.read.call('eth_getTransactionReceipt', [row.hash]);
+  if (!receipt) return null;
+  const ok = receipt.status === '0x1' || receipt.status === 1 || receipt.status === 1n;
+  await ctx.repo.recordSend({ ...key, status: ok ? 'mined' : 'reverted', hash: row.hash, nonce: row.nonce, dryRun: false, from: row.from });
+  if (row.drop_suspect) await ctx.repo.markDropSuspect(key, null);
+  return { hash: row.hash, receipt };
+}
+
 // The same row settled by looking only, for when it may not be re-sent (its switch is off, or the
 // agent is killed): its receipt marks it mined or reverted, and the two-phase drop rule (reads
 // only) can mark it dropped. It never broadcasts and never builds. → { hash, receipt } once
 // settled, { dropped: true } once a drop is confirmed, else null: still unsettled.
 async function observeSend(ctx, row) {
   const key = { cycleId: row.cycle_id, leg: row.leg, step: row.step };
-  const receipt = await ctx.read.call('eth_getTransactionReceipt', [row.hash]);
-  if (receipt) {
-    const ok = receipt.status === '0x1' || receipt.status === 1 || receipt.status === 1n;
-    await ctx.repo.recordSend({ ...key, status: ok ? 'mined' : 'reverted', hash: row.hash, nonce: row.nonce, dryRun: false, from: row.from });
-    if (row.drop_suspect) await ctx.repo.markDropSuspect(key, null);
-    return { hash: row.hash, receipt };
-  }
+  const seen = await receiptSettles(ctx, key, row);
+  if (seen) return seen;
   const v = await dropVerdict(ctx, key, row);
   if (v.act !== 'drop') return null;
   const note = `dropped: the bytes ${row.hash} at nonce ${row.nonce} can never land; suspected at ${v.suspect.at} and confirmed with the account's mined count at ${v.count}, no receipt and no such transaction`;

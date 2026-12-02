@@ -41,6 +41,14 @@ function createSendsRepo(db) {
     await sends().updateOne({ cycle_id: cycleId, leg, step }, update);
   }
 
+  // A held send the node returns in a block while it returns no receipt for it (final review M2):
+  // { blockNumber, count, at, reported? }. Such bytes can never be dropped or replaced; `count` says
+  // how many settles have seen this so far. null clears it. The status is left alone.
+  async function markIncluded({ cycleId, leg, step }, included) {
+    const update = included ? { $set: { included } } : { $unset: { included: '' } };
+    await sends().updateOne({ cycle_id: cycleId, leg, step }, update);
+  }
+
   // Live sends signed or sent but never settled, oldest first. A dropped or refused row moved
   // nothing and is not listed; a dry-run row never is.
   const getUnsettledSends = () => sends()
@@ -54,7 +62,7 @@ function createSendsRepo(db) {
     return (await getUnsettledSends()).filter((s) => !running.has(s.cycle_id));
   }
 
-  return { recordSend, findSend, getSends, markDropSuspect, getUnsettledSends, getOrphanedSends };
+  return { recordSend, findSend, getSends, markDropSuspect, markIncluded, getUnsettledSends, getOrphanedSends };
 }
 
 module.exports = { createSendsRepo, tradeSendKey };

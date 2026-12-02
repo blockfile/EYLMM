@@ -11,6 +11,7 @@ const { insertFunding, updateFunding } = require('../db/funding');
 const { getPortfolio } = require('../db/portfolio');
 const { bookLandedFunding } = require('../funding/claim');
 const { recover } = require('./recover');
+const { STUCK_AFTER } = require('../exec/live');
 const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { fakeClock } = require('../../test/helpers/clock');
 const { W, TRADING_KEY, FEE_KEY, liveWorld, liveConfig, quietLog } = require('../../test/helpers/liveWorld');
@@ -174,4 +175,30 @@ test('without the pool, recovery abandons a cycle whose send landed late but boo
   assert.deepEqual(r.abandoned, [12]);
   assert.equal(await getPortfolio(db, 'live'), null);
   assert.ok(log.lines.some((l) => l.level === 'warn' && /funding cycle 12/.test(l.message) && /not booked/.test(l.message)));
+});
+
+// M2 (final review): a funding send the node returns in a block, never with its receipt. It is never
+// sent again, its cycle stays running (nothing is credited without a receipt), and once it has been
+// seen STUCK_AFTER times one status event (send_stuck) and an error say so; later passes add none.
+test('M2: a funding send in a block whose receipt never reads is held, never re-sent, and reported once', async () => {
+  const s = setup();
+  await insertFunding(db, { id: 13, mode: 'recipient' });
+  const hash = await heldSend(s, fee, 'funding:13');
+  s.world.land(hash);
+  const receiptOf = s.world.handlers.eth_getTransactionReceipt;
+  s.world.handlers.eth_getTransactionReceipt = ([h]) => (h === hash ? null : receiptOf([h]));
+  const log = quietLog();
+  const ctxs = { trading: s.ctx(trading), fee: s.ctx(fee) };
+  const attempts = s.world.attempts.length;
+  for (let i = 0; i < STUCK_AFTER + 2; i += 1) {
+    const r = await recover({ db, ctxs, log, mayResend: () => true, poolInfo: s.world.poolInfo(), now: s.clock.now, config: s.config });
+    assert.deepEqual([r.unsettled, r.abandoned], [1, []]);
+  }
+  assert.equal(s.world.attempts.length, attempts, 'never sent again');
+  const row = await createSendsRepo(db).findSend({ cycleId: 'funding:13', leg: 'funding', step: 'to-owner' });
+  assert.deepEqual([row.status, row.included.count, row.included.reported], ['sent', STUCK_AFTER + 2, true]);
+  assert.equal((await db.collection('funding').findOne({ id: 13 })).status, 'running');
+  const stuck = (await db.collection('events').find({ type: 'status' }).toArray()).filter((e) => e.data.reason === 'send_stuck');
+  assert.equal(stuck.length, 1);
+  assert.equal(log.lines.filter((l) => l.level === 'error' && /funding:13 .*in block .*no receipt/.test(l.message)).length, 1);
 });

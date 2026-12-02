@@ -425,9 +425,15 @@ function liveWorld(opts = {}) {
       ...(opts.estimateGas ? { eth_estimateGas: opts.estimateGas } : {}),
     },
   });
-  // Another trader's swap is a transaction fakeChain never saw: answer it here first.
+  // Another trader's swap is a transaction fakeChain never saw: answer it here first. Our own send,
+  // once mined, is in the block its receipt and logs name (as a node answers).
   const byHash = chain.handlers.eth_getTransactionByHash;
-  chain.handlers.eth_getTransactionByHash = ([h]) => s.external.get(h) || byHash([h]);
+  chain.handlers.eth_getTransactionByHash = ([h]) => {
+    if (s.external.has(h)) return s.external.get(h);
+    const tx = byHash([h]);
+    const m = s.sends.get(h);
+    return tx && tx.blockNumber && m && !m.pending && m.blockNumber !== null ? { ...tx, blockNumber: toQuantity(m.blockNumber) } : tx;
+  };
 
   return {
     ...chain,

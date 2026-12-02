@@ -1,5 +1,5 @@
 'use strict';
-const { MaxUint256, Transaction } = require('ethers');
+const { MaxUint256, Transaction, toQuantity } = require('ethers');
 const { ERC20, HOOK, POOL_MANAGER, ROUTER } = require('../montra/abi');
 const { GAS, buildApprove, buildBuy, buildSell } = require('../montra/trade');
 const { callView, latestBlock } = require('../montra/call');
@@ -301,6 +301,16 @@ async function resolvePendingTrades({ ctx, db, poolInfo, onError = null }) {
   return done;
 }
 
+// Whether a held swap the node returns in a block, with no receipt (final review M2: the send row's
+// `included`), succeeded: the pool manager's Swap log for this pool from that very transaction, in
+// that block, proves it (a reverted transaction leaves no log). → true when the log is there; false
+// when it is not, which proves nothing (the node may lack the logs as it lacks the receipt).
+async function swapLogged(ctx, poolInfo, row) {
+  const n = toQuantity(row.included.blockNumber);
+  const logs = await ctx.read.call('eth_getLogs', [{ address: poolInfo.addresses.poolManager, topics: [POOL_MANAGER.getEvent('Swap').topicHash, poolInfo.poolId], fromBlock: n, toBlock: n }]);
+  return (logs || []).some((l) => String(l.transactionHash).toLowerCase() === String(row.hash).toLowerCase());
+}
+
 // The sender's own test of a receipt (src/send/sender.js): the swap succeeded.
 const succeeded = (receipt) => receipt.status === '0x1' || receipt.status === 1 || receipt.status === 1n;
 
@@ -431,4 +441,4 @@ async function settleStuckTrade({ ctx, db, poolInfo, tradeId, amountOutRaw, reas
   return { trade: { ...rest, ...fields }, outcome: 'live_filled', note };
 }
 
-module.exports = { liveSwap, resolvePendingTrades, settleStuckTrade, parseFill, BarredError, STUCK_AFTER };
+module.exports = { liveSwap, resolvePendingTrades, settleStuckTrade, swapLogged, parseFill, BarredError, STUCK_AFTER };

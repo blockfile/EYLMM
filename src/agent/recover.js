@@ -4,6 +4,8 @@ const { createSendsRepo } = require('../db/sends');
 const { runningFunding, updateFunding } = require('../db/funding');
 const { emitEvent } = require('../db/events');
 const { bookLandedFunding, landedRecord } = require('../funding/claim');
+const { swapLogged, STUCK_AFTER } = require('../exec/live');
+const { emitStatus } = require('./commands');
 
 const ABANDONED = 'interrupted before it finished; abandoned once its sends were settled. Anything claimed but not forwarded stays in the wallet that claimed it.';
 
@@ -18,9 +20,15 @@ const ABANDONED = 'interrupted before it finished; abandoned once its sends were
 //    row, once (bookLandedFunding): that needs the pool (`poolInfo`); without it nothing is booked,
 //    and a warning says so. Its record then shows each step as its send settled (a held one that
 //    landed reads mined) and what its transfers moved (landedRecord: final review I1, L35).
+// 3. a held send the node has returned in a block STUCK_AFTER times with no receipt (its row's
+//    `included`: final review M2) is never sent again. A trade's swap whose Swap log from that
+//    transaction is in that block succeeded: its row is recorded mined, and the trade then goes the
+//    stuck -> trade_settle way (no receipt: step 2 counts its reads). Any other such send (a funding
+//    send, a swap with no such log) is logged as an error with one status event (`send_stuck`):
+//    nothing settles it without its receipt; a node that returns receipts does.
 // Pause and kill are left as stored. Returns { settled, unsettled, abandoned }: the tick trades
 // only when `unsettled` is 0.
-async function recover({ db, ctxs = {}, log, mayResend = () => false, poolInfo = null, now = Date.now }) {
+async function recover({ db, ctxs = {}, log, mayResend = () => false, poolInfo = null, now = Date.now, config = null }) {
   const repo = createSendsRepo(db);
   const byAddress = new Map();
   for (const c of [ctxs.trading, ctxs.fee]) if (c && c.wallet) byAddress.set(c.wallet.address.toLowerCase(), c);
@@ -48,6 +56,7 @@ async function recover({ db, ctxs = {}, log, mayResend = () => false, poolInfo =
       log.warn(`send ${where} is still unsettled: ${err.message}`);
     }
   }
+  settled += await stalledSends({ db, repo, byAddress, log, poolInfo, config });
   const left = await repo.getUnsettledSends();
   const abandoned = [];
   for (const f of await runningFunding(db)) {
@@ -60,6 +69,38 @@ async function recover({ db, ctxs = {}, log, mayResend = () => false, poolInfo =
     log.warn(`funding cycle ${f.id} ${ABANDONED}`);
   }
   return { settled, unsettled: left.length, abandoned };
+}
+
+// Step 3 of recover(). → how many rows it settled.
+async function stalledSends({ db, repo, byAddress, log, poolInfo, config }) {
+  let settled = 0;
+  for (const row of await repo.getUnsettledSends()) {
+    if (!(row.included && row.included.hash === row.hash && row.included.count >= STUCK_AFTER)) continue;
+    const key = { cycleId: row.cycle_id, leg: row.leg, step: row.step };
+    const where = `${row.cycle_id} ${row.leg}/${row.step} (${row.hash})`;
+    const ctx = byAddress.get(String(row.from || '').toLowerCase());
+    const isSwap = String(row.cycle_id).startsWith('trade:') && row.leg === 'swap' && row.step === 'swap';
+    let proven = false;
+    if (isSwap && ctx && poolInfo) {
+      try {
+        proven = await swapLogged(ctx, poolInfo, row);
+      } catch (err) {
+        log.warn(`send ${where}: its Swap log could not be read: ${err.message}`);
+      }
+    }
+    if (proven) {
+      const note = `mined in block ${row.included.blockNumber}: its Swap log shows it succeeded, but the node returned no receipt in ${row.included.count} reads`;
+      await repo.recordSend({ ...key, status: 'mined', hash: row.hash, nonce: row.nonce, dryRun: false, from: row.from, note });
+      settled += 1;
+      log.warn(`send ${where} ${note}: its trade is settled from here as a fill with no receipt`);
+      continue;
+    }
+    if (row.included.reported) continue;
+    await repo.markIncluded(key, { ...row.included, reported: true });
+    log.error(`send ${where} is in block ${row.included.blockNumber}, but the node returned no receipt for it in ${row.included.count} reads: nothing new is sent until it settles; point MONTRA_RPC_URL at a node that returns its receipt`);
+    if (config) await emitStatus(db, config, { reason: 'send_stuck' });
+  }
+  return settled;
 }
 
 module.exports = { recover };

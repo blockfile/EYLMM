@@ -251,6 +251,13 @@ function memorySends() {
       if (suspect) next.drop_suspect = suspect; else delete next.drop_suspect;
       rows.set(key(q), next);
     },
+    async markIncluded(q, included) {
+      const prev = rows.get(key(q));
+      if (!prev) return;
+      const next = { ...prev };
+      if (included) next.included = included; else delete next.included;
+      rows.set(key(q), next);
+    },
     async getSends({ cycleId, leg }) { return [...rows.values()].filter((r) => r.cycle_id === cycleId && r.leg === leg); },
   };
 }
