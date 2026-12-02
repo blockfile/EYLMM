@@ -36,7 +36,7 @@ function windowMetrics(swaps, points, fromSec, nowSec, ourAddress) {
     trades += 1;
     const q = Math.abs(Number(s.quote) || 0);
     if (s.side === 'buy') buyVolQuote += q;
-    else sellVolQuote += q;
+    else if (s.side === 'sell') sellVolQuote += q;
     if (isOurs(s, ourAddress)) ourVolQuote += q;
     if (s.trader) {
       const t = s.trader.toLowerCase();

@@ -74,3 +74,16 @@ test('no data gives zeros, never NaN', () => {
   const m = computeMetrics({ swaps: [], snapshots: [], nowSec: NOW });
   for (const w of Object.values(m)) for (const [k, v] of Object.entries(w)) assert.equal(v, 0, k);
 });
+
+test('a swap exactly 300 s ago is inside the 5 min window (the bounds are inclusive)', () => {
+  const m = computeMetrics({ swaps: [swap(300, 'buy', 7), swap(301, 'buy', 9)], snapshots: [], nowSec: NOW });
+  assert.equal(m.w5m.trades, 1);
+  assert.equal(m.w5m.buyVolQuote, 7);
+});
+
+test('a swap with a side that is neither buy nor sell is a trade, in neither volume', () => {
+  const m = computeMetrics({ swaps: [swap(10, 'x', 5), swap(20, 'buy', 3), swap(30, 'sell', 2)], snapshots: [], nowSec: NOW });
+  assert.equal(m.w5m.trades, 3);
+  assert.equal(m.w5m.buyVolQuote, 3);
+  assert.equal(m.w5m.sellVolQuote, 2);
+});
