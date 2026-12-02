@@ -380,8 +380,10 @@ async function stuckBuyTicked({ settle }) {
 test('trade_settle: the operator\'s settle books a stuck trade as its receipt would have: the trade, the live row, the decision and their events', async () => {
   const read = await stuckBuyTicked({ settle: false }); // step 2 reads the fill from its receipt
   const settled = await stuckBuyTicked({ settle: true }); // step 1 settles it from the operator's amount
-  const { feeRaw, creatorPartRaw, settledBy, settleReason, ...booked } = settled.trade;
-  const { feeRaw: readFee, creatorPartRaw: readCreator, ...readBooked } = read.trade;
+  const { feeRaw, creatorPartRaw, settledBy, settleReason, bookNote, ...booked } = settled.trade;
+  const { feeRaw: readFee, creatorPartRaw: readCreator, bookNote: readNote, ...readBooked } = read.trade;
+  // The note each booking gives its decision, kept on the trade (L15).
+  assert.deepEqual([bookNote, readNote], ['settled by the operator; gas from its receipt', null]);
   assert.equal(readBooked.status, 'filled');
   assert.deepEqual(booked, readBooked, 'every field a fill books: amounts, price, slippage, gas, block and time');
   assert.deepEqual([feeRaw, creatorPartRaw, settledBy, settleReason], [null, null, 'operator', SETTLE_REASON]);
