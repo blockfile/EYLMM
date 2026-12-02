@@ -290,3 +290,19 @@ test('an eth_getLogs answered with a rate limit is still retried', async () => {
   assert.deepEqual(await rpc.call('eth_getLogs', [{ fromBlock: '0x0', toBlock: '0x1' }]), []);
   assert.equal(n, 3);
 });
+
+test('an eth_getLogs answered with a provider\'s -32005 rate limit (no data.montra) backs off and is retried', async () => {
+  const clock = fakeClock();
+  let n = 0;
+  const f = fakeFetch([(url, init) => {
+    n += 1;
+    const body = JSON.parse(init.body);
+    if (n === 1) return { json: { jsonrpc: '2.0', id: body.id, error: { code: -32005, message: 'request rate exceeded' } } };
+    return rpcOk([])(url, init);
+  }]);
+  const rpc = createRpc({ url: 'https://x.invalid', fetchImpl: f, sleep: clock.sleep });
+  const t0 = clock.now();
+  assert.deepEqual(await rpc.call('eth_getLogs', [{ fromBlock: '0x0', toBlock: '0x1' }]), []);
+  assert.equal(n, 2);
+  assert.ok(clock.now() - t0 >= 1000, 'the first back-off');
+});

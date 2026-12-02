@@ -1,6 +1,6 @@
 'use strict';
 const { toQuantity } = require('ethers');
-const { createRpc } = require('../rpc/client');
+const { createRpc, isBusyAnswer } = require('../rpc/client');
 const { guardSends } = require('../send/dryrun');
 
 // The learner's chain access (spec 1, 5.2): a read-only, paced client, and the log reads its
@@ -62,25 +62,28 @@ function countCalls(rpc) {
   return counted;
 }
 
-// Montra's answer when a node is too busy for a log query: -32005 with no data.montra, "this RPC is
-// busy; try again in a second" as measured on 2026-12-03 (a range over its limit answers -32005 with no
-// data too). The client does not retry it for eth_getLogs; scanLogs halves the range instead. A
-// -32005 naming data.montra (a rate limit) is not this.
-const busyAnswer = (err) => Boolean(err) && err.code === -32005 && !(err.data && err.data.montra);
+// Busy answers one scan halves before it gives up: a node busy for every range would otherwise be
+// asked about log2(maxBlocks) + 1 times (about 18 for 100,000 blocks, some 80 s at the 4.4 s a busy
+// answer took on 2026-12-03), past the agent's 60 s lease.
+const MAX_BUSY = 4;
 
 // One filter's logs over [fromBlock, toBlock], one query at a time, in ranges of at most maxBlocks
 // blocks: oldest first, or newest first with `descending`. A query refused for holding too many
 // logs, or answered with logCap logs (perhaps cut short), is split in two and asked again; a single
-// block refused that way is an error. A query the node is too busy for (busyAnswer) is split in two
-// too, and the fresh ranges after it are read at most half its size: a node too slow for a range
-// stays too slow for it. The window never grows within one call, and a single block too busy to
-// read is an error. Removed (reorged) logs are dropped. After each range, `onRange(logs, { from,
-// to })` runs in reading order and may return true to stop. At most maxQueries queries are made.
-// Returns { queries, complete }: complete is true only when every block was read, false when it
-// stopped early (onRange or maxQueries) with blocks left unread.
-async function scanLogs(rpc, { address, topics, fromBlock, toBlock, maxBlocks, descending = false, maxQueries = Infinity, logCap = LOG_CAP, onRange }) {
+// block refused that way is an error. A query the node is too busy for (Montra's busy answer:
+// isBusyAnswer in src/rpc/client.js, which the client does not retry for eth_getLogs) is split in
+// two too, and the fresh ranges after it are read at most half its size: a node too slow for a range
+// stays too slow for it. The window never grows within one call. A single block too busy to read is
+// an error, and so is a busy answer past maxBusy in one call: both throw the busy answer, never
+// return early, since a caller such as ingestSwaps reads on without looking at `complete`. Removed
+// (reorged) logs are dropped. After each range, `onRange(logs, { from, to })` runs in reading order
+// and may return true to stop. At most maxQueries queries are made. Returns { queries, complete }:
+// complete is true only when every block was read, false when it stopped early (onRange or
+// maxQueries) with blocks left unread.
+async function scanLogs(rpc, { address, topics, fromBlock, toBlock, maxBlocks, descending = false, maxQueries = Infinity, maxBusy = MAX_BUSY, logCap = LOG_CAP, onRange }) {
   let edge = descending ? toBlock : fromBlock; // where the next fresh range starts
   let window = maxBlocks; // the size of the next fresh range; only a busy answer shrinks it
+  let busy = 0; // busy answers so far in this call
   const split = []; // halves of a refused range; the next to read is last
   const next = () => {
     if (split.length) return split.pop();
@@ -99,8 +102,9 @@ async function scanLogs(rpc, { address, topics, fromBlock, toBlock, maxBlocks, d
     } catch (err) {
       if (TOO_MANY_LOGS.test(String(err && err.message))) {
         if (r.from === r.to) throw new Error(`eth_getLogs: block ${r.from} alone holds more logs than the node answers (${err.message})`);
-      } else if (busyAnswer(err)) {
-        if (r.from === r.to) throw err;
+      } else if (isBusyAnswer(err)) {
+        busy += 1;
+        if (r.from === r.to || busy > maxBusy) throw err;
         window = Math.min(window, Math.max(1, Math.floor((r.to - r.from + 1) / 2)));
       } else {
         throw err;
@@ -136,4 +140,4 @@ async function blockAtTime(rpc, tSec, toBlock) {
   return lo;
 }
 
-module.exports = { createLearnerRpc, countCalls, scanLogs, blockAtTime, MAX_BLOCKS, MAX_BLOCKS_INDEXED, LOG_CAP };
+module.exports = { createLearnerRpc, countCalls, scanLogs, blockAtTime, MAX_BLOCKS, MAX_BLOCKS_INDEXED, LOG_CAP, MAX_BUSY };

@@ -180,3 +180,19 @@ test('a busy answer that outlasts the query budget leaves the scan incomplete, n
   const out = await scanLogs(rpc, { address: '0x01', topics: ['0x02'], fromBlock: 0, toBlock: 39, maxBlocks: 40, maxQueries: 3, onRange: () => {} });
   assert.deepEqual(out, { queries: 3, complete: false });
 });
+
+test('a fifth busy answer in one scan throws it: a node busy for every range is not halved down to one block', async () => {
+  const rpc = logsNode([5], { busyOver: 0 });
+  await assert.rejects(scanLogs(rpc, { address: '0x01', topics: ['0x02'], fromBlock: 0, toBlock: 99, maxBlocks: 100, onRange: () => {} }), (e) => e instanceof RpcError && e.code === -32005 && /busy/.test(e.message));
+  assert.deepEqual(queriedRanges(rpc), [[0, 99], [0, 49], [0, 24], [0, 12], [0, 6]], 'exactly 5 queries');
+  // The count is per call: the next scan starts afresh.
+  const again = logsNode([5, 25, 45], { busyOver: 20 });
+  const out = await scanLogs(again, { address: '0x01', topics: ['0x02'], fromBlock: 0, toBlock: 59, maxBlocks: 60, onRange: () => {} });
+  assert.equal(out.complete, true);
+});
+
+test('a provider\'s -32005 rate limit (no data.montra) is not halved: it throws as a rate limit', async () => {
+  const limited = fakeRpc({ eth_getLogs: () => { throw new RpcError({ code: -32005, message: 'request rate exceeded' }); } });
+  await assert.rejects(scanLogs(limited, { fromBlock: 0, toBlock: 99, maxBlocks: 100 }), /request rate exceeded/);
+  assert.equal(limited.calls.length, 1, 'thrown at the first query, not split');
+});

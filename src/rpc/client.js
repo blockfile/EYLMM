@@ -27,8 +27,9 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // measured on 2026-12-03 as { code: -32005, message: 'this RPC is busy; try again in a second' },
 // with no data. Callers retry only reads, so this never re-sends a transaction.
 // Another provider's limit (RPC_URL may be a node of one's own, such as QuickNode's) is a rate
-// limit too: -32007, or its message ("50/second request limit reached"). Reads only are retried.
-const PROVIDER_LIMIT = /request limit reached|rate limit|too many requests/i;
+// limit too: -32007, or its message ("50/second request limit reached", "request rate exceeded",
+// even under -32005). Reads only are retried.
+const PROVIDER_LIMIT = /request limit reached|rate limit|rate exceeded|too many requests/i;
 // A -32005 with no data that names a log limit is no rate limit: asked again, it is refused again.
 // Measured on 2026-12-03: "query exceeds max block range 10000: ask for 10000 blocks at a time, or
 // name a contract and an indexed topic to ask for up to 100000" (docs 2026-12-03 2519).
@@ -39,6 +40,14 @@ function isRateLimit(err) {
   if (err.code !== -32005) return PROVIDER_LIMIT.test(err.message || '');
   const montra = err.data && typeof err.data === 'object' ? err.data.montra : undefined;
   return montra === undefined ? !LOG_LIMIT.test(err.message || '') : RATE_LIMIT_CODES.has(montra);
+}
+
+// Montra's answer when a node is too busy for a call: -32005 with no data.montra (a range over the
+// log limit answers so too). Not a -32005 naming data.montra, nor one whose words are a provider's
+// rate limit: those back off as rate limits. For eth_getLogs it is left to scanLogs, which halves
+// the range.
+function isBusyAnswer(err) {
+  return Boolean(err) && err.code === -32005 && !(err.data && err.data.montra) && !PROVIDER_LIMIT.test(String(err.message || ''));
 }
 
 function backoffMs(err, attempt) {
@@ -90,8 +99,8 @@ function createRpc({ url, fetchImpl = globalThis.fetch, sleep = defaultSleep, ma
       } catch (err) {
         // A log query the node is too busy for is not asked again here: a node too slow for a range
         // stays too slow for it, so scanLogs (src/learn/rpc.js, every eth_getLogs) halves it instead.
-        // A rate limit (429, or data.montra) is still retried.
-        const busyLogs = method === 'eth_getLogs' && err && err.code === -32005 && !(err.data && err.data.montra);
+        // A rate limit (429, data.montra, or a provider's words) is still retried.
+        const busyLogs = method === 'eth_getLogs' && isBusyAnswer(err);
         const retry = !SEND_METHODS.has(method) && isRateLimit(err) && !busyLogs && attempt < maxReadRetries;
         if (!retry) throw err;
         await sleep(backoffMs(err, attempt));
@@ -146,4 +155,4 @@ function createRpc({ url, fetchImpl = globalThis.fetch, sleep = defaultSleep, ma
   return { url, call, batch };
 }
 
-module.exports = { createRpc, RpcError, SEND_METHODS, isRateLimit, LOG_LIMIT };
+module.exports = { createRpc, RpcError, SEND_METHODS, isRateLimit, isBusyAnswer, LOG_LIMIT };

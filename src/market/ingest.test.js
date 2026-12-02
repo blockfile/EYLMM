@@ -339,3 +339,20 @@ test('an answer of too many logs is split until the node takes it', async () => 
   assert.deepEqual(out.swaps.map((s) => s.txHash), logs.map((_, i) => tx(i + 1)));
   assert.equal(out.cursor, b + 20);
 });
+
+test('a node busy for every range fails the ingest after 5 busy answers, and nothing is stored', async () => {
+  const b = BLOCK0 + 1;
+  const { rpc, poolInfo } = await world({ logs: [buy(b, 0, tx(1))], from: { [tx(1)]: STRANGER } });
+  const asked = new Map(); // address → log queries
+  const inner = rpc.call;
+  rpc.call = async (method, params) => {
+    if (method !== 'eth_getLogs') return inner(method, params);
+    const a = getAddress(params[0].address);
+    asked.set(a, (asked.get(a) || 0) + 1);
+    throw new RpcError({ code: -32005, message: 'this RPC is busy; try again in a second' });
+  };
+  await assert.rejects(ingestSwaps({ rpc, db: mongo.db, poolInfo, fromBlock: b, toBlock: b + 99_999 }), /busy/);
+  await new Promise((resolve) => setImmediate(resolve)); // the other event's scan, read beside it, ends too
+  assert.deepEqual([...asked.values()], [5, 5], 'each event\'s scan: four halvings, then the fifth busy answer is thrown');
+  assert.equal(await mongo.db.collection('swaps').countDocuments({}), 0);
+});
