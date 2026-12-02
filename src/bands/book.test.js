@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const book = require('./book');
 const { sqrtAtTick } = require('../market/v4math');
-const { newPortfolio, bandsOf, rollTrading } = require('../exec/portfolio');
+const { newPortfolio, bandsOf, rollTrading, shiftTrading } = require('../exec/portfolio');
 const { poolInfoFixture } = require('../../test/helpers/poolFixture');
 
 const E18 = 10n ** 18n;
@@ -204,4 +204,19 @@ test('mintBand refuses a band the price has reached: it would hold both currenci
   assert.throws(() => book.mintBand(row(), { band: ASK, sqrtPriceX96: s(104500), poolInfo: pool }), /reached/);
   assert.doesNotThrow(() => book.mintBand(row(), { band: BID, sqrtPriceX96: s(105600), poolInfo: pool }), 'its edge is not reached');
   assert.doesNotThrow(() => book.mintBand(row(), { band: ASK, sqrtPriceX96: s(104600), poolInfo: pool }));
+});
+
+test('a move while band gas is pending scales the gas and the move in one exact step: the day % is exact (re-review)', () => {
+  const day = '2026-12-03';
+  const start = { ...newPortfolio({ startQuoteRaw: 80n * E18, day }), trading: { day, dayStartCapitalQuote: 86, peakCapitalQuote: 90 }, bands: { ...bandsOf({}) } };
+  const exact = 80 / 86 - 1; // the all-quote trading part's day return, before the gas and the move
+  const charged = book.chargeBandGas(start, { gasWei: E18 / 10n, poolInfo: pool });
+  const moved = book.moveCapital(charged, { direction: 'in', quoteRaw: 30n * E18, tokenRaw: 0n });
+  const shifted = shiftTrading(moved, { before: 79.9, after: 49.9 }); // the measures around the move, as bookMove values them
+  assert.equal(bandsOf(shifted).tradingGasPendingQuote, 0, 'the pending gas is scaled out with the move');
+  near(shifted.trading.dayStartCapitalQuote, (86 * 49.9) / 80);
+  near(shifted.trading.peakCapitalQuote, (90 * 49.9) / 80);
+  const valued = rollTrading(shifted, { day, measureQuote: 49.9, hasBook: true });
+  near(49.9 / valued.trading.dayStartCapitalQuote - 1, exact);
+  near(49.9 / valued.trading.peakCapitalQuote - 1, 80 / 90 - 1);
 });

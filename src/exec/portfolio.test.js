@@ -210,10 +210,19 @@ test('a non-finite capital on a day roll does not roll: no NaN day start or end 
     assert.deepEqual(shiftTrading(row, { before: 110, after: 66 }).trading, { day: '2026-12-03', dayStartCapitalQuote: 66, peakCapitalQuote: 66 }, 'from the mirrored baselines');
     assert.deepEqual(shiftTrading({ ...row, trading: { day: 'x', dayStartCapitalQuote: 0, peakCapitalQuote: 5 } }, { before: 10, after: 5 }).trading, { day: 'x', dayStartCapitalQuote: 0, peakCapitalQuote: 2.5 });
     const set = { ...row, trading: { day: 'x', dayStartCapitalQuote: 60, peakCapitalQuote: 70 } };
-    for (const [before, after] of [[0, 10], [-5, 10], [-5, -10], [NaN, 10], [60, NaN], [60, -1]]) {
+    for (const [before, after] of [[0, 10], [-5, 10], [-5, -10], [60, -1]]) {
       assert.deepEqual(shiftTrading(set, { before, after }).trading, { day: 'x', dayStartCapitalQuote: 0, peakCapitalQuote: 0 }, `${before} → ${after}: unset, started again at the next measure`);
     }
     assert.equal(row.trading, undefined, 'the row is never changed');
+  });
+
+  test('shiftTrading refuses a stale numeric call or a measure that is not a finite number: it never unsets the baselines by accident', () => {
+    const set = { ...row, trading: { day: 'x', dayStartCapitalQuote: 60, peakCapitalQuote: 70 } };
+    assert.throws(() => shiftTrading(set, -10), TypeError, 'the old (p, delta) call');
+    assert.throws(() => shiftTrading(set), TypeError);
+    for (const [before, after] of [[NaN, 10], [60, NaN], [Infinity, 10], [60, -Infinity], [undefined, 10], ['60', 30], [60n, 30]]) {
+      assert.throws(() => shiftTrading(set, { before, after }), TypeError, `${String(before)} → ${String(after)}`);
+    }
   });
 
   {

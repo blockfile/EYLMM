@@ -66,9 +66,18 @@ function rollTrading(p, { day, measureQuote, hasBook }) {
 
 // An internal move or a funding receipt (spec §A8.5): both baselines scale by the measure after it
 // over the measure before it, both valued at one price (scaleBaselines). A row with no `trading` yet
-// scales the row's own baselines, which the measure equals while there is no book.
-function shiftTrading(p, { before, after }) {
-  return { ...p, trading: scaleBaselines(tradingOf(p), { before, after }) };
+// scales the row's own baselines, which the measure equals while there is no book. Band gas still
+// pending (chargeBandGas) is scaled out in the same step: the measure before the gas was `before`
+// plus that gas. Throws a TypeError unless both measures are finite numbers: a stale (p, delta) call
+// would otherwise unset the baselines and silently forget the part's day loss and drawdown.
+function shiftTrading(p, measures) {
+  const { before, after } = measures || {};
+  if (!Number.isFinite(before) || !Number.isFinite(after)) {
+    throw new TypeError(`shiftTrading: before and after must be finite measures in quote, got ${String(before)} and ${String(after)}`);
+  }
+  const gas = Number(bandsOf(p).tradingGasPendingQuote) || 0;
+  const row = gas ? { ...p, bands: { ...p.bands, tradingGasPendingQuote: 0 } } : p;
+  return { ...row, trading: scaleBaselines(tradingOf(p), { before: before + gas, after }) };
 }
 
 function newPortfolio({ startQuoteRaw, startTokenRaw = 0n, day, avgCost = 0 }) {
