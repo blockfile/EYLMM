@@ -147,3 +147,19 @@ test('the status event on the SSE stream scrubs its reason and its command', () 
   assert.equal(ev.data.command.type, 'kill');
   assert.equal(eventView({ seq: 4, type: 'status', data: { state: { pauses: {}, info: { pool: POOL } } } }, { config: liveConfig(), pool: POOL, nowMs: NOW }).data.reason, null);
 });
+
+test('item 6.2: safeError strips the host from undici attempted address, ECONNRESET and hostname=', () => {
+  for (const m of ['connect ECONNREFUSED (attempted address: node.example:443)', 'read ECONNRESET node.example:443', 'getaddrinfo failed hostname=node.example']) {
+    assert.ok(!safeError(m).includes('node.example'), safeError(m));
+  }
+});
+
+test('item 6.5: an unknown event type carries no data', () => {
+  const ev = eventView({ seq: 1, type: 'mystery', data: { secret: 'x' } }, { config: liveConfig(), pool: POOL, nowMs: NOW });
+  assert.deepEqual(ev.data, {});
+});
+
+test('item 6.8: a tx hash survives safeError', () => {
+  const m = `mined 0x${'ab'.repeat(32)}`;
+  assert.equal(safeError(m), m);
+});

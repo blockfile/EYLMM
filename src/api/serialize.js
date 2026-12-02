@@ -54,12 +54,15 @@ function scrub(v) {
 const LONG_HEX = /(?:0x)?[0-9a-fA-F]{65,}/g;
 // Node's DNS and socket errors name the host they could not reach, which may be a private RPC node.
 // ENOTFOUND and EAI_AGAIN are followed by a host; the others only when the token looks like host:port or a dotted name.
-const HOST_RE = /\b(ENOTFOUND|EAI_AGAIN|(?:ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH)(?=\s+[^\s]*[.:]))\s+[^\s"'`<>,;()]+/g;
+const HOST_RE = /\b(ENOTFOUND|EAI_AGAIN|(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH)(?=\s+[^\s]*[.:]))\s+[^\s"'`<>,;()]+/g;
+// undici: "connect ECONNREFUSED (attempted address: node.example:443)"; and "hostname=..." / "host: ...".
+const ATTEMPTED_RE = /\(attempted address: [^)\s]+\)/g;
+const HOST_FIELD_RE = /\b(host(?:name)?)\s*[=:]\s*[^\s"'`<>,;()]+/gi;
 const MAX_ERROR = 300;
 // `max` is the cap: stage 1's 300 unless a caller allows more (Claude's prose, stage 2).
 function safeError(v, max = MAX_ERROR) {
   if (typeof v !== 'string') return v ?? null;
-  const out = scrub(v.replace(URL_RE, '[url]').replace(HOST_RE, '$1 [host]').replace(LONG_HEX, '[hex]'));
+  const out = scrub(v.replace(URL_RE, '[url]').replace(HOST_RE, '$1 [host]').replace(ATTEMPTED_RE, '(attempted address: [host])').replace(HOST_FIELD_RE, '$1=[host]').replace(LONG_HEX, '[hex]'));
   return out.length > max ? `${out.slice(0, max)}...` : out;
 }
 // safeError on every string inside a value (a check's detail may be text or an object).
@@ -578,7 +581,8 @@ function eventView(ev, { config, pool, nowMs }) {
     case 'status':
       data = { ...statusView({ config, state: d.state, effectiveState: d.effectiveState ?? null, nowMs }), command: safeDeep(toJson(d.command ?? null)), reason: safeError(d.reason ?? null) };
       break;
-    default: data = scrub(toJson(d));
+    // A new event type needs its own view; until it has one, nothing of its data is public.
+    default: data = {};
   }
   return { id: ev.seq, type: ev.type, data };
 }
