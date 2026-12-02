@@ -93,4 +93,12 @@ function corruptLimitKeys(stored, config) {
   return clampLimits(stored, config).corrupt.map((c) => c.key);
 }
 
-module.exports = { limitBounds, limitKindError, clampLimits, corruptLimitKeys, isPlainObject };
+// The stored runtime limits as a tick reads them (final review of stage 2.1, item 2): stored limits
+// that are not an object (null included) read as none, so every check fails closed on its missing
+// value instead of the tick throwing on every pass (no snapshot, no lastTickAt). They are corrupt,
+// and the limits_corrupt pause stops trading meanwhile.
+function runtimeLimitsOf(state) {
+  return state && isPlainObject(state.limits) ? state.limits : {};
+}
+
+module.exports = { limitBounds, limitKindError, clampLimits, corruptLimitKeys, runtimeLimitsOf, isPlainObject };

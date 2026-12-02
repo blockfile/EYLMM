@@ -20,6 +20,7 @@ const { latestTrackRecord } = require('../learn/trackRecord');
 const { hasPendingTrade } = require('../db/trades');
 const { decisionsPage } = require('../db/decisions');
 const { getPortfolio, savePortfolio, upsertDaily } = require('../db/portfolio');
+const { runtimeLimitsOf } = require('../risk/limits');
 const { emitStatus } = require('./commands');
 const { paperBalances } = require('./checkContext');
 
@@ -91,6 +92,7 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
   // Steps 3-10. Returns null when the read failed (no snapshot this tick). `strategy` is
   // loadStrategy's { id, view }: its half-life drives the reference price and its thresholds the rules.
   async function market({ state, mode, nowMs, strategy, ticks }) {
+    const limits = runtimeLimitsOf(state);
     let read;
     let readAt; // when the pool read succeeded (now()): what stale_data measures at check time
     let balances;
@@ -125,8 +127,8 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     let probed = null;
     if ((ticks - 1) % config.depthEveryTicks === 0) {
       const capital = lastCapital ?? Number(config.paper.startQuote);
-      let probeQuote = (capital * state.limits.maxTradePct) / 100;
-      if (state.limits.maxTradeQuote !== null && state.limits.maxTradeQuote !== undefined) probeQuote = Math.min(probeQuote, state.limits.maxTradeQuote);
+      let probeQuote = (capital * limits.maxTradePct) / 100;
+      if (limits.maxTradeQuote !== null && limits.maxTradeQuote !== undefined) probeQuote = Math.min(probeQuote, limits.maxTradeQuote);
       if (probeQuote > 0) {
         try {
           probed = await probeDepth(readRpc, poolInfo, { probeQuote, mid: read.mid, totalFee: read.totalFee, blockTag: read.blockNumber });
@@ -175,7 +177,7 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
         },
         metrics, anomalies, recentSwaps: swaps.slice(-20),
         portfolioView: lastView, decisions: await decisionsPage(db, { limit: 5 }),
-        limits: state.limits, engine: engineFor(config.engine, strategy.view), trackRecord,
+        limits, engine: engineFor(config.engine, strategy.view), trackRecord,
       });
       const pending = intel.maybeRead({ trigger, summaryInput, rulesState: rules.state, nowMs });
       if (pending) Promise.resolve(pending).catch((err) => log.warn(`intel read failed: ${err.message}`));

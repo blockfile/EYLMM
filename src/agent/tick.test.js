@@ -1356,6 +1356,30 @@ test('M-3: a corrupt stored limit is never replaced by the environment: an error
   assert.equal(await db.collection('trades').countDocuments({ mode: 'paper', status: 'filled' }), 1);
 });
 
+// Final review of stage 2.1, item 2: the tick read state.limits.maxTradePct (the depth probe) and
+// passed state.limits to the loss checks, so stored limits of null threw on every tick: "tick
+// failed", and no snapshot, tick event or lastTickAt, so /api/status showed the agent dead. The
+// tick reads limits that are not an object as none: each check fails closed, and the pause holds.
+test('M-3: stored limits of null never fail a tick: each writes its snapshot, tick event and lastTickAt, and trading stays paused limits_corrupt', async () => {
+  const a = await agentFor();
+  await db.collection('state').updateOne({ _id: 'agent' }, { $set: { limits: null } });
+  await lock(a);
+  await a.agent.tick(); // init sets the pause; this tick probes the depth
+  for (let i = 0; i < 2; i += 1) {
+    a.clock.advance(5000);
+    await lock(a);
+    await a.agent.tick();
+  }
+  const state = await getState(db, a.config);
+  assert.equal(state.limits, null, 'left as it is');
+  assert.match(state.pauses.limits_corrupt.reason, /^stored runtime limits not valid: maxTradePct, /);
+  assert.equal(state.lastTickAt.getTime(), a.clock.now());
+  assert.equal(await db.collection('snapshots').countDocuments(), 3);
+  assert.equal(await db.collection('events').countDocuments({ type: 'tick' }), 3);
+  assert.equal(await db.collection('decisions').countDocuments(), 0, 'paused: nothing is proposed');
+  assert.ok(!a.log.lines.some((l) => l.level === 'warn' && /shadow|depth probe failed/.test(l.message)));
+});
+
 test('M-3: a restart with the limits_corrupt pause already in force keeps it from when it was set, naming what is corrupt now', async () => {
   const a = await agentFor();
   const since = new Date(Date.parse('2026-11-30T08:00:00Z'));

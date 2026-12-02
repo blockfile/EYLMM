@@ -2,7 +2,7 @@
 const { inspect } = require('util');
 const { getState, patchState } = require('../db/state');
 const { noteCommand } = require('../db/commands');
-const { clampLimits } = require('../risk/limits');
+const { clampLimits, runtimeLimitsOf } = require('../risk/limits');
 const { emitStatus, corruptLimitsPause } = require('./commands');
 const { lossEffects, lossTrips } = require('./checkContext');
 const { strategyStateOf } = require('../strategy/versions');
@@ -59,9 +59,10 @@ function createLimitEffects({ db, config, log, now }) {
   }
 
   // The loss limits on every tick that has a valuation, whatever the engine proposes, so a loss
-  // that builds while it waits still pauses or kills (and so stops funding too).
+  // that builds while it waits still pauses or kills (and so stops funding too). Stored limits
+  // that are not an object read as none (runtimeLimitsOf): each loss check then fails closed.
   async function lossLimits({ state, mode, portfolio, val, nowMs }) {
-    await applyEffects(lossEffects({ capitalQuote: val.capitalQuote, portfolio, limits: state.limits, nowMs }), { mode, nowMs });
+    await applyEffects(lossEffects({ capitalQuote: val.capitalQuote, portfolio, limits: runtimeLimitsOf(state), nowMs }), { mode, nowMs });
   }
 
   // A resume that cleared a kill or the daily-loss pause asked for a re-baseline of each portfolio

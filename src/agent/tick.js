@@ -22,6 +22,7 @@ const { runningFunding } = require('../db/funding');
 const { insertTradeOnce } = require('../db/trades');
 const { insertDecision, updateDecision } = require('../db/decisions');
 const { savePortfolio } = require('../db/portfolio');
+const { runtimeLimitsOf } = require('../risk/limits');
 const { applyCommands, modeOf, fundingLive, emitStatus } = require('./commands');
 const { recover } = require('./recover');
 const { runShadow } = require('./shadow');
@@ -327,7 +328,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     const base = { mode, versionId: strategy.id, blockNumber: read.blockNumber, mid: read.mid, ref: ref ? ref.value : null, effective };
     let proposal;
     try {
-      const signal = decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits: state.limits, strategy: strategy.view });
+      const signal = decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits: runtimeLimitsOf(state), strategy: strategy.view });
       proposal = await buildProposal({ rpc: readRpc, poolInfo, poolRead: read, signal, balances, engine: config.engine });
     } catch (err) {
       await writeDecision({ ...base, proposal: null, outcome: 'error', error: err.message }, nowMs);
@@ -340,7 +341,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // Every check (spec 5.2) on this mode's whole history (every version's trades), the agent's
     // pauses, this row, and the active version's state table.
     const checks = await checkProposal({
-      db, config, poolInfo, mode, read, readAt: m.readAt, nowMs, now, proposal, limits: state.limits, state, effective,
+      db, config, poolInfo, mode, read, readAt: m.readAt, nowMs, now, proposal, limits: runtimeLimitsOf(state), state, effective,
       capitalQuote: val.capitalQuote, portfolio, balances, stateTable: strategy.view.table,
     });
     await applyEffects(checks.effects || [], { mode, nowMs });
@@ -399,7 +400,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       if (!shadowStrategy) return null;
       return await runShadow({
         db, config, poolInfo, read: m.read, readAt: m.readAt, effective: m.effective, shadowStrategy, versionId: shadowId, startedAt: shadowStartedAt,
-        limits: current.limits, paused: activePauses(current, nowMs).length > 0 || m.effective.suggest.pause_minutes > 0 || Boolean(rollbackDueOf(current)),
+        limits: runtimeLimitsOf(current), paused: activePauses(current, nowMs).length > 0 || m.effective.suggest.pause_minutes > 0 || Boolean(rollbackDueOf(current)),
         // A new trial starts from the balances of the row the agent trades on (paper, or live when
         // it trades live): the row it will be compared against (final review item 3).
         seedBalances: { quoteRaw: m.portfolio.quoteRaw, tokenRaw: m.portfolio.tokenRaw }, nowMs, now, readRpc, waitForBlock, from: tradingAddress,
