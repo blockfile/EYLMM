@@ -229,6 +229,23 @@ test('auto mode judges a proposed version by the agent\'s ranges, not the learne
   assert.deepEqual(actions.map((a) => [a.type, a.body]), [['strategy_activate', { versionId: 'v1.1' }]], 'the agent runs wide: it accepts v1.1');
 });
 
+// Final review of stage 2.1, item 4: auto mode went on activating while a stored limit was corrupt.
+// The new version's probation then ran with both rows paused (limits_corrupt), and passed unjudged
+// later, which skipped the safety net. Like the comparisons, it waits for valid limits.
+test('auto mode queues no activation while a stored runtime limit is corrupt; once the limits are valid it does', async () => {
+  const config = testConfig({ LEARN_AUTO_ALLOWED: 'true' });
+  await versions(config);
+  await setVersionStatus(db, 'v1.1', 'proposed');
+  await patchState(db, { 'switches.learning': true });
+  for (const corrupt of [{ 'limits.maxDrawdownPct': 'lots' }, { limits: null }]) {
+    await patchState(db, corrupt);
+    assert.deepEqual(await checkTrials({ db, config, nowMs: T0 }), [], JSON.stringify(corrupt));
+  }
+  assert.equal(await db.collection('commands').countDocuments(), 0);
+  await patchState(db, { limits: { ...config.limits } });
+  assert.deepEqual((await checkTrials({ db, config, nowMs: T0 + 60_000 })).map((a) => [a.type, a.body]), [['strategy_activate', { versionId: 'v1.1' }]]);
+});
+
 // v1.1 active since T0 on probation until T0 + 48 h, with v1.0 (retired) as the shadow. The paper
 // row (v1.1) and the shadow row (v1.0) each made the buy given ([quote in, tokens out]) half an
 // hour in, or none. With `second`, one activation later: v1.2 (edgeBps 52) on probation, and
@@ -290,6 +307,29 @@ test('at the end of probation the learner queues no rollback the agent would ref
   const [a] = await checkTrials({ db, config, nowMs: T0 + 48 * HOUR + 120_000, log });
   assert.deepEqual([a.type, a.body.toId], ['strategy_rollback', 'v1.1']);
   assert.equal(log.lines.filter((l) => l.level === 'warn').length, 1);
+});
+
+// Final review of stage 2.1, item 5: a probation with no acceptable rollback target was compared
+// again, and its evidence rewritten, on every check (once a minute). The comparison it kept for
+// this probation stands; only whether the agent now accepts a target is looked at again.
+test('a probation with no acceptable rollback target is not compared again: its evidence stands, and only the target is looked for again', async () => {
+  const config = testConfig();
+  await probation(config, { paper: [100n, 80n], shadow: [100n, 110n], second: true });
+  await patchState(db, { learnRanges: { ...learnRangesOf(await baselineRanges(db, config)), edgeBps: [51, 55] } });
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 48 * HOUR }), []);
+  const kept = (await getVersion(db, 'v1.2')).evidence.probation;
+  assert.deepEqual([kept.pass, kept.noTarget, kept.points], [false, true, 49]);
+  // The marks expire (snapshots live 7 days): compared again, the probation would pass unjudged.
+  await db.collection('snapshots').deleteMany({});
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 48 * HOUR + 60_000 }), [], 'not compared again');
+  assert.deepEqual((await getVersion(db, 'v1.2')).evidence.probation, kept, 'its evidence is not rewritten');
+  // The agent's ranges allow v1.1 again: the rollback the kept comparison called for is queued.
+  await patchState(db, { learnRanges: learnRangesOf(await baselineRanges(db, config)) });
+  const [a, ...rest] = await checkTrials({ db, config, nowMs: T0 + 48 * HOUR + 120_000 });
+  assert.deepEqual(rest, []);
+  assert.deepEqual([a.type, a.body], ['strategy_rollback', { toId: 'v1.1', reason: kept.reason }]);
+  const ev = (await getVersion(db, 'v1.2')).evidence.probation;
+  assert.deepEqual([ev.pass, ev.reason, ev.points, 'noTarget' in ev, 'note' in ev], [false, kept.reason, 49, false, false]);
 });
 
 test('at the end of probation the learner rolls back, to the previous version by name, when it beat the new one by more than the margin', async () => {

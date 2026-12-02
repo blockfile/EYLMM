@@ -171,6 +171,18 @@ function rollbackTarget({ previous, v1, activeId, ranges }) {
   };
 }
 
+// The comparison a probation-end check kept on `version` when it found no rollback target for this
+// very probation (evidence.probation with noTarget, over [fromMs, untilMs]), without what that
+// check concluded; null when there is none. It stands for the probation (final review of stage
+// 2.1, item 5): comparing again on every check rewrote the evidence each minute, and once the
+// snapshots expired would have passed the probation unjudged.
+function keptNoTarget(version, fromMs, untilMs) {
+  const before = version && version.evidence && version.evidence.probation;
+  if (!before || before.noTarget !== true || timeOf(before.from) !== fromMs || timeOf(before.to) !== untilMs) return null;
+  const { pass: _pass, reason: _reason, noTarget: _noTarget, note: _note, ...cmp } = before;
+  return cmp;
+}
+
 // `log` (optional) gets the warning for a rollback with no target the agent would accept.
 // → [{ type, body, commandId, evidence }], one per command queued on this check.
 async function checkTrials({ db, config, nowMs, log = null }) {
@@ -182,7 +194,8 @@ async function checkTrials({ db, config, nowMs, log = null }) {
   const isQueued = (types, versionId = null) => queued.some((c) => types.includes(c.type) && (versionId === null || (c.body && c.body.versionId === versionId)));
   // The comparisons (1 and 3) score with the stored limits. While one is corrupt (the agent's rule;
   // stage 1 parked M-3) the agent does not trade and nothing is judged: a trial or a probation past
-  // its end waits, and is judged over its own hours once the operator has set the limits.
+  // its end waits, and is judged over its own hours once the operator has set the limits. Nothing
+  // is activated meanwhile either (2): its probation would run with both rows paused.
   const limitsOk = corruptLimitKeys(state.limits, config).length === 0;
   const actions = [];
   async function queue(type, body, evidence = null) {
@@ -224,8 +237,10 @@ async function checkTrials({ db, config, nowMs, log = null }) {
   // would refuse (final review item 6): measured against another version than the active one
   // (stale_parent), or outside the agent's ranges (invalid_params; the ones it wrote to
   // state.learnRanges, not this process's LEARN_RANGE_*). Its refusal would end the command, and
-  // every later check would queue it again; it waits for the operator instead.
-  if (L.autoAllowed && state.switches && state.switches.learning === true) {
+  // every later check would queue it again; it waits for the operator instead. Nor while a stored
+  // limit is corrupt (final review of stage 2.1, item 4): the agent is paused, so the new version's
+  // probation would run with both rows paused and later pass unjudged, skipping the safety net.
+  if (limitsOk && L.autoAllowed && state.switches && state.switches.learning === true) {
     const active = await getVersion(db, s.activeId);
     const ranges = await agentRanges(db, config, state);
     for (const v of await versionsWithStatus(db, ['proposed'])) {
@@ -246,13 +261,17 @@ async function checkTrials({ db, config, nowMs, log = null }) {
   // is kept as the version's evidence.probation. The rollback goes to a version the agent accepts
   // (rollbackTarget): when it accepts none, nothing is queued, the comparison says so (noTarget),
   // and the warning is logged once per probation; the probation goes on until the operator decides.
+  // That comparison then stands (keptNoTarget): later checks do not compare again or rewrite it,
+  // and only look for a target again, since the agent's ranges may change (a restart with other
+  // LEARN_RANGE_*); once there is one, its rollback is queued.
   const rollbackDue = state.strategy && state.strategy.rollbackDue;
   if (limitsOk && s.probation && s.shadowStartedAt && !rollbackDue && nowMs >= timeOf(s.probation.until) && !isQueued(['strategy_probation_pass', 'strategy_rollback'])) {
     const fromMs = timeOf(s.shadowStartedAt);
     const untilMs = timeOf(s.probation.until);
     const previous = await getVersion(db, s.probation.previousId);
     const active = await getVersion(db, s.activeId);
-    const cmp = await compareRows({ db, config, state, shadowVersion: previous, mainVersion: active, startedAt: s.shadowStartedAt, fromMs, toMs: untilMs });
+    const kept = keptNoTarget(active, fromMs, untilMs);
+    const cmp = kept || (await compareRows({ db, config, state, shadowVersion: previous, mainVersion: active, startedAt: s.shadowStartedAt, fromMs, toMs: untilMs }));
     if (cmp) {
       const lead = cmp.shadow.score - cmp.main.score;
       let command;
@@ -268,17 +287,16 @@ async function checkTrials({ db, config, nowMs, log = null }) {
           const reason = target.note ? `${scored}; ${target.note}` : scored;
           evidence = { ...cmp, pass: false, reason };
           command = ['strategy_rollback', { toId: target.toId, reason }];
-        } else {
+        } else if (!kept) {
           const note = `${target.why}: no rollback is queued, the operator decides`;
-          const before = active.evidence && active.evidence.probation;
-          if (log && !(before && before.noTarget === true && timeOf(before.to) === untilMs)) log.warn(`${scored}; ${note}`);
+          if (log) log.warn(`${scored}; ${note}`);
           evidence = { ...cmp, pass: false, reason: scored, noTarget: true, note };
         }
       } else {
         evidence = { ...cmp, pass: true };
         command = ['strategy_probation_pass', { versionId: active._id }];
       }
-      await noteVersionEvidence(db, active._id, 'probation', evidence);
+      if (evidence) await noteVersionEvidence(db, active._id, 'probation', evidence);
       if (command) await queue(command[0], command[1], evidence);
     }
   }
