@@ -1183,6 +1183,45 @@ test('trade_settle: with no block readable while it settles, the agent books the
   assert.equal(error, 'settled by the operator; its receipt could not be read, so gas is booked as 0, and it is booked at its own time plus DEADLINE_SEC, 45 s (the router mines it no later)');
 });
 
+// hd-13: start() applies the commands queued while the agent was down (tick.js startUp), with the
+// tick's settle hook. A stuck live buy that a previous run left (its swap mined, its receipt with no
+// Swap log), a trade_settle for it of `amountOutRaw` queued, and a kill behind it; then start(),
+// which applies them before its one tick.
+async function settleQueuedAtStart(amountOutRaw) {
+  const a = await startOnce({ env: { LIVE_SWAPS_ALLOWED: 'true', OWNER_ADDRESS: W.owner }, switches: { swaps: true, funding: false } });
+  a.world.setHype(trading.address, 1000n * E18);
+  await savePortfolio(db, 'live', newPortfolio({ startQuoteRaw: 1000n * E18, day: '2026-12-01' }));
+  const decision = await insertDecision(db, { at: new Date(a.clock.now()), mode: 'live', outcome: 'live_pending', proposal: null, checks: [], tradeId: null, error: null });
+  const r = await runStep(earlierContext(a), { cycleId: `trade:${decision.id}`, leg: 'swap', step: 'swap', kind: 'transfer', cap: 21000n, build: async () => buildHypeTransfer({ to: W.owner, amount: 1n }) });
+  const t = await insertTrade(db, {
+    mode: 'live', decisionId: decision.id, side: 'buy', status: 'pending', amountInRaw: String(E18), expectedOutRaw: String(1000n * E18), minOutRaw: String(990n * E18),
+    impactBps: 1, txHash: r.hash, at: new Date(a.clock.now()), stuck: true, error: 'its fill could not be read after 10 attempts: no Swap log', resolveAttempts: 10,
+  });
+  await insertCommand(db, { type: 'trade_settle', body: { tradeId: t.id, amountOutRaw, reason: SETTLE_REASON }, by: 'ab12cd34' });
+  await insertCommand(db, { type: 'kill', body: { reason: 'stop after the settle' }, by: 'ab12cd34' });
+  await a.agent.start();
+  const cmds = (await listCommands(db, { limit: 10 })).reverse().map((c) => [c.type, c.status, c.status === 'rejected' ? c.result.code : null]);
+  return { a, t, cmds, trade: await db.collection('trades').findOne({ id: t.id }), live: await getPortfolio(db, 'live'), state: await getState(db, a.config) };
+}
+
+test('start() applies a trade_settle queued while the agent was down, and the kill queued behind it', async () => {
+  const { t, cmds, trade, live, state } = await settleQueuedAtStart(String(995n * E18));
+  assert.deepEqual(cmds, [['trade_settle', 'applied', null], ['kill', 'applied', null]]);
+  assert.deepEqual([trade.status, trade.settledBy, trade.amountOutRaw, trade.stuck, trade.booked], ['filled', 'operator', String(995n * E18), undefined, true]);
+  // Booked onto the live row once (its tick then takes the balances from the wallet).
+  assert.deepEqual([live.today.trades, live.bookedTradeIds], [1, [t.id]]);
+  assert.ok(Math.abs(live.avgCost - 1 / 995) < 1e-15, `avgCost ${live.avgCost}: 1 quote for 995 tokens`);
+  assert.equal(state.kill.reason, 'stop after the settle');
+});
+
+test('start() rejects a queued trade_settle under minOutRaw (invalid_amount) with nothing booked, and still applies the kill queued behind it', async () => {
+  const { cmds, trade, live, state } = await settleQueuedAtStart(String(989n * E18));
+  assert.deepEqual(cmds, [['trade_settle', 'rejected', 'invalid_amount'], ['kill', 'applied', null]]);
+  assert.deepEqual([trade.status, trade.stuck, trade.booked], ['pending', true, undefined]);
+  assert.deepEqual([live.today.trades, live.avgCost, live.bookedTradeIds], [0, 0, undefined], 'nothing booked');
+  assert.equal(state.kill.reason, 'stop after the settle');
+});
+
 // ---- stage 1 parked items M-1, M-2, M-3 (hardening Task 4) ----
 
 // The test's db, with `method` of `collection` replaced by `fn(call, args)`: `call(...args)` is the
