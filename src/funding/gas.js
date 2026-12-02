@@ -8,6 +8,7 @@ const { runStep, LegError, ZERO_QUOTE } = require('../send/steps');
 const { getState, patchState } = require('../db/state');
 const { toRaw } = require('../market/price');
 const { nextSeq } = require('../db/counters');
+const { RpcError } = require('../rpc/client');
 
 // Gas top-up (spec 6.2): with a quote that is not HYPE, when the trading wallet's HYPE falls under
 // GAS_RESERVE_HYPE, swap quote for GAS_TOPUP_HYPE through the Universal Router, at most once an hour.
@@ -16,17 +17,25 @@ const PERMIT_FOR_SEC = 30 * 24 * 3600; // a month
 const RENEW_UNDER_SEC = 24 * 3600;
 const PLAIN_POOL = { fee: 3000, tickSpacing: 60 }; // moontra's default for the last hop to HYPE
 
+// The node's own answer that a call reverted. The RPC client's HTTP failures (a 5xx, a 429) are
+// RpcErrors too, but no answer from the node, so they are told apart by the revert.
+const isRevert = (err) => err instanceof RpcError && (err.code === 3 || Boolean(err.revert) || /revert/i.test(String(err.message)));
+
 // The path from the quote to HYPE: GAS_ROUTE when set; else, for a quote that is itself a Montra
 // token (MONTRA), its own Montra pool to its quote (KNTQ), then a plain v4 pool to HYPE. null for a
-// HYPE quote, or when no route is known. The allowlist is built from the same answer.
+// HYPE quote, or when the lens reverts (a quote not launched on Montra, src/market/pool.js): no
+// route. Any other failure throws: init() builds the allowlist from this answer for the process's
+// life, so a failed read fails init() instead (retried as any failed start or tick is), and in
+// topUpGas the throw is a logged refusal.
 async function gasRouteFor({ rpc, poolInfo, config }) {
   if (poolInfo.quoteIsNative) return null;
   if (config.gas.route) return config.gas.route;
   try {
     const view = await tokenView(rpc, poolInfo.addresses.lens, poolInfo.quote);
     return gasPath({ quote: view.quote, key: view.key }, PLAIN_POOL);
-  } catch {
-    return null;
+  } catch (err) {
+    if (isRevert(err)) return null;
+    throw err;
   }
 }
 

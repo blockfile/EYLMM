@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { MaxUint256, Wallet, ZeroAddress } = require('ethers');
 const { ERC20, LENS } = require('../montra/abi');
+const { RpcError } = require('../rpc/client');
 const { PERMIT2, UNIVERSAL_ROUTER } = require('../montra/universal');
 const { createSendContext } = require('../send/context');
 const { buildAllowlist } = require('../send/allowlist');
@@ -21,6 +22,10 @@ let db;
 test.before(async () => { mongo = await startMongo(); db = mongo.db; });
 test.beforeEach(async () => { await db.collection('state').deleteMany({}); });
 test.after(async () => { await mongo.stop(); });
+
+// The world's RPC, with LaunchLens.tokenView answered by `answer()`.
+const TOKEN_VIEW = LENS.getFunction('tokenView').selector;
+const lensAnswering = (rpc, answer) => overlayRpc(rpc, { eth_call: (p, next) => (String(p[0].data).startsWith(TOKEN_VIEW) ? answer() : next()) });
 
 async function setup({ quote = 'erc20', env = {} } = {}) {
   const clock = fakeClock(1_800_000_000_000);
@@ -90,8 +95,9 @@ test('topUpGas runs at most once an hour, never for a HYPE quote, and not above 
 
 test('item 12: with no gas route known, lastGasTopupAt is patched before the refusal, so it is tried (and warned) once an hour, not every tick', async () => {
   const s = await setup();
-  const tokenView = LENS.getFunction('tokenView').selector;
-  s.ctx.read = overlayRpc(s.world.rpc, { eth_call: (p, next) => (String(p[0].data).startsWith(tokenView) ? Promise.reject(new Error('lens down')) : next()) });
+  // The lens's own answer for a quote that is not a Montra token: it reverts (no route), as against a
+  // transport failure, which throws (s1b-27).
+  s.ctx.read = lensAnswering(s.world.rpc, () => Promise.reject(new RpcError({ code: 3, message: 'execution reverted', data: '0x' })));
   const balances = { quoteRaw: 100n * E18, tokenRaw: 0n, hypeRaw: 0n };
   await assert.rejects(topUpGas({ ctxTrading: s.ctx, poolInfo: s.poolInfo, config: s.config, db, balances }), /no gas route/);
   assert.ok((await getState(db, s.config)).lastGasTopupAt instanceof Date);
@@ -138,4 +144,15 @@ test('s1b-31: both permit steps are paced in the approval lane, the swap in the 
   s.ctx.sender = { send: (a) => { kinds.push(a.kind); return inner.send(a); }, resend: (a) => inner.resend(a) };
   assert.ok(await topUpGas({ ctxTrading: s.ctx, poolInfo: s.poolInfo, config: s.config, db, balances: { quoteRaw: 100n * E18, tokenRaw: 0n, hypeRaw: 0n } }));
   assert.deepEqual(kinds, ['approval', 'approval', 'trade']);
+});
+
+test('s1b-27: gasRouteFor is null only when the lens says the quote is no Montra token; a transport failure throws', async () => {
+  const erc = liveWorld({ quote: 'erc20' });
+  const routeWith = (answer) => gasRouteFor({ rpc: lensAnswering(erc.rpc, answer), poolInfo: erc.poolInfo(), config: liveConfig() });
+  assert.equal(await routeWith(() => Promise.reject(new RpcError({ code: 3, message: 'execution reverted' }))), null);
+  // A node that answers a revert with no data under -32000 says so in its message.
+  assert.equal(await routeWith(() => Promise.reject(new RpcError({ code: -32000, message: 'execution reverted' }))), null);
+  await assert.rejects(routeWith(() => Promise.reject(new Error('socket hang up'))), /socket hang up/);
+  // The RPC client's own error for an HTTP failure is an RpcError too, but no answer from the node.
+  await assert.rejects(routeWith(() => Promise.reject(new RpcError({ code: 503, message: 'HTTP 503 from RPC' }))), /HTTP 503/);
 });
