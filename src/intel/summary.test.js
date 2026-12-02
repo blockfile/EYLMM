@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { buildSummary } = require('./summary');
+const { buildSummary, sanitize } = require('./summary');
 const { shortHash } = require('../market/price');
 
 const ADDRESS = /0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/;
@@ -86,4 +86,15 @@ test('without a usable track record the summary is exactly the stage 1 summary',
   const rest = build({ trackRecord: TR });
   delete rest.trackRecord;
   assert.deepEqual(rest, base, 'the track record is the only difference');
+});
+
+test('sanitize hides an address as an object key, a padded topic and a bare 40-hex; a 64-hex hash stays', () => {
+  const addr = `0x${'d4'.repeat(10)}${'E5'.repeat(10)}`;
+  const hash = `0x${'ab'.repeat(32)}`;
+  const out = sanitize({ [addr]: 1, topic: `0x${'0'.repeat(24)}${addr.slice(2)}`, bare: addr.slice(2), hash });
+  const text = JSON.stringify(out).toLowerCase();
+  assert.ok(!text.includes(addr.slice(2).toLowerCase()), text);
+  assert.equal(out.hash, hash);
+  assert.equal(out.topic, shortHash(addr));
+  assert.equal(out.bare, shortHash(addr));
 });

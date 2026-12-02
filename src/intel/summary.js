@@ -7,15 +7,27 @@ const MAX_SWAPS = 20;
 const MAX_DECISIONS = 5;
 const ADDRESS = /0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g;
 
-// bigint → string, Date → ISO, any address inside a string → its short hash, _id dropped.
+const PADDED_TOPIC = /0x0{24}(?!0{20})([0-9a-fA-F]{40})(?![0-9a-fA-F])/g; // not a hash that merely starts with zeros
+const BARE_ADDRESS = /(?<![0-9a-fA-Fx])[0-9a-fA-F]{40}(?![0-9a-fA-F])/g;
+
+// An address in any form becomes its short hash: a left-padded topic, a 0x address, a bare 40-hex.
+// A 64-hex hash has no 40-hex run with both boundaries, so it stays.
+function hideAddresses(s) {
+  return s
+    .replace(PADDED_TOPIC, (_, a) => shortHash(`0x${a}`))
+    .replace(ADDRESS, (a) => shortHash(a))
+    .replace(BARE_ADDRESS, (a) => shortHash(`0x${a}`));
+}
+
+// bigint → string, Date → ISO, any address inside a string value or an object key → its short hash, _id dropped.
 function sanitize(v) {
   if (typeof v === 'bigint') return v.toString();
   if (v instanceof Date) return v.toISOString();
-  if (typeof v === 'string') return v.replace(ADDRESS, (a) => shortHash(a));
+  if (typeof v === 'string') return hideAddresses(v);
   if (Array.isArray(v)) return v.map(sanitize);
   if (v && typeof v === 'object') {
     const out = {};
-    for (const [k, x] of Object.entries(v)) if (k !== '_id' && x !== undefined) out[k] = sanitize(x);
+    for (const [k, x] of Object.entries(v)) if (k !== '_id' && x !== undefined) out[hideAddresses(k)] = sanitize(x);
     return out;
   }
   return v;
