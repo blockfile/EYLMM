@@ -277,4 +277,68 @@ test('a band route answers a bad body at once and stores nothing: not an object,
       assert.deepEqual(keys(real.book.fees), keys(example.book.fees));
     }, seedBands);
   });
+
+  // --- Final review fix wave (T15) ---
+
+  test('/status and /bands scrub a due removal\'s and a hold\'s reason, and show hold.by as "agent" or "operator" only (final review, T15)', async () => {
+    await withApp({}, async ({ get }) => {
+      await patchState(db, {
+        'bands.removeDue': { reason: 'kill via https://rpc.internal.example/key ENOTFOUND node.internal.example', at: new Date(NOW), alertedAt: null, returnCapital: false },
+        'bands.hold': { reason: `self_cross 0x${'ab'.repeat(40)}`, at: new Date(NOW), by: 'root@ops-box' },
+      });
+      for (const [route, pick] of [['/status', (b) => b.bands], ['/bands', (b) => b]]) {
+        const v = pick((await get(route)).body);
+        assert.deepEqual(v.removeDue, { reason: 'kill via [url] ENOTFOUND [host]', at: new Date(NOW).toISOString() }, route);
+        assert.deepEqual(v.hold, { reason: 'self_cross [hex]', at: new Date(NOW).toISOString(), by: 'operator' }, route);
+      }
+      await patchState(db, { 'bands.hold.by': 'agent' });
+      for (const [route, pick] of [['/status', (b) => b.bands], ['/bands', (b) => b]]) assert.equal(pick((await get(route)).body).hold.by, 'agent', route);
+    }, seedBands);
+  });
+
+  test('GET /api/performance counts the band window: re-centres, removals, self-crosses, shrunk and skipped swaps, and reverts by a known reason, any other as "other" (final review, T15)', async () => {
+    const { insertTrade } = require('../db/trades');
+    const seed = async (config) => {
+      await seedBands(config);
+      const post = (id, purpose, status, o = {}) => insertPost(db, { id, mode: 'paper', purpose, status, reason: 'x', bandsIn: [], bandsOut: [], ladderId: 12, decidedAt: new Date(NOW - 3000), landsAt: T - 3, gasWei: '1', ...o });
+      await post(20, 'recentre', 'landed');
+      await post(21, 'remove', 'landed');
+      await post(22, 'place', 'reverted', { revert: 'MaximumAmountExceeded' });
+      await post(23, 'recentre', 'reverted', { revert: 'shortfall' });
+      await post(24, 'place', 'reverted', { revert: '__proto__' });
+      await post(25, 'place', 'reverted', { revert: 'boom at https://rpc.internal.example/k' });
+      await post(26, 'recentre', 'landed', { mode: 'live' });
+      await insertTrade(db, { mode: 'paper', status: 'filled', side: 'sell', blockTime: T - 60, selfCross: { bandIds: [74], at: new Date(NOW - 60_000) } });
+      await insertTrade(db, { mode: 'paper', status: 'filled', side: 'sell', blockTime: T - 50 });
+      await insertTrade(db, { mode: 'shadow', status: 'filled', side: 'sell', blockTime: T - 40, selfCross: { bandIds: [74], at: new Date(NOW - 40_000) } });
+      await db.collection('decisions').insertMany([
+        { id: 901, mode: 'paper', at: new Date(NOW - 2000), outcome: 'paper_filled', proposal: { reason: 'd -2%; fit to own bands' } },
+        { id: 902, mode: 'paper', at: new Date(NOW - 2000), outcome: 'wait', proposal: { reason: 'band_room' } },
+        { id: 903, mode: 'paper', at: new Date(NOW - 2000), outcome: 'wait', proposal: { reason: 'no edge' } },
+        { id: 904, mode: 'paper', at: new Date(NOW - 2000), outcome: 'paper_filled', proposal: { reason: 'take profit' } },
+        { id: 905, mode: 'shadow', at: new Date(NOW - 2000), outcome: 'shadow_filled', proposal: { reason: 'd -2%; fit to own bands' } },
+      ]);
+    };
+    await withApp({}, async ({ get }) => {
+      const b = (await get('/performance?mode=paper')).body.bands;
+      assert.deepEqual([b.recentres, b.removals, b.selfCrosses, b.swapsShrunk, b.swapsSkipped], [1, 1, 1, 1, 1]);
+      assert.deepEqual(b.posts, { landed: 3, reverted: 4, dropped: 0 });
+      assert.deepEqual(b.revertReasons, { MaximumAmountExceeded: 1, shortfall: 1, other: 2 });
+      assert.equal(Object.getPrototypeOf(b.revertReasons), Object.prototype, 'a "__proto__" revert sets no prototype');
+      assert.equal(JSON.stringify(b).includes('rpc.internal.example'), false);
+    }, seed);
+  });
+
+  test('the band events\' scalars are served only as their own type, and a `bands` that is not a list, or holds a non-object, is served as the list of its objects (final review, T15)', () => {
+    const view = (type, data) => eventView({ seq: 1, type, data }, { config: liveConfig(), pool: POOL, nowMs: NOW }).data;
+    const odd = { secret: 'x' };
+    assert.deepEqual(view('band_placed', { mode: odd, postId: '5', purpose: 7, ladderId: 1.5, bands: 'not a list' }), { mode: null, postId: null, purpose: null, ladderId: null, bands: [] });
+    assert.deepEqual(view('band_removed', { mode: 'paper', postId: 5, reason: odd, bands: [null, 7, { id: '74', side: odd, index: 0, tickLower: 105600, tickUpper: '105800', status: 'removed' }] }),
+      { mode: 'paper', postId: 5, reason: null, bands: [{ id: null, side: null, index: 0, tickLower: 105600, tickUpper: null, status: 'removed' }] });
+    assert.deepEqual(view('band_converted', { mode: 'paper', band: 'x' }), { mode: 'paper', band: null });
+    assert.deepEqual(view('band_post_failed', { mode: 'paper', postId: null, purpose: odd, reason: 'removal_blocked', revert: odd, retrying: 'yes' }),
+      { mode: 'paper', postId: null, purpose: null, reason: 'removal_blocked', revert: null, retrying: true });
+    assert.deepEqual(view('band_self_cross', { mode: 'paper', tradeId: odd, txHash: odd, startTick: '1', endTick: 105700, bandIds: [74, '75', null] }),
+      { mode: 'paper', tradeId: null, txHash: null, startTick: null, endTick: 105700, bandIds: [74] });
+  });
 }

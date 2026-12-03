@@ -113,6 +113,12 @@ function bandsView({ config, state, snapshot, portfolio, bands, pending, pool, s
   };
 }
 
+// The reverts a paper landing gives (src/bands/paper.js). `revertReasons` is keyed by these only, and
+// counts any other under `other`: a stored revert is never a public key (final review, T15), so a
+// Part B revert text cannot name one, `__proto__` included. Part B adds its own reasons here.
+const REVERT_REASONS = Object.freeze(['MaximumAmountExceeded', 'shortfall']);
+const revertKey = (revert) => (REVERT_REASONS.includes(revert) ? revert : 'other');
+
 // GET /api/performance's `bands` (spec §A10.2, Plan ruling 14): fills, posts, re-centres, removals,
 // crosses and fitted or skipped swaps in the window; fees as the row's totals since its book started.
 async function bandsPerformance(db, { mode, fromSec, toSec, pool }) {
@@ -134,7 +140,11 @@ async function bandsPerformance(db, { mode, fromSec, toSec, pool }) {
   const count = (status) => posts.filter((p) => p.status === status).length;
   const landed = (purpose) => posts.filter((p) => p.status === 'landed' && p.purpose === purpose).length;
   const revertReasons = {};
-  for (const p of posts) if (p.status === 'reverted' && p.revert) revertReasons[p.revert] = (revertReasons[p.revert] || 0) + 1;
+  for (const p of posts) {
+    if (p.status !== 'reverted' || !p.revert) continue;
+    const k = revertKey(p.revert);
+    revertReasons[k] = (revertReasons[k] || 0) + 1;
+  }
   const reason = (d) => (d.proposal && typeof d.proposal.reason === 'string' ? d.proposal.reason : '');
   return {
     fills: fills.length,

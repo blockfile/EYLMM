@@ -603,17 +603,25 @@ const learningEventView = (d) => ({
   reason: d.reason ?? null, versionId: d.versionId ?? null, cycleId: d.cycleId ?? null, detail: safeDeep(toJson(d.detail ?? null)),
 });
 
-const bandBrief = (b) => ({ id: b.id ?? null, side: b.side ?? null, index: b.index ?? null, tickLower: b.tickLower ?? null, tickUpper: b.tickUpper ?? null, status: b.status ?? null });
+// The band events' scalars go out only as their own type, else null (final review, T15): a whole
+// number, a string, or free text scrubbed like an error.
+const intOrNull = (x) => (Number.isInteger(x) ? x : null);
+const strOrNull = (x) => (typeof x === 'string' ? x : null);
+const textOrNull = (x) => (typeof x === 'string' ? safeError(x) : null);
+const isObj = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
+const bandBrief = (b) => ({ id: intOrNull(b.id), side: strOrNull(b.side), index: intOrNull(b.index), tickLower: intOrNull(b.tickLower), tickUpper: intOrNull(b.tickUpper), status: strOrNull(b.status) });
+// A `bands` list's objects as briefs; anything else in it, or a `bands` that is no list, is left out.
+const briefs = (xs) => (Array.isArray(xs) ? xs.filter(isObj).map(bandBrief) : []);
 const ints = (xs) => (Array.isArray(xs) ? xs.filter(Number.isInteger) : []);
 // The band events' data (stage 3 spec §A10.3): only these fields go out.
 function bandEventView(type, d) {
-  const mode = d.mode ?? null;
+  const mode = strOrNull(d.mode);
   switch (type) {
-    case 'band_placed': return { mode, postId: d.postId ?? null, purpose: d.purpose ?? null, ladderId: d.ladderId ?? null, bands: (d.bands || []).map(bandBrief) };
-    case 'band_removed': return { mode, postId: d.postId ?? null, reason: safeError(d.reason ?? null), bands: (d.bands || []).map(bandBrief) };
-    case 'band_converted': return { mode, band: d.band ? bandBrief(d.band) : null };
-    case 'band_post_failed': return { mode, postId: d.postId ?? null, purpose: d.purpose ?? null, reason: safeError(d.reason ?? null), revert: safeError(d.revert ?? null), retrying: Boolean(d.retrying) };
-    case 'band_self_cross': return { mode, tradeId: d.tradeId ?? null, txHash: d.txHash ?? null, startTick: d.startTick ?? null, endTick: d.endTick ?? null, bandIds: ints(d.bandIds) };
+    case 'band_placed': return { mode, postId: intOrNull(d.postId), purpose: strOrNull(d.purpose), ladderId: intOrNull(d.ladderId), bands: briefs(d.bands) };
+    case 'band_removed': return { mode, postId: intOrNull(d.postId), reason: textOrNull(d.reason), bands: briefs(d.bands) };
+    case 'band_converted': return { mode, band: isObj(d.band) ? bandBrief(d.band) : null };
+    case 'band_post_failed': return { mode, postId: intOrNull(d.postId), purpose: strOrNull(d.purpose), reason: textOrNull(d.reason), revert: textOrNull(d.revert), retrying: Boolean(d.retrying) };
+    case 'band_self_cross': return { mode, tradeId: intOrNull(d.tradeId), txHash: strOrNull(d.txHash), startTick: intOrNull(d.startTick), endTick: intOrNull(d.endTick), bandIds: ints(d.bandIds) };
     default: return {};
   }
 }

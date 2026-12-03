@@ -1508,7 +1508,7 @@ How the agent's own fills and decisions did over the last `LEARN_WINDOW_DAYS` da
 - `shadow` covers every shadow trial in the window: each trial's decisions and trades carry its `versionId` (`GET /api/trades?mode=shadow`).
 - `bands`: the paper bands over the same window (`null` for `shadow`, which has none):
   - `fills`, `volumeQuote`, `buys` and `sells`: band fills, by their `blockTime`;
-  - `posts`: band posts decided in the window by outcome, and `revertReasons` the reverts by reason;
+  - `posts`: band posts decided in the window by outcome, and `revertReasons` the reverts by reason: `MaximumAmountExceeded` (a mint the landing price had reached), `shortfall` (a re-centre whose burns and idle could not pay its mints), and `other` for any other;
   - `recentres` and `removals`: landed posts of that purpose; `selfCrosses`: our own swaps that crossed a band;
   - `swapsShrunk` and `swapsSkipped`: trades fitted to the bands (reason ending `"; fit to own bands"`) or skipped (`wait` with `band_room`);
   - `gasHype`: paper gas charged to posts in the window;
@@ -2252,7 +2252,7 @@ The limits behind them are in `GET /api/limits`.
 
 `band_in_range` keeps a trade clear of the agent's own paper bands. For each counted band (pending, live, or being removed):
 - **inside**: the price is inside the band: refused;
-- **behind**: the price has moved past a band to within `BAND_BEHIND_GUARD_SPACINGS` spacings of it, the trade moving away from it: refused;
+- **behind**: the band is on the side the trade moves the tick away from, and its near edge is within `BAND_BEHIND_GUARD_SPACINGS` spacings of the current tick (a band above, less than that above the tick, when the trade moves the tick down; a band below, less than that below it, when the trade moves it up): refused;
 - **reaching**: the post-trade tick would reach the band's guard, `BAND_GUARD_SPACINGS` spacings short of its edge, going toward it: refused;
 - otherwise it passes.
 
