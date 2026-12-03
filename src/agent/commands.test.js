@@ -1225,3 +1225,229 @@ test('without a settleTrade (no chain reads to settle with), a trade_settle the 
   assert.deepEqual(done.map((c) => [c.id, c.type, c.status]), [[1, 'pause', 'applied'], [3, 'trade_settle', 'rejected'], [4, 'resume', 'applied']]);
   assert.deepEqual((await pendingCommands(db)).map((c) => c.id), [2]);
 });
+
+// ---- the band commands (stage 3 spec §A10.4, Task 14) ----
+
+{
+  const bandConfig = liveConfig({ BANDS_MAX_PCT: '40' });
+
+  test('the band commands validate their bodies (spec §A10.4)', () => {
+    assert.deepEqual(validateCommand('bands_on', { on: true }, bandConfig), { ok: true, body: {} });
+    assert.deepEqual(validateCommand('bands_on', {}, bandConfig), { ok: true, body: {} });
+    assert.equal(validateCommand('bands_on', { on: false }, bandConfig).ok, false);
+    assert.deepEqual(validateCommand('bands_off', { on: false, reason: ' too thin ' }, bandConfig), { ok: true, body: { reason: 'too thin' } });
+    assert.equal(validateCommand('bands_off', { on: false }, bandConfig).code, 'bad_request');
+    assert.equal(validateCommand('bands_remove_all', { reason: 'x'.repeat(201) }, bandConfig).ok, false);
+    assert.equal(validateCommand('bands_remove_all', { reason: 'x', more: 1 }, bandConfig).message, 'unknown field "more"');
+    assert.deepEqual(validateCommand('pause', { reason: 'm', removeBands: true }, bandConfig), { ok: true, body: { reason: 'm', removeBands: true } });
+    assert.deepEqual(validateCommand('pause', { reason: 'm', removeBands: false }, bandConfig), { ok: true, body: { reason: 'm' } });
+    assert.equal(validateCommand('pause', { reason: 'm', removeBands: 'yes' }, bandConfig).ok, false);
+    assert.equal(validateCommand('kill', { reason: 'm', removeBands: true }, bandConfig).ok, false, 'a kill removes the bands anyway');
+  });
+
+  test('bands_remove_all and bands_off apply under a kill, persist the removal, and post it through the tick\'s hook', async () => {
+    await getState(db, bandConfig);
+    await patchState(db, { kill: { reason: 'x', at: new Date(NOW), by: 'operator' } });
+    await insertCommand(db, { type: 'bands_remove_all', body: { reason: 'checking' }, by: 'ab12cd34' });
+    const asked = [];
+    const [done] = await applyCommands({ db, config: bandConfig, nowMs: NOW, bandRemoval: async (reason) => { asked.push(reason); return 'posted'; } });
+    assert.deepEqual([done.status, done.result], ['applied', { removal: 'posted' }]);
+    assert.deepEqual(asked, ['bands_remove_all']);
+    const s = await getState(db, bandConfig);
+    assert.deepEqual([s.bands.hold.reason, s.bands.hold.by, s.bands.removeDue.reason], ['bands_remove_all', 'operator', 'bands_remove_all']);
+    await insertCommand(db, { type: 'bands_off', body: { reason: 'off' }, by: 'ab12cd34' });
+    const [off] = await applyCommands({ db, config: bandConfig, nowMs: NOW });
+    assert.deepEqual(off.result, { removal: 'due' }, 'without the hook the removal stays due');
+    const s2 = await getState(db, bandConfig);
+    assert.deepEqual([s2.switches.bands, s2.bands.removeDue.reason, s2.bands.removeDue.returnCapital], [false, 'bands_off', true]);
+  });
+
+  test('bands_on switches paper bands on and clears the hold, naming what it cleared', async () => {
+    await getState(db, bandConfig);
+    await patchState(db, { 'switches.bands': false, 'bands.hold': { reason: 'self_cross', at: new Date(NOW), by: 'agent' } });
+    await insertCommand(db, { type: 'bands_on', body: {}, by: 'ab12cd34' });
+    const [on] = await applyCommands({ db, config: bandConfig, nowMs: NOW });
+    assert.deepEqual(on.result, { cleared: ['bands_off', 'self_cross'] });
+    const s = await getState(db, bandConfig);
+    assert.deepEqual([s.switches.bands, s.bands.hold], [true, null]);
+  });
+
+  test('a pause with removeBands persists the removal (review M19); a hook that throws leaves it due', async () => {
+    await getState(db, bandConfig);
+    await insertCommand(db, { type: 'pause', body: { reason: 'm', removeBands: true }, by: 'ab12cd34' });
+    const [p] = await applyCommands({ db, config: bandConfig, nowMs: NOW, log: quietLog(), bandRemoval: async () => { throw new Error('db down'); } });
+    assert.deepEqual(p.result, { paused: true, removal: 'due' });
+    assert.equal((await getState(db, bandConfig)).bands.removeDue.reason, 'operator_pause');
+  });
+
+  test('the learner cannot send a band command', async () => {
+    await getState(db, bandConfig);
+    await insertCommand(db, { type: 'bands_off', body: { reason: 'x' }, by: 'learner' });
+    const [r] = await applyCommands({ db, config: bandConfig, nowMs: NOW });
+    assert.deepEqual([r.status, r.result.code], ['rejected', 'operator_only']);
+  });
+}
+
+// ---- the band commands: the Task 14 amendments, order, authority and the switches ----
+
+{
+  const bandConfig = liveConfig({ BANDS_MAX_PCT: '40' });
+  const OP = 'ab12cd34';
+  const due = (reason, returnCapital = false) => ({ reason, at: new Date(NOW - 60_000), alertedAt: new Date(NOW - 30_000), returnCapital });
+  // applyCommands with a hook that records each call and what removeDue held at that moment.
+  async function applyRecorded(answer = 'due', extra = {}) {
+    const calls = [];
+    const bandRemoval = async (reason) => {
+      calls.push({ reason, removeDue: (await getState(db, bandConfig)).bands.removeDue });
+      return answer;
+    };
+    return { done: await applyCommands({ db, config: bandConfig, nowMs: NOW, bandRemoval, ...extra }), calls };
+  }
+
+  test('each removing command writes its removal to removeDue before it calls the hook, which does not write it (Task 14 amendment)', async () => {
+    const cases = [
+      ['bands_off', { reason: 'off' }, 'bands_off', true],
+      ['bands_remove_all', { reason: 'all' }, 'bands_remove_all', false],
+      ['pause', { reason: 'm', removeBands: true }, 'operator_pause', false],
+    ];
+    for (const [type, body, reason, returnCapital] of cases) {
+      await clearDatabase(db);
+      await getState(db, bandConfig);
+      await insertCommand(db, { type, body, by: OP });
+      const { done, calls } = await applyRecorded('nothing_to_remove');
+      assert.equal(calls.length, 1, `${type}: the hook is asked once`);
+      assert.equal(calls[0].reason, reason, type);
+      assert.deepEqual(calls[0].removeDue, { reason, at: new Date(NOW), alertedAt: null, returnCapital }, `${type}: the removal was in removeDue when the hook ran`);
+      assert.equal(done[0].result.removal, 'nothing_to_remove', type);
+    }
+  });
+
+  test('a hook that throws is logged as a warning naming the removal, the removal stays due, and the commands after it apply', async () => {
+    await getState(db, bandConfig);
+    await insertCommand(db, { type: 'bands_remove_all', body: { reason: 'all' }, by: OP });
+    await insertCommand(db, { type: 'kill', body: { reason: 'k' }, by: OP });
+    const log = quietLog();
+    const done = await applyCommands({ db, config: bandConfig, nowMs: NOW, log, bandRemoval: async () => { throw new Error('db down'); } });
+    assert.deepEqual(done.map((c) => [c.type, c.status, c.result]), [['bands_remove_all', 'applied', { removal: 'due' }], ['kill', 'applied', { killed: true }]]);
+    assert.deepEqual(log.lines.filter((l) => l.level === 'warn').map((l) => l.message), ['posting the band removal (bands_remove_all) failed: db down; it stays due']);
+    assert.equal((await getState(db, bandConfig)).bands.removeDue.reason, 'bands_remove_all');
+  });
+
+  test('a command that removes nothing never asks the hook: a pause without removeBands, bands_on, a kill', async () => {
+    await getState(db, bandConfig);
+    for (const [type, body] of [['pause', { reason: 'm' }], ['bands_on', {}], ['kill', { reason: 'k' }]]) await insertCommand(db, { type, body, by: OP });
+    const { done, calls } = await applyRecorded('posted');
+    assert.deepEqual(done.map((c) => [c.type, c.status]), [['pause', 'applied'], ['bands_on', 'applied'], ['kill', 'applied']]);
+    assert.deepEqual(done.map((c) => c.result.removal), [undefined, undefined, undefined]);
+    assert.deepEqual(calls, []);
+    assert.equal((await getState(db, bandConfig)).bands.removeDue, null);
+  });
+
+  test('bands_on clears a removal still due for bands_off, bands_remove_all or a self-cross, which it lifts (Task 14 amendment)', async () => {
+    const cases = [
+      [{ 'switches.bands': false, 'bands.removeDue': due('bands_off', true) }, ['bands_off']],
+      [{ 'bands.hold': { reason: 'bands_remove_all', at: new Date(NOW), by: 'operator' }, 'bands.removeDue': due('bands_remove_all') }, ['bands_remove_all']],
+      [{ 'bands.hold': { reason: 'self_cross', at: new Date(NOW), by: 'agent' }, 'bands.removeDue': due('self_cross') }, ['self_cross']],
+      [{ 'bands.removeDue': due('bands_off', true) }, ['bands_off']],
+      // A hold with no reason is named 'hold', as removalTrigger names its removal.
+      [{ 'bands.hold': { at: new Date(NOW), by: 'agent' }, 'bands.removeDue': due('hold') }, ['hold']],
+    ];
+    for (const [patch, cleared] of cases) {
+      await clearDatabase(db);
+      await getState(db, bandConfig);
+      await patchState(db, patch);
+      await insertCommand(db, { type: 'bands_on', body: {}, by: OP });
+      const { done } = await applyRecorded();
+      assert.deepEqual(done[0].result, { cleared }, JSON.stringify(patch));
+      const s = await getState(db, bandConfig);
+      assert.deepEqual([s.switches.bands, s.bands.hold, s.bands.removeDue], [true, null, null], JSON.stringify(patch));
+    }
+  });
+
+  test('bands_on never clears a removal it does not lift: a pause\'s, a kill\'s, a market state\'s, an unvalued book\'s, a cap of 0', async () => {
+    for (const reason of ['operator_pause', 'kill', 'daily_loss', 'state_unknown', 'book_unvalued', 'max_pct_zero', 'pool_tick_spacing']) {
+      await clearDatabase(db);
+      await getState(db, bandConfig);
+      await patchState(db, { 'switches.bands': false, 'bands.removeDue': due(reason) });
+      await insertCommand(db, { type: 'bands_on', body: {}, by: OP });
+      const { done } = await applyRecorded();
+      assert.deepEqual(done[0].result, { cleared: ['bands_off'] }, reason);
+      const s = await getState(db, bandConfig);
+      assert.deepEqual([s.switches.bands, s.bands.removeDue], [true, due(reason)], reason);
+    }
+  });
+
+  test('a removing command never replaces a removal bands_on cannot lift, so a later bands_on cannot drop it; it replaces one bands_on lifts', async () => {
+    await getState(db, bandConfig);
+    await patchState(db, { 'bands.removeDue': due('operator_pause') });
+    for (const [type, body] of [['bands_off', { reason: 'off' }], ['bands_remove_all', { reason: 'all' }], ['bands_on', {}]]) await insertCommand(db, { type, body, by: OP });
+    const { done, calls } = await applyRecorded('due');
+    assert.deepEqual(calls.map((c) => c.reason), ['bands_off', 'bands_remove_all'], 'each still asks the hook under its own reason');
+    assert.deepEqual(done.map((c) => c.result), [{ removal: 'due' }, { removal: 'due' }, { cleared: ['bands_off', 'bands_remove_all'] }]);
+    assert.deepEqual((await getState(db, bandConfig)).bands.removeDue, due('operator_pause'), 'the pause\'s removal is still due');
+
+    await clearDatabase(db);
+    await getState(db, bandConfig);
+    await patchState(db, { 'switches.bands': false, 'bands.removeDue': due('bands_off', true) });
+    await insertCommand(db, { type: 'pause', body: { reason: 'm', removeBands: true }, by: OP });
+    await insertCommand(db, { type: 'bands_on', body: {}, by: OP });
+    await applyRecorded('due');
+    assert.deepEqual((await getState(db, bandConfig)).bands.removeDue, { reason: 'operator_pause', at: new Date(NOW), alertedAt: null, returnCapital: false }, 'the pause replaced the bands_off removal, and bands_on left it');
+  });
+
+  test('band commands apply once each, in id order: bands_off then bands_on ends on with nothing due; bands_on then bands_off ends off with the removal due', async () => {
+    await getState(db, bandConfig);
+    await insertCommand(db, { type: 'bands_off', body: { reason: 'off' }, by: OP });
+    await insertCommand(db, { type: 'bands_on', body: {}, by: OP });
+    const first = await applyRecorded('due');
+    assert.deepEqual(first.done.map((c) => [c.id, c.type, c.result]), [[1, 'bands_off', { removal: 'due' }], [2, 'bands_on', { cleared: ['bands_off'] }]]);
+    assert.equal(first.calls.length, 1);
+    let s = await getState(db, bandConfig);
+    assert.deepEqual([s.switches.bands, s.bands.removeDue], [true, null]);
+    const again = await applyRecorded('due');
+    assert.deepEqual([again.done, again.calls], [[], []], 'an applied command is never applied again');
+
+    await insertCommand(db, { type: 'bands_on', body: {}, by: OP });
+    await insertCommand(db, { type: 'bands_off', body: { reason: 'off again' }, by: OP });
+    const second = await applyRecorded('due');
+    assert.deepEqual(second.done.map((c) => [c.id, c.type]), [[3, 'bands_on'], [4, 'bands_off']]);
+    s = await getState(db, bandConfig);
+    assert.deepEqual([s.switches.bands, s.bands.removeDue.reason], [false, 'bands_off']);
+    assert.deepEqual((await listCommands(db, { limit: 10 })).map((c) => c.status), ['applied', 'applied', 'applied', 'applied']);
+  });
+
+  test('the band commands and a removing pause are the operator\'s alone: the learner, the agent and an unknown sender are refused operator_only, the hook is never asked, and nothing is written', async () => {
+    await getState(db, bandConfig);
+    await patchState(db, { 'switches.bands': false, 'bands.hold': { reason: 'self_cross', at: new Date(NOW), by: 'agent' } });
+    const before = await getState(db, bandConfig);
+    const sent = [['bands_on', {}], ['bands_off', { reason: 'x' }], ['bands_remove_all', { reason: 'x' }], ['pause', { reason: 'x', removeBands: true }]];
+    for (const by of ['learner', 'agent', 'someone', null]) for (const [type, body] of sent) await insertCommand(db, { type, body, by });
+    const { done, calls } = await applyRecorded('posted');
+    assert.equal(done.length, 16);
+    assert.ok(done.every((c) => c.status === 'rejected' && c.result.code === 'operator_only'), JSON.stringify(done.map((c) => c.result)));
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await getState(db, bandConfig), before);
+  });
+
+  test('a band body the routes never send is refused by validateCommand too: bands_off with on true, bands_on with a reason, remove-all with on', () => {
+    assert.deepEqual(validateCommand('bands_off', { on: true, reason: 'x' }, bandConfig), { ok: false, status: 400, code: 'bad_request', message: 'on: false turns paper bands off' });
+    assert.deepEqual(validateCommand('bands_on', { on: 'yes' }, bandConfig).message, 'on: true turns paper bands on');
+    assert.equal(validateCommand('bands_on', { reason: 'x' }, bandConfig).message, 'unknown field "reason"');
+    assert.equal(validateCommand('bands_remove_all', { on: false, reason: 'x' }, bandConfig).message, 'unknown field "on"');
+    assert.equal(validateCommand('bands_off', [], bandConfig).message, 'the body must be a JSON object');
+    assert.deepEqual(validateCommand('bands_on', null, bandConfig), { ok: true, body: {} });
+  });
+
+  test('nothing here turns a live switch on: the live command takes no bands key, and bands_on writes only the band switch and the band state', async () => {
+    assert.deepEqual(validateCommand('live', { bands: true }, bandConfig), { ok: false, status: 400, code: 'bad_request', message: 'unknown field "bands"' });
+    assert.equal(validateCommand('live', { bandsLive: true }, bandConfig).ok, false);
+    assert.equal(validateCommand('bands_on', { on: true, live: true }, bandConfig).message, 'unknown field "live"');
+    const plan = planCommand({ id: 1, type: 'bands_on', body: {}, by: OP }, { state: await getState(db, bandConfig), config: bandConfig, nowMs: NOW });
+    assert.deepEqual(Object.keys(plan.patch).sort(), ['bands.hold', 'switches.bands']);
+    for (const [type, body] of [['bands_off', { reason: 'x' }], ['bands_remove_all', { reason: 'x' }]]) {
+      const p = planCommand({ id: 1, type, body, by: OP }, { state: await getState(db, bandConfig), config: bandConfig, nowMs: NOW });
+      assert.ok(Object.keys(p.patch).every((k) => k === 'switches.bands' || k.startsWith('bands.')), `${type}: ${Object.keys(p.patch)}`);
+      assert.notEqual(p.patch['switches.bands'], true, type);
+    }
+  });
+}

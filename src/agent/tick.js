@@ -93,6 +93,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // liquidity through the market step; here steps 2b, 11's housekeeping, 12a (the band step), the
   // guard and the fit of 12b, and its detection of a paper fill.
   const bands = createBandRuntime({ config, db, readRpc, now, log });
+  // An operator removal (bands_off, bands_remove_all, a pause with removeBands), already in removeDue,
+  // posted from applyCommands (Plan ruling 12). → 'posted', 'due' or 'nothing_to_remove'.
+  const bandRemoval = (reason) => bands.removeNow({ reason, nowMs: now() });
   const { setPool: setMarketPool, seedHistory, market } = createMarketStep({
     config, db, readRpc, anthropicClient, now, log, tradingAddress, rebaseline, lossLimits, bands,
   });
@@ -456,8 +459,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     noteKill(await rollbackIfDue({ nowMs }));
 
     // 1. Operator commands. A kill cleared by one (or by one of a batch that failed on an earlier
-    // tick) has the fee recipient read now, before anything is sent (M-2).
-    await applyCommands({ db, config, nowMs, settleTrade: settleHook, log });
+    // tick) has the fee recipient read now, before anything is sent (M-2). A band removal one asks
+    // for is posted at once when it can be (stage 3 Plan ruling 12).
+    await applyCommands({ db, config, nowMs, settleTrade: settleHook, log, bandRemoval });
     noteKill(await getState(db, config));
     const recipientKnown = await watchRecipient(nowMs);
     let state = await getState(db, config);
@@ -622,7 +626,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       // Commands queued while the agent was down (a kill, a switch turned off) are in force before
       // anything is settled. Then the same rule as step 2: re-send only under a switch fully on.
       // A resume among them needs no recipient read of its own: init has just read it.
-      await applyCommands({ db, config, nowMs: now(), settleTrade: settleHook, log });
+      await applyCommands({ db, config, nowMs: now(), settleTrade: settleHook, log, bandRemoval });
       if (stopping) return stopped();
       const state = await getState(db, config);
       if (stopping) return stopped();

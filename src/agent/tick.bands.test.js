@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { getState, patchState } = require('../db/state');
 const { getPortfolio } = require('../db/portfolio');
 const { insertBands } = require('../db/bands');
+const { insertCommand, listCommands } = require('../db/commands');
 const { bandsOf } = require('../exec/portfolio');
 const { baselineParams, diffParams } = require('../strategy/params');
 const { ensureBaseline, insertCandidate, setVersionStatus } = require('../strategy/versions');
@@ -286,4 +287,95 @@ test('the shadow decides with the active row\'s guard and the same fit, and its 
   const st = await db.collection('trades').findOne({ mode: 'shadow' });
   assert.ok(st.startSqrtPriceX96 && st.endSqrtPriceX96, 'the shadow\'s fill stores its path');
   assert.equal((await getState(db, a.config)).bands.hold, null);
+});
+
+// ---- the operator's band commands at tick level (spec §A10.4, Plan ruling 12, Task 14) ----
+
+const OPERATOR = 'ab12cd34';
+const commandsById = async () => (await listCommands(db, { limit: 20 })).sort((x, y) => x.id - y.id);
+
+test('an operator bands_remove_all on a landed ladder is posted at step 1 (removal: posted) and held; bands_on lifts the hold (spec §A10.4, Plan ruling 12)', async () => {
+  const a = await bandAgent();
+  await landedLadder(a);
+  await insertCommand(db, { type: 'bands_remove_all', body: { reason: 'checking' }, by: OPERATOR });
+  await a.tick();
+  const [cmd] = await commandsById();
+  assert.deepEqual([cmd.status, cmd.result], ['applied', { removal: 'posted' }]);
+  const removal = await db.collection('band_posts').findOne({ purpose: 'remove' });
+  assert.equal(removal.reason, 'bands_remove_all');
+  assert.equal(await db.collection('bands').countDocuments({ mode: 'paper', status: 'pending_burn', burnPostId: removal.id }), 6, 'every landed band is burning');
+  let bs = (await getState(db, a.config)).bands;
+  assert.deepEqual([bs.hold.reason, bs.hold.by, bs.removeDue], ['bands_remove_all', 'operator', null], 'posted: nothing is left due');
+  await a.tick();
+  assert.equal(await db.collection('bands').countDocuments({ mode: 'paper', status: 'removed' }), 6, 'the removal landed');
+  await a.tick();
+  assert.equal(await db.collection('band_posts').countDocuments({ purpose: 'place' }), 1, 'held: nothing is placed again');
+  await insertCommand(db, { type: 'bands_on', body: {}, by: OPERATOR });
+  await a.tick();
+  const on = (await commandsById())[1];
+  assert.deepEqual([on.type, on.result], ['bands_on', { cleared: ['bands_remove_all'] }]);
+  bs = (await getState(db, a.config)).bands;
+  assert.deepEqual([bs.hold, bs.summary.mode, bs.summary.why], [null, 'paper', null]);
+});
+
+// Task 14 amendment (from Task 11's review): removeNow answers `due` while a post is in flight, and
+// the command has written removeDue first, so the removal follows the landing. A bands_on after it
+// clears that removal: otherwise the bands would be removed after the operator turned them back on.
+test('bands_off while the placement is in flight answers due and removes the ladder once it lands, then returns the capital; with a bands_on after it the ladder lands and stays (Task 14 amendment)', async () => {
+  let a = await bandAgent();
+  await a.tick(); // places: the post is in flight
+  await insertCommand(db, { type: 'bands_off', body: { reason: 'thin pool' }, by: OPERATOR });
+  await a.tick(); // step 1: due; step 9 lands the placement; 12a removes it
+  assert.deepEqual((await commandsById())[0].result, { removal: 'due' });
+  const removal = await db.collection('band_posts').findOne({ purpose: 'remove' });
+  assert.equal(removal && removal.reason, 'bands_off', 'the removal followed the landing');
+  await a.tick(); // the removal lands
+  await a.tick(); // nothing counted: the capital goes back
+  assert.equal(await db.collection('bands').countDocuments({ mode: 'paper', status: 'removed' }), 6);
+  const back = bandsOf(await getPortfolio(db, 'paper'));
+  assert.ok(BigInt(back.movedOutQuoteRaw) > 0n && BigInt(back.movedOutTokenRaw) > 0n, 'bands_off returned the capital');
+
+  await clearDatabase(db);
+  a = await bandAgent();
+  await a.tick(); // places: the post is in flight
+  await insertCommand(db, { type: 'bands_off', body: { reason: 'thin pool' }, by: OPERATOR });
+  await insertCommand(db, { type: 'bands_on', body: {}, by: OPERATOR });
+  await a.tick();
+  assert.deepEqual((await commandsById()).map((c) => c.result), [{ removal: 'due' }, { cleared: ['bands_off'] }]);
+  const s = await getState(db, a.config);
+  assert.deepEqual([s.switches.bands, s.bands.removeDue], [true, null]);
+  await a.tick();
+  await a.tick();
+  assert.equal(await db.collection('bands').countDocuments({ mode: 'paper', status: 'live' }), 6, 'the ladder landed and stays');
+  assert.equal(await db.collection('band_posts').countDocuments({ purpose: 'remove' }), 0, 'no removal after the operator turned bands back on');
+  assert.equal(bandsOf(await getPortfolio(db, 'paper')).movedOutQuoteRaw, '0', 'nothing was returned');
+});
+
+test('a pause with removeBands removes the ladder at step 1 and keeps it removed under the pause (review M19)', async () => {
+  const a = await bandAgent();
+  await landedLadder(a);
+  await insertCommand(db, { type: 'pause', body: { reason: 'maintenance', removeBands: true }, by: OPERATOR });
+  await a.tick();
+  const [cmd] = await commandsById();
+  assert.deepEqual(cmd.result, { paused: true, removal: 'posted' });
+  assert.equal((await db.collection('band_posts').findOne({ purpose: 'remove' })).reason, 'operator_pause');
+  await a.tick();
+  await a.tick();
+  assert.equal(await db.collection('bands').countDocuments({ mode: 'paper', status: 'removed' }), 6);
+  assert.equal(await db.collection('band_posts').countDocuments({ purpose: 'place' }), 1, 'the pause holds placement');
+});
+
+// Spec §A10.4: commands queued while the agent was down apply at start, before recovery; a removal
+// among them is posted there through the same hook, not left for the first tick's band step.
+test('start() posts an operator removal queued while the agent was down (removal: posted)', async () => {
+  let a = null;
+  let stopNext = false;
+  a = await bandAgent({ sleep: async (ms) => { if (stopNext) a.agent.stop(); else await a.clock.sleep(ms); } });
+  await landedLadder(a);
+  await insertCommand(db, { type: 'bands_remove_all', body: { reason: 'restart check' }, by: OPERATOR });
+  stopNext = true;
+  await a.agent.start();
+  const [cmd] = await commandsById();
+  assert.deepEqual([cmd.status, cmd.result], ['applied', { removal: 'posted' }]);
+  assert.equal((await db.collection('band_posts').findOne({ purpose: 'remove' })).reason, 'bands_remove_all');
 });

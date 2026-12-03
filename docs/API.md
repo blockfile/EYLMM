@@ -1830,6 +1830,13 @@ Each command records `by`, the first 8 hex characters of the key's SHA-256, neve
 
 Body `{ "reason": "maintenance" }`. `reason` is 1 to 200 characters. It stops new trades, funding cycles and gas top-ups until a `resume`. It does not stop the agent settling sends already out: their receipts are still read and what landed is booked, and already-signed bytes are re-broadcast while that send's own switch is on. Nothing new is signed. Turn the switch off, or kill, to make that observe-only.
 
+A pause keeps the paper bands where they are, and places none until a `resume`. To remove them as well, add `"removeBands": true`, as in `{ "reason": "maintenance", "removeBands": true }`. The field is optional: `true` or `false`, and anything else answers `400 bad_request`.
+- The removal is stored with the pause, so it is done even when it cannot be posted on that tick, or the agent restarts first.
+- The bands' capital stays in the band book.
+- The command's `result` is then `{ "paused": true, "removal": … }`, with `removal` as for [`bands_off`](#post-apioperatorbands).
+
+`kill` takes no `removeBands`: a kill removes every band anyway.
+
 ### `POST /api/operator/resume`
 
 Body `{}`, or `{ "confirm": "resume-after-kill" }`.
@@ -1903,12 +1910,47 @@ Turning off is always allowed. Live trading also needs a trading key, so `GET /a
 
 `learning: true` answers `409 not_allowed_by_env` unless the deployment sets `LEARN_AUTO_ALLOWED=true`. Turning it on only lets the learner activate a proposed version without you; it does not turn live trading on.
 
+This build has no live bands: the body takes no `bands` key (`400 bad_request`).
+
+### `POST /api/operator/bands`
+
+Paper bands on or off. Body `{ "on": true }` (the command `bands_on`), or `{ "on": false, "reason": "thin pool" }` (`bands_off`). For `bands_off`, `reason` is required, 1 to 200 characters. An `on` that is not `true` or `false` answers `400 bad_request` (`"on: true or false"`), and so does any other field.
+- **`bands_off`** switches paper bands off and removes every band. Once no band is left in the book, its capital goes back to the trading part. Under a kill the removal goes ahead and the return waits for the kill to clear.
+- **`bands_on`** switches them on again and clears a hold: the one `bands_remove_all` sets, or the agent's own after a self-cross.
+  - A removal still waiting for `bands_off`, `bands_remove_all` or a self-cross is cleared with it, so the bands are not removed after you turned them back on.
+  - A removal for anything else still goes ahead: a pause with `removeBands`, a kill, a loss limit, the market state, a book that cannot be valued, `bandsMaxPct` at 0.
+  - The agent places again once nothing else holds it, and at least `BAND_MIN_RECENTER_SEC` after the last removal.
+- **`bands_on`'s result** is `{ "cleared": [...] }`. It names what it cleared: `"bands_off"` (the switch), or `"bands_remove_all"` or `"self_cross"` (the hold, and its removal if one was waiting). It is empty when there was nothing to clear.
+- **`bands_off`'s result** is `{ "removal": "posted" | "due" | "nothing_to_remove" }`. The removal is stored in the state before the agent tries to post it, so it is never lost:
+  - `posted`: the agent posted the removal on the tick that applied the command;
+  - `due`: it could not be posted on that tick, most often because a band post is in flight. It stays stored, and a later tick posts it. While it waits for a post in flight, a `band_post_failed` event (`reason` `removal_blocked`, `retrying: true`) says so, at once and every 5 min;
+  - `nothing_to_remove`: there was no band to remove.
+- These commands apply under a kill too.
+
+```json
+{
+  "id": 7,
+  "type": "bands_off",
+  "body": {"reason": "thin pool"},
+  "by": "e6392abc",
+  "at": "2026-12-01T12:00:01.000Z",
+  "status": "applied",
+  "result": {"removal": "posted"},
+  "appliedAt": "2026-12-01T12:00:05.000Z"
+}
+```
+
+### `POST /api/operator/bands/remove-all`
+
+Body `{ "reason": "checking the pool" }`, with `reason` required, 1 to 200 characters. The command `bands_remove_all` removes every paper band and keeps their capital in the band book. It holds placement until `POST /api/operator/bands {"on": true}`. Its `result` is `{ "removal": … }`, as for `bands_off`. It applies under a kill too.
+
 ### `PUT /api/operator/limits`
 
 Body: any subset of the limits in `GET /api/limits`, as numbers, such as `{ "maxTradePct": 2, "oppositeSideGapSec": 900 }`.
 - A name that is not one of the limits in `GET /api/limits` answers `400 bad_request`, whatever it is (`constructor` and `__proto__` included).
 - `maxTradeQuote` also accepts `null` (no cap) when its ceiling is `null`.
 - Whole numbers are required for `oppositeSideGapSec`, `minTradeGapSec` and `maxTradesPerHour`.
+- `bandsMaxPct` is the share of capital, in %, the paper band book is placed at. Past `BANDS_MAX_PCT_CEILING` (60 by default) it answers `422 above_ceiling`. At 0, every band is removed and, unless the agent is killed, the book's capital goes back to the trading part.
 - The command's `result` is `{ "limits": { … } }`, the limits as stored after it (the limits in `GET /api/limits` only). A stored limit that is still not a valid number is shown there as `null`, never as what is stored, and `"corrupt": [...]` names every such limit. If the stored limits were not an object at all, the command replaces them with what it sets, and every limit it leaves out is listed in `corrupt` too.
 - While the `limits_corrupt` pause is in force, the pause holds as long as `corrupt` lists anything (its `reason` names what is left). Once every limit is valid, the pause is lifted, and the result says `"cleared": ["limits_corrupt"]`.
 - A value past its bound answers `422`:

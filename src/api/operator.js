@@ -9,6 +9,7 @@ const { getVersion, versionsWithStatus, strategyStateOf } = require('../strategy
 const { requireOperator } = require('./auth');
 const { HttpError, pageArgs, page, wrap } = require('./public');
 const { commandView } = require('./serialize');
+const { mountBandOperator } = require('./bands');
 
 // The operator routes (spec 8). Each POST/PUT is validated here as far as it can be without the
 // agent's state (body shape, ceilings, env switches; 4xx at once), then becomes a `commands` row
@@ -52,6 +53,8 @@ function operatorRouter({ db, config }) {
   r.post('/learning/run', submit('learning_run'));
   // Hardening Task 3: settle a stuck live trade with what its wallet received.
   r.post('/trades/:id/settle', submit('trade_settle', { bodyOf: settleBody, resolve: stuckTrade }));
+  // Stage 3 (its spec §A10.4): paper bands on or off, and remove every band.
+  mountBandOperator({ r, submit, HttpError });
 
   // The path names the trade, never the body. A path id that is not a trade id names no trade (404).
   function settleBody(req) {

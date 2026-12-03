@@ -6,9 +6,10 @@ const { latestSnapshot } = require('../db/market');
 const { getPortfolio } = require('../db/portfolio');
 const { setVersionStatus } = require('../strategy/versions');
 const { limitBounds, limitKindError, clampLimits, isPlainObject } = require('../risk/limits');
-const { STRATEGY_TYPES, LEARNER_TYPES, rawOf, refuse, actor, rebaselineExpired, commandIdsOf } = require('./commandShared');
+const { STRATEGY_TYPES, LEARNER_TYPES, reasonError, rawOf, refuse, actor, rebaselineExpired, commandIdsOf } = require('./commandShared');
 const { replayOf, keepRollbackDue, planStrategy, rollbackTargetOf, strategyContext } = require('./strategyCommands');
 const { settleRefusal, settleContext, settleOutcome } = require('./settleCommands');
+const { BAND_TYPES, validateBandCommand, planBandCommand, removalPatch } = require('./bandCommands');
 
 // Operator commands (spec 7, 8). The server validates what needs no agent state (body shape,
 // ceilings, env switches) with validateCommand and inserts a `commands` row; the agent applies
@@ -16,7 +17,6 @@ const { settleRefusal, settleContext, settleOutcome } = require('./settleCommand
 // changed since) and adds the checks that need state.
 
 const CONFIRM_KILL = 'resume-after-kill';
-const REASON_MAX = 200;
 // Stage 2 (its spec 4.1, 11): a version id is v1.<n>; the reasons a `learning` event gives.
 const VERSION_ID = /^v1\.\d{1,6}$/;
 const LEARNING_REASONS = ['cycle_finished', 'shadow_started', 'proposed', 'activated', 'rejected', 'rolled_back', 'probation_passed'];
@@ -62,15 +62,6 @@ const onlyKeys = (body, keys) => Object.keys(body).find((k) => !keys.includes(k)
 const isVersionId = (x) => typeof x === 'string' && VERSION_ID.test(x);
 const needVersionId = (key) => bad(`${key}: a version id like "v1.3" is required`);
 
-// A reason: a non-empty string of at most REASON_MAX characters once trimmed (the length checked is
-// the stored one). → what is wrong with it, or null.
-function reasonError(r) {
-  const t = typeof r === 'string' ? r.trim() : '';
-  if (!t) return 'reason: a non-empty string is required';
-  if (t.length > REASON_MAX) return `reason: at most ${REASON_MAX} characters`;
-  return null;
-}
-
 function validateLimits(body, config) {
   const bounds = limitBounds(config);
   const keys = Object.keys(body);
@@ -103,15 +94,18 @@ function validateLimits(body, config) {
 function validateCommand(type, body, config) {
   const b = body === undefined || body === null ? {} : body;
   if (typeof b !== 'object' || Array.isArray(b)) return bad('the body must be a JSON object');
+  if (BAND_TYPES.includes(type)) return validateBandCommand(type, b);
   const fundingAllowed = config.live.fundingAllowed && config.funding.mode !== 'off';
   switch (type) {
     case 'pause':
     case 'kill': {
-      const extra = onlyKeys(b, ['reason']);
+      // Stage 3 spec §A10.4: a pause may also remove the bands; a kill removes them anyway.
+      const extra = onlyKeys(b, type === 'pause' ? ['reason', 'removeBands'] : ['reason']);
       if (extra) return bad(`unknown field "${extra}"`);
       const why = reasonError(b.reason);
       if (why) return bad(why);
-      return { ok: true, body: { reason: b.reason.trim() } };
+      if (b.removeBands !== undefined && typeof b.removeBands !== 'boolean') return bad('removeBands: true or false');
+      return { ok: true, body: { reason: b.reason.trim(), ...(b.removeBands === true ? { removeBands: true } : {}) } };
     }
     case 'resume': {
       const extra = onlyKeys(b, ['confirm']);
@@ -218,7 +212,7 @@ const inForce = (p, nowMs) => Boolean(p) && (!p.until || new Date(p.until).getTi
 // status changes) and `learning` (its event). `portfolioModes` lists the portfolio rows there are
 // ('paper', 'live'): a resume re-baselines those. A trade_settle needs the `trade` it names and its
 // `swapRow` (settleContext), and its plan has `settle` (the body) for applyCommands' settleTrade,
-// which gives its result.
+// which gives its result. A plan that removes the bands names the removal in `bandRemoval`.
 function planCommand(cmd, { state, config, nowMs, portfolioModes = [], versions = null, trade = null, swapRow = null }) {
   const v = validateCommand(cmd.type, cmd.body, config);
   if (!v.ok) return { reject: { code: v.code, message: v.message } };
@@ -232,9 +226,14 @@ function planCommand(cmd, { state, config, nowMs, portfolioModes = [], versions 
     return refuse('operator_only', `${cmd.type} is the operator's: a command from ${actor(cmd.by)} is never applied`);
   }
   const at = new Date(nowMs);
+  if (BAND_TYPES.includes(cmd.type)) return planBandCommand(cmd.type, v.body, { state, at, by: actor(cmd.by) });
   switch (cmd.type) {
-    case 'pause':
-      return { patch: { 'pauses.operator': { reason: v.body.reason, at, until: null } }, result: { paused: true } };
+    case 'pause': {
+      const patch = { 'pauses.operator': { reason: v.body.reason, at, until: null } };
+      if (!v.body.removeBands) return { patch, result: { paused: true } };
+      // Review M19: the removal is persisted with the pause.
+      return { patch: { ...patch, ...removalPatch(state, 'operator_pause', at, false) }, result: { paused: true }, bandRemoval: 'operator_pause' };
+    }
     case 'kill':
       return { patch: { kill: { reason: v.body.reason, at, by: cmd.by || 'operator' } }, result: { killed: true } };
     case 'resume': {
@@ -349,8 +348,21 @@ async function emitLearning(db, { reason, versionId = null, cycleId = null, deta
 // A trade_settle that passes its checks is settled and booked by `settleTrade(body)` (the tick's:
 // it reads the chain and books the fill as a fill read from its receipt is booked), which answers
 // { result } or { reject } (settleOutcome). Without a settleTrade such a command stays pending.
-async function applyCommands({ db, config, nowMs, settleTrade = null, log = null }) {
+// A plan that removes the bands (bands_off, bands_remove_all, a pause with removeBands) has written
+// its removal to state.bands.removeDue, and `bandRemoval(reason)` (the tick's: the band runtime's
+// removeNow) posts it at once when it can. Its answer, 'posted', 'due' or 'nothing_to_remove', is the
+// result's `removal`; without the hook, or when it throws, the removal stays due.
+async function applyCommands({ db, config, nowMs, settleTrade = null, log = null, bandRemoval = null }) {
   const done = [];
+  const removalOf = async (reason) => {
+    if (!bandRemoval) return 'due';
+    try {
+      return await bandRemoval(reason);
+    } catch (err) {
+      if (log) log.warn(`posting the band removal (${reason}) failed: ${err.message}; it stays due`);
+      return 'due';
+    }
+  };
   // A command posted a moment after another can be visible before it: one whose lower id is not
   // there yet waits for it, up to 2 s (pendingCommands).
   const pending = await pendingCommands(db, { excludeTypes: LEARNER_TYPES, holdGapMs: 2000, nowMs });
@@ -376,6 +388,9 @@ async function applyCommands({ db, config, nowMs, settleTrade = null, log = null
       await writePlan(db, keepRollbackDue(out, cmd.type, state));
       status = 'applied';
       result = out.result;
+      // Plan ruling 12: a removal the command asks for, already in removeDue, is posted at once when
+      // the tick can.
+      if (out.bandRemoval) result = { ...result, removal: await removalOf(out.bandRemoval) };
     }
     if (!(await finishCommand(db, cmd.id, { status, result }))) continue;
     const command = { id: cmd.id, type: cmd.type, status, result };
