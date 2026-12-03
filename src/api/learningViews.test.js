@@ -202,11 +202,11 @@ test('performanceView: means and counts for one mode and window; nothing measure
     mode: 'paper', windowDays: 30, from: iso(NOW - 30 * 86_400_000), to: iso(NOW), fills: 2, markouts: { m1: 3, m5: -1, m30: 4 },
     adverse: { share: 0.5, meanM5: -1, byState: { calm: { n: 2, share: 0.5, meanM5: -1 } } }, costBps: 4,
     pnlByState: { calm: { buy: { n: 1, volumeQuote: 41.4, edgeQuote: -0.01, m30Quote: 0.02 } } },
-    outcomes: { paper_filled: 2, wait: 1 }, blockedBy: { price_impact: 1 },
+    outcomes: { paper_filled: 2, wait: 1 }, blockedBy: { price_impact: 1 }, bands: null,
   });
   const none = performanceView({ mode: 'shadow', windowDays: 30, fromSec: 0, toSec: 1, m: {} });
-  assert.deepEqual([none.fills, none.markouts, none.adverse, none.costBps, none.outcomes, none.blockedBy, none.pnlByState],
-    [0, { m1: null, m5: null, m30: null }, { share: null, meanM5: null, byState: {} }, null, {}, {}, {}]);
+  assert.deepEqual([none.fills, none.markouts, none.adverse, none.costBps, none.outcomes, none.blockedBy, none.pnlByState, none.bands],
+    [0, { m1: null, m5: null, m30: null }, { share: null, meanM5: null, byState: {} }, null, {}, {}, {}, null]);
 });
 
 test('trackRecordView: the latest finished cycle\'s table, or an empty one', () => {

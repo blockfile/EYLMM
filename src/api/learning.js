@@ -3,6 +3,7 @@ const { getVersion, getVersions, versionsPage, versionsWithStatus, strategyState
 const { cyclesPage, latestFinishedCycle, unfinishedCycle } = require('../db/learning');
 const { measureMode } = require('../learn/measure');
 const { latestTrackRecordCycle } = require('../learn/trackRecord');
+const { bandsPerformance } = require('./bands');
 const { versionView, strategyView, cycleView, performanceView, trackRecordView } = require('./serialize');
 
 // The public learning routes (stage 2 spec 11). Read-only: they read `strategies`, `learning_cycles`, `state`, `decisions`
@@ -71,7 +72,8 @@ function mountLearning({ get, db, config, now, kit }) {
     const toSec = Math.floor(nowMs / 1000);
     const fromSec = toSec - config.learn.windowDays * DAY_SEC;
     const m = await measureMode({ db, mode, fromSec, toSec, quoteDecimals });
-    const body = performanceView({ mode, windowDays: config.learn.windowDays, fromSec, toSec, m });
+    const bands = mode === 'shadow' ? null : await bandsPerformance(db, { mode, fromSec, toSec, pool });
+    const body = performanceView({ mode, windowDays: config.learn.windowDays, fromSec, toSec, m, bands });
     performanceCache.set(mode, { at: nowMs, body });
     return res.json(body);
   }));

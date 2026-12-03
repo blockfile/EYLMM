@@ -8,12 +8,13 @@ const { modeOf, fundingLive } = require('../agent/commands');
 const { limitBounds, clampLimits } = require('../risk/limits');
 const { intelView } = require('../db/intel');
 const { strategyStateOf, BASELINE_ID } = require('../strategy/versions');
+const { bandsStateOf } = require('../bands/state');
 
 // What the API shows (spec 8): amounts as decimal strings in token units plus `*Raw` integer
 // strings, times as ISO 8601 UTC, traders as short hashes, never a key, signed bytes or a full
 // trader address. Each view is used by its REST route and by the matching SSE event.
 
-const PAPER_BIAS = 'Paper fills are priced on the real pool a few seconds after each decision, but they do not move it: paper results leave out our own price impact on later trades.';
+const PAPER_BIAS = "Paper fills are priced on the real pool a few seconds after each decision, but they do not move it: paper results leave out our own price impact on later trades. Paper bands are filled by the real pool's recorded trades but do not move it, so paper band fills and fees run high.";
 const ALIVE_MS = 30_000;
 // A 20-byte hex address on its own, not part of a longer hex string (a tx hash).
 const ADDRESS = /(?<![0-9a-fA-Fx])0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g;
@@ -88,6 +89,19 @@ const dec = (pool, which) => (pool ? pool[which] : null);
 const inDecimals = (side, pool) => dec(pool, side === 'sell' ? 'tokenDecimals' : 'quoteDecimals');
 const outDecimals = (side, pool) => dec(pool, side === 'sell' ? 'quoteDecimals' : 'tokenDecimals');
 
+// GET /api/status's `bands` (stage 3 spec §A10.2): the band step's summary of its last tick, and
+// what is due or held. Every reason is scrubbed like an error.
+function bandsStatus(s) {
+  const bs = bandsStateOf(s);
+  const sm = bs.summary || {};
+  return {
+    mode: sm.mode ?? null, why: sm.why ?? null, count: sm.count ?? 0, pending: sm.pending ?? 0, lpStage: sm.lpStage ?? null, lpStageName: sm.lpStageName ?? null,
+    removeDue: bs.removeDue ? { reason: safeError(bs.removeDue.reason), at: iso(bs.removeDue.at) } : null,
+    hold: bs.hold ? { reason: safeError(bs.hold.reason), at: iso(bs.hold.at), by: bs.hold.by === 'agent' ? 'agent' : 'operator' } : null,
+    unvaluedSince: iso(bs.unvaluedSince),
+  };
+}
+
 function statusView({ config, state, effectiveState = null, nowMs }) {
   const s = state || {};
   const info = s.info || {};
@@ -116,6 +130,7 @@ function statusView({ config, state, effectiveState = null, nowMs }) {
       shadow: st.shadowId,
       probation: st.probation ? { previousId: st.probation.previousId, until: iso(st.probation.until) } : null,
     },
+    bands: bandsStatus(s),
     paused: active.length > 0,
     pauses: active.map((p) => ({ by: p.by, reason: safeError(p.reason ?? null), until: iso(p.until) })),
     killed: Boolean(s.kill),
@@ -290,7 +305,23 @@ function tradeView(t, pool) {
 }
 
 // The portfolio of one mode, valued at the latest snapshot when that snapshot is of this mode.
-function pnlView(p, { mode, pool, snapshot = null }) {
+function bandsPnl(b, v, pool, capPct) {
+  const qd = dec(pool, 'quoteDecimals');
+  const td = dec(pool, 'tokenDecimals');
+  const vb = v && v.bands ? v.bands : null;
+  return {
+    valueQuote: vb ? num(vb.valueQuote) : null,
+    sharePct: vb && v.capitalQuote > 0 ? Math.round((vb.valueQuote / v.capitalQuote) * 10000) / 100 : null,
+    capPct: num(capPct),
+    idle: { quote: human(b.quoteRaw ?? '0', qd), quoteRaw: str(b.quoteRaw ?? '0'), token: human(b.tokenRaw ?? '0', td), tokenRaw: str(b.tokenRaw ?? '0') },
+    fees: { collectedQuote: human(b.feesQuoteRaw ?? '0', qd), collectedToken: human(b.feesTokenRaw ?? '0', td) },
+    gasHype: human(b.gasWei ?? '0', 18),
+    adjustQuote: num(b.adjustQuote) ?? 0,
+    fills: Number.isInteger(b.fills) ? b.fills : 0,
+  };
+}
+
+function pnlView(p, { mode, pool, snapshot = null, bandsMaxPct = null }) {
   const v = snapshot && snapshot.valuation && snapshot.valuation.mode === mode ? snapshot.valuation : null;
   const today = p.today || {};
   return {
@@ -306,6 +337,7 @@ function pnlView(p, { mode, pool, snapshot = null }) {
     unrealizedQuote: v ? num(v.unrealizedQuote) : null,
     capitalQuote: v ? num(v.capitalQuote) : null,
     tokenValueShare: v ? num(v.tokenValueShare) : null,
+    tradingCapitalQuote: v ? num(v.tradingCapitalQuote ?? v.capitalQuote) : null,
     valuedAt: v ? iso(snapshot.at) : null,
     feesQuote: num(p.feesQuote),
     gasWei: str(p.gasWei),
@@ -316,6 +348,8 @@ function pnlView(p, { mode, pool, snapshot = null }) {
     dayStartCapitalQuote: num(p.dayStartCapitalQuote),
     day: p.day ?? null,
     today: { realizedQuote: num(today.realizedQuote) ?? 0, feesQuote: num(today.feesQuote) ?? 0, gasWei: str(today.gasWei ?? '0'), trades: today.trades ?? 0 },
+    bands: p.bands ? bandsPnl(p.bands, v, pool, bandsMaxPct) : null,
+    valuationMethod: 'router_quote', // Plan ruling 15; Part B adds seed_liquidation
     updatedAt: iso(p.updatedAt),
   };
 }
@@ -538,7 +572,7 @@ function cycleView(c) {
 }
 
 // `m` is Task 8's measureMode answer. Means are numbers or null (nothing measured yet).
-function performanceView({ mode, windowDays, fromSec, toSec, m }) {
+function performanceView({ mode, windowDays, fromSec, toSec, m, bands = null }) {
   const mk = (m && m.markouts) || {};
   const adv = (m && m.adverse) || {};
   return {
@@ -553,6 +587,7 @@ function performanceView({ mode, windowDays, fromSec, toSec, m }) {
     pnlByState: toJson((m && m.pnlByState) ?? {}),
     outcomes: toJson((m && m.outcomes) ?? {}),
     blockedBy: toJson((m && m.blockedBy) ?? {}),
+    bands,
   };
 }
 
@@ -568,6 +603,21 @@ const learningEventView = (d) => ({
   reason: d.reason ?? null, versionId: d.versionId ?? null, cycleId: d.cycleId ?? null, detail: safeDeep(toJson(d.detail ?? null)),
 });
 
+const bandBrief = (b) => ({ id: b.id ?? null, side: b.side ?? null, index: b.index ?? null, tickLower: b.tickLower ?? null, tickUpper: b.tickUpper ?? null, status: b.status ?? null });
+const ints = (xs) => (Array.isArray(xs) ? xs.filter(Number.isInteger) : []);
+// The band events' data (stage 3 spec §A10.3): only these fields go out.
+function bandEventView(type, d) {
+  const mode = d.mode ?? null;
+  switch (type) {
+    case 'band_placed': return { mode, postId: d.postId ?? null, purpose: d.purpose ?? null, ladderId: d.ladderId ?? null, bands: (d.bands || []).map(bandBrief) };
+    case 'band_removed': return { mode, postId: d.postId ?? null, reason: safeError(d.reason ?? null), bands: (d.bands || []).map(bandBrief) };
+    case 'band_converted': return { mode, band: d.band ? bandBrief(d.band) : null };
+    case 'band_post_failed': return { mode, postId: d.postId ?? null, purpose: d.purpose ?? null, reason: safeError(d.reason ?? null), revert: safeError(d.revert ?? null), retrying: Boolean(d.retrying) };
+    case 'band_self_cross': return { mode, tradeId: d.tradeId ?? null, txHash: d.txHash ?? null, startTick: d.startTick ?? null, endTick: d.endTick ?? null, bandIds: ints(d.bandIds) };
+    default: return {};
+  }
+}
+
 // One `events` row as the SSE frame's { id, type, data }. `data` is the same object the matching
 // REST route returns for one item; `status` adds the `command` or `reason` that caused it.
 function eventView(ev, { config, pool, nowMs }) {
@@ -581,6 +631,7 @@ function eventView(ev, { config, pool, nowMs }) {
     case 'funding': data = fundingView(d, pool); break;
     case 'intel': data = publicIntel(d); break; // the agent emits intelView(doc) already
     case 'learning': data = learningEventView(d); break;
+    case 'band_placed': case 'band_removed': case 'band_converted': case 'band_post_failed': case 'band_self_cross': data = bandEventView(ev.type, d); break;
     case 'status':
       data = { ...statusView({ config, state: d.state, effectiveState: d.effectiveState ?? null, nowMs }), command: safeDeep(toJson(d.command ?? null)), reason: safeError(d.reason ?? null) };
       break;
@@ -593,5 +644,5 @@ function eventView(ev, { config, pool, nowMs }) {
 module.exports = {
   toJson, scrub, safeError, safeDeep, reasonsView, statusView, marketView, historyPoint, swapView, anomalyView, decisionView, tradeView, pnlView, dailyView,
   fundingView, commandView, limitsView, eventView, intelJson, versionView, strategyView, cycleView, performanceView, trackRecordView, learningEventView,
-  PAPER_BIAS, ALIVE_MS,
+  PAPER_BIAS, ALIVE_MS, bandsStatus, bandEventView,
 };

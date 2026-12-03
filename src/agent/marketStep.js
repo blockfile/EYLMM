@@ -11,7 +11,7 @@ const { createIntel } = require('../intel/claude');
 const { buildSummary } = require('../intel/summary');
 const { updateRef } = require('../engine/reference');
 const { newPortfolio, valuation, rollDay, rollTrading, utcDay } = require('../exec/portfolio');
-const { openingTickOf } = require('../bands/ladder');
+const { bandsSnapshot, lpOf } = require('../bands/snapshot');
 const { NO_USABLE_PRICE } = require('../bands/valueBook');
 const { patchState } = require('../db/state');
 const { emitEvent } = require('../db/events');
@@ -38,15 +38,6 @@ const { strip } = require('./strip');
 // the environment's (stage 2 spec 3.2). Same keys as stage 1, so the baseline's input is unchanged.
 const engineFor = (engine, view) => ({ ...engine, refHalflifeMin: view.refHalflifeMin, edgeBps: view.edgeBps, targetTokenPct: view.targetTokenPct });
 
-// The band book on the snapshot (stage 3 spec §A6 step 10), strings for amounts.
-const bandsSnapshot = (valued, val, capPct) => ({
-  valueQuote: val.bandBookQuote, capPct: Number.isFinite(capPct) ? capPct : null, rho: val.rho,
-  idleQuoteRaw: String(valued.book.idle.quoteRaw), idleTokenRaw: String(valued.book.idle.tokenRaw),
-  positionsQuoteRaw: String(valued.book.positions.quoteRaw), positionsTokenRaw: String(valued.book.positions.tokenRaw),
-  uncollectedQuoteRaw: String(valued.book.uncollected.quoteRaw), uncollectedTokenRaw: String(valued.book.uncollected.tokenRaw),
-  degraded: Boolean(valued.degraded),
-});
-
 // One per agent. init() seeds the history (seedHistory) and gives it the pool (setPool); tick()
 // passes its tick count to market(). `bands` is the band runtime (src/bands/runtime.js): step 4's
 // detection, step 6's own liquidity and step 9's band book. → the functions tick.js calls.
@@ -64,19 +55,6 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
 
   function setPool(info) {
     poolInfo = info;
-  }
-
-  // The pool's LP stage and line and the opening, for GET /api/bands (the server has no RPC). The
-  // opening is the seed tick openingTickOf reads (the upper one when the quote is currency0, else the
-  // lower one), and null unless that tick is a whole number.
-  function lpOf(read) {
-    const opening = openingTickOf(read, poolInfo);
-    return {
-      stage: read.stage ?? null, poolLpFee: read.poolLpFee ?? null, lpFee: read.lpFee ?? null, lpLineTick: read.lpLineTick ?? null,
-      lpLineHeldSeconds: read.lpLineHeldSeconds ?? null, lpLineHoldSeconds: read.lpLineHoldSeconds ?? null,
-      openingTick: Number.isInteger(opening) ? opening : null,
-      seedLiquidity: read.seedLiquidity === undefined || read.seedLiquidity === null ? null : String(read.seedLiquidity),
-    };
   }
 
   // Step 9's band book (stage 3 spec §A8.6). valueBook answers a book it cannot value ({ ok: false,
@@ -371,7 +349,7 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
       effective: { source: effective.source, reasons: effective.reasons, suggest: effective.suggest, intelId: effective.intelId },
       valuation: val ? { mode, ...val, liquidationQuoteRaw: String(liquidationQuoteRaw), bands: valued.hasBook ? bandsSnapshot(valued, val, limits.bandsMaxPct) : null } : null,
       ownActiveLiquidity: String(ownActiveLiquidity),
-      lp: lpOf(read),
+      lp: lpOf(read, poolInfo),
     };
     await insertSnapshot(db, snapshot);
     await emitEvent(db, 'tick', snapshot);

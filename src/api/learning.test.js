@@ -177,7 +177,7 @@ test('GET /api/learning/latest: the latest finished cycle, and the one running n
 test('GET /api/performance: one mode\'s markout means, adverse share, cost, outcomes and blocked counts over the window', async () => {
   const r = await get('/api/performance?mode=paper');
   assert.equal(r.status, 200);
-  assert.deepEqual(Object.keys(r.body), ['mode', 'windowDays', 'from', 'to', 'fills', 'markouts', 'adverse', 'costBps', 'pnlByState', 'outcomes', 'blockedBy']);
+  assert.deepEqual(Object.keys(r.body), ['mode', 'windowDays', 'from', 'to', 'fills', 'markouts', 'adverse', 'costBps', 'pnlByState', 'outcomes', 'blockedBy', 'bands']);
   assert.equal(r.body.mode, 'paper');
   assert.equal(r.body.windowDays, 30);
   assert.equal(r.body.to, iso(NOW));

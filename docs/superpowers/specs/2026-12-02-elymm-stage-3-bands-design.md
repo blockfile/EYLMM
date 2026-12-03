@@ -752,6 +752,7 @@ So the limits are never off for more than 600 s, unless the pool itself cannot b
 - A removal is the one band action allowed under a kill and every pause.
 - One that cannot go now stays in `removeDue` and is retried every tick. `band_post_failed` follows (`removal_blocked`, `retrying: true`), and again every 5 min.
 - Stale data is not a trigger.
+- **A market that reads `unknown` removes every paper band** (the first row of the table). Since the cleanup's M5/N3 the market reads `unknown` on a cold start (about 3 minutes), after a restart gap, and on a stale depth probe. That is deliberate and fails safe: expect the bands to be removed, and placed again 300 s after the removal landed, whenever the agent restarts or its depth probe goes stale.
 
 ## A10. API and events (Part A)
 

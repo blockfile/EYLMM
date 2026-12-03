@@ -10,6 +10,7 @@ const { fundingPage } = require('../db/funding');
 const { rateLimit } = require('./ratelimit');
 const { sseHandler } = require('./sse');
 const { mountLearning } = require('./learning');
+const { mountBands } = require('./bands');
 const { modeOf } = require('../agent/commands');
 const {
   statusView, marketView, historyPoint, swapView, anomalyView, decisionView, tradeView, pnlView, dailyView, fundingView, limitsView, intelJson, reasonsView, ALIVE_MS,
@@ -176,7 +177,7 @@ function publicRouter({ db, config, now = Date.now, log = null }) {
     const mode = modeArg(req.query, currentMode(state), PORTFOLIO_MODES);
     const [p, snap] = await Promise.all([getPortfolio(db, mode), latestSnapshot(db)]);
     if (!p) throw new HttpError(503, 'no_data', `there is no ${mode} portfolio yet`);
-    res.json(pnlView(p, { mode, pool, snapshot: snap }));
+    res.json(pnlView(p, { mode, pool, snapshot: snap, bandsMaxPct: state && state.limits ? state.limits.bandsMaxPct : null }));
   }));
 
   get('/pnl/daily', wrap(async (req, res) => {
@@ -200,6 +201,9 @@ function publicRouter({ db, config, now = Date.now, log = null }) {
 
   // Stage 2: /strategy, /strategy/versions, /learning, /performance, /intel/track-record (src/api/learning.js).
   mountLearning({ get, db, config, now, kit: { HttpError, pageArgs: (query) => pageArgs(query, 'seq'), page, wrap, readState, currentMode, modeArg } });
+
+  // Stage 3: /bands and /bands/posts (src/api/bands.js).
+  mountBands({ get, db, config, kit: { HttpError, pageArgs: (query) => pageArgs(query, 'id'), page, wrap, readState, currentMode, modeArg } });
 
   get('/stream', sseHandler({ db, config, now, log }));
 

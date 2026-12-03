@@ -19,7 +19,7 @@ const { liveConfig } = require('../../test/helpers/liveWorld');
 // lacks fails here. Where either side is null the field is not compared (an example may show a value where the seed has none).
 // Maps whose keys are data (per state, per check, per step result) are compared one level only.
 const DOC = fs.readFileSync(path.join(__dirname, '..', '..', 'docs', 'API.md'), 'utf8').replace(/\r\n/g, '\n');
-const FREE = ['evidence', 'measurement', 'result', 'detail', 'training', 'validation', 'stress', 'own', 'changes', 'dropped', 'applied', 'byState', 'pnlByState', 'outcomes', 'blockedBy'];
+const FREE = ['evidence', 'measurement', 'result', 'detail', 'training', 'validation', 'stress', 'own', 'changes', 'dropped', 'applied', 'byState', 'pnlByState', 'outcomes', 'blockedBy', 'revertReasons'];
 
 function exampleUnder(heading) {
   const start = DOC.indexOf(`\n### ${heading}\n`);

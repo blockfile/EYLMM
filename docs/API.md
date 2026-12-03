@@ -146,6 +146,7 @@ What the agent is doing and why.
     "learning": {"env": false, "runtime": false, "live": false}
   },
   "strategy": {"active": "v1.2", "shadow": "v1.1", "probation": {"previousId": "v1.1", "until": "2026-12-03T06:00:00.000Z"}},
+  "bands": {"mode": "paper", "why": null, "count": 3, "pending": 0, "lpStage": 4, "lpStageName": "LpActive", "removeDue": null, "hold": null, "unvaluedSince": null},
   "paused": false,
   "pauses": [],
   "killed": false,
@@ -165,7 +166,7 @@ What the agent is doing and why.
   "tradingWallet": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
   "effectiveState": "calm",
   "intel": {"enabled": true, "model": "claude-opus-5-5"},
-  "paper_bias": "Paper fills are priced on the real pool a few seconds after each decision, but they do not move it: paper results leave out our own price impact on later trades.",
+  "paper_bias": "Paper fills are priced on the real pool a few seconds after each decision, but they do not move it: paper results leave out our own price impact on later trades. Paper bands are filled by the real pool's recorded trades but do not move it, so paper band fills and fees run high.",
   "agent": {"alive": true, "lastTickAt": "2026-12-01T11:59:58.000Z", "startedAt": "2026-12-01T11:00:00.000Z"}
 }
 ```
@@ -181,6 +182,12 @@ What the agent is doing and why.
   - `live` also needs a trading key.
 - `switches.learning`: auto mode's two keys. `env` is whether the deployment allows it (`LEARN_AUTO_ALLOWED`), `runtime` is the operator's switch, `live` is both. It only decides whether a proposed strategy version may be activated without the operator; it never turns live trading on and never changes `mode`.
 - `strategy`: the labels of the active version, of the version running as a shadow (`null` when none), and the probation (`previousId`, `until`; `null` when none). See [`GET /api/strategy`](#get-apistrategy).
+- `bands`: the paper bands (see [`GET /api/bands`](#get-apibands)), from the band step's summary of its last tick:
+  - `mode`: `"paper"` or `"off"`, and `why` the reason it is off (`null` when on);
+  - `count`: bands counted, `pending`: posts in flight;
+  - `lpStage` and `lpStageName`: the pool's LP stage;
+  - `removeDue` (`{ reason, at }`), a removal waiting to be posted, and `hold` (`{ reason, at, by }`), a hold on placing; both `null` when none;
+  - `unvaluedSince`: when the book first could not be valued, or `null`.
 - `paused` and `pauses`: what stops trading now. `by` is one of:
   - `"operator"`, until it is resumed;
   - `"daily_loss"`, until 00:00 UTC;
@@ -709,6 +716,7 @@ One mode's portfolio, valued at the latest tick. `mode` (`paper` or `live`) defa
   "unrealizedQuote": -0.08,
   "capitalQuote": 999.98,
   "tokenValueShare": 0.0414,
+  "tradingCapitalQuote": 999.98,
   "valuedAt": "2026-12-01T11:59:58.000Z",
   "feesQuote": 0.0828,
   "gasWei": "30000000000000",
@@ -719,6 +727,9 @@ One mode's portfolio, valued at the latest tick. `mode` (`paper` or `live`) defa
   "dayStartCapitalQuote": 1000,
   "day": "2026-12-01",
   "today": {"realizedQuote": 0, "feesQuote": 0.0828, "gasWei": "30000000000000", "trades": 1},
+  "bands": {"valueQuote": 39.85, "sharePct": 39.69, "capPct": 40, "idle": {"quote": "0.013", "quoteRaw": "13000000000000000", "token": "0.0", "tokenRaw": "0"},
+            "fees": {"collectedQuote": "0.41", "collectedToken": "0.0"}, "gasHype": "0.0041", "adjustQuote": 0, "fills": 31},
+  "valuationMethod": "router_quote",
   "updatedAt": "2026-12-01T11:59:58.000Z"
 }
 ```
@@ -729,6 +740,7 @@ One mode's portfolio, valued at the latest tick. `mode` (`paper` or `live`) defa
 - `unrealizedQuote`: what selling every token now would bring, less its cost.
 - `capitalQuote`: the quote balance plus that liquidation value.
 - `tokenValueShare`: the tokens' share of capital.
+- `tradingCapitalQuote`: the trading part's capital (what the trading limits and the engine see), without the band book. It equals `capitalQuote` when there is no book.
 
   These last three are `null` when the latest tick valued the other mode.
 - `feesQuote`, `gasWei` / `gasHype`: what trading cost.
@@ -739,6 +751,11 @@ One mode's portfolio, valued at the latest tick. `mode` (`paper` or `live`) defa
 
   Funding is added to both when it is booked, and a return is taken from both, so neither counts as profit or loss. A return larger than either leaves it `0` (unset), and the next valuation sets it to the capital then. While a live funding send may still land, both stay as they are (the wallet may already show money that is not booked yet), and the loss limits wait for the tick that books it.
 - `today`: today's running totals.
+- `bands`: the paper band book (`null` on a row that has had none):
+  - `valueQuote`: the book's value, tokens at the row's liquidation rate ρ, and `sharePct` its share of `capitalQuote`, against `capPct`, the cap in force;
+  - `idle`: what the book holds outside any position; `fees`: fees collected, all time;
+  - `gasHype`: the paper gas charged; `adjustQuote`: the quote adjustment from closing the book; `fills`: band fills since the book started.
+- `valuationMethod`: how tokens are valued, `"router_quote"` (a quote through Montra's router). Part B adds `"seed_liquidation"`.
 
 ### `GET /api/pnl/daily?mode=&limit=&before=`
 
@@ -852,7 +869,8 @@ The runtime risk limits and how far an operator may move each one. They are publ
     "minTradeGapSec": {"value": 60, "moreCareful": "higher", "floor": 60, "floorEnv": "MIN_TRADE_GAP_SEC"},
     "maxTradesPerHour": {"value": 20, "moreCareful": "lower", "ceiling": 20, "ceilingEnv": "MAX_TRADES_PER_HOUR"},
     "maxDailyLossPct": {"value": 5, "moreCareful": "lower", "ceiling": 10, "ceilingEnv": "HARD_MAX_DAILY_LOSS_PCT"},
-    "maxDrawdownPct": {"value": 15, "moreCareful": "lower", "ceiling": 25, "ceilingEnv": "HARD_MAX_DRAWDOWN_PCT"}
+    "maxDrawdownPct": {"value": 15, "moreCareful": "lower", "ceiling": 25, "ceilingEnv": "HARD_MAX_DRAWDOWN_PCT"},
+    "bandsMaxPct": {"value": 40, "moreCareful": "lower", "ceiling": 60, "ceilingEnv": "BANDS_MAX_PCT_CEILING"}
   }
 }
 ```
@@ -875,6 +893,80 @@ The runtime risk limits and how far an operator may move each one. They are publ
 | `maxTradesPerHour` | this many trades have happened in the last hour |
 | `maxDailyLossPct` | today's loss reaches this % of capital. It also pauses trading until 00:00 UTC. |
 | `maxDrawdownPct` | capital falls this % below its peak. It also sets the kill. |
+| `bandsMaxPct` | not a trade check: the band book is placed at most at this % of capital, and resized once price carries it past 1.1 × that. At 0, every band is removed. |
+
+### `GET /api/bands`
+
+The paper bands: the mode, settings, the pool's LP stage, the ladder, the counted bands with what they hold, the book against its cap, and what is pending, due or held. The server builds it from the database (the band documents, the posts, the paper row and the latest snapshot), so it shows the state at the agent's last tick. Amounts are decimal strings plus `*Raw`; times are ISO.
+
+```json
+{
+  "mode": "paper",
+  "why": null,
+  "switches": {"bands": true},
+  "settings": {"count": 3, "sides": "both", "widthSpacings": 1, "gapSpacings": 2, "guardSpacings": 1,
+               "behindGuardSpacings": 1, "recentreSpacings": 2, "minRecentreSec": 300, "paperLatencySec": 3,
+               "maxPct": 40, "maxPctCeiling": 60},
+  "pool": {"tick": 105004, "tickSpacing": 200, "lpStage": 4, "lpStageName": "LpActive", "lpFeeOn": true,
+           "lpFeePips": 3000, "lpLineTick": 120200, "lpLineHeldSeconds": 600, "lpLineHoldSeconds": 600, "openingTick": 169800},
+  "ladder": {"id": 12, "centreTick": 105000, "decidedAt": "2026-12-02T16:00:05.000Z", "landedAt": "2026-12-02T16:00:08.000Z",
+             "nextRecentreAfter": "2026-12-02T16:05:05.000Z"},
+  "bands": [
+    {"id": 71, "side": "ask", "index": 0, "tickLower": 104400, "tickUpper": 104600,
+     "priceLower": "0.00002868", "priceUpper": "0.00002926", "status": "live", "tokenId": null,
+     "liquidity": "130290000000000000000000",
+     "holdings": {"quote": "0", "quoteRaw": "0", "token": "242072.0", "tokenRaw": "242072000000000000000000"},
+     "uncollectedFees": {"quote": "0.0021", "quoteRaw": "2100000000000000", "token": "61.5", "tokenRaw": "61500000000000000000"},
+     "valueQuote": 6.468, "convertedPct": 0, "placedAt": "2026-12-02T16:00:08.000Z", "returned": null},
+    {"id": 74, "side": "bid", "index": 0, "tickLower": 105600, "tickUpper": 105800,
+     "priceLower": "0.00002543", "priceUpper": "0.00002595", "status": "live", "tokenId": null,
+     "liquidity": "131530000000000000000000",
+     "holdings": {"quote": "6.6666", "quoteRaw": "6666600000000000000", "token": "0", "tokenRaw": "0"},
+     "uncollectedFees": {"quote": "0", "quoteRaw": "0", "token": "0", "tokenRaw": "0"},
+     "valueQuote": 6.6666, "convertedPct": 0, "placedAt": "2026-12-02T16:00:08.000Z", "returned": null}
+  ],
+  "book": {"valueQuote": 39.85, "capitalQuote": 100.4, "sharePct": 39.69, "capPct": 40,
+           "idle": {"quote": "0.0130", "quoteRaw": "13000000000000000", "token": "0", "tokenRaw": "0"},
+           "fees": {"collectedQuote": "0.41", "collectedToken": "9020.0", "uncollectedValueQuote": 0.0037}},
+  "pending": [],
+  "removeDue": null,
+  "hold": null,
+  "unvaluedSince": null
+}
+```
+
+- `mode` is `"paper"` or `"off"`, and `why` says why it is off. `switches.bands` is the operator's switch.
+- `status` is `pending_mint`, `live`, `pending_burn`, `unknown`, `removed` or `failed`. Only counted bands (not `removed` or `failed`) are listed.
+- `pool.lpStage` is the pool's stage, 0 to 4, and `lpStageName` its name (`Below`, `Crossed`, `Graduated`, `LpCrossed`, `LpActive`). `lpFeeOn` is true when the pool's LP fee is above 0 (bands earn fees only then). `openingTick` is the seed's opening tick.
+- `ladder.nextRecentreAfter` is the earliest time the ladder may be re-centred (`BAND_MIN_RECENTER_SEC` after the last post).
+- `holdings` and `uncollectedFees` are as of the last valuation (the tick's snapshot), not live. `convertedPct` is how much of the band's own currency has converted.
+- `valueQuote` values tokens at the row's liquidation rate ρ. `book.sharePct` is the book's share of capital, against `book.capPct`.
+- `returned` is `null` until a band's burn has landed, then `{ quoteRaw, tokenRaw, feesQuoteRaw, feesTokenRaw }`.
+- `pending` is the post in flight, as in [`GET /api/bands/posts`](#get-apibandspostsmodelimitbefore). `removeDue` and `hold` are as in [`GET /api/status`](#get-apistatus).
+- Part B adds `switches.bandsLive`, `switches.liveAllowed`, `bandWallet` and `gas`, and a live `tokenId`.
+
+### `GET /api/bands/posts?mode=&limit=&before=`
+
+Band posts (a place, re-centre or removal), newest first, paged by `id`. `mode` is `paper` or `live`; without it both are listed. It never returns raw bytes.
+
+```json
+{
+  "mode": "paper",
+  "items": [
+    {
+      "id": 5, "mode": "paper", "purpose": "place", "status": "landed", "reason": "no_bands", "revert": null,
+      "ladderId": 12, "bandsIn": [74], "bandsOut": [],
+      "decidedAt": "2026-12-02T16:00:05.000Z", "landsAt": "2026-12-02T16:00:08.000Z", "resolvedAt": "2026-12-02T16:00:08.000Z",
+      "gasWei": "260000000000000", "gasHype": "0.00026", "txHash": null, "nonce": null, "error": null
+    }
+  ],
+  "next": null
+}
+```
+
+- `status` is `pending`, `landed`, `reverted` or `dropped`. A paper post has `txHash` and `nonce` `null`.
+- `revert` is the revert's name (`MaximumAmountExceeded`, `shortfall`). `reason`, `revert` and `error` are scrubbed of hosts and addresses.
+- `mode` is `null` when the request had none. A bad `mode`, `limit` or `before` is a `400`, as on the other routes.
 
 ### `GET /api/strategy`
 
@@ -1396,7 +1488,14 @@ How the agent's own fills and decisions did over the last `LEARN_WINDOW_DAYS` da
     }
   },
   "outcomes": {"paper_filled": 14, "wait": 4210, "blocked": 36},
-  "blockedBy": {"price_impact": 20, "min_trade_gap": 16}
+  "blockedBy": {"price_impact": 20, "min_trade_gap": 16},
+  "bands": {
+    "fills": 31, "volumeQuote": 412.5, "buys": 14, "sells": 17,
+    "fees": {"quote": "0.84", "token": "21000.5", "valueQuote": 1.42, "displacedSeedQuote": "0.31", "displacedSeedToken": "7800.0"},
+    "posts": {"landed": 18, "reverted": 2, "dropped": 0}, "revertReasons": {"MaximumAmountExceeded": 2},
+    "recentres": 12, "removals": 3, "selfCrosses": 0, "swapsShrunk": 9, "swapsSkipped": 4,
+    "gasHype": "0.0041", "adjustQuote": 0
+  }
 }
 ```
 
@@ -1407,7 +1506,14 @@ How the agent's own fills and decisions did over the last `LEARN_WINDOW_DAYS` da
 - `pnlByState`: per market state of the decision, and per side, the fills (`n`), their volume in the quote asset, the edge they captured against the mid (`edgeQuote`, the negative of their cost, in quote), and the value of their 30-minute markouts (`m30Quote`, in quote). Realized P&L per fill is not stored, so these two stand for it.
 - `outcomes`: decisions in the window by outcome. `blockedBy`: blocked decisions by the check that stopped them (see [Risk checks](#risk-checks)).
 - `shadow` covers every shadow trial in the window: each trial's decisions and trades carry its `versionId` (`GET /api/trades?mode=shadow`).
-- Paper results leave out our own price impact on later trades (see `paper_bias` in `GET /api/status`).
+- `bands`: the paper bands over the same window (`null` for `shadow`, which has none):
+  - `fills`, `volumeQuote`, `buys` and `sells`: band fills, by their `blockTime`;
+  - `posts`: band posts decided in the window by outcome, and `revertReasons` the reverts by reason;
+  - `recentres` and `removals`: landed posts of that purpose; `selfCrosses`: our own swaps that crossed a band;
+  - `swapsShrunk` and `swapsSkipped`: trades fitted to the bands (reason ending `"; fit to own bands"`) or skipped (`wait` with `band_room`);
+  - `gasHype`: paper gas charged to posts in the window;
+  - **`fees` and `adjustQuote` are totals since the book started**, not for the window; `displacedSeedQuote` and `displacedSeedToken` are the seed's fees our bands displaced.
+- Paper results leave out our own price impact on later trades (see `paper_bias` in `GET /api/status`). Paper bands are filled by the real pool's recorded trades but do not move it, so paper band fills and fees run high.
 
 ### `GET /api/intel/track-record`
 
@@ -1480,7 +1586,16 @@ es.addEventListener('learning', () => reloadStrategy()); // then GET /api/strate
 | `intel` | every Claude read, including failed ones | one `GET /api/intel` item |
 | `funding` | a funding cycle ends, fails, is left waiting on a send, or is abandoned | one `GET /api/funding` item |
 | `status` | at agent start, on each operator command, when the agent pauses, kills or is barred by itself, when a resume re-baselines a limit, when the stored limits are re-clamped at start or one is found corrupt, when a pending live trade becomes stuck, and when a held send stays in a block with no receipt (`send_stuck`) | a `GET /api/status` object plus `command` and `reason` |
+| `band_placed` | a band place or re-centre post lands | `{ mode, postId, purpose, ladderId, bands }` (below) |
+| `band_removed` | a burn lands, or a book is closed | `{ mode, postId, reason, bands }` |
+| `band_converted` | a band first holds only the other currency | `{ mode, band }` |
+| `band_post_failed` | a post failed, or a removal is blocked | `{ mode, postId, purpose, reason, revert, retrying }` |
+| `band_self_cross` | an executed swap crossed one of our bands | `{ mode, tradeId, txHash, startTick, endTick, bandIds }` |
 | `learning` | a learning cycle finishes, a shadow trial starts, a version is proposed, activated, rejected or rolled back, or a probation passes | `{ reason, versionId, cycleId, detail }` (below) |
+
+Each band in a band event is `{ id, side, index, tickLower, tickUpper, status }`. A band event never carries a post's raw bytes. `band_post_failed`'s `reason` is one of:
+- paper and live: `"reverted"` (`revert` says why), `"removal_blocked"` (a removal that cannot go now, with `retrying: true`, sent at once and every 5 minutes);
+- Part B only: `"dropped"`, `"refused"`, `"receipt_unresolved"`, `"repeated_drops"`, `"no_gas"`.
 
 In a `tick` event, `depth` is that tick's probe, or `null` on a tick that did not probe. `GET /api/market` always shows the latest probe.
 
@@ -1523,6 +1638,7 @@ Examples of `data`, one per type:
     "learning": {"env": false, "runtime": false, "live": false}
   },
   "strategy": {"active": "v1.2", "shadow": null, "probation": null},
+  "bands": {"mode": "paper", "why": null, "count": 3, "pending": 0, "lpStage": 4, "lpStageName": "LpActive", "removeDue": null, "hold": null, "unvaluedSince": null},
   "paused": true,
   "pauses": [{"by": "operator", "reason": "maintenance", "until": null}],
   "killed": false,
@@ -1542,7 +1658,7 @@ Examples of `data`, one per type:
   "tradingWallet": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
   "effectiveState": "calm",
   "intel": {"enabled": true, "model": "claude-opus-5-5"},
-  "paper_bias": "Paper fills are priced on the real pool a few seconds after each decision, but they do not move it: paper results leave out our own price impact on later trades.",
+  "paper_bias": "Paper fills are priced on the real pool a few seconds after each decision, but they do not move it: paper results leave out our own price impact on later trades. Paper bands are filled by the real pool's recorded trades but do not move it, so paper band fills and fees run high.",
   "agent": {"alive": true, "lastTickAt": "2026-12-01T11:59:58.000Z", "startedAt": "2026-12-01T11:00:00.000Z"},
   "command": {"id": 1, "type": "pause", "status": "applied", "result": {"paused": true}},
   "reason": null
@@ -1800,6 +1916,36 @@ Examples of `data`, one per type:
 
 ```json
 {"reason": "activated", "versionId": "v1.2", "cycleId": null, "detail": {"previousId": "v1.1", "probationUntil": "2026-12-03T06:00:00.000Z", "by": "operator"}}
+```
+
+`band_placed`
+
+```json
+{"mode": "paper", "postId": 5, "purpose": "place", "ladderId": 12, "bands": [{"id": 74, "side": "bid", "index": 0, "tickLower": 105600, "tickUpper": 105800, "status": "live"}]}
+```
+
+`band_removed`
+
+```json
+{"mode": "paper", "postId": 8, "reason": "self_cross", "bands": [{"id": 74, "side": "bid", "index": 0, "tickLower": 105600, "tickUpper": 105800, "status": "removed"}]}
+```
+
+`band_converted`
+
+```json
+{"mode": "paper", "band": {"id": 74, "side": "bid", "index": 0, "tickLower": 105600, "tickUpper": 105800, "status": "live"}}
+```
+
+`band_post_failed`
+
+```json
+{"mode": "paper", "postId": null, "purpose": "remove", "reason": "removal_blocked", "revert": null, "retrying": true}
+```
+
+`band_self_cross`
+
+```json
+{"mode": "paper", "tradeId": 9, "txHash": null, "startTick": 105500, "endTick": 105700, "bandIds": [74]}
 ```
 
 ---
@@ -2103,3 +2249,11 @@ Every buy or sell runs all 16 checks, in this order, and any failure blocks it:
 `paused`, `stale_data`, `anti_snipe`, `opposite_side_gap`, `min_trade_gap`, `trades_per_hour`, `trade_size`, `price_impact`, `window_move`, `volume_share`, `net_buy`, `balance`, `daily_loss`, `drawdown`, `state`, `band_in_range`.
 
 The limits behind them are in `GET /api/limits`.
+
+`band_in_range` keeps a trade clear of the agent's own paper bands. For each counted band (pending, live, or being removed):
+- **inside**: the price is inside the band: refused;
+- **behind**: the price has moved past a band to within `BAND_BEHIND_GUARD_SPACINGS` spacings of it, the trade moving away from it: refused;
+- **reaching**: the post-trade tick would reach the band's guard, `BAND_GUARD_SPACINGS` spacings short of its edge, going toward it: refused;
+- otherwise it passes.
+
+It fails closed: when the agent's own band state cannot be read, it fails with `own band state unknown: <why>`. A decision may also be a `wait` with reason `band_room`, or end its reason with `"; fit to own bands"` (see [`GET /api/decisions`](#get-apidecisionsmodelimitbefore)).
