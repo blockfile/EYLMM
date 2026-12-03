@@ -47,8 +47,9 @@ const least = (xs) => xs.reduce((m, x) => Math.min(m, x), Infinity);
 // ESERVFAIL, EAI_FAIL, …), a host or hosts field, a dotted IPv4 and any host:port become [host]; a
 // user field is redacted; and so is key-like hex (src/log.js). After an errno-like code, as after a
 // host field, only a word that looks like a host (it has a ".", ":" or "[") is scrubbed, so an all-caps
-// word that is no code (a symbol such as EHYPE) keeps the word after it (final review, T16).
-const NET_HOST = /\b(E[A-Z][A-Z_]{2,})\s+(?=[^\s"'`<>,;()]*[.:[])[^\s"'`<>,;()]+/g;
+// word that is no code (a symbol such as EHYPE) keeps the word after it (final review, T16). ENOTFOUND
+// and EAI_AGAIN always name a host, a one-label one too, as src/api/serialize.js's HOST_RE reads them.
+const NET_HOST = /\b(ENOTFOUND|EAI_AGAIN|E[A-Z][A-Z_]{2,}(?=\s+[^\s"'`<>,;()]*[.:[]))\s+[^\s"'`<>,;()]+/g;
 const USER_FIELD = /\b(user(?:name)?)\s*[=:]\s*[^\s"'`<>,;()]+/gi;
 const HOST_FIELD = /\b(hosts?|hostname)(\s*[=:]\s*|\s+)(?=[^\s"'`<>,;()]*[.:])[^\s"'`<>,;()]+/gi;
 const HOST = /\b(?:\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?|[a-z0-9-]+(?:\.[a-z0-9-]+)+:\d{1,5}|[a-z][a-z0-9-]*:\d{2,5})\b/gi;

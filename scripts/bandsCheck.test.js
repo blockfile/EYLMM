@@ -573,6 +573,9 @@ test('npm run bands:check reads TICK_MS for its slack (final review, T16)', asyn
 test('an all-caps word starting with E is scrubbed as a network code only when what follows looks like a host (has ".", ":" or "["): a symbol like EHYPE is kept (final review, T16)', async () => {
   assert.equal(failureLine(new Error('a swap of 3 EHYPE for 5 ETOKEN reverted')), 'bands:check failed: a swap of 3 EHYPE for 5 ETOKEN reverted');
   assert.equal(failureLine(new Error('getaddrinfo ENOTFOUND db.internal.example')), 'bands:check failed: getaddrinfo ENOTFOUND [host]');
+  // ENOTFOUND and EAI_AGAIN always name a host, a one-label one (a container's name) too.
+  assert.equal(failureLine(new Error('getaddrinfo ENOTFOUND mongo')), 'bands:check failed: getaddrinfo ENOTFOUND [host]');
+  assert.equal(failureLine(new Error('getaddrinfo EAI_AGAIN mongo-primary')), 'bands:check failed: getaddrinfo EAI_AGAIN [host]');
   await seed();
   await db.collection('state').updateOne({ _id: 'agent' }, { $set: { 'info.pool': { ...pool, quoteSymbol: 'EHYPE', quoteDecimals: 18, tokenSymbol: 'TKN', tokenDecimals: 18 } } });
   const lines = [];
