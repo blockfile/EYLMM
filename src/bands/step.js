@@ -11,7 +11,7 @@ const { quoteExactInAt } = require('../market/pool');
 const { toNum } = require('../market/price');
 const { runtimeLimitsOf } = require('../risk/limits');
 const { bandsOf, shiftTrading } = require('../exec/portfolio');
-const { holdings, markBand, burnBand, moveCapital } = require('./book');
+const { holdings, markBand, burnBand, moveCapital, bookedOf } = require('./book');
 const { openingTickOf, planLadder, bandBudget, bandSides, decideBands, SIZE_MARGIN_PCT } = require('./ladder');
 const { paperPost } = require('./paper');
 const { returnedOf, commitBooked } = require('./valueBook');
@@ -268,7 +268,8 @@ function createBandStep({ config, db, readRpc, now, log }) {
     if (!stored) return false;
     let counted = await repo.bandsOfMode(db, MODE, COUNTED);
     let pending = await repo.pendingPost(db, MODE);
-    if (await commitBooked({ db, log, portfolio: stored, pending, counted, bs: bandsStateOf(await getState(db, config)), nowMs })) {
+    if (pending && bookedOf(stored, pending.id)) {
+      await commitBooked({ db, log, portfolio: stored, pending, counted, bs: bandsStateOf(await getState(db, config)), nowMs });
       counted = await repo.bandsOfMode(db, MODE, COUNTED);
       pending = await repo.pendingPost(db, MODE);
     }
