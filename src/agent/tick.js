@@ -20,6 +20,7 @@ const { getState, patchState, activePauses } = require('../db/state');
 const { emitEvent } = require('../db/events');
 const { runningFunding } = require('../db/funding');
 const { insertDecision } = require('../db/decisions');
+const { getPortfolio } = require('../db/portfolio');
 const { runtimeLimitsOf } = require('../risk/limits');
 const { applyCommands, modeOf, fundingLive, emitStatus } = require('./commands');
 const { recover } = require('./recover');
@@ -57,6 +58,9 @@ const publicPool = (p) => ({
   token: p.token, poolId: p.poolId, hook: p.hook, quote: p.quote, quoteIsNative: p.quoteIsNative, quoteIsCurrency0: p.quoteIsCurrency0,
   quoteSymbol: p.quoteSymbol, tokenSymbol: p.tokenSymbol, quoteDecimals: p.quoteDecimals, tokenDecimals: p.tokenDecimals,
 });
+// The guard handed to a shadow that makes no decision this tick (paused, or its row unvalued): not
+// read, and fail closed should it ever be used.
+const UNREAD_GUARD = Object.freeze({ known: false, why: 'not read: the shadow makes no decision this tick', bands: Object.freeze([]) });
 const defaultOwner = () => `${os.hostname()}:${process.pid}:${crypto.randomBytes(4).toString('hex')}`;
 
 // The agent (spec 1, 3-7, 10). tick() is one pass of "The tick" in the plan; start() takes the
@@ -400,13 +404,17 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       if (isBarred(err)) await setBarred(err, nowMs);
       else log.warn(`${mode} fill failed: ${err.message}`);
     }
+    // A filled paper fill is stored for one self-cross check (spec §A5.8): 12b's below, or step 2's on
+    // a later tick when this one fails before it (bands.detectUnchecked).
+    if (mode === 'paper' && fill && fill.status === 'filled') fill = { ...fill, crossChecked: false };
     const outcome = fill ? `${mode}_${fill.status}` : 'error';
     if (!decision) decision = strip(await insertDecision(db, { ...fields, outcome, error }));
     lastWritten = { sig: null, at: nowMs };
     const saved = await recordStep12({ mode, decision, fill, outcome, error, versionId: strategy.id });
     log.info(`decision #${decision.id}: ${proposal.action} ${outcome}`);
     // Step 12b's detection (spec §A5.8): a paper fill's stored path against own bands, on the trade
-    // as stored. A live fill is checked at step 4, from the pool's own swaps.
+    // as stored, which it then marks checked. A live fill is checked at step 4, from the pool's own
+    // swaps.
     if (saved && mode === 'paper') {
       try {
         await bands.detectFill({ mode, trade: saved, nowMs });
@@ -421,8 +429,10 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // tick; a lost lock does. The state is read again: step 12 may have paused the agent. While a
   // rollback is due it is paused as the agent is (final review item 2), and so on a tick whose row
   // step 9 could not value (`m.val` null), on which the active version makes no decision either.
-  // It is fitted and checked against the active row's guard (stage 3 spec §A5.2, re-review N11).
-  async function shadowStep({ state, mode, nowMs, m }) {
+  // It is fitted and checked against the active row's guard (stage 3 spec §A5.2, re-review N11),
+  // read only when it may decide. A new trial starts from the row the agent trades on; on a tick
+  // whose band step moved capital, step 9's copy is stale, so the row is read again.
+  async function shadowStep({ state, mode, nowMs, m, bandMoved }) {
     if (!strategyStateOf(state).shadowId) return null;
     await lockOrStop();
     if (stopping) return null;
@@ -432,14 +442,15 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     try {
       const shadowStrategy = await loadShadow(shadowId);
       if (!shadowStrategy) return null;
+      const paused = activePauses(current, nowMs).length > 0 || m.effective.suggest.pause_minutes > 0 || Boolean(rollbackDueOf(current)) || !m.val;
+      const row = (bandMoved && strip(await getPortfolio(db, mode))) || m.portfolio;
       return await runShadow({
         db, config, poolInfo, read: m.read, readAt: m.readAt, effective: m.effective, shadowStrategy, versionId: shadowId, startedAt: shadowStartedAt,
-        limits: runtimeLimitsOf(current),
-        paused: activePauses(current, nowMs).length > 0 || m.effective.suggest.pause_minutes > 0 || Boolean(rollbackDueOf(current)) || !m.val,
+        limits: runtimeLimitsOf(current), paused,
         // A new trial starts from the balances of the row the agent trades on (paper, or live when
         // it trades live): the row it will be compared against (final review item 3).
-        seedBalances: { quoteRaw: m.portfolio.quoteRaw, tokenRaw: m.portfolio.tokenRaw }, nowMs, now, readRpc, waitForBlock, from: tradingAddress,
-        guard: await bands.guardFor(mode),
+        seedBalances: { quoteRaw: row.quoteRaw, tokenRaw: row.tokenRaw }, nowMs, now, readRpc, waitForBlock, from: tradingAddress,
+        guard: paused ? UNREAD_GUARD : await bands.guardFor(mode),
       });
     } catch (err) {
       log.warn(`shadow ${shadowId}: ${err.message}`);
@@ -497,8 +508,23 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       settleFailed = true;
       log.error(`booking paper trades failed: ${err.message}; no trade this tick`);
     }
-    // 2b. Part B books band posts whose sends settled here; a no-op in Part A.
-    await bands.settle({ nowMs });
+    // Step 12b's detection for the paper fills a throw or a crash kept from it (spec §A5.8): each
+    // filled paper fill is checked once, booked or not. A failure is logged; the next tick tries again.
+    try {
+      await bands.detectUnchecked({ mode: 'paper', nowMs });
+    } catch (err) {
+      log.warn(`checking stored paper fills for a self-cross failed: ${err.message}`);
+    }
+    // 2b. Part B books band posts whose sends settled here; a no-op in Part A. A failure is logged and
+    // never stops the tick (12a's removals still run), but band capital may be left unbooked: no
+    // placement and no swap this tick.
+    try {
+      await bands.settle({ nowMs });
+    } catch (err) {
+      if (err instanceof LockLostError) throw err;
+      settleFailed = true;
+      log.error(`settling band posts failed: ${err.message}; no swap and no placement this tick`);
+    }
 
     // 3-10.
     const m = await market({ state, mode, nowMs, strategy, ticks });
@@ -508,8 +534,14 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
 
     // 11.
     const moved = await funding({ state, mode, nowMs, m, sendsBlocked });
-    // Part B's Elysium gas for the band wallet, also under pause and kill; a no-op in Part A.
-    await bands.housekeeping();
+    // Part B's Elysium gas for the band wallet, also under pause and kill; a no-op in Part A. A failure
+    // is logged and never stops the tick.
+    try {
+      await bands.housekeeping();
+    } catch (err) {
+      if (err instanceof LockLostError) throw err;
+      log.error(`band housekeeping failed: ${err.message}`);
+    }
 
     // 12a. The band step (stage 3 spec §A6): removals even with no read, at most one post. A failure
     // is logged and never stops the tick (a lost lock does). The step says whether it moved capital
@@ -540,7 +572,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // A loss limit that step 12's checks set rolls back as well, before the shadow decides; then the
     // shadow (stage 2 spec 4.2), on paper, on this tick's read and effective state.
     if (canTrade) state = await rollbackIfDue({ nowMs });
-    if (m && !stopping) await shadowStep({ state, mode, nowMs, m });
+    if (m && !stopping) await shadowStep({ state, mode, nowMs, m, bandMoved: bandOut.moved });
 
     // 13.
     await patchState(db, { lastTickAt: new Date(nowMs) });

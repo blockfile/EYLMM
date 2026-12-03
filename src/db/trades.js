@@ -163,4 +163,13 @@ async function markSelfCross(db, id, selfCross) {
   return r.matchedCount === 1;
 }
 
-module.exports = { markSelfCross, insertTrade, insertTradeOnce, getTrade, hasPendingTrade, unbookedTrades, markBooked, hasUnbookedTrade, tradesPage, tradeStats };
+// Stage 3 spec §A5.8 (Task 13 fix round 1): a filled paper fill is stored with crossChecked false and
+// checked for a self-cross once, booked or not; crossChecked true once that check has run.
+async function markCrossChecked(db, id) {
+  await db.collection('trades').updateOne({ id, crossChecked: false }, { $set: { crossChecked: true } });
+}
+function uncheckedFills(db, mode) {
+  return db.collection('trades').find({ mode, crossChecked: false }, { projection: { _id: 0 } }).sort({ id: 1 }).toArray();
+}
+
+module.exports = { markSelfCross, markCrossChecked, uncheckedFills, insertTrade, insertTradeOnce, getTrade, hasPendingTrade, unbookedTrades, markBooked, hasUnbookedTrade, tradesPage, tradeStats };

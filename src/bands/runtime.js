@@ -3,7 +3,7 @@ const repo = require('../db/bands');
 const { patchState } = require('../db/state');
 const { emitEvent } = require('../db/events');
 const { swapAtOrBefore } = require('../db/swaps');
-const { markSelfCross } = require('../db/trades');
+const { markSelfCross, markCrossChecked, uncheckedFills } = require('../db/trades');
 const { tickAtSqrt } = require('../market/v4math');
 const { crossedBands } = require('./selfCross');
 const { createBookValuer } = require('./valueBook');
@@ -66,17 +66,32 @@ function createBandRuntime({ config, db, readRpc, now, log, live = createLiveStu
   // Step 12b (spec §A5.8, Plan ruling 17): a paper fill's stored path against the bands of its mode
   // live at its time. Bands decided at this tick's 12a are not live yet; bands:check re-checks them.
   // A fill with no stored path cannot be checked: it is answered `unchecked`, with a warning, never
-  // as a clear one.
+  // as a clear one. Once the check has run (a cross acted on, or nothing found, or no path), the
+  // trade is marked crossChecked, so it is checked once (Task 13 fix round 1); a throw leaves it
+  // for the next tick.
   async function detectFill({ mode, trade, nowMs }) {
     if (!trade || trade.status !== 'filled') return { crossed: [] };
+    const checked = async (out) => {
+      if (trade.id !== null && trade.id !== undefined) await markCrossChecked(db, trade.id);
+      return out;
+    };
     if (!trade.startSqrtPriceX96 || !trade.endSqrtPriceX96) {
       log.warn(`trade #${trade.id} has no stored price path (${trade.pathError || 'no reason recorded'}), so it cannot be checked for a self-cross`);
-      return { crossed: [], unchecked: true };
+      return checked({ crossed: [], unchecked: true });
     }
     const bands = await repo.bandsLiveAt(db, { mode, atSec: trade.blockTime });
     const crossed = crossedBands({ startSqrtX96: trade.startSqrtPriceX96, endSqrtX96: trade.endSqrtPriceX96, bands });
     if (crossed.length) await selfCross({ mode, tradeId: trade.id, txHash: trade.txHash, start: trade.startSqrtPriceX96, end: trade.endSqrtPriceX96, bandIds: crossed, nowMs });
-    return { crossed };
+    return checked({ crossed });
+  }
+
+  // The fills of `mode` stored for a check that has not run (crossChecked false): a step 12 whose
+  // booking threw, or a crash, before its detection. Each is checked now, oldest first, booked or
+  // not (Task 13 fix round 1). → the number checked.
+  async function detectUnchecked({ mode, nowMs }) {
+    const left = await uncheckedFills(db, mode);
+    for (const trade of left) await detectFill({ mode, trade, nowMs });
+    return left.length;
   }
 
   // Step 4 (spec §A5.8): each new `ours` swap's path, from the swap before it to its own price. With a
@@ -134,6 +149,7 @@ function createBandRuntime({ config, db, readRpc, now, log, live = createLiveStu
     step: (args) => stepper.step(args),
     removeNow: (args) => stepper.removeNow(args),
     detectFill,
+    detectUnchecked,
     detectSwaps,
     poolInfo: () => poolInfo,
     v1Table: () => v1Table,

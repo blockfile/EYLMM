@@ -48,6 +48,8 @@ async function ensureIndexes(db) {
     c('trades').createIndex({ mode: 1, status: 1, blockTime: -1, id: -1 }),
     // unbookedTrades, hasUnbookedTrade: only a trade not yet booked onto its row carries booked false.
     c('trades').createIndex({ mode: 1, booked: 1 }, { partialFilterExpression: { booked: false } }),
+    // uncheckedFills: only a paper fill not yet checked for a self-cross carries crossChecked false.
+    c('trades').createIndex({ mode: 1, crossChecked: 1 }, { partialFilterExpression: { crossChecked: false } }),
     c('trades').createIndex({ mode: 1, markouts: 1 }), // stage 2 spec 12: the learner's trades still to measure
     // One trade per decision (insertTradeOnce). Partial: a trade without a decision id (null or
     // absent) is not constrained; `$type: 'number'` because `$exists` would also match a null.

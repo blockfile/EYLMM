@@ -12,7 +12,7 @@ It does six things:
 
 **It trades on paper by default.** Live swaps and live funding each sit behind two switches, one in the environment and one at runtime. Both must be on, and both start off.
 
-This is stages 1 and 2 of the design in `docs/superpowers/specs/2026-12-01-elymm-design.md` (the trading agent) and `docs/superpowers/specs/2026-12-01-elymm-stage-2-learning-design.md` (learning). Range bands (stage 3, `docs/superpowers/specs/2026-12-02-elymm-stage-3-bands-design.md`) run on paper only so far: nothing is ever sent for a band.
+This is stages 1 and 2 of the design in `docs/superpowers/specs/2026-12-01-elymm-design.md` (the trading agent) and `docs/superpowers/specs/2026-12-01-elymm-stage-2-learning-design.md` (learning), and stage 3's paper bands (`docs/superpowers/specs/2026-12-02-elymm-stage-3-bands-design.md`): nothing is ever sent for a band.
 
 ## How it works
 
