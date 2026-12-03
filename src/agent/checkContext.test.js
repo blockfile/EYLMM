@@ -1,10 +1,11 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { checkProposal } = require('./checkContext');
+const { checkProposal, fitProposal } = require('./checkContext');
+const { bandCross } = require('../bands/selfCross');
 const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { liveConfig } = require('../../test/helpers/liveWorld');
-const { poolInfoFixture } = require('../../test/helpers/poolFixture');
+const { poolInfoFixture, routerRpc } = require('../../test/helpers/poolFixture');
 
 let mongo;
 let db;
@@ -58,4 +59,39 @@ test('checkProposal: a guard that is not known, or has no band list, fails band_
 
 test('checkProposal sizes trade_size on the trading part it is given, not the total', async () => {
   assert.equal(result(await run(), 'trade_size').detail, '12 of max 30');
+});
+
+// Task 13 amendment (from Task 6): bandCross runs here, outside runChecks' per-check catch. A throw
+// from it (here the proposal's amount cannot be read) fails band_in_range closed: no swap, and no
+// error out of the tick's trade().
+test('checkProposal: a self-cross check that throws fails band_in_range closed, and the other checks still run', async () => {
+  const r = await run({ proposal: { ...proposal, amountInRaw: 'twelve' } });
+  const band = result(r, 'band_in_range');
+  assert.equal(band.ok, false);
+  assert.match(band.detail, /^own band state unknown: the self-cross check failed: /);
+  assert.equal(r.ok, false);
+  assert.equal(result(r, 'trade_size').detail, '12 of max 30', 'every other check ran');
+});
+
+// Stage 3 spec §A5.6, re-review N11: the one fit tick.js and shadow.js both run, between
+// buildProposal and checkProposal.
+test('fitProposal: clear stays as it is, inside a band waits band_room, reaching is shrunk to the room and re-quoted at the read\'s block', async () => {
+  const fit = (o) => fitProposal({ config, poolInfo, readRpc: null, read, proposal, guard: GUARD, ...o });
+  const wait = { action: 'wait', reason: 'inside_band' };
+  assert.equal(await fit({ proposal: wait, guard: undefined }), wait, 'a wait is not fitted');
+  const small = { ...proposal, amountInRaw: 5n * E18, amountInQuote: 5 };
+  assert.equal(await fit({ proposal: small }), small, 'clear: the proposal as it is');
+  const unknown = { known: false, why: 'own band #9 is unknown' };
+  assert.equal(await fit({ guard: unknown }), proposal, 'not known: as it is, for band_in_range to block');
+
+  const inside = await fit({ guard: { known: true, why: null, bands: [{ id: 3, tickLower: 104800, tickUpper: 105200 }] } });
+  assert.deepEqual([inside.action, inside.reason, inside.amountInRaw, inside.blockNumber], ['wait', 'band_room', 0n, read.blockNumber]);
+
+  const { rpc, quotes } = routerRpc({ poolInfo, quote: (side, amountIn) => amountIn * 30000n });
+  const fitted = await fit({ readRpc: rpc });
+  assert.equal(fitted.reason, 't; fit to own bands');
+  assert.ok(fitted.amountInRaw > 0n && fitted.amountInRaw < proposal.amountInRaw, String(fitted.amountInRaw));
+  assert.deepEqual(quotes.map((q) => [q.side, q.amountIn, q.blockTag]), [['buy', fitted.amountInRaw, '0x7']]);
+  const cross = bandCross({ proposal: fitted, read, poolInfo, guard: GUARD, settings: config.bands });
+  assert.deepEqual([cross.known, cross.inside, cross.behind, cross.reaches], [true, false, false, false], 'the fitted buy is clear');
 });

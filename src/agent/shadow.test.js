@@ -272,3 +272,47 @@ test('an unbooked shadow trade of an earlier trial is never booked onto a new tr
   assert.deepEqual([row.tokenRaw, row.today.trades, row.bookedTradeIds], ['0', 0, undefined]);
   assert.deepEqual((await db.collection('trades').find({}, { projection: { _id: 0, id: 1, booked: 1 } }).sort({ id: 1 }).toArray()), [{ id: 1, booked: false }, { id: 2, booked: false }]);
 });
+
+{
+  test('the shadow gets the active row\'s guard and the same fit: a buy toward an ask is shrunk, not blocked (re-review N11)', async () => {
+    const clock = fakeClock(START);
+    const world = liveWorld({ now: clock.now, seedDepthQuote: 300 });
+    const config = liveConfig({ BANDS_MAX_PCT: '40' });
+    const poolInfo = world.poolInfo();
+    const waitForBlock = async (minTime) => {
+      if (clock.now() < minTime * 1000) clock.advance(minTime * 1000 - clock.now());
+      return latestBlock(world.rpc);
+    };
+    const strategy = strategyWith(config);
+    const first = await readPool(world.rpc, poolInfo);
+    const T0 = Math.floor(first.tick / 200) * 200;
+    const guard = { known: true, why: null, bands: [{ id: 1, mode: 'paper', status: 'live', tickLower: T0 - 600, tickUpper: T0 - 400 }] };
+    const run = (read) => runShadow({
+      db, config, poolInfo, read, readAt: clock.now(), effective: CALM, shadowStrategy: strategy, versionId: 'v1.1', startedAt: new Date(START),
+      limits: { ...config.limits }, paused: false, seedBalances: null, nowMs: clock.now(), now: clock.now, readRpc: world.rpc, waitForBlock, from: null, guard,
+    });
+    await run(first);
+    clock.advance(60_000);
+    // The pool's own volume in the hour, so volume_share passes: one large swap by someone else.
+    await db.collection('swaps').insertOne({ txHash: `0x${'01'.repeat(32)}`, logIndex: 0, blockNumber: 1, blockTime: Math.floor(clock.now() / 1000), side: 'buy', quote: 10000, ours: false });
+    world.setMid(0.000985);
+    const decision = await run(await readPool(world.rpc, poolInfo));
+    assert.equal(decision.outcome, 'shadow_filled');
+    assert.ok(decision.proposal.reason.endsWith('; fit to own bands'), decision.proposal.reason);
+    assert.equal(decision.checks.find((c) => c.code === 'band_in_range').detail, 'clear of 1 own bands');
+    // Shadow fills are reported only (re-review N10): bands:check reads their stored paths.
+    const st = await db.collection('trades').findOne({ mode: SHADOW });
+    assert.ok(st.startSqrtPriceX96 && st.endSqrtPriceX96, 'the shadow\'s fill stores its path');
+  });
+
+  test('runShadow with no guard given trades as with no own bands (Plan ruling 25: the tick always passes the active row\'s)', async () => {
+    const h = harness();
+    const strategy = strategyWith(h.config);
+    await h.step(strategy);
+    h.clock.advance(60_000);
+    await db.collection('swaps').insertOne({ txHash: `0x${'02'.repeat(32)}`, logIndex: 0, blockNumber: 1, blockTime: Math.floor(h.clock.now() / 1000), side: 'buy', quote: 10000, ours: false });
+    h.world.setMid(0.000985);
+    const { decision } = await h.step(strategy);
+    assert.equal(decision.checks.find((c) => c.code === 'band_in_range').detail, 'no own bands');
+  });
+}

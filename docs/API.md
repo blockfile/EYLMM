@@ -621,7 +621,7 @@ What the agent decided, newest first, paged by `id`. `mode` (`paper`, `live` or 
   - `minOut` is the least the trade may receive: below it, the trade reverts;
   - `impactBps` is the price impact beyond the fee;
   - `d` and `t` are the deviation and the threshold it crossed;
-  - `reason`: for a buy or a sell, a sentence such as `"d -1.49% beyond t 0.90%, skew -0.50"`. For a wait, one of `inside_band`, `no_price`, `no_capital`, `buys_off`, `sells_off`, `below_min_trade`, `no_tokens`, `state_manipulated` or `state_unknown`.
+  - `reason`: for a buy or a sell, a sentence such as `"d -1.49% beyond t 0.90%, skew -0.50"`. It ends `"; fit to own bands"` when the trade was shrunk to stay short of the agent's own bands. For a wait, one of `inside_band`, `no_price`, `no_capital`, `buys_off`, `sells_off`, `below_min_trade`, `no_tokens`, `state_manipulated`, `state_unknown` or `band_room` (no room left before the agent's own bands, or the price is inside or just behind one). Here `inside_band` is the engine's no-trade band around the reference price, not a range band.
 - `checks`: every risk check, in order, with `ok` and a `detail`. See [Risk checks](#risk-checks).
 - `tradeId`: the trade this decision made, if any.
 - `versionId`: the strategy version that made the decision (for a shadow decision, the version on trial). `null` on a decision from before versions existed.

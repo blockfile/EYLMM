@@ -2,7 +2,8 @@
 const { runChecks } = require('../risk');
 const { tradeStats } = require('../db/trades');
 const { poolVolumeSince } = require('../db/swaps');
-const { bandCross } = require('../bands/selfCross');
+const { requoteProposal, waitProposal } = require('../engine/propose');
+const { bandCross, fitToBands } = require('../bands/selfCross');
 const { paperBalances, lossEffects, lossTrips } = require('./checkShared');
 
 // The risk side of step 12, written once for the active version's trade (tick.js) and the
@@ -12,6 +13,31 @@ const { paperBalances, lossEffects, lossTrips } = require('./checkShared');
 // code) and are re-exported here.
 
 const REPEAT_MS = 5 * 60_000; // the same wait or block is written again at most this often
+
+// Shrink or skip against own bands (stage 3 spec §A5.6), between buildProposal and checkProposal:
+// the same fit for the active version's proposal and the shadow's (re-review N11), on `guard`, the
+// band runtime's guardFor(mode) read after step 12a. A wait proposal is returned as it is. → the
+// proposal as it is, re-quoted at the read's block for the room the bands leave (its reason ending
+// "; fit to own bands"), or a wait with reason band_room.
+async function fitProposal({ config, poolInfo, readRpc, read, proposal, guard }) {
+  if (proposal.action === 'wait') return proposal;
+  const fit = await fitToBands({
+    proposal, read, poolInfo, guard, settings: config.bands, minTradeQuote: config.engine.minTradeQuote,
+    requote: (amountInRaw) => requoteProposal({ rpc: readRpc, poolInfo, poolRead: read, proposal, amountInRaw, engine: config.engine }),
+  });
+  return fit.wait ? waitProposal(proposal, read, fit.wait) : fit.proposal;
+}
+
+// bandCross for the checks. It runs here, outside runChecks' own catch, so a throw from it (a
+// proposal or read it cannot compute with) is answered as an unknown cross: band_in_range fails it
+// closed, and the proposal is blocked rather than failing the tick (Task 13 amendment).
+function crossFor(args) {
+  try {
+    return bandCross(args);
+  } catch (err) {
+    return { known: false, why: `the self-cross check failed: ${err instanceof Error ? err.message : String(err)}`, count: 0 };
+  }
+}
 
 // Every check on one proposal (spec 5.2). The history is the trades of `mode`, of `versionId`
 // only when one is given (the shadow's; paper and live count every version's). `state` holds the
@@ -32,7 +58,7 @@ async function checkProposal({
     poolVol60mQuote: vol.poolVolQuote, ourVol60mQuote: stats.ourVol60mQuote, ourImpact60mBps: stats.ourImpact60mBps, netBuy24hQuote: stats.netBuy24hQuote,
     capitalQuote, peakCapitalQuote: portfolio.peakCapitalQuote, dayStartCapitalQuote: portfolio.dayStartCapitalQuote,
     balances, gasReserveHype: config.gas.reserveHype, quoteIsNative: poolInfo.quoteIsNative,
-    tradingCapitalQuote, bandCross: bandCross({ proposal, read, poolInfo, guard, settings: config.bands }),
+    tradingCapitalQuote, bandCross: crossFor({ proposal, read, poolInfo, guard, settings: config.bands }),
     stateTable,
   });
 }
@@ -44,4 +70,4 @@ function decisionSig(fields) {
   return `${fields.versionId}:${fields.outcome}:${fields.proposal ? `${fields.proposal.action}:${fields.proposal.reason}` : ''}:${failing}:${fields.error || ''}`;
 }
 
-module.exports = { REPEAT_MS, paperBalances, checkProposal, lossEffects, lossTrips, decisionSig };
+module.exports = { REPEAT_MS, paperBalances, fitProposal, checkProposal, lossEffects, lossTrips, decisionSig };

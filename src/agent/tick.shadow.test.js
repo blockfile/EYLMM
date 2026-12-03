@@ -481,6 +481,22 @@ test('probation: while a rollback is due and failing, nothing trades, the shadow
   assert.equal((await getVersion(db, v._id)).status, 'rolled_back');
 });
 
+// Task 13 amendment (from Task 12): on a tick whose row step 9 could not value (`m.val` null, a band
+// book that cannot be valued), neither the paper row nor the shadow decides. The shadow's own row is
+// still valued, as while the agent is paused.
+test('a tick whose row cannot be valued makes no shadow decision either, though the shadow row is still valued', async () => {
+  const repo = require('../db/bands');
+  const a = await agentFor({ env: { BANDS_MAX_PCT: '40' } });
+  await startShadow(a);
+  // An unknown paper band (unproven): within its 600 s the book is not valued.
+  await repo.insertBands(db, [{ id: 9, mode: 'paper', ladderId: 1, side: 'bid', index: 0, holds: 'currency0', tickLower: 80000, tickUpper: 80200, liquidity: '1', amountRaw: '1', status: 'unknown', liveAt: null, removedAt: null, convertedAt: null }]);
+  await dipAndTick(a);
+  assert.equal(await db.collection('decisions').countDocuments({ mode: 'shadow' }), 0, 'no shadow decision on an unvalued tick');
+  assert.equal(await db.collection('decisions').countDocuments(), 0);
+  const row = await getPortfolio(db, 'shadow');
+  assert.ok(row && row.trial && row.trial.ms > 0, 'the shadow row is still valued every tick');
+});
+
 test('probation: a tick that fails after the loss limit tripped (its snapshot write) leaves the rollback due, and the next tick applies it', async () => {
   const a = await agentFor();
   const v = await startProbation(a);

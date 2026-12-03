@@ -2,6 +2,7 @@
 const { newPortfolio, applyFill, utcDay, bookTradeOnce } = require('../exec/portfolio');
 const { resolvePendingTrades, settleStuckTrade, STUCK_AFTER } = require('../exec/live');
 const { toNum } = require('../market/price');
+const { totalTokensOf } = require('../bands/book');
 const { emitEvent } = require('../db/events');
 const { updateDecision } = require('../db/decisions');
 const { getPortfolio, savePortfolio } = require('../db/portfolio');
@@ -63,9 +64,11 @@ function createPendingTrades({ db, config, log, now, ctxs }) {
 
   // One finished trade onto its row (`mode`), once: the row keeps the ids it booked (bookedTradeIds)
   // in the same write as the booking, so a trade booked before a crash is never booked twice. A live
-  // fill books its self-rebate too (bookLive); a paper one pays no real fee to the pool.
+  // fill books its self-rebate too (bookLive); a paper one pays no real fee to the pool. A paper
+  // fill's cost basis is averaged over every token the row holds, its band book's too (stage 3 spec
+  // §A8.3), counted on the row as stored; a live row has no band book in Part A.
   function bookOnce(mode, p, trade) {
-    return bookTradeOnce(p, trade, (row) => (mode === 'live' ? bookLive(row, trade) : applyFill(row, trade, { poolInfo })));
+    return bookTradeOnce(p, trade, (row) => (mode === 'live' ? bookLive(row, trade) : applyFill(row, trade, { poolInfo, totalTokensBeforeRaw: totalTokensOf(row) })));
   }
 
   // Finished trades of `mode` ({ trade, outcome, note, recovered }: resolvePendingTrades', the

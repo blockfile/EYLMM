@@ -1,17 +1,18 @@
 'use strict';
 const { toRaw } = require('../market/price');
-const { quoteExactInAt } = require('../market/pool');
+const { quoteExactInAt, readPool } = require('../market/pool');
 const { updateRef } = require('../engine/reference');
 const { decideSignal } = require('../engine/signal');
 const { buildProposal } = require('../engine/propose');
 const { newPortfolio, applyFill, valuation, rollDay, utcDay, bookTradeOnce } = require('../exec/portfolio');
 const { paperFill } = require('../exec/paper');
+const { fillPath } = require('../bands/paper');
 const { activePauses } = require('../db/state');
 const { getPortfolio, savePortfolio } = require('../db/portfolio');
 const { insertDecision, updateDecision } = require('../db/decisions');
 const { insertTradeOnce, unbookedTrades, markBooked } = require('../db/trades');
 const { validateParams, strategyOf } = require('../strategy/params');
-const { REPEAT_MS, paperBalances, checkProposal, lossEffects, lossTrips, decisionSig } = require('./checkContext');
+const { REPEAT_MS, paperBalances, fitProposal, checkProposal, lossEffects, lossTrips, decisionSig } = require('./checkContext');
 
 // Stage 2 spec 4.2, the shadow trial: a second decision each tick with another version's
 // parameters, on the same market read and effective state as the active version, on paper only.
@@ -22,6 +23,8 @@ const { REPEAT_MS, paperBalances, checkProposal, lossEffects, lossTrips, decisio
 // same way.
 
 const SHADOW = 'shadow';
+// Plan ruling 25: the shadow never sends; the tick always passes the active row's guard.
+const NO_BANDS = Object.freeze({ known: true, why: null, bands: Object.freeze([]) });
 
 const { strip } = require('./strip');
 const timeOf = (d) => (d === null || d === undefined ? null : new Date(d).getTime());
@@ -147,15 +150,18 @@ async function writeOnce(db, row, fields, nowMs) {
   return { row: { ...row, lastWritten: { sig, atMs: nowMs } }, decision };
 }
 
-// The tick's step 12 for the shadow: propose with its strategy, check, fill on paper.
-// → { row, decision }.
-async function decide({ db, config, poolInfo, read, readAt, effective, strategy, versionId, limits, row, val, ref, nowMs, now, readRpc, waitForBlock, from }) {
+// The tick's step 12 for the shadow: propose with its strategy, fit to own bands, check, fill on
+// paper. `guard` is the active row's (stage 3 spec §A5.2): the shadow sees the bands the active
+// version's swap sees. → { row, decision }.
+async function decide({ db, config, poolInfo, read, readAt, effective, strategy, versionId, limits, row, val, ref, nowMs, now, readRpc, waitForBlock, from, guard }) {
   const base = { mode: SHADOW, versionId, blockNumber: read.blockNumber, mid: read.mid, ref: ref ? ref.value : null, effective };
   const balances = paperBalances(row, { poolInfo, config });
   let proposal;
   try {
     const signal = decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits, strategy });
     proposal = await buildProposal({ rpc: readRpc, poolInfo, poolRead: read, signal, balances, engine: config.engine });
+    // The same fit as the active version's (stage 3 spec §A5.6, re-review N11).
+    proposal = await fitProposal({ config, poolInfo, readRpc, read, proposal, guard });
   } catch (err) {
     return writeOnce(db, row, { ...base, proposal: null, outcome: 'error', error: err.message }, nowMs);
   }
@@ -163,21 +169,21 @@ async function decide({ db, config, poolInfo, read, readAt, effective, strategy,
 
   // Every check (spec 4.2), as the agent's step 12 runs them: on the shadow's own history (this
   // version's shadow trades), its own row and pause, the operator's limits, the pool's recorded
-  // volume and the shadow version's state table. What its loss checks trip is kept on its row.
+  // volume, the shadow version's state table and the active row's guard. What its loss checks trip
+  // is kept on its row. Its row has no band book, so its trading part is its whole capital.
   const checks = await checkProposal({
     db, config, poolInfo, mode: SHADOW, versionId, read, readAt, now, proposal, limits, state: shadowStateOf(row), effective,
-    capitalQuote: val.capitalQuote, portfolio: row, balances, stateTable: strategy.table,
-    // Until the band runtime is wired in (stage 3 Task 13): no bands, so the whole row trades.
-    guard: { known: true, why: null, bands: [] }, tradingCapitalQuote: val.capitalQuote,
+    capitalQuote: val.capitalQuote, tradingCapitalQuote: val.capitalQuote, portfolio: row, balances, stateTable: strategy.table, guard,
   });
   const checked = keepEffects(row, checks.effects || [], nowMs);
   if (!checks.ok) return writeOnce(db, checked, { ...base, proposal, checks: checks.results, outcome: 'blocked' }, nowMs);
 
-  // Stage 1's paper fill (spec 5.3): the same latency, the same quote. Nothing is sent.
+  // Stage 1's paper fill (spec 5.3): the same latency, the same quote. Nothing is sent. Its path is
+  // stored, for bands:check only: a shadow fill is reported, never a removal trigger (re-review N10).
   let fill = null;
   let error = null;
   try {
-    fill = await paperFill({ rpc: readRpc, poolInfo, proposal, latencySec: config.paper.latencySec, waitForBlock, from });
+    fill = await paperFill({ rpc: readRpc, poolInfo, proposal, latencySec: config.paper.latencySec, waitForBlock, from, readPathAt: (n) => readPool(readRpc, poolInfo, { blockTag: n }), fillPath });
   } catch (err) {
     error = err.message;
   }
@@ -195,12 +201,15 @@ async function decide({ db, config, poolInfo, read, readAt, effective, strategy,
 
 // One shadow tick (spec 4.2). `read`, `readAt` and `effective` are the active version's (this
 // tick's market read and effective state); `paused` is true while the agent itself is paused or
-// killed (step 12 does not run then, and neither does the shadow's decision). `seedBalances`
+// killed, or its row could not be valued this tick (step 12 does not run then, and neither does the
+// shadow's decision). `seedBalances`
 // ({ quoteRaw, tokenRaw }) are the balances of the row the agent trades on (paper, or live when it
-// trades live), used only when a trial starts. → the decision written, or null.
+// trades live), used only when a trial starts. `guard` is the band runtime's guardFor of the row the
+// agent trades on (paper or live), read after step 12a: the shadow is fitted and checked against the
+// same own bands (re-review N11). → the decision written, or null.
 async function runShadow({
   db, config, poolInfo, read, readAt, effective, shadowStrategy, versionId, startedAt = null, limits, paused = false,
-  seedBalances = null, nowMs, now = () => nowMs, readRpc, waitForBlock, from = null,
+  seedBalances = null, nowMs, now = () => nowMs, readRpc, waitForBlock, from = null, guard = NO_BANDS,
 }) {
   if (!versionId || !shadowStrategy) return null;
   // The row of this trial, seeded on its first tick: a trial is its version and its start.
@@ -237,7 +246,7 @@ async function runShadow({
   let decision = null;
   if (!paused && !activePauses(shadowStateOf(row), nowMs).length) {
     ({ row, decision } = await decide({
-      db, config, poolInfo, read, readAt, effective, strategy: shadowStrategy, versionId, limits, row, val, ref, nowMs, now, readRpc, waitForBlock, from,
+      db, config, poolInfo, read, readAt, effective, strategy: shadowStrategy, versionId, limits, row, val, ref, nowMs, now, readRpc, waitForBlock, from, guard,
     }));
   }
   await savePortfolio(db, SHADOW, row);

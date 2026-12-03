@@ -210,3 +210,24 @@ test('L15: a settle whose booking fails before its decision is written gives the
   assert.match(d.error, /^settled by the operator; its receipt could not be read, so gas is booked as 0/);
   assert.equal((await tradeOf(1)).bookNote, d.error);
 });
+
+// Stage 3 spec §A8.3 (Task 13, from the merge): a paper fill's cost basis is averaged over the whole
+// inventory, the band book's tokens too (idle, each mark's holdings and uncollected token fees),
+// from the row as stored.
+test('a paper buy on a row with a band book averages its cost over every token the row holds', async () => {
+  await db.collection('decisions').insertOne({ id: 1, at: new Date(NOW_MS), mode: 'paper', outcome: 'paper_filled', proposal: null, checks: [], tradeId: null, error: null });
+  await db.collection('trades').insertOne({
+    id: 1, mode: 'paper', decisionId: 1, side: 'buy', status: 'filled', blockNumber: 7, blockTime: Math.floor(NOW_MS / 1000) - 60, at: new Date(NOW_MS - 60_000),
+    amountInRaw: String(2n * E18), amountOutRaw: String(1000n * E18), quoteRaw: String(2n * E18), tokenRaw: String(1000n * E18), expectedOutRaw: String(1000n * E18), minOutRaw: String(990n * E18),
+    impactBps: 1, feeRaw: '0', creatorPartRaw: '0', gasWei: '0', txHash: null, booked: false, bookNote: null,
+  });
+  // 1000 trading tokens, 500 idle in the book, a band holding 300 with 200 uncollected: 2000 at 0.001.
+  await savePortfolio(db, 'paper', {
+    ...newPortfolio({ startQuoteRaw: 100n * E18, startTokenRaw: 1000n * E18, day: '2026-12-01', avgCost: 0.001 }),
+    bands: { quoteRaw: '0', tokenRaw: String(500n * E18), marks: { 1: { sqrtPriceX96: '1', quoteRaw: '0', tokenRaw: String(300n * E18), feesQuoteRaw: '0', feesTokenRaw: String(200n * E18) } } },
+  });
+  await pendingTradesFor().finishUnbooked('paper');
+  const paper = await getPortfolio(db, 'paper');
+  assert.equal(paper.tokenRaw, String(2000n * E18));
+  assert.ok(Math.abs(paper.avgCost - 4 / 3000) < 1e-15, `(0.001 × 2000 + 2) / 3000, not over the trading part alone: ${paper.avgCost}`);
+});

@@ -12,7 +12,7 @@ It does six things:
 
 **It trades on paper by default.** Live swaps and live funding each sit behind two switches, one in the environment and one at runtime. Both must be on, and both start off.
 
-This is stages 1 and 2 of the design in `docs/superpowers/specs/2026-12-01-elymm-design.md` (the trading agent) and `docs/superpowers/specs/2026-12-01-elymm-stage-2-learning-design.md` (learning). Range bands (stage 3) come later.
+This is stages 1 and 2 of the design in `docs/superpowers/specs/2026-12-01-elymm-design.md` (the trading agent) and `docs/superpowers/specs/2026-12-01-elymm-stage-2-learning-design.md` (learning). Range bands (stage 3, `docs/superpowers/specs/2026-12-02-elymm-stage-3-bands-design.md`) run on paper only so far: nothing is ever sent for a band.
 
 ## How it works
 
@@ -20,9 +20,14 @@ There are three processes, sharing one MongoDB.
 
 | Process | Command | Does | Holds keys |
 | --- | --- | --- | --- |
-| `agent.js` | `npm run agent` | The 5-second tick: read the pool, ingest swaps, compute metrics and anomaly flags, classify the market, decide, check the risk limits, fill on paper or live. It also funds itself and applies operator commands. | yes |
+| `agent.js` | `npm run agent` | The 5-second tick: read the pool, ingest swaps, compute metrics and anomaly flags, classify the market, value the row and its paper band book, place, re-centre or remove paper bands, decide, check the risk limits, fill on paper or live. It also funds itself and applies operator commands. | yes |
 | `server.js` | `npm start` | The public and operator API, and the SSE stream (`docs/API.md`) | no |
 | `learner.js` | `npm run learner` | The learning cycle: collect history, measure results, search, ask Claude, replay, gate, propose. Optional. | no |
+
+**The band step comes before the swap.** After funding, each tick runs the band step (step 12a), then the swap (12b):
+- **12a** removes bands when a removal is due, even with no market read, and otherwise places or re-centres the ladder, with at most one post in flight. No band is placed while a live trade is pending or a send is unsettled. A tick whose band step moved capital into or out of the book makes no swap.
+- **12b** sizes the swap on the trading part (the capital outside the band book). The swap is fitted to the room the bands leave, or waits `band_room`. The guard is read after 12a, so it counts every band decided that tick, pending or live, and `band_in_range` checks the fitted swap again. A paper fill stores its price path and is checked against the bands live at its time: a self-cross removes every band and holds placement.
+- **The shadow** is fitted and checked against the same bands.
 
 Four rules hold throughout:
 - **Claude is advisory.** The rules classify the market on every tick, and read thin or missing history as `unknown`, which never trades: a fresh start waits for 3 prices and for its 15-minute volatility to be measurable (2 one-minute returns: about 3 minutes in a row with a price), a restart after a gap waits until the gap is under half of the 15-minute and 1-hour windows (7.5 and 30 minutes), and a 1× depth probe missing or older than three probe intervals (at least 5 minutes) is not read as calm. Claude's read can only make the agent more careful, and any failure falls back to the rules. Its input holds no address (a trader is a short hash, even as a key or a padded topic, and a hex run longer than a 64-hex word, such as calldata, is cut whole), its `reasons` and `risk_flags` are cut to 5 and 10 entries of at most 300 characters, and a refusal's category is stored.
@@ -30,7 +35,8 @@ Four rules hold throughout:
   - never trading both sides within 10 minutes;
   - never buying in an anti-snipe window;
   - capping our share of the pool's volume, our price impact and our net buying;
-  - the daily-loss and drawdown limits.
+  - the daily-loss and drawdown limits;
+  - keeping each swap short of the agent's own bands.
 - **Sends are fenced.** Before anything is signed, the send allowlist checks the wallet, the contract, the function and its arguments. The allowlist never includes:
   - `updateRecipient`, `lowerTotalFee`, `lockFee` or `rotate`;
   - a transfer to anyone but the trading wallet or `OWNER_ADDRESS`;
@@ -199,6 +205,7 @@ All of this is in `docs/API.md`:
 - **A pause does not stop settling.** Each tick still settles the sends already out (live trades, funding and gas sends). It reads their receipts and books what landed, and it re-broadcasts already-signed bytes while that send's own switch is fully on. It never signs anything new. To make settling observe-only (receipts and drop checks, no re-broadcast), turn that send's switch off, or kill.
 - **Kill.** `POST /api/operator/kill` stops them until a `resume` with `{"confirm":"resume-after-kill"}`. The drawdown limit sets the kill by itself.
 - **Limits.** `PUT /api/operator/limits` changes the runtime limits. A change toward careful is always allowed. A change the other way may go only as far as the `HARD_*` ceilings, or the environment's value where there is no ceiling.
+- **Paper bands.** They are on by default, at `BANDS_MAX_PCT` (40%) of capital, and nothing is ever sent for a band in this build. The `bandsMaxPct` runtime limit sets that share. At 0, every band is removed, and unless the agent is killed, the book's capital goes back to the trading part.
 - **The environment only seeds the limits.** On the agent's first start with a new database, the runtime limits are copied from the environment. After that, the stored limits are what the agent uses.
 - **The limits are re-clamped on every start.** A limit above its `HARD_*` ceiling (or above the environment's value where there is no ceiling) comes down to it. A gap below its floor goes up to it. A missing limit is filled from the environment. A log line and a `status` event (`reason` `limits_clamped`) say what changed. `GET /api/limits` shows the clamped values even before the agent restarts. So lowering a ceiling in a redeploy takes effect at once.
 - **A corrupt stored limit pauses trading.** A stored limit that is not a valid number (text, a negative, a fraction where a whole number is needed) is never replaced by the environment's value, which may be less careful than yours. At start the agent logs an error, leaves the value as it is, sends a `status` event (`reason` `limits_corrupt`) and pauses trading (`pauses` shows `limits_corrupt`, naming the limit; `GET /api/limits` marks it `corrupt`). A `resume` does not lift this pause. Set the limit with `PUT /api/operator/limits`: once every limit is valid, the pause is lifted. Stored limits that are not an object at all (`null` included) count as every limit corrupt; the agent keeps ticking meanwhile (its snapshots and `GET /api/status` stay current). Meanwhile the learner does not measure either (see [Learning](#learning)).
