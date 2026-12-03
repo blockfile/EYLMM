@@ -754,7 +754,7 @@ One mode's portfolio, valued at the latest tick. `mode` (`paper` or `live`) defa
 - `bands`: the paper band book (`null` on a row that has had none):
   - `valueQuote`: the book's value, tokens at the row's liquidation rate ρ, and `sharePct` its share of `capitalQuote`, against `capPct`, the cap in force;
   - `idle`: what the book holds outside any position; `fees`: fees collected, all time;
-  - `gasHype`: the paper gas charged; `adjustQuote`: the quote adjustment from closing the book; `fills`: band fills since the book started.
+  - `gasHype`: the paper gas charged; `adjustQuote`: reserved for Part B (the residual when a live burn's returned amounts are reconciled), always `0` on paper; `fills`: band fills since the book started.
 - `valuationMethod`: how tokens are valued, `"router_quote"` (a quote through Montra's router). Part B adds `"seed_liquidation"`.
 
 ### `GET /api/pnl/daily?mode=&limit=&before=`
@@ -882,12 +882,12 @@ The runtime risk limits and how far an operator may move each one. They are publ
 
 | Limit | Blocks a trade when |
 | --- | --- |
-| `maxTradePct` | the trade is above this % of capital |
+| `maxTradePct` | the trade is above this % of the trading part's capital (capital outside the band book) |
 | `maxTradeQuote` | the trade is above this many quote units (`null`: no cap) |
 | `maxImpactBps` | the trade's own price impact is above this |
 | `maxWindowMoveBps` | our trades' summed impact over 60 min, plus this one, is above this |
 | `maxVolumeSharePct` | our share of the pool's 60 min volume, with this trade, is above this |
-| `maxNetBuyPct24h` | net buying over 24 h, plus this buy, is above this % of capital |
+| `maxNetBuyPct24h` | net buying over 24 h, plus this buy, is above this % of the trading part's capital (capital outside the band book) |
 | `oppositeSideGapSec` | the other side traded less than this many seconds ago (never under 600) |
 | `minTradeGapSec` | any trade happened less than this many seconds ago |
 | `maxTradesPerHour` | this many trades have happened in the last hour |
@@ -1512,7 +1512,7 @@ How the agent's own fills and decisions did over the last `LEARN_WINDOW_DAYS` da
   - `recentres` and `removals`: landed posts of that purpose; `selfCrosses`: our own swaps that crossed a band;
   - `swapsShrunk` and `swapsSkipped`: trades fitted to the bands (reason ending `"; fit to own bands"`) or skipped (`wait` with `band_room`);
   - `gasHype`: paper gas charged to posts in the window;
-  - **`fees` and `adjustQuote` are totals since the book started**, not for the window; `displacedSeedQuote` and `displacedSeedToken` are the seed's fees our bands displaced.
+  - **`fees` and `adjustQuote` are totals since the book started**, not for the window (`adjustQuote` is reserved for Part B's live reconciliation, and always `0` on paper); `displacedSeedQuote` and `displacedSeedToken` are the seed's fees our bands displaced.
 - Paper results leave out our own price impact on later trades (see `paper_bias` in `GET /api/status`). Paper bands are filled by the real pool's recorded trades but do not move it, so paper band fills and fees run high.
 
 ### `GET /api/intel/track-record`

@@ -76,7 +76,7 @@ Montra's site already gives wallets Elysium's own RPC, and is ready to tell them
 
 | Variable | What | Default |
 | --- | --- | --- |
-| `MAX_TRADE_PCT`, `MAX_TRADE_QUOTE` | The largest trade, as a share of capital and in quote units | 5%, no cap |
+| `MAX_TRADE_PCT`, `MAX_TRADE_QUOTE` | The largest trade, as a share of the trading part's capital (capital outside the band book) and in quote units | 5%, no cap |
 | `HARD_MAX_*` | Ceilings the operator's runtime limits can never pass | see `.env.example` |
 | `AI_MAX_CAPITAL_QUOTE` | The most the trading wallet may hold; the rest of any funding goes to `OWNER_ADDRESS` | required for live funding |
 | `GAS_RESERVE_HYPE`, `GAS_TOPUP_HYPE` | The HYPE the trading wallet keeps for gas, and how much one top-up buys | 0.05, 0.2 |

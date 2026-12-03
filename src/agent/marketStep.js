@@ -236,6 +236,9 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
       } catch (err) {
         log.warn(`track record unavailable for the intel read: ${err.message}`);
       }
+      // Bands add nothing to Claude's input (stage 3 plan, global constraints; final review M3): the
+      // runtime limits go without the band cap.
+      const { bandsMaxPct, ...claudeLimits } = limits;
       const summaryInput = buildSummary({
         poolInfo,
         snapshot: {
@@ -244,7 +247,7 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
         },
         metrics, anomalies, recentSwaps: swaps.slice(-20),
         portfolioView: lastView, decisions: await decisionsPage(db, { limit: 5 }),
-        limits, engine: engineFor(config.engine, strategy.view), trackRecord,
+        limits: claudeLimits, engine: engineFor(config.engine, strategy.view), trackRecord,
       });
       const pending = intel.maybeRead({ trigger, summaryInput, rulesState: rules.state, nowMs });
       if (pending) Promise.resolve(pending).catch((err) => log.warn(`intel read failed: ${err.message}`));

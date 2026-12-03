@@ -355,6 +355,19 @@ test('Claude\'s input reads an OURS_ADDRESS swap as not ours, in its swaps and i
   assert.equal(intel.input.summary.metrics.w5m.ourShare, 0);
 });
 
+test('Claude\'s input carries the runtime limits without bandsMaxPct: bands add nothing to it (final review M3)', async () => {
+  const { fakeAnthropic, okReply } = require('../../test/helpers/fakeAnthropic');
+  const client = fakeAnthropic([okReply()]);
+  const a = await stepFor({ env: { ANTHROPIC_API_KEY: 'test-key', BANDS_MAX_PCT: '40' }, anthropicClient: client });
+  await a.market();
+  for (let i = 0; i < 2000 && !(await db.collection('events').countDocuments({ type: 'intel' })); i += 1) await new Promise((r) => setImmediate(r));
+  const intel = await db.collection('intel').findOne();
+  assert.ok(intel, 'Claude was asked');
+  const { limits } = intel.input.summary;
+  assert.equal(typeof limits.maxTradePct, 'number', 'the stage 2 limits are there');
+  assert.equal('bandsMaxPct' in limits, false);
+});
+
 test('a detection that throws is logged and the tick goes on', async () => {
   const a = await stepFor({ env: { OURS_ADDRESS: OURS }, wrap: (b) => ({ ...b, detectSwaps: async () => { throw new Error('swaps down'); } }) });
   await a.market();
