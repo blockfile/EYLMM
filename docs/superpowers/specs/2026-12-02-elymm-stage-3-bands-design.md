@@ -673,7 +673,7 @@ A `band_fill` is one band's net conversion over one tick:
   - **After a band book closes (Task 12 re-reviews).**
     - **During the probation that re-baselined the part.** While the part carries that probation's key, it keeps its own baselines: the close was a flow, already scaled. They are rolled on the measure, which then equals the total, and the probation's rollback is still judged on them. Band P&L from before the close never reaches the rollback.
     - **A reopen in the same probation** is not re-baselined again, so a loss is judged from the probation's start across a `bands_off` / `bands_on`.
-    - **A probation that starts while the book is closed (final review I1).** The row keeps its `bands` once it has had a band book. On a row that has, the probation's first valuation re-baselines the part to its measure (then the total) and keys it, as it would with a book. So its rollback is judged on its own losses from its start, never on a day start or peak that band P&L from before the close moved. A key of another probation is replaced the same way.
+    - **A probation that starts while the book is closed (final review I1).** The row keeps its `bands` once it has had a band book. On a row that has, the probation's first valuation re-baselines the part to its measure (then the total) and keys it, as it would with a book. That includes a row whose book the live close ended (§A2), which keeps `bands` but drops `trading`: the part is first rebuilt as the row's mirror, then keyed (final review round 2). So its rollback is judged on its own losses from its start, never on a day start or peak that band P&L from before the close moved. A key of another probation is replaced the same way.
     - **Otherwise** the part mirrors the row's own baselines: no probation, or a probation that is over (its key is dropped). A row that never had a band book keeps stage 2's rule exactly: no key, and the total judges the rollback.
   - The cost is one more liquidation figure per tick while a band book exists: a `quoteExactIn` on the router method, pure maths on the seed method.
 - **Its baselines (`portfolio.trading`):**
@@ -701,7 +701,7 @@ What a failed read means depends on what failed (re-review 2, R2):
   - So a StateView outage alone never trips a limit, and never makes the book unvaluable.
 - **What makes the book unvaluable:** an `unknown` band (an unproven position), the band collections unreadable, or (Part B) the band wallet's idle balances unreadable.
 - **The pool read itself failing** is stage 1's case. The row is unvalued (`marketStep.js:203-208`), and no 600 s rule applies, since nothing can be valued without a price.
-- **The tokens' liquidation quote failing** (selling every token the row holds can pass the opening as the bids convert) is stage 1's failed-quote path: `market()` returns `null`, with no snapshot. With a band book it also starts the book's unvalued episode (`bands.bookUnvalued`, final review M6): `state.bands.unvaluedSince`, the 60 s alert and the removal at 600 s below, so the book is never left in that state without bound. The first valuation that goes through ends it. Part B's seed liquidation replaces the quote there.
+- **The tokens' liquidation quote failing** (selling every token the row holds can pass the opening as the bids convert) is stage 1's failed-quote path: `market()` returns `null`, with no snapshot. With a band book it also starts the book's unvalued episode (`bands.bookUnvalued`, final review M6): `state.bands.unvaluedSince`, the 60 s alert and the removal at 600 s below, so the book is never left in that state without bound. The removal is decided at 600 s with no read, but it lands only once a valuation goes through: a paper post lands in step 9, which saves the row only past the quote, so while the quote keeps failing the post stays pending (its bands `pending_burn`, still counted by the guard) and no figure is booked. The first valuation that goes through lands it and ends the episode. Part B's seed liquidation replaces the quote there.
 
 When the book is unvaluable:
 
@@ -719,7 +719,7 @@ When the book is unvaluable:
   - **Live (Part B), an `unknown` band counts at 0.** Its funds may already be back in the band wallet's idle balance, which is read from the chain, so counting its recorded liquidity too could count them twice (§B7.2). This is the careful lower bound, taken with no baseline shift, since a real loss may hide there. The loss limits run again, and if they trip they stop the agent, which is the safe outcome.
 - the alert repeats every 10 min, and placements stay held until the book values normally.
 
-So the limits are never off for more than 600 s, unless the pool itself cannot be read, which stops all trading anyway (stage 1).
+So the limits are never off for more than 600 s, unless the pool itself cannot be read, or the row's tokens cannot be quoted (stage 1's failed-quote path above). Either stops all trading on the row anyway (stage 1). With a book, the failed quote still decides the removal at 600 s, which lands once a valuation goes through.
 
 ## A9. Removal and holds (D5)
 

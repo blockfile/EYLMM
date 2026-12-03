@@ -406,3 +406,35 @@ test('a row that has had a band book: once its probation is over, the key still 
   const { portfolio: out } = await effects().rebaseline({ state: await stateNow(), mode: 'paper', portfolio: p, val: { capitalQuote: 100, tradingMeasureQuote: 100 }, nowMs: NOW, hasBook: false });
   assert.equal(out.trading.probation, undefined);
 });
+
+// ---- Final review round 2, I1: the live close drops `trading` and keeps `bands` ----
+
+// A paper row whose book closed when swaps went live (closePaperBook: `bands` kept, no `trading`), back
+// on paper with the book still closed. The bands raised the total's peak to 110; it stands at 100.
+const afterLive = () => ({ quoteRaw: '0', tokenRaw: '0', day: '2026-12-03', dayStartCapitalQuote: 100, peakCapitalQuote: 110, bands: { ...closedBook(), feeCursor: null } });
+
+test('a row whose book the live close left with `bands` and no `trading`: a probation is keyed and re-baselined from the row, and a 7% loss does not roll it back against the band-raised peak (final review round 2, I1)', async () => {
+  const fx = effects();
+  await patchState(db, { 'limits.maxDailyLossPct': 10, strategy: PROBATION });
+  let r = await stepRow(fx, afterLive(), { capital: 100, measure: 100, hasBook: false }); // the probation's first valuation
+  assert.deepEqual(r.p.trading, { day: '2026-12-03', dayStartCapitalQuote: 100, peakCapitalQuote: 100, tripped: {}, probation: KEY }, 'the part mirrors the row, then the probation re-baselines and keys it');
+  r = await stepRow(fx, r.p, { capital: 93, measure: 93, hasBook: false }); // the new version loses 7%: 15.5% under the total's peak
+  assert.ok((await stateNow()).kill, 'the total still kills');
+  assert.equal(r.due, null, 'but the band-raised peak rolls nothing back');
+  assert.deepEqual(r.out.rollbackEffects, []);
+});
+
+test('the same row: a real probation loss still rolls it back, judged on the trading part (final review round 2, I1)', async () => {
+  const fx = effects();
+  await patchState(db, { 'limits.maxDailyLossPct': 10, strategy: PROBATION });
+  let r = await stepRow(fx, afterLive(), { capital: 100, measure: 100, hasBook: false });
+  r = await stepRow(fx, r.p, { capital: 89, measure: 89, hasBook: false }); // -11% since the probation started
+  assert.equal(r.due, 'loss_limit: daily_loss on the paper row\'s trading part');
+  assert.deepEqual(r.p.trading.tripped, { daily_loss: true });
+});
+
+test('a row with `bands` and no `trading` outside a probation is left as it is: no trading part is made until one is keyed (final review round 2, I1)', async () => {
+  await patchState(db, { 'strategy.probation': null });
+  const { portfolio: out } = await effects().rebaseline({ state: await stateNow(), mode: 'paper', portfolio: afterLive(), val: { capitalQuote: 100, tradingMeasureQuote: 100 }, nowMs: NOW, hasBook: false });
+  assert.deepEqual(out, afterLive());
+});

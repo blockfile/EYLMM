@@ -37,22 +37,26 @@ function probationKeyOf(state) {
 // peak that band P&L from before the close moved. Once that probation is over the key goes, and a row
 // with no book mirrors the total again. A row that never had a band book keeps stage 2's rule: no key,
 // and the total judges the rollback. The total's baselines are not touched: its limits still pause
-// and kill on every loss.
+// and kill on every loss. A row whose book the live close ended (closePaperBook drops `trading` and
+// keeps `bands`) has no trading part while the book stays closed: it mirrors the row (tradingOf), and
+// a probation starting then keys and re-baselines a part built from that mirror (final review round
+// 2, I1). Nothing else makes one: with no key to set, such a row is left as it is.
 function probationBaselines(state, p, val, hasBook) {
-  if (!p.trading) return p;
+  const t = p.trading || (p.bands ? tradingOf(p) : null);
+  if (!t) return p;
   const key = probationKeyOf(state);
   const hadBook = hasBook || Boolean(p.bands);
   // On a row that never had a book, a key of another probation is dropped too: the part judges a
   // rollback only for the probation that re-baselined it (lossLimits).
-  const stale = p.trading.probation !== undefined && p.trading.probation !== key;
+  const stale = t.probation !== undefined && t.probation !== key;
   if (key === null || (!hadBook && stale)) {
-    if (p.trading.probation === undefined) return p;
-    const { probation, ...trading } = p.trading;
+    if (t.probation === undefined) return p;
+    const { probation, ...trading } = t;
     return { ...p, trading };
   }
-  if (!hadBook || p.trading.probation === key || !Number.isFinite(val.tradingMeasureQuote)) return p;
+  if (!hadBook || t.probation === key || !Number.isFinite(val.tradingMeasureQuote)) return p;
   const m = val.tradingMeasureQuote;
-  return { ...p, trading: { ...p.trading, dayStartCapitalQuote: m, peakCapitalQuote: m, tripped: {}, probation: key } };
+  return { ...p, trading: { ...t, dayStartCapitalQuote: m, peakCapitalQuote: m, tripped: {}, probation: key } };
 }
 
 // What the agent writes itself from its runtime limits, for tick.js: the stored limits re-clamped
