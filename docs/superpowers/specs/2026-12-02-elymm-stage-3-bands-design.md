@@ -991,7 +991,7 @@ Everything runs on stage 1's fakes, with no network.
    - swaps shrunk, skipped and blocked;
    - fills that coincided with `ours` swaps (`oursMoved`).
 
-It must pass over at least 72 h of paper swaps with paper bands, with at least one placement, one re-centre, one full conversion and one removal.
+It must pass over at least 72 h of paper swaps with paper bands, with at least one placement, one re-centre, one full conversion and one removal. Those hours count only while the agent runs: the time a paper band is live is intersected with the time between heartbeats (valued snapshots, paper decisions) at most max(10 min, 2 × `TICK_MS`) apart, so a stopped agent adds nothing (final review). The cap's 72 h count the same way, between valued snapshots.
 
 # Part B: live bands
 

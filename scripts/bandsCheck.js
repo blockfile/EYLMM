@@ -17,9 +17,14 @@ const { bandsOf } = require('../src/exec/portfolio');
 
 const HOUR = 3600;
 const MIN_HOURS = 72;
-const STUCK_SEC = 60; // a removal post that lands, or is still pending, this long past its landing time is stuck
 const ALERT_SEC = 300; // a removal due this long has had its alert (spec §A9: at once, then every 5 min)
-const TICK_SLACK_SEC = 60; // the tick that books a landing after its time, with room to spare
+// The tick that books a landing after its time, with room to spare: max(60 s, 2 ticks). A removal post
+// that lands, or is still pending, this long past its landing time is stuck, and an over-cap re-centre
+// may land this long after its interval (final review, T16).
+const MIN_SLACK_SEC = 60;
+// The agent ran between two heartbeats (a valued snapshot, a paper decision) at most max(10 min, 2
+// ticks) apart; a longer gap is downtime, and counts toward no hour of the run (final review, T16).
+const MIN_BEAT_GAP_SEC = 600;
 const UNCHECKED_FLOOR = 3; // unchecked paper fills always allowed; above it, 1% of the window's fills
 const SHOWN = 5; // details printed per failure
 const NO_ID = { projection: { _id: 0 } };
@@ -40,8 +45,10 @@ const least = (xs) => xs.reduce((m, x) => Math.min(m, x), Infinity);
 // Free text from storage or an error, as it may be printed: a URL of any scheme is dropped whole (a
 // MongoDB URI carries its password); the host after an errno-like code (ENOTFOUND, ETIMEOUT,
 // ESERVFAIL, EAI_FAIL, …), a host or hosts field, a dotted IPv4 and any host:port become [host]; a
-// user field is redacted; and so is key-like hex (src/log.js).
-const NET_HOST = /\b(E[A-Z][A-Z_]{2,})\s+[^\s"'`<>,;()]+/g;
+// user field is redacted; and so is key-like hex (src/log.js). After an errno-like code, as after a
+// host field, only a word that looks like a host (it has a ".", ":" or "[") is scrubbed, so an all-caps
+// word that is no code (a symbol such as EHYPE) keeps the word after it (final review, T16).
+const NET_HOST = /\b(E[A-Z][A-Z_]{2,})\s+(?=[^\s"'`<>,;()]*[.:[])[^\s"'`<>,;()]+/g;
 const USER_FIELD = /\b(user(?:name)?)\s*[=:]\s*[^\s"'`<>,;()]+/gi;
 const HOST_FIELD = /\b(hosts?|hostname)(\s*[=:]\s*|\s+)(?=[^\s"'`<>,;()]*[.:])[^\s"'`<>,;()]+/gi;
 const HOST = /\b(?:\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?|[a-z0-9-]+(?:\.[a-z0-9-]+)+:\d{1,5}|[a-z][a-z0-9-]*:\d{2,5})\b/gi;
@@ -63,14 +70,54 @@ function coveredSec(intervals, from, to) {
   return total;
 }
 
-// `minRecentreSec` and `paperLatencySec` are BAND_MIN_RECENTER_SEC and BAND_PAPER_LATENCY_SEC.
-async function runBandsCheck({ db, nowMs, print = (line) => process.stdout.write(`${line}\n`), minRecentreSec = 300, paperLatencySec = 3 }) {
+// Disjoint and sorted: the union of a set of [start, end] intervals (ones that are not two numbers,
+// or are empty, left out).
+function mergeIntervals(intervals) {
+  const sorted = intervals.filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && b > a).sort((x, y) => x[0] - y[0]);
+  const out = [];
+  for (const [a, b] of sorted) {
+    const prev = out[out.length - 1];
+    if (prev && a <= prev[1]) prev[1] = Math.max(prev[1], b);
+    else out.push([a, b]);
+  }
+  return out;
+}
+
+// The moments both sets of intervals cover.
+function intersectIntervals(xs, ys) {
+  const a = mergeIntervals(xs);
+  const b = mergeIntervals(ys);
+  const out = [];
+  for (let i = 0, j = 0; i < a.length && j < b.length;) {
+    const lo = Math.max(a[i][0], b[j][0]);
+    const hi = Math.min(a[i][1], b[j][1]);
+    if (hi > lo) out.push([lo, hi]);
+    if (a[i][1] < b[j][1]) i += 1;
+    else j += 1;
+  }
+  return out;
+}
+
+// The time the agent ran: each span between two heartbeats (seconds) at most `gapSec` apart.
+function beatIntervals(times, gapSec) {
+  const ts = times.filter(Number.isFinite).sort((x, y) => x - y);
+  const out = [];
+  for (let i = 1; i < ts.length; i += 1) if (ts[i] - ts[i - 1] <= gapSec) out.push([ts[i - 1], ts[i]]);
+  return out;
+}
+
+// `minRecentreSec`, `paperLatencySec` and `tickMs` are BAND_MIN_RECENTER_SEC, BAND_PAPER_LATENCY_SEC
+// and TICK_MS.
+async function runBandsCheck({ db, nowMs, print = (line) => process.stdout.write(`${line}\n`), minRecentreSec = 300, paperLatencySec = 3, tickMs = 5000 }) {
+  const tickSec = Number.isFinite(tickMs) && tickMs > 0 ? tickMs / 1000 : 0;
+  const slackSec = Math.max(MIN_SLACK_SEC, 2 * tickSec);
+  const beatGapSec = Math.max(MIN_BEAT_GAP_SEC, 2 * tickSec);
   // The band_moves rows first, then the row: the agent saves the row before it writes its band_moves
   // rows, so a move booked while this runs can only show as one the row has and the rows lack
   // (reported), never as rows the row lacks (a failure).
   const moves = await db.collection('band_moves').find({ mode: 'paper' }, NO_ID).toArray();
   const paperDecisions = (filter) => db.collection('decisions').countDocuments({ mode: 'paper', ...filter });
-  const [state, bands, posts, trades, fills, snapshots, oursSwaps, paper, shrunk, skipped, blocked] = await Promise.all([
+  const [state, bands, posts, trades, fills, snapshots, oursSwaps, paper, shrunk, skipped, blocked, beats] = await Promise.all([
     db.collection('state').findOne({ _id: 'agent' }),
     db.collection('bands').find({}, NO_ID).sort({ id: 1 }).toArray(),
     db.collection('band_posts').find({ mode: 'paper' }, NO_ID).sort({ id: 1 }).toArray(),
@@ -82,6 +129,7 @@ async function runBandsCheck({ db, nowMs, print = (line) => process.stdout.write
     paperDecisions({ outcome: 'paper_filled', 'proposal.reason': /; fit to own bands$/ }),
     paperDecisions({ outcome: 'wait', 'proposal.reason': 'band_room' }),
     paperDecisions({ outcome: 'blocked', checks: { $elemMatch: { code: 'band_in_range', ok: false } } }),
+    db.collection('decisions').find({ mode: 'paper' }, { projection: { _id: 0, at: 1 } }).toArray(),
   ]);
   const failures = [];
   const details = {};
@@ -169,15 +217,16 @@ async function runBandsCheck({ db, nowMs, print = (line) => process.stdout.write
   // 2. The cap: each landed place or re-centre placed at most B = C × bandsMaxPct / 100 (spec §A4.1),
   // and the book never stayed above 1.1 × its cap for longer than an over-cap re-centre takes: it
   // waits BAND_MIN_RECENTER_SEC since the last post, then lands BAND_PAPER_LATENCY_SEC later, on a
-  // tick (60 s of slack). A snapshot with no book ends a run above it; an unvalued one (valuation
-  // null) proves nothing and is not read. Snapshots are kept 7 days, so the valued ones must cover
-  // at least 72 h of the run.
+  // tick (max(60 s, 2 ticks) of slack). A snapshot with no book ends a run above it; an unvalued one
+  // (valuation null) proves nothing and is not read. Snapshots are kept 7 days, so the valued ones must
+  // cover at least 72 h of the run: only the time between two of them at most max(10 min, 2 ticks)
+  // apart counts, so a stopped agent covers nothing.
   for (const p of posts) {
     if (p.status !== 'landed' || !['place', 'recentre'].includes(p.purpose) || !p.budget) continue;
     const cap = (p.budget.capitalQuote * p.budget.bandsMaxPct) / 100;
     if (!(p.budget.placedQuote <= cap + 1e-9)) fail('over_cap_placed', `${p.purpose} post #${p.id} placed ${p.budget.placedQuote} against a cap of ${cap} (${p.budget.bandsMaxPct}% of ${p.budget.capitalQuote})`);
   }
-  const overAllowedSec = minRecentreSec + paperLatencySec + TICK_SLACK_SEC;
+  const overAllowedSec = minRecentreSec + paperLatencySec + slackSec;
   let over = null; // the run above 1.1 × the cap: { from, to, value, cap }
   const endOver = () => {
     if (over && over.to - over.from > overAllowedSec) {
@@ -200,7 +249,8 @@ async function runBandsCheck({ db, nowMs, print = (line) => process.stdout.write
   const capTimes = first === null || last === null ? [] : snapshots.map((s) => s.blockTime).filter((t) => t >= first && t <= last);
   const capFrom = capTimes.length ? least(capTimes) : null;
   const capTo = capTimes.length ? capTimes.reduce((m, t) => Math.max(m, t), -Infinity) : null;
-  const capHours = capTimes.length ? (capTo - capFrom) / HOUR : 0;
+  const valuedTimes = snapshots.map((x) => num(x.blockTime));
+  const capHours = capTimes.length ? coveredSec(beatIntervals(valuedTimes, beatGapSec), first, last) / HOUR : 0;
   if (!(capHours >= MIN_HOURS)) fail('cap_unchecked', `the valued snapshots cover ${capHours.toFixed(1)} h of the run; at least ${MIN_HOURS} h are needed (snapshots are kept 7 days: run the check within 4 days of the run's end)`);
 
   // 3. The book reconciles (Plan ruling 5): per currency, moved in − moved out + the fills' net +
@@ -236,19 +286,22 @@ async function runBandsCheck({ db, nowMs, print = (line) => process.stdout.write
   const nowSec = nowMs / 1000;
   for (const p of posts) {
     if (p.purpose !== 'remove') continue;
-    const due = num(p.landsAt) + STUCK_SEC;
+    const due = num(p.landsAt) + slackSec;
     if (p.status === 'pending' && !(nowSec <= due)) fail('removal_stuck', `removal post #${p.id} is still pending ${Math.round(nowSec - p.landsAt)} s after its landing time`);
     if (p.status === 'landed' && p.resolvedAt && !(sec(p.resolvedAt) <= due)) fail('removal_stuck', `removal post #${p.id} landed ${Math.round(sec(p.resolvedAt) - p.landsAt)} s after its landing time`);
   }
   const removeDue = state && state.bands ? state.bands.removeDue : null;
   if (removeDue && nowSec - sec(removeDue.at) > ALERT_SEC && !removeDue.alertedAt) fail('removal_unalerted', `a removal (${removeDue.reason}) has been due since ${iso(sec(removeDue.at))} with no alert`);
 
-  // The run's length: at least 72 h with a paper band live (the union of the bands' live intervals
-  // within the run), and a placement, a re-centre, a full conversion and a removal.
+  // The run's length: at least 72 h with a paper band live and the agent running (the union of the
+  // bands' live intervals within the run, intersected with the time between heartbeats, valued
+  // snapshots or paper decisions, at most max(10 min, 2 ticks) apart; paper decisions have no TTL), and
+  // a placement, a re-centre, a full conversion and a removal.
   const hours = first !== null && last !== null ? Math.max(0, (last - first) / HOUR) : 0;
   const lived = paperBands.filter((band) => band.liveAt).map((band) => [sec(band.liveAt), band.removedAt ? sec(band.removedAt) : last]);
-  const bandHours = first !== null && last !== null ? coveredSec(lived, first, last) / HOUR : 0;
-  if (!(bandHours >= MIN_HOURS)) fail('too_short', `${bandHours.toFixed(1)} h with a paper band live between the first landed post and the last paper trade (${hours.toFixed(1)} h elapsed); at least ${MIN_HOURS} h are needed`);
+  const ran = beatIntervals([...valuedTimes, ...beats.map((d) => sec(d.at))], beatGapSec);
+  const bandHours = first !== null && last !== null ? coveredSec(intersectIntervals(lived, ran), first, last) / HOUR : 0;
+  if (!(bandHours >= MIN_HOURS)) fail('too_short', `${bandHours.toFixed(1)} h with a paper band live and the agent running between the first landed post and the last paper trade (${hours.toFixed(1)} h elapsed); at least ${MIN_HOURS} h are needed`);
   for (const [code, purpose, what] of [['no_place', 'place', 'placement'], ['no_recentre', 'recentre', 're-centre'], ['no_removal', 'remove', 'removal']]) {
     if (!landed.some((p) => p.purpose === purpose)) fail(code, `no ${what} post landed`);
   }
@@ -310,7 +363,7 @@ async function runBandsCheck({ db, nowMs, print = (line) => process.stdout.write
 
 // The only settings the check parses; the required ones it does not use are placeholders. So no key
 // is read, and a malformed setting it does not use never blocks it.
-const USED_ENV = Object.freeze(['MONGODB_URI', 'MONGODB_DB', 'BAND_MIN_RECENTER_SEC', 'BAND_PAPER_LATENCY_SEC']);
+const USED_ENV = Object.freeze(['MONGODB_URI', 'MONGODB_DB', 'BAND_MIN_RECENTER_SEC', 'BAND_PAPER_LATENCY_SEC', 'TICK_MS']);
 const PLACEHOLDERS = { TOKEN: '0x0000000000000000000000000000000000000001', PAPER_START_QUOTE: '1', MIN_TRADE_QUOTE: '1' };
 
 // → the exit code: 0 when the check passes, 1 when it fails.
@@ -321,7 +374,7 @@ async function main({ env = process.env, print } = {}) {
   const { client, db } = await connect(config.mongoUri, config.mongoDb);
   try {
     const { minRecentreSec, paperLatencySec } = config.bands;
-    const out = await runBandsCheck({ db, nowMs: Date.now(), minRecentreSec, paperLatencySec, ...(print ? { print } : {}) });
+    const out = await runBandsCheck({ db, nowMs: Date.now(), minRecentreSec, paperLatencySec, tickMs: config.tickMs, ...(print ? { print } : {}) });
     return out.ok ? 0 : 1;
   } finally {
     await client.close();

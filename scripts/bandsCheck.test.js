@@ -26,10 +26,17 @@ const s = (tick) => sqrtAtTick(tick).toString();
 const at = (sec) => new Date(sec * 1000);
 // A valued snapshot: the book worth `valueQuote` (null: no book) against a 40% cap of 100.
 const snap = (sec, valueQuote, o = {}) => ({ at: at(sec), blockTime: sec, valuation: { mode: 'paper', capitalQuote: 100, bands: valueQuote === null ? null : { valueQuote, capPct: 40 } }, ...o });
+// Times from `from` to `to`, `step` apart, `to` included: the agent's heartbeat.
+const grid = (from, to, step = 600) => {
+  const ts = [];
+  for (let t = from; t < to; t += step) ts.push(t);
+  return [...ts, to];
+};
 const BID = { id: 74, mode: 'paper', ladderId: 1, side: 'bid', index: 0, holds: 'currency0', tickLower: 105600, tickUpper: 105800, liquidity: '131539408499387493098646', amountRaw: '6666600000000000000' };
 
 // 80 h of a paper book: placed at T0, re-centred at +10 h, fully converted, removed at +79 h. The row
-// is built with the book's own functions, so it reconciles. Valued snapshots cover the whole run.
+// is built with the book's own functions, so it reconciles. The agent ran throughout: valued snapshots
+// and paper decisions every 10 min cover the whole run.
 async function seed({ crossing = false, hours = 80, breakRow = false } = {}) {
   let p = { ...newPortfolio({ startQuoteRaw: 100n * E18, day: '2026-12-03' }) };
   p = book.moveCapital(p, { direction: 'in', quoteRaw: 20n * E18, tokenRaw: 0n, at: at(T0) });
@@ -63,8 +70,9 @@ async function seed({ crossing = false, hours = 80, breakRow = false } = {}) {
     { id: 1, mode: 'paper', at: at(T0 + 3600), outcome: 'paper_filled', proposal: { reason: 'd -2%; fit to own bands' } },
     { id: 2, mode: 'paper', at: at(T0 + 3700), outcome: 'wait', proposal: { reason: 'band_room' } },
     { id: 3, mode: 'paper', at: at(T0 + 3800), outcome: 'blocked', proposal: { reason: 'x' }, checks: [{ code: 'band_in_range', ok: false }] },
+    ...grid(T0 + 3, T0 + hours * HOUR - 60).map((t, i) => ({ id: 100 + i, mode: 'paper', at: at(t), outcome: 'wait', proposal: { reason: 'no signal' } })),
   ]);
-  await db.collection('snapshots').insertMany([snap(T0 + 3, 20), snap(T0 + hours * HOUR - 60, 20)]);
+  await db.collection('snapshots').insertMany(grid(T0 + 3, T0 + hours * HOUR - 60).map((t) => snap(t, 20)));
 }
 const run = () => runBandsCheck({ db, nowMs: NOW, print: () => {} });
 
@@ -172,7 +180,9 @@ test('the cap: a post placed above it fails, and so does a book held above 1.1 �
   await db.collection('band_posts').updateOne({ id: 2 }, { $set: { 'budget.placedQuote': 40 } });
   assert.deepEqual((await run()).failures, [], 'exactly at the cap is allowed');
 
-  // 1.1 × 40% of 100 is 44. Over for 240 s, back under, closed (no book), over for 240 s again.
+  // 1.1 × 40% of 100 is 44. Over for 240 s, back under, closed (no book), over for 240 s again (the
+  // heartbeat's own snapshots there are left out: they are under the cap).
+  await db.collection('snapshots').deleteMany({ blockTime: { $gt: T0 + 3, $lt: T0 + 1300 } });
   await db.collection('snapshots').insertMany([
     snap(T0 + 100, 45), snap(T0 + 340, 45), snap(T0 + 400, 43), snap(T0 + 500, 45), snap(T0 + 740, 45), snap(T0 + 800, null), snap(T0 + 900, 45), snap(T0 + 1140, 45),
   ]);
@@ -201,14 +211,14 @@ test('the cap is checked only as far as valued snapshots reach: under 72 h of th
   assert.deepEqual(out.failures, ['cap_unchecked']);
   assert.ok(lines.includes('cap held   not checked: no valued snapshot in the run (snapshots are kept 7 days)'), lines.join('\n'));
   // Snapshots outside the run count for nothing: from 10 h before it to +62 h is 62 h of the run.
-  await db.collection('snapshots').insertMany([snap(T0 - 10 * HOUR, 20), snap(T0 + 62 * HOUR, 20), snap(T0 + 90 * HOUR, 20)]);
+  await db.collection('snapshots').insertMany([...grid(T0 - 10 * HOUR, T0 + 62 * HOUR), T0 + 90 * HOUR].map((t) => snap(t, 20)));
   assert.deepEqual((await run()).failures, ['cap_unchecked']);
   await db.collection('snapshots').deleteMany({});
   // From +8 h to the end: 71.98 h of the run.
-  await db.collection('snapshots').insertMany([snap(T0 + 8 * HOUR, 20), snap(T0 + 80 * HOUR - 60, 20)]);
+  await db.collection('snapshots').insertMany(grid(T0 + 8 * HOUR, T0 + 80 * HOUR - 60).map((t) => snap(t, 20)));
   assert.deepEqual((await run()).failures, ['cap_unchecked']);
   // From +7 h: 72.98 h, enough, with a warning.
-  await db.collection('snapshots').insertOne(snap(T0 + 7 * HOUR, 20));
+  await db.collection('snapshots').insertMany(grid(T0 + 7 * HOUR, T0 + 8 * HOUR - 600).map((t) => snap(t, 20)));
   lines = [];
   out = await runBandsCheck({ db, nowMs: NOW, print: (l) => lines.push(l) });
   assert.deepEqual(out.failures, []);
@@ -498,4 +508,74 @@ test('the band_moves rows are read before the paper row, so a move booked meanwh
   });
   await runBandsCheck({ db: spied, nowMs: NOW, print: () => {} });
   assert.deepEqual(order, ['band_moves read', 'portfolio asked']);
+});
+
+// --- Final review fix wave ---
+
+test('agent downtime does not count toward the 72 h: a run whose agent was down 70 of its 80 h fails too_short and cap_unchecked (final review, T16)', async () => {
+  await seed();
+  // The agent stopped from +5 h to +75 h: no snapshot and no paper decision in between.
+  const down = { $gt: T0 + 5 * HOUR, $lt: T0 + 75 * HOUR };
+  await db.collection('snapshots').deleteMany({ blockTime: down });
+  await db.collection('decisions').deleteMany({ at: { $gt: at(T0 + 5 * HOUR), $lt: at(T0 + 75 * HOUR) } });
+  const lines = [];
+  const out = await runBandsCheck({ db, nowMs: NOW, print: (l) => lines.push(l) });
+  assert.deepEqual(out.failures.sort(), ['cap_unchecked', 'too_short']);
+  // The heartbeats are 600 s apart: the last before the stop is at +4.83 h, the first after it at +75.0 h.
+  assert.equal(out.report.bandHours.toFixed(2), '9.82');
+  assert.equal(out.report.capHours.toFixed(2), '9.82');
+  assert.ok(out.report.hours > 79.9, 'the time elapsed is still reported');
+  assert.match(lines[0], /^bands:check FAIL over 9\.8 h of paper swaps with paper bands live \(80\.0 h elapsed/);
+});
+
+test('the heartbeat: paper decisions alone keep the run covered while no more than 10 min apart (snapshots expire after 7 days); a longer gap is downtime (final review, T16)', async () => {
+  await seed();
+  await db.collection('snapshots').deleteMany({});
+  await db.collection('decisions').deleteMany({});
+  const decisions = (step) => grid(T0 + 3, T0 + 80 * HOUR - 60, step).map((t, i) => ({ id: 100 + i, mode: 'paper', at: at(t), outcome: 'wait', proposal: { reason: 'no signal' } }));
+  await db.collection('decisions').insertMany(decisions(600));
+  assert.deepEqual((await run()).failures, ['cap_unchecked'], '600 s apart: the agent ran; only the cap is unchecked without snapshots');
+  await db.collection('decisions').deleteMany({});
+  await db.collection('decisions').insertMany(decisions(601));
+  assert.deepEqual((await run()).failures.sort(), ['cap_unchecked', 'too_short'], '601 s apart: downtime');
+  // Shadow decisions are no heartbeat of the paper run.
+  await db.collection('decisions').deleteMany({});
+  await db.collection('decisions').insertMany(decisions(600).map((d) => ({ ...d, mode: 'shadow' })));
+  assert.ok((await run()).failures.includes('too_short'));
+});
+
+test('the tick slack is max(60 s, 2 × TICK_MS): with 45 s ticks a removal may land 90 s past its time, and an over-cap book may stay 300 + 3 + 90 s (final review, T16)', async () => {
+  await seed();
+  const nowSec = NOW / 1000;
+  const slow = (o = {}) => runBandsCheck({ db, nowMs: NOW, print: () => {}, tickMs: 45_000, ...o });
+  await db.collection('band_posts').insertOne({ id: 5, mode: 'paper', purpose: 'remove', status: 'pending', decidedAt: at(nowSec - 100), landsAt: nowSec - 90, bandsIn: [], bandsOut: [74], gasWei: null });
+  assert.deepEqual((await slow()).failures, []);
+  assert.deepEqual((await run()).failures, ['removal_stuck'], 'with 5 s ticks 60 s is the slack');
+  await db.collection('band_posts').updateOne({ id: 5 }, { $set: { landsAt: nowSec - 91 } });
+  assert.deepEqual((await slow()).failures, ['removal_stuck']);
+  await db.collection('band_posts').deleteOne({ id: 5 });
+  // Over the cap (44) for 393 s, then for 394 s.
+  await db.collection('snapshots').deleteMany({ blockTime: { $gt: T0 + 3, $lt: T0 + 1300 } });
+  await db.collection('snapshots').insertMany([snap(T0 + 100, 45), snap(T0 + 493, 45), snap(T0 + 600, 20)]);
+  assert.deepEqual((await slow()).failures, []);
+  assert.deepEqual((await run()).failures, ['over_cap_held']);
+  await db.collection('snapshots').updateOne({ blockTime: T0 + 493 }, { $set: { blockTime: T0 + 494 } });
+  assert.deepEqual((await slow()).failures, ['over_cap_held']);
+});
+
+test('npm run bands:check reads TICK_MS for its slack (final review, T16)', async () => {
+  await seed();
+  const lines = [];
+  assert.equal(await main({ env: { MONGODB_URI: mongo.uri, MONGODB_DB: 'elymm_test', TICK_MS: '45000' }, print: (l) => lines.push(l) }), 0);
+  assert.ok(lines.some((l) => /, 393 s above 1\.1 × the cap allowed /.test(l)), lines.join('\n'));
+});
+
+test('an all-caps word starting with E is scrubbed as a network code only when what follows looks like a host (has ".", ":" or "["): a symbol like EHYPE is kept (final review, T16)', async () => {
+  assert.equal(failureLine(new Error('a swap of 3 EHYPE for 5 ETOKEN reverted')), 'bands:check failed: a swap of 3 EHYPE for 5 ETOKEN reverted');
+  assert.equal(failureLine(new Error('getaddrinfo ENOTFOUND db.internal.example')), 'bands:check failed: getaddrinfo ENOTFOUND [host]');
+  await seed();
+  await db.collection('state').updateOne({ _id: 'agent' }, { $set: { 'info.pool': { ...pool, quoteSymbol: 'EHYPE', quoteDecimals: 18, tokenSymbol: 'TKN', tokenDecimals: 18 } } });
+  const lines = [];
+  await runBandsCheck({ db, nowMs: NOW, print: (l) => lines.push(l) });
+  assert.ok(lines.some((l) => /^fees {7}collected [\d.e-]+ EHYPE and [\d.e-]+ TKN;/.test(l)), lines.join('\n'));
 });
