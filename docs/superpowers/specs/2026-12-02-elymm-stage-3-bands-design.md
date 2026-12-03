@@ -235,7 +235,7 @@ Amounts are bigint raw units, ticks are integers, and times are chain seconds un
 | | `crossedBands({ startSqrtX96, endSqrtX96, bands })` → `[bandId]` | §A5.8 |
 | `book` | `holdings`, `fillBetween`, `feeShare`, `bookValue`, `applyBandFill(portfolio, fill, { totalTokensBeforeRaw, poolInfo })` | §A7, §A8 |
 | `paper` | `paperPost`, `landPaperPost`, `paperFees` | §A7 |
-| `runtime` | `createBandRuntime(…)` → `{ init, settle, valueBook, ownActiveLiquidity, housekeeping, step, guardFor(swapMode), detectFill, detectSwaps, removeNow }`. There is no `view`: the server has no runtime, so `GET /api/bands` is built from the database, and the band step writes `state.bands.summary` every tick for `GET /api/status` (plan ruling 13). | §A6 |
+| `runtime` | `createBandRuntime(…)` → `{ init, settle, valueBook, bookUnvalued, ownActiveLiquidity, housekeeping, step, guardFor(swapMode), detectFill, detectSwaps, removeNow }` (`bookUnvalued`: step 9's liquidation quote failed on a row with a paper book, §A8.6). There is no `view`: the server has no runtime, so `GET /api/bands` is built from the database, and the band step writes `state.bands.summary` every tick for `GET /api/status` (plan ruling 13). | §A6 |
 
 ## A2. Band mode and switches
 
@@ -701,6 +701,7 @@ What a failed read means depends on what failed (re-review 2, R2):
   - So a StateView outage alone never trips a limit, and never makes the book unvaluable.
 - **What makes the book unvaluable:** an `unknown` band (an unproven position), the band collections unreadable, or (Part B) the band wallet's idle balances unreadable.
 - **The pool read itself failing** is stage 1's case. The row is unvalued (`marketStep.js:203-208`), and no 600 s rule applies, since nothing can be valued without a price.
+- **The tokens' liquidation quote failing** (selling every token the row holds can pass the opening as the bids convert) is stage 1's failed-quote path: `market()` returns `null`, with no snapshot. With a band book it also starts the book's unvalued episode (`bands.bookUnvalued`, final review M6): `state.bands.unvaluedSince`, the 60 s alert and the removal at 600 s below, so the book is never left in that state without bound. The first valuation that goes through ends it. Part B's seed liquidation replaces the quote there.
 
 When the book is unvaluable:
 

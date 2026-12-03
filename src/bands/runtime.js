@@ -176,6 +176,9 @@ function createBandRuntime({ config, db, readRpc, now, log, live = createLiveStu
     guardFor,
     ownActiveLiquidity,
     valueBook: (args) => valuer.valueBook(args),
+    // Step 9's liquidation quote failed on a row with a paper band book (final review M6): the book is
+    // unvalued under the 600 s rule. Part A has no live book, so another mode is left as it is.
+    bookUnvalued: async ({ mode, why, state, nowMs }) => (mode === 'paper' ? valuer.markUnvalued({ why, state, nowMs }) : undefined),
     step: (args) => stepper.step(args),
     removeNow: (args) => stepper.removeNow(args),
     detectFill,

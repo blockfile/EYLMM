@@ -332,7 +332,14 @@ function createBookValuer({ config, db, now, log, live }) {
     return { ok: true, portfolio: p, book, hasBook: true, degraded, commit };
   }
 
-  return { setPool, valueBook };
+  // Step 9 valued the book, then could not value the row's tokens (its liquidation quote failed): the
+  // book is unvalued as a failed read makes it, under the same episode, 60 s alert and 600 s removal
+  // (spec §A8.6, final review M6). The next valuation that goes through ends the episode (settled).
+  async function markUnvalued({ why, state, nowMs }) {
+    await unvalued({ why, bs: bandsStateOf(state), nowMs });
+  }
+
+  return { setPool, valueBook, markUnvalued };
 }
 
 // A landed or reverted post's documents, state and events. The post's own status is written last:

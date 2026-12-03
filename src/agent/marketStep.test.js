@@ -33,15 +33,17 @@ test.after(async () => { await mongo.stop(); });
 
 // One market step on a fresh fake chain, a minute in (so the cursor can sit blocks behind the head).
 // `wrap(runtime, calls)` may replace runtime methods; `calls` records valueBook and lossLimits in order.
-async function stepFor({ env = {}, world: worldOpts = {}, wrap = null, tradingAddress = null, anthropicClient = null } = {}) {
+// `rpc(worldRpc)` may wrap the read RPC that both the runtime and the step use.
+async function stepFor({ env = {}, world: worldOpts = {}, wrap = null, tradingAddress = null, anthropicClient = null, rpc: rpcWrap = null } = {}) {
   const clock = fakeClock(Date.parse(`${DAY}T12:00:00Z`));
   const world = liveWorld({ now: clock.now, ...worldOpts });
   clock.advance(60_000);
   const config = liveConfig({ BANDS_MAX_PCT: '40', ...env });
   const log = quietLog();
   const poolInfo = world.poolInfo();
+  const readRpc = rpcWrap ? rpcWrap(world.rpc) : world.rpc;
   await getState(db, config);
-  const runtime = createBandRuntime({ config, db, readRpc: world.rpc, now: clock.now, log });
+  const runtime = createBandRuntime({ config, db, readRpc, now: clock.now, log });
   await runtime.init(poolInfo);
   const calls = [];
   const recorded = {
@@ -51,7 +53,7 @@ async function stepFor({ env = {}, world: worldOpts = {}, wrap = null, tradingAd
   const bands = wrap ? wrap(recorded, calls) : recorded;
   const effects = createLimitEffects({ db, config, log, now: clock.now });
   const lossLimits = async (args) => { calls.push(['lossLimits', args]); return effects.lossLimits(args); };
-  const step = createMarketStep({ config, db, readRpc: world.rpc, anthropicClient, now: clock.now, log, tradingAddress, rebaseline: effects.rebaseline, lossLimits, bands });
+  const step = createMarketStep({ config, db, readRpc, anthropicClient, now: clock.now, log, tradingAddress, rebaseline: effects.rebaseline, lossLimits, bands });
   step.setPool(poolInfo);
   await step.seedHistory();
   const strategy = { id: 'v1.0', view: strategyOf(baselineParams(config)) };
@@ -414,4 +416,65 @@ test('rollTrading runs before the resume\'s re-baseline: the trading day start i
   assert.equal(p.trading.dayStartCapitalQuote, 600, 'the re-baseline came last: run first, the gas scaling would leave 600 × 600 / 600.5');
   assert.equal(p.trading.peakCapitalQuote, 700 * (600 / 600.5));
   assert.equal(p.bands.tradingGasPendingQuote, 0);
+});
+
+// --- Final review M6: a liquidation quote that fails on a row with a band book ---
+
+// The read RPC with the router's quoteExactIn reverting while `fail.on` (selling every token the row
+// holds passes the opening, say).
+const QUOTE_SELECTOR = ROUTER.getFunction('quoteExactIn').selector;
+const quoteFails = (fail) => (rpc) => new Proxy(rpc, {
+  get(t, p) {
+    if (p === 'call') {
+      return async (method, params) => {
+        if (fail.on && method === 'eth_call' && String(params[0] && params[0].data).startsWith(QUOTE_SELECTOR)) throw new Error('execution reverted: past the opening');
+        return t.call(method, params);
+      };
+    }
+    const v = Reflect.get(t, p, t);
+    return typeof v === 'function' ? v.bind(t) : v;
+  },
+});
+// A book row whose trading part also holds tokens, so step 9 asks the router for their sale.
+const withTokens = () => ({ ...bookRow(), tokenRaw: (10n * E18).toString() });
+const statusReasons = async () => (await db.collection('events').find({ type: 'status' }).toArray()).map((e) => e.data.reason);
+
+test('a liquidation quote that fails on a row with a band book leaves the book unvalued under the 600 s rule: the 60 s alert, then its removal (final review M6)', async () => {
+  const fail = { on: false };
+  const a = await stepFor({ rpc: quoteFails(fail) });
+  await savePortfolio(db, 'paper', withTokens());
+  assert.ok(await a.market(), 'valued while the quote works');
+  fail.on = true;
+  const t0 = a.clock.now();
+  assert.equal(await a.market(), null, 'no valuation, as before');
+  assert.equal((await getState(db, a.config)).bands.unvaluedSince.getTime(), t0, 'the episode starts');
+  assert.deepEqual(await statusReasons(), []);
+  a.clock.advance(61_000);
+  assert.equal(await a.market(), null);
+  assert.equal((await getState(db, a.config)).bands.unvaluedSince.getTime(), t0, 'the same episode');
+  assert.deepEqual(await statusReasons(), ['band_book_unvalued'], 'alerted after 60 s');
+  assert.ok(warned(a.log, /past the opening/).length >= 1);
+  // 600 s in, the band step removes every band, with no read.
+  a.clock.advance(540_000);
+  await repo.insertBands(db, [{ id: 9, mode: 'paper', ladderId: 1, side: 'bid', index: 0, holds: 'currency0', tickLower: 0, tickUpper: 200, liquidity: '1', amountRaw: '1', status: 'live', liveAt: new Date(t0), removedAt: null }]);
+  const out = await a.runtime.step({ state: await getState(db, a.config), swapMode: 'paper', m: null, nowMs: a.clock.now(), blocked: false, lockOrStop: async () => {} });
+  assert.deepEqual([out.action, out.reason], ['remove_all', 'book_unvalued']);
+});
+
+test('the quote working again ends the episode: the next valuation clears unvaluedSince; a row with no book is left to stage 1\'s rule (final review M6)', async () => {
+  const fail = { on: true };
+  const a = await stepFor({ rpc: quoteFails(fail) });
+  await savePortfolio(db, 'paper', withTokens());
+  assert.equal(await a.market(), null);
+  assert.ok((await getState(db, a.config)).bands.unvaluedSince);
+  fail.on = false;
+  a.clock.advance(5000);
+  assert.ok(await a.market());
+  assert.equal((await getState(db, a.config)).bands.unvaluedSince, null);
+
+  await clearDatabase(db);
+  const b = await stepFor({ rpc: quoteFails({ on: true }) });
+  await savePortfolio(db, 'paper', { ...newPortfolio({ startQuoteRaw: 600n * E18, startTokenRaw: 10n * E18, day: DAY, avgCost: 0.001 }), dayStartCapitalQuote: 600, peakCapitalQuote: 600 });
+  assert.equal(await b.market(), null);
+  assert.equal((await getState(db, b.config)).bands.unvaluedSince, null, 'no book: nothing for the band rule to remove');
 });

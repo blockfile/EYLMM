@@ -187,7 +187,7 @@ What the agent is doing and why.
   - `count`: bands counted, `pending`: posts in flight;
   - `lpStage` and `lpStageName`: the pool's LP stage;
   - `removeDue` (`{ reason, at }`), a removal waiting to be posted, and `hold` (`{ reason, at, by }`), a hold on placing; both `null` when none;
-  - `unvaluedSince`: when the book first could not be valued, or `null`.
+  - `unvaluedSince`: when the book first could not be valued (its records unreadable, a band unknown, or the row's tokens without a liquidation quote), or `null`.
 - `paused` and `pauses`: what stops trading now. `by` is one of:
   - `"operator"`, until it is resumed;
   - `"daily_loss"`, until 00:00 UTC;

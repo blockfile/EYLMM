@@ -287,11 +287,22 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
       // step's moves value them, so the baselines' after/before ratios never mix two methods.
       const tradingTokens = BigInt(portfolio.tokenRaw);
       const sell = async (amountInRaw) => (amountInRaw > 0n ? quoteExactInAt(readRpc, poolInfo, { side: 'sell', amountInRaw, blockTag: read.blockNumber }) : 0n);
+      // A quote that fails leaves the row unvalued (stage 1: no snapshot, no loss limits, no trade).
+      // With a band book that is the book unvalued too, under the 600 s rule (spec §A8.6, final review
+      // M6): the 60 s alert, then every band removed. Without one, stage 1's rule stands. A failure to
+      // start that episode is logged and the tick goes on.
       try {
         liquidationQuoteRaw = await sell(tradingTokens + valued.book.tokenRaw);
         tradingLiquidationQuoteRaw = valued.hasBook ? await sell(tradingTokens) : liquidationQuoteRaw;
       } catch (err) {
         log.warn(`valuation quote failed: ${err.message}`);
+        if (valued.hasBook) {
+          try {
+            await bands.bookUnvalued({ mode, why: `the row's tokens could not be valued (their liquidation quote failed: ${err.message})`, state, nowMs });
+          } catch (markErr) {
+            log.error(`the ${mode} band book could not be marked unvalued after its liquidation quote failed: ${markErr.message}`);
+          }
+        }
         return null;
       }
       val = valuation(portfolio, { liquidationQuoteRaw, poolInfo, book: valued.hasBook ? valued.book : null, tradingLiquidationQuoteRaw });
