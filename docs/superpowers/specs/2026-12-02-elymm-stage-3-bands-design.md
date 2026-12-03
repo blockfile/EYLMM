@@ -696,7 +696,7 @@ A `band_fill` is one band's net conversion over one tick:
 What a failed read means depends on what failed (re-review 2, R2):
 - **Principal is always computed.** A position's holdings come from its stored liquidity and the pool price (`holdingsAt`), never from a read of the position. While the pool read works, no position's principal is unknown.
 - **Uncollected fees that cannot be read** (Part B: StateView) keep their last good figure. After 600 s they count at 0.
-  - Zeroing them, and restoring them when reads return, is a valuation change, not P&L: the row's day start and peak shift by the same amount, as a funding receipt shifts them (`bookFunding`). A move shifts neither, since it changes no capital (§A8.1). The trading part's baselines are not touched, since its measure holds no band value (§A8.5).
+  - Zeroing them, and restoring them when reads return, is a valuation change, not P&L: the row's day start and peak shift by the same amount, as a funding receipt shifts them (`bookFunding`). A move shifts neither of the row's baselines (it changes no capital, §A8.1); it only scales the trading part's (§A8.5). Zeroing fees leaves the trading part's baselines alone, since its measure holds no band value.
   - So a StateView outage alone never trips a limit, and never makes the book unvaluable.
 - **What makes the book unvaluable:** an `unknown` band (an unproven position), the band collections unreadable, or (Part B) the band wallet's idle balances unreadable.
 - **The pool read itself failing** is stage 1's case. The row is unvalued (`marketStep.js:203-208`), and no 600 s rule applies, since nothing can be valued without a price.

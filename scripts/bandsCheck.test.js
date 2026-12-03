@@ -1,12 +1,15 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { runBandsCheck, main, failureLine, handleFailure } = require('./bandsCheck');
+const fs = require('node:fs');
+const path = require('node:path');
+const { runBandsCheck, main, failureLine, handleFailure, FAILURE_CODES } = require('./bandsCheck');
 const { sqrtAtTick } = require('../src/market/v4math');
 const { newPortfolio } = require('../src/exec/portfolio');
 const book = require('../src/bands/book');
 const { startMongo, clearDatabase } = require('../test/helpers/mongo');
 const { poolInfoFixture } = require('../test/helpers/poolFixture');
+const { dbWithMethods } = require('../test/helpers/dbProxy');
 
 let mongo;
 let db;
@@ -21,10 +24,12 @@ const NOW = (T0 + 80 * HOUR) * 1000;
 const pool = poolInfoFixture();
 const s = (tick) => sqrtAtTick(tick).toString();
 const at = (sec) => new Date(sec * 1000);
+// A valued snapshot: the book worth `valueQuote` (null: no book) against a 40% cap of 100.
+const snap = (sec, valueQuote, o = {}) => ({ at: at(sec), blockTime: sec, valuation: { mode: 'paper', capitalQuote: 100, bands: valueQuote === null ? null : { valueQuote, capPct: 40 } }, ...o });
 const BID = { id: 74, mode: 'paper', ladderId: 1, side: 'bid', index: 0, holds: 'currency0', tickLower: 105600, tickUpper: 105800, liquidity: '131539408499387493098646', amountRaw: '6666600000000000000' };
 
 // 80 h of a paper book: placed at T0, re-centred at +10 h, fully converted, removed at +79 h. The row
-// is built with the book's own functions, so it reconciles.
+// is built with the book's own functions, so it reconciles. Valued snapshots cover the whole run.
 async function seed({ crossing = false, hours = 80, breakRow = false } = {}) {
   let p = { ...newPortfolio({ startQuoteRaw: 100n * E18, day: '2026-12-03' }) };
   p = book.moveCapital(p, { direction: 'in', quoteRaw: 20n * E18, tokenRaw: 0n, at: at(T0) });
@@ -59,6 +64,7 @@ async function seed({ crossing = false, hours = 80, breakRow = false } = {}) {
     { id: 2, mode: 'paper', at: at(T0 + 3700), outcome: 'wait', proposal: { reason: 'band_room' } },
     { id: 3, mode: 'paper', at: at(T0 + 3800), outcome: 'blocked', proposal: { reason: 'x' }, checks: [{ code: 'band_in_range', ok: false }] },
   ]);
+  await db.collection('snapshots').insertMany([snap(T0 + 3, 20), snap(T0 + hours * HOUR - 60, 20)]);
 }
 const run = () => runBandsCheck({ db, nowMs: NOW, print: () => {} });
 
@@ -167,17 +173,48 @@ test('the cap: a post placed above it fails, and so does a book held above 1.1 �
   assert.deepEqual((await run()).failures, [], 'exactly at the cap is allowed');
 
   // 1.1 × 40% of 100 is 44. Over for 240 s, back under, closed (no book), over for 240 s again.
-  const snap = (sec, valueQuote, o = {}) => ({ at: at(sec), blockTime: sec, valuation: { mode: 'paper', capitalQuote: 100, bands: valueQuote === null ? null : { valueQuote, capPct: 40 } }, ...o });
   await db.collection('snapshots').insertMany([
     snap(T0 + 100, 45), snap(T0 + 340, 45), snap(T0 + 400, 43), snap(T0 + 500, 45), snap(T0 + 740, 45), snap(T0 + 800, null), snap(T0 + 900, 45), snap(T0 + 1140, 45),
   ]);
   assert.deepEqual((await run()).failures, []);
-  // An unvalued snapshot proves nothing: the run over the cap goes on through it.
-  await db.collection('snapshots').insertMany([snap(T0 + 1170, null, { valuation: null }), snap(T0 + 1201, 46)]);
-  const out = await run();
+  // An unvalued snapshot proves nothing: the run over the cap goes on through it. An over-cap
+  // re-centre waits BAND_MIN_RECENTER_SEC since the last post, then lands BAND_PAPER_LATENCY_SEC later
+  // on a tick: 300 + 3 + 60 = 363 s are allowed.
+  await db.collection('snapshots').insertMany([snap(T0 + 1170, null, { valuation: null }), snap(T0 + 1263, 46)]);
+  assert.deepEqual((await run()).failures, [], '363 s over the cap is within the grace');
+  await db.collection('snapshots').insertOne(snap(T0 + 1264, 45));
+  const lines = [];
+  const out = await runBandsCheck({ db, nowMs: NOW, print: (l) => lines.push(l) });
   assert.deepEqual(out.failures, ['over_cap_held']);
-  // BAND_MIN_RECENTER_SEC as configured.
+  assert.ok(lines.some((l) => l.startsWith(`FAIL over_cap_held: the book was above 1.1 × its cap for 364 s, from ${at(T0 + 900).toISOString()} to ${at(T0 + 1264).toISOString()}`)), lines.join('\n'));
+  // BAND_MIN_RECENTER_SEC and BAND_PAPER_LATENCY_SEC as configured.
   assert.deepEqual((await runBandsCheck({ db, nowMs: NOW, print: () => {}, minRecentreSec: 600 })).failures, []);
+  await db.collection('snapshots').deleteOne({ blockTime: T0 + 1264 });
+  assert.deepEqual((await runBandsCheck({ db, nowMs: NOW, print: () => {}, paperLatencySec: 2 })).failures, ['over_cap_held'], '363 s is over 300 + 2 + 60');
+});
+
+test('the cap is checked only as far as valued snapshots reach: under 72 h of the run fails cap_unchecked, and coverage that starts after the first landed post is warned about', async () => {
+  await seed();
+  await db.collection('snapshots').deleteMany({});
+  let lines = [];
+  let out = await runBandsCheck({ db, nowMs: NOW, print: (l) => lines.push(l) });
+  assert.deepEqual(out.failures, ['cap_unchecked']);
+  assert.ok(lines.includes('cap held   not checked: no valued snapshot in the run (snapshots are kept 7 days)'), lines.join('\n'));
+  // Snapshots outside the run count for nothing: from 10 h before it to +62 h is 62 h of the run.
+  await db.collection('snapshots').insertMany([snap(T0 - 10 * HOUR, 20), snap(T0 + 62 * HOUR, 20), snap(T0 + 90 * HOUR, 20)]);
+  assert.deepEqual((await run()).failures, ['cap_unchecked']);
+  await db.collection('snapshots').deleteMany({});
+  // From +8 h to the end: 71.98 h of the run.
+  await db.collection('snapshots').insertMany([snap(T0 + 8 * HOUR, 20), snap(T0 + 80 * HOUR - 60, 20)]);
+  assert.deepEqual((await run()).failures, ['cap_unchecked']);
+  // From +7 h: 72.98 h, enough, with a warning.
+  await db.collection('snapshots').insertOne(snap(T0 + 7 * HOUR, 20));
+  lines = [];
+  out = await runBandsCheck({ db, nowMs: NOW, print: (l) => lines.push(l) });
+  assert.deepEqual(out.failures, []);
+  assert.equal(out.report.capHours.toFixed(2), '72.98');
+  assert.ok(lines.includes(`cap held   checked from ${at(T0 + 7 * HOUR).toISOString()} to ${at(T0 + 80 * HOUR - 60).toISOString()}: 73.0 h of the run, 363 s above 1.1 × the cap allowed (snapshots are kept 7 days)`), lines.join('\n'));
+  assert.ok(lines.includes(`WARN       the cap is checked only from ${at(T0 + 7 * HOUR).toISOString()}, after the first landed post at ${at(T0 + 3).toISOString()}: snapshots before it have expired or were not valued`), lines.join('\n'));
 });
 
 test('removals: a removal post pending 60 s past its landing fails, and so does a removal due 5 min with no alert', async () => {
@@ -215,7 +252,8 @@ test('the run needs a placement, a re-centre and a removal landed, and a full co
   await db.collection('bands').updateMany({}, { $set: { convertedAt: null } });
   assert.deepEqual((await run()).failures.sort(), ['no_conversion', 'no_recentre', 'no_removal']);
   await db.collection('band_posts').updateMany({ purpose: 'place' }, { $set: { status: 'dropped' } });
-  assert.deepEqual((await run()).failures.sort(), ['no_conversion', 'no_place', 'no_recentre', 'no_removal', 'too_short']);
+  // With no landed post there is no run, so its cap cannot have been checked either.
+  assert.deepEqual((await run()).failures.sort(), ['cap_unchecked', 'no_conversion', 'no_place', 'no_recentre', 'no_removal', 'too_short']);
 });
 
 test('ours swaps: a trading-key swap that crosses a live band fails until the band is removed; an OURS_ADDRESS swap is reported apart, never failing', async () => {
@@ -299,6 +337,12 @@ test('npm run bands:check needs only MONGODB_URI and MONGODB_DB (no key, no toke
   lines.length = 0;
   assert.equal(await main({ env: { MONGODB_URI: mongo.uri, MONGODB_DB: 'elymm_bands_check_empty' }, print: (l) => lines.push(l) }), 1);
   assert.match(lines[0], /^bands:check FAIL/);
+  // Only the settings it uses are parsed: a malformed one it does not use never blocks it.
+  lines.length = 0;
+  const env = { MONGODB_URI: mongo.uri, MONGODB_DB: 'elymm_test', SLIPPAGE_BPS: 'lots', TRADING_PRIVATE_KEY: 'not a key', BAND_COUNT: '9', BAND_MIN_RECENTER_SEC: '600', BAND_PAPER_LATENCY_SEC: '10' };
+  assert.equal(await main({ env, print: (l) => lines.push(l) }), 0);
+  assert.ok(lines.some((l) => /, 670 s above 1\.1 × the cap allowed /.test(l)), lines.join('\n'));
+  await assert.rejects(main({ env: { MONGODB_URI: mongo.uri, BAND_MIN_RECENTER_SEC: 'soon' }, print: () => {} }), /BAND_MIN_RECENTER_SEC/);
 });
 
 test('a failure line names no URL, password or host, and exits 1', () => {
@@ -312,4 +356,146 @@ test('a failure line names no URL, password or host, and exits 1', () => {
   handleFailure(err, { stderr: { write: (t) => { written += t; } }, exit: (c) => { code = c; } });
   assert.equal(written, `${line}\n`);
   assert.equal(code, 1);
+});
+
+test('the failure line scrubs the host after any errno-like code, host and user fields, and an SRV URI', () => {
+  const lines = [
+    'queryTxt ETIMEOUT cluster0.abc.mongodb.net',
+    'querySrv ESERVFAIL _mongodb._tcp.cluster0.abc.mongodb.net',
+    'querySrv ENODATA _mongodb._tcp.cluster0.abc.mongodb.net',
+    'getaddrinfo EAI_FAIL db.internal.example',
+    'queryA EREFUSED db.internal.example',
+    'connect ECONNREFUSED [fd00::5]:27017',
+    'Authentication failed. user=admin host db.internal.example',
+    'mongodb+srv://u:p@cluster0.abc.mongodb.net/x?retryWrites=true',
+    `private key 0x${'ab'.repeat(32)}`,
+  ].map((m) => failureLine(new Error(m)));
+  assert.deepEqual(lines, [
+    'bands:check failed: queryTxt ETIMEOUT [host]',
+    'bands:check failed: querySrv ESERVFAIL [host]',
+    'bands:check failed: querySrv ENODATA [host]',
+    'bands:check failed: getaddrinfo EAI_FAIL [host]',
+    'bands:check failed: queryA EREFUSED [host]',
+    'bands:check failed: connect ECONNREFUSED [host]',
+    'bands:check failed: Authentication failed. user=[redacted] host [host]',
+    'bands:check failed: [url]',
+    'bands:check failed: private key [redacted]',
+  ]);
+});
+
+test('the README names every failure code bands:check can give', () => {
+  const readme = fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8');
+  assert.ok(FAILURE_CODES.length >= 15);
+  for (const code of FAILURE_CODES) assert.ok(readme.includes(`\`${code}\``), `${code} is missing from the README`);
+});
+
+test('fills before the first landed post or live paper band are outside the window: 500 stage 1/2 paper fills with no path pass', async () => {
+  await seed();
+  const legacy = [];
+  for (let i = 0; i < 500; i += 1) legacy.push({ id: 1000 + i, mode: 'paper', status: 'filled', side: 'buy', blockTime: T0 - 30 * 86400 + i * 600 });
+  legacy.push({ id: 1500, mode: 'shadow', status: 'filled', side: 'buy', blockTime: T0 - 101 });
+  await db.collection('trades').insertMany(legacy);
+  const out = await run();
+  assert.deepEqual(out.failures, []);
+  assert.deepEqual([out.report.crosses.unchecked, out.report.crosses.shadowUnchecked, out.report.paperFills], [0, 0, 2]);
+  assert.equal(out.report.checkedFrom, T0 - 100, 'band #69 was live before the first landed post, so the window starts there');
+  // A fill at the window's first second is in it: band #69 is live from then.
+  await db.collection('trades').insertOne({ id: 9, mode: 'paper', status: 'filled', side: 'buy', blockTime: T0 - 100, startSqrtPriceX96: s(105900), endSqrtPriceX96: s(106100) });
+  assert.deepEqual((await run()).report.crosses.paper, [{ tradeId: 9, bandIds: [69], handled: false }]);
+});
+
+test('unchecked paper fills in the window fail past max(3, 1% of the window\'s paper fills); the count and reasons are always printed', async () => {
+  await seed();
+  const unchecked = (id) => ({ id, mode: 'paper', status: 'filled', side: 'buy', blockTime: T0 + 5000 + id, startSqrtPriceX96: null, endSqrtPriceX96: null, pathError: 'read: timeout' });
+  // Fills before the window are not in the 1%: 500 of them would allow 5.
+  const legacy = [];
+  for (let i = 0; i < 500; i += 1) legacy.push({ id: 1000 + i, mode: 'paper', status: 'filled', side: 'buy', blockTime: T0 - 30 * 86400 + i * 600, startSqrtPriceX96: s(105004), endSqrtPriceX96: s(105200) });
+  await db.collection('trades').insertMany([...legacy, unchecked(10), unchecked(11), unchecked(12)]);
+  const lines = [];
+  let out = await runBandsCheck({ db, nowMs: NOW, print: (l) => lines.push(l) });
+  assert.deepEqual(out.failures, [], '3 of 5: at the floor of 3');
+  assert.ok(lines.includes('unchecked  3 × read: timeout'), lines.join('\n'));
+  await db.collection('trades').insertOne(unchecked(13));
+  out = await run();
+  assert.deepEqual(out.failures, ['unchecked_fills']);
+  // 1% of 600 is 6.
+  const checked = [];
+  for (let i = 0; i < 592; i += 1) checked.push({ id: 100 + i, mode: 'paper', status: 'filled', side: 'sell', blockTime: T0 + 6000 + i, startSqrtPriceX96: s(105004), endSqrtPriceX96: s(105200) });
+  await db.collection('trades').insertMany([...checked, unchecked(14), unchecked(15)]);
+  out = await run();
+  assert.deepEqual([out.report.paperFills, out.report.crosses.unchecked, out.failures], [600, 6, []]);
+  await db.collection('trades').insertOne(unchecked(16));
+  out = await run();
+  assert.deepEqual([out.report.paperFills, out.report.crosses.unchecked, out.failures], [601, 7, ['unchecked_fills']]);
+});
+
+test('the run counts the hours paper bands were live, not the time elapsed; bands live together count once', async () => {
+  await seed();
+  await db.collection('bands').updateMany({}, { $set: { removedAt: at(T0 + HOUR) } });
+  let lines = [];
+  let out = await runBandsCheck({ db, nowMs: NOW, print: (l) => lines.push(l) });
+  assert.deepEqual(out.failures, ['too_short']);
+  assert.match(lines[0], /^bands:check FAIL over 1\.0 h of paper swaps with paper bands live \(80\.0 h elapsed from the first landed post to the last paper trade; at least 72 h\)$/);
+  await db.collection('bands').updateOne({ id: 74 }, { $set: { liveAt: at(T0 + 3), removedAt: at(T0 + 36 * HOUR) } });
+  // Before the run counts for nothing: #70 was live from 20 h before the first landed post.
+  await db.collection('bands').updateOne({ id: 70 }, { $set: { liveAt: at(T0 - 20 * HOUR), removedAt: at(T0 + 36 * HOUR) } });
+  await db.collection('bands').updateOne({ id: 69 }, { $set: { liveAt: at(T0 + 40 * HOUR), removedAt: at(T0 + 75 * HOUR) } });
+  lines = [];
+  out = await runBandsCheck({ db, nowMs: NOW, print: (l) => lines.push(l) });
+  assert.deepEqual(out.failures, ['too_short']);
+  assert.match(lines[0], /^bands:check FAIL over 71\.0 h /);
+  await db.collection('bands').updateOne({ id: 69 }, { $set: { removedAt: at(T0 + 77 * HOUR) } });
+  out = await run();
+  assert.deepEqual(out.failures, []);
+  assert.equal(out.report.bandHours.toFixed(2), '73.00');
+  assert.ok(out.report.hours > 79.9);
+});
+
+test('a landing time that is not a number fails the run, and posts landed with no paper row fail reconcile', async () => {
+  await seed();
+  await db.collection('band_posts').updateOne({ id: 1 }, { $set: { landsAt: 'soon' } });
+  assert.ok((await run()).failures.includes('too_short'));
+  await db.collection('band_posts').updateOne({ id: 1 }, { $set: { landsAt: T0 + 3 } });
+  await db.collection('portfolio').deleteMany({});
+  const out = await run();
+  assert.deepEqual(out.failures, ['reconcile']);
+  assert.equal(out.report.movesUndocumented, null);
+});
+
+test('removal history: a removal that landed more than 60 s past its landing time fails, and so does a self-cross whose bands went more than 300 s + the paper latency after it', async () => {
+  await seed();
+  await db.collection('band_posts').updateOne({ id: 3 }, { $set: { resolvedAt: at(T0 + 79 * HOUR + 3 + 60) } });
+  assert.deepEqual((await run()).failures, []);
+  await db.collection('band_posts').updateOne({ id: 3 }, { $set: { resolvedAt: at(T0 + 79 * HOUR + 3 + 61) } });
+  assert.deepEqual((await run()).failures, ['removal_stuck']);
+  await db.collection('band_posts').updateOne({ id: 3 }, { $set: { resolvedAt: at(T0 + 79 * HOUR + 10) } });
+
+  // Marked at T0 + 7201: band #74 removed 303 s later is in time, 304 s is late.
+  await db.collection('trades').insertOne({ id: 3, mode: 'paper', status: 'filled', side: 'sell', blockTime: T0 + 7200, startSqrtPriceX96: s(105500), endSqrtPriceX96: s(105700), selfCross: { bandIds: [74], at: at(T0 + 7201) } });
+  await db.collection('bands').updateOne({ id: 74 }, { $set: { status: 'removed', removedAt: at(T0 + 7201 + 303) } });
+  assert.deepEqual((await run()).failures, []);
+  await db.collection('bands').updateOne({ id: 74 }, { $set: { removedAt: at(T0 + 7201 + 304) } });
+  const lines = [];
+  const out = await runBandsCheck({ db, nowMs: NOW, print: (l) => lines.push(l) });
+  assert.deepEqual(out.failures, ['removal_late']);
+  assert.ok(lines.some((l) => l.startsWith("FAIL removal_late: paper trade #3's self-cross at")), lines.join('\n'));
+});
+
+test('the band_moves rows are read before the paper row, so a move booked meanwhile can only show as undocumented', async () => {
+  await seed();
+  const order = [];
+  const spied = dbWithMethods(db, ['band_moves', 'portfolio'], (prop, call) => {
+    if (prop === 'find') {
+      return (...args) => {
+        const cursor = call(...args);
+        const toArray = cursor.toArray.bind(cursor);
+        cursor.toArray = async () => { const rows = await toArray(); order.push('band_moves read'); return rows; };
+        return cursor;
+      };
+    }
+    if (prop === 'findOne') return (...args) => { order.push('portfolio asked'); return call(...args); };
+    return null;
+  });
+  await runBandsCheck({ db: spied, nowMs: NOW, print: () => {} });
+  assert.deepEqual(order, ['band_moves read', 'portfolio asked']);
 });
