@@ -732,3 +732,58 @@ test('cannot_plan and nothing_provable warn once, then at most every 5 min; a ne
   assert.equal((await at(NOW + 302_000, { read: read() })).reason, 'nothing_provable');
   assert.equal(warns(/cannot be proven/), 3);
 });
+
+// --- Task 14 fix round 1 (Minor 1): a liftable removal never hides a stronger one ---
+
+{
+  const { applyCommands } = require('../agent/commands');
+  const { insertCommand } = require('../db/commands');
+  const OP = 'ab12cd34';
+
+  // The review's mask.js, end to end: bands_off is due behind the placement in flight; the market
+  // goes unknown in that window; a bands_on follows; the market recovers before the placement lands.
+  test('a market-state removal behind a due bands_off is kept in removeDue in its place, so a bands_on cannot drop it: the ladder is removed once it lands (Task 14 fix round 1, Minor 1)', async () => {
+    await getState(db, config);
+    await savePortfolio(db, 'paper', paperRow());
+    const rt = createBandRuntime({ config, db, readRpc: rpc, now: () => NOW, log: quietLog() });
+    await rt.init(pool, { v1Table: STATE_TABLE });
+    const tick = async (nowMs, o = {}) => rt.step({ state: await getState(db, config), swapMode: 'paper', m: m({ portfolio: await getPortfolio(db, 'paper'), ...o }), nowMs, blocked: false, lockOrStop });
+    const command = async (nowMs, type, body) => {
+      await insertCommand(db, { type, body, by: OP });
+      const [c] = await applyCommands({ db, config, nowMs, bandRemoval: (reason) => rt.removeNow({ reason, nowMs }) });
+      return c.result;
+    };
+    assert.equal((await tick(NOW)).action, 'place');
+    const placed = (await repo.bandsOfMode(db, 'paper', COUNTED)).map((b) => b.id);
+    assert.deepEqual(await command(NOW + 1000, 'bands_off', { reason: 'thin' }), { removal: 'due' });
+    const waiting = await tick(NOW + 2000, { effective: { ...calm, state: 'unknown' } });
+    assert.deepEqual([waiting.action, waiting.reason], ['none', 'removal_waits_for_post']);
+    const due = (await getState(db, config)).bands.removeDue;
+    assert.deepEqual([due.reason, due.returnCapital, due.alertedAt.getTime()], ['state_unknown', false, NOW + 2000], 'the stronger removal is kept, and alerted');
+    assert.deepEqual(await command(NOW + 3000, 'bands_on', {}), { cleared: ['bands_off'] });
+    assert.equal((await getState(db, config)).bands.removeDue.reason, 'state_unknown', 'bands_on does not lift a market-state removal');
+    // Step 9 lands the placement; the market is calm again.
+    const landed = await rt.valueBook({
+      mode: 'paper', read: read({ blockNumber: 105, blockTime: T + 5, baseFeePerGas: 10n ** 9n }), portfolio: await getPortfolio(db, 'paper'),
+      state: await getState(db, config), nowMs: NOW + 5000, ingestCursor: 105,
+    });
+    await savePortfolio(db, 'paper', landed.portfolio);
+    await landed.commit();
+    const out = await tick(NOW + 6000, { read: read({ blockNumber: 106, blockTime: T + 6 }) });
+    assert.deepEqual([out.action, out.reason], ['remove_all', 'state_unknown']);
+    assert.deepEqual((await repo.pendingPost(db, 'paper')).bandsOut, placed);
+  });
+
+  test('a stronger removal behind a liftable one is kept even while a removal post is in flight, with no alert (Plan ruling 29)', async () => {
+    await getState(db, config);
+    await repo.insertPost(db, { id: 9, mode: 'paper', purpose: 'remove', status: 'pending', bandsIn: [], bandsOut: [5], landsAt: T + 3 });
+    await patchState(db, { 'bands.hold': { reason: 'bands_remove_all', at: new Date(NOW), by: 'operator' }, 'bands.removeDue': { reason: 'bands_remove_all', at: new Date(NOW), alertedAt: null, returnCapital: false } });
+    const out = await run({ m: m({ effective: { ...calm, state: 'manipulated' } }) });
+    assert.deepEqual([out.action, out.reason], ['none', 'removal_in_flight']);
+    assert.deepEqual((await getState(db, config)).bands.removeDue, { reason: 'state_manipulated', at: new Date(NOW), alertedAt: null, returnCapital: false });
+    assert.deepEqual(await events('band_post_failed'), []);
+    const again = await run({ m: m({ effective: { ...calm, state: 'manipulated' } }) });
+    assert.equal(again.reason, 'removal_in_flight');
+    assert.equal((await getState(db, config)).bands.removeDue.reason, 'state_manipulated');
+  });
+}

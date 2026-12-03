@@ -61,6 +61,38 @@ function removalTrigger({ state, band = {}, limits, effective, nowMs }) {
   return null;
 }
 
+// The removals bands_on lifts (Task 14 amendment): bands_off's, and those of the holds it clears
+// (bands_remove_all, a self-cross; 'hold' for a hold with no reason, as removalTrigger names it).
+// Their standing cause, the switch off or a hold, is itself a removal trigger, and bands_on ends it.
+// Every other removal (a pause's, a kill's, a market state's, an unvalued book's, a cap of 0, an
+// unusable pool's) is not bands_on's to drop. A removal with no reason is not lifted.
+const LIFTED_BY_BANDS_ON = Object.freeze(['bands_off', 'bands_remove_all', 'self_cross', 'hold']);
+const liftedByBandsOn = (removal) => Boolean(removal) && LIFTED_BY_BANDS_ON.includes(removal.reason);
+
+// A removal due (spec §A9): why, when, and whether the capital goes back once nothing is counted.
+const removalDue = (reason, at, returnCapital) => ({ reason, at, alertedAt: null, returnCapital });
+
+// What a writer of a removal (an operator command, a self-cross) writes to removeDue: its own, unless
+// one bands_on cannot lift is already due. That one stays (it removes every band too), so a bands_on
+// after this one cannot drop it along with this one's. → a state patch.
+function removalPatch(state, reason, at, returnCapital) {
+  const { removeDue } = bandsStateOf(state);
+  if (removeDue && !liftedByBandsOn(removeDue)) return {};
+  return { 'bands.removeDue': removalDue(reason, at, returnCapital) };
+}
+
+// The removal in force (spec §A9): removalTrigger's, except that a due removal bands_on lifts never
+// hides a stronger trigger in force behind it (a kill, a loss-limit pause, the market state, an
+// unvalued book): that one is answered instead, for the band step to keep in removeDue in its place,
+// where a bands_on cannot drop it (Task 14 fix round 1). Takes removalTrigger's arguments.
+function removalInForce(args) {
+  const first = removalTrigger(args);
+  const s = args.state || {};
+  if (!liftedByBandsOn(bandsStateOf(s).removeDue)) return first;
+  const behind = removalTrigger({ ...args, state: { ...s, bands: { ...(s.bands || {}), removeDue: null } } });
+  return behind && !liftedByBandsOn(behind) ? behind : first;
+}
+
 // What holds the bands as they are, with no placement or re-centre (spec §A9): an operator, barred or
 // Claude pause, Claude's pause_minutes, a due rollback, no valued read, an unvaluable book, or a live
 // trade or trading-wallet send not yet settled (review I1).
@@ -79,5 +111,5 @@ function bandHolds({ state, nowMs, effective, hasValuation, unvalued, tradePendi
 
 module.exports = {
   BAND_STATUSES, COUNTED, IN_POOL, POST_STATUSES, BANDS_DEFAULT, UNVALUED_ALERT_MS, UNVALUED_REMOVE_MS, UNVALUED_REPEAT_MS, REMOVAL_ALERT_MS,
-  canMoveBand, bandsStateOf, bandModeOf, removalTrigger, bandHolds,
+  LIFTED_BY_BANDS_ON, canMoveBand, bandsStateOf, bandModeOf, removalTrigger, removalInForce, liftedByBandsOn, removalDue, removalPatch, bandHolds,
 };

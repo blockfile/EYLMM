@@ -6,7 +6,7 @@ const { latestSnapshot } = require('../db/market');
 const { getPortfolio } = require('../db/portfolio');
 const { setVersionStatus } = require('../strategy/versions');
 const { limitBounds, limitKindError, clampLimits, isPlainObject } = require('../risk/limits');
-const { STRATEGY_TYPES, LEARNER_TYPES, reasonError, rawOf, refuse, actor, rebaselineExpired, commandIdsOf } = require('./commandShared');
+const { STRATEGY_TYPES, LEARNER_TYPES, bad, onlyKeys, reasonError, rawOf, refuse, actor, rebaselineExpired, commandIdsOf } = require('./commandShared');
 const { replayOf, keepRollbackDue, planStrategy, rollbackTargetOf, strategyContext } = require('./strategyCommands');
 const { settleRefusal, settleContext, settleOutcome } = require('./settleCommands');
 const { BAND_TYPES, validateBandCommand, planBandCommand, removalPatch } = require('./bandCommands');
@@ -56,9 +56,7 @@ function corruptLimitsPause(keys, at) {
   return { reason: `stored runtime limits not valid: ${keys.join(', ')}; trading is paused until a limits command sets them`, at, until: null };
 }
 
-const bad = (message) => ({ ok: false, status: 400, code: 'bad_request', message });
 const notAllowed = (message) => ({ ok: false, status: 409, code: 'not_allowed_by_env', message });
-const onlyKeys = (body, keys) => Object.keys(body).find((k) => !keys.includes(k));
 const isVersionId = (x) => typeof x === 'string' && VERSION_ID.test(x);
 const needVersionId = (key) => bad(`${key}: a version id like "v1.3" is required`);
 

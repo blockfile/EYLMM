@@ -69,3 +69,36 @@ test('a stored bands.on cannot override the switch; a removal check survives a m
   assert.equal(S.removalTrigger({ state: { bands: { hold: {} } }, band: { mode: 'off', why: 'hold' }, limits: {}, effective: null, nowMs: NOW }).reason, 'hold');
   assert.equal(S.removalTrigger({ state: {}, limits: {}, effective: null, nowMs: NOW }), null);
 });
+
+// Task 14 fix round 1 (Minor 1): a due removal bands_on lifts (bands_off's, a hold's) must not hide
+// a stronger trigger in force behind it, or a bands_on would drop that one with it.
+test('removalInForce: a due removal bands_on lifts never hides a stronger trigger behind it; one bands_on cannot lift is answered first, as removalTrigger does', () => {
+  const t = (state, o = {}) => S.removalInForce({ state, band: { mode: 'off', why: 'bands_off' }, limits: { bandsMaxPct: 40 }, effective: { state: 'calm' }, nowMs: NOW, ...o });
+  const offDue = { switches: { bands: false }, bands: { removeDue: { reason: 'bands_off', returnCapital: true } } };
+  assert.deepEqual(t(offDue), { reason: 'bands_off', returnCapital: true }, 'nothing stronger: the due one');
+  assert.deepEqual(t(offDue, { effective: { state: 'unknown' } }), { reason: 'state_unknown', returnCapital: false });
+  assert.deepEqual(t({ ...offDue, kill: { reason: 'x' } }), { reason: 'kill', returnCapital: false });
+  assert.deepEqual(t({ ...offDue, pauses: { daily_loss: { until: later(1000) } } }), { reason: 'daily_loss', returnCapital: false });
+  assert.deepEqual(t({ ...offDue, bands: { ...offDue.bands, unvaluedSince: new Date(NOW - 600_000) } }), { reason: 'book_unvalued', returnCapital: false });
+  const crossDue = { bands: { hold: { reason: 'self_cross' }, removeDue: { reason: 'self_cross', returnCapital: false } } };
+  assert.deepEqual(t(crossDue, { band: { mode: 'off', why: 'hold' }, effective: { state: 'manipulated' } }), { reason: 'state_manipulated', returnCapital: false });
+  assert.deepEqual(t(crossDue, { band: { mode: 'off', why: 'hold' } }), { reason: 'self_cross', returnCapital: false }, 'the hold behind it is the same removal');
+  assert.deepEqual(t({ ...crossDue, switches: { bands: false } }), { reason: 'self_cross', returnCapital: false }, 'only a stronger one takes its place: bands_off behind it is lifted too');
+  const pauseDue = { bands: { removeDue: { reason: 'operator_pause', returnCapital: false } } };
+  assert.deepEqual(t(pauseDue, { band: { mode: 'paper', why: null }, effective: { state: 'unknown' } }), { reason: 'operator_pause', returnCapital: false });
+  assert.equal(t({}, { band: { mode: 'paper', why: null } }), null);
+  assert.deepEqual(t({}, { band: { mode: 'paper', why: null }, effective: { state: 'unknown' } }), { reason: 'state_unknown', returnCapital: false });
+});
+
+test('removalPatch: a writer of a removal never replaces one bands_on cannot lift; it replaces one bands_on lifts, or writes its own', () => {
+  const at = new Date(NOW);
+  const own = { 'bands.removeDue': { reason: 'self_cross', at, alertedAt: null, returnCapital: false } };
+  assert.deepEqual([...S.LIFTED_BY_BANDS_ON], ['bands_off', 'bands_remove_all', 'self_cross', 'hold']);
+  assert.deepEqual(S.removalPatch({}, 'self_cross', at, false), own);
+  assert.deepEqual(S.removalPatch({ bands: { removeDue: { reason: 'bands_off', returnCapital: true } } }, 'self_cross', at, false), own);
+  for (const reason of ['operator_pause', 'kill', 'state_unknown', 'max_pct_zero']) {
+    assert.deepEqual(S.removalPatch({ bands: { removeDue: { reason } } }, 'self_cross', at, false), {}, reason);
+  }
+  assert.deepEqual(S.removalPatch({ bands: { removeDue: { at } } }, 'bands_off', at, true), {}, 'a removal with no reason is not lifted: it stays');
+  assert.deepEqual(S.removalDue('bands_off', at, true), { reason: 'bands_off', at, alertedAt: null, returnCapital: true });
+});

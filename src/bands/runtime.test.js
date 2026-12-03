@@ -219,3 +219,31 @@ test('init takes its options as optional (review Minor 8)', async () => {
     assert.deepEqual(ev, { mode: 'live', tradeId: null, txHash: ours.txHash, startTick: 105500, endTick: 105700, bandIds: [75] });
   });
 }
+
+// Task 14 fix round 1 (Minor 1): a self-cross writes its removal through removalPatch, so it never
+// replaces a removal bands_on cannot lift (a later bands_on would drop it with the self-cross's).
+{
+  const { sqrtAtTick: at } = require('../market/v4math');
+  const { insertTrade } = require('../db/trades');
+  const { getState, patchState } = require('../db/state');
+  const D = 1_800_000_000;
+  const bid = { id: 74, mode: 'paper', status: 'live', side: 'bid', tickLower: 105600, tickUpper: 105800, liquidity: '1', liveAt: new Date((D - 10) * 1000), removedAt: null };
+  const crossing = () => insertTrade(db, { mode: 'paper', status: 'filled', side: 'sell', blockTime: D, txHash: null, startSqrtPriceX96: at(105500).toString(), endSqrtPriceX96: at(105700).toString() });
+
+  test('a self-cross holds the bands but keeps a removal due that bands_on cannot lift; it replaces one bands_on lifts', async () => {
+    const rt = make();
+    await rt.init(poolInfoFixture(), { v1Table: STATE_TABLE });
+    await getState(db, config);
+    await insertBands(db, [bid]);
+    const pauseDue = { reason: 'operator_pause', at: new Date(D * 1000 - 5000), alertedAt: null, returnCapital: false };
+    await patchState(db, { 'bands.removeDue': pauseDue });
+    assert.deepEqual(await rt.detectFill({ mode: 'paper', trade: await crossing(), nowMs: D * 1000 }), { crossed: [74] });
+    let st = await getState(db, config);
+    assert.deepEqual([st.bands.hold.reason, st.bands.removeDue], ['self_cross', pauseDue]);
+
+    await patchState(db, { 'bands.removeDue': { reason: 'bands_off', at: new Date(D * 1000 - 5000), alertedAt: null, returnCapital: true } });
+    assert.deepEqual(await rt.detectFill({ mode: 'paper', trade: await crossing(), nowMs: D * 1000 }), { crossed: [74] });
+    st = await getState(db, config);
+    assert.deepEqual(st.bands.removeDue, { reason: 'self_cross', at: new Date(D * 1000), alertedAt: null, returnCapital: false });
+  });
+}

@@ -1,11 +1,17 @@
 'use strict';
 
 // What the command planners share (commands.js, strategyCommands.js, settleCommands.js,
-// bandCommands.js): the command types, a reason, a raw amount, a refusal, and who sent a command.
+// bandCommands.js): the command types, a bad request, the fields a body may have, a reason, a raw
+// amount, a refusal, and who sent a command.
 
 // The commands the agent applies with the version documents, and the one it leaves to the learner.
 const STRATEGY_TYPES = ['strategy_shadow', 'strategy_propose', 'strategy_activate', 'strategy_reject', 'strategy_probation_pass', 'strategy_rollback'];
 const LEARNER_TYPES = ['learning_run'];
+
+// A body the server answers 400 at once (validateCommand's answer), and the first of a body's fields
+// that is not among `keys` (undefined when there is none).
+const bad = (message) => ({ ok: false, status: 400, code: 'bad_request', message });
+const onlyKeys = (body, keys) => Object.keys(body).find((k) => !keys.includes(k));
 
 const REASON_MAX = 200;
 // A reason: a non-empty string of at most REASON_MAX characters once trimmed (the length checked is
@@ -45,4 +51,4 @@ function rebaselineExpired(flag, nowMs) {
 // The resume commands a flag stands for: `commandIds`, or the old single `commandId`.
 const commandIdsOf = (flag) => (Array.isArray(flag.commandIds) ? flag.commandIds : [flag.commandId]);
 
-module.exports = { STRATEGY_TYPES, LEARNER_TYPES, REASON_MAX, REBASELINE_MAX_AGE_MS, reasonError, rawOf, refuse, actor, rebaselineExpired, commandIdsOf, rollbackDueOf };
+module.exports = { STRATEGY_TYPES, LEARNER_TYPES, REASON_MAX, REBASELINE_MAX_AGE_MS, bad, onlyKeys, reasonError, rawOf, refuse, actor, rebaselineExpired, commandIdsOf, rollbackDueOf };

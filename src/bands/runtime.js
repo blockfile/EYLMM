@@ -1,6 +1,6 @@
 'use strict';
 const repo = require('../db/bands');
-const { patchState } = require('../db/state');
+const { getState, patchState } = require('../db/state');
 const { emitEvent } = require('../db/events');
 const { swapAtOrBefore } = require('../db/swaps');
 const { markSelfCross, markCrossChecked, uncheckedFills } = require('../db/trades');
@@ -8,6 +8,7 @@ const { tickAtSqrt } = require('../market/v4math');
 const { crossedBands } = require('./selfCross');
 const { createBookValuer } = require('./valueBook');
 const { createBandStep } = require('./step');
+const { removalPatch } = require('./state');
 
 // The band runtime (stage 3 spec §A1.3, §A6): what the tick calls. It reads no key and builds no
 // send context. Part B's live work goes through `live`; Part A's is createLiveStub().
@@ -51,12 +52,15 @@ function createBandRuntime({ config, db, readRpc, now, log, live = createLiveStu
 
   // A self-cross (spec §A5.8): every band of the mode removed (removeDue) and held until bands_on, the
   // trade marked, the event. The hold and the removal are written first: a trade that cannot be
-  // marked (a failed write) must not cost them, since the fill is never checked again.
+  // marked (a failed write) must not cost them, since the fill is never checked again. The removal
+  // never takes the place of a due one bands_on cannot lift (removalPatch, Task 14 fix round 1): that
+  // one removes every band too, and a bands_on would drop it with the self-cross's.
   async function selfCross({ mode, tradeId, txHash, start, end, bandIds, nowMs }) {
     const at = new Date(nowMs);
+    const state = await getState(db, config);
     await patchState(db, {
       'bands.hold': { reason: 'self_cross', at, by: 'agent' },
-      'bands.removeDue': { reason: 'self_cross', at, alertedAt: null, returnCapital: false },
+      ...removalPatch(state, 'self_cross', at, false),
     });
     if (tradeId !== null) await markSelfCross(db, tradeId, { bandIds, at });
     await emitEvent(db, 'band_self_cross', { mode, tradeId, txHash: txHash ?? null, startTick: tickAtSqrt(BigInt(start)), endTick: tickAtSqrt(BigInt(end)), bandIds });

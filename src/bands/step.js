@@ -16,7 +16,7 @@ const { openingTickOf, planLadder, bandBudget, bandSides, decideBands, SIZE_MARG
 const { paperPost } = require('./paper');
 const { returnedOf } = require('./valueBook');
 const { poolCheck, lpStageName } = require('./settings');
-const { bandsStateOf, bandModeOf, removalTrigger, bandHolds, COUNTED, IN_POOL, REMOVAL_ALERT_MS } = require('./state');
+const { bandsStateOf, bandModeOf, removalInForce, removalDue, bandHolds, COUNTED, IN_POOL, REMOVAL_ALERT_MS } = require('./state');
 
 // Step 12a (stage 3 spec §A6): the band step. In order: a removal (even with no read), holds, a post
 // in flight, then place or re-centre with any move in first; at most one post a tick. While swaps
@@ -324,16 +324,24 @@ function createBandStep({ config, db, readRpc, now, log }) {
       await writeSummary({ band, read, counted: [], inFlight: null, nowMs });
       return { moved: false, action: closed ? 'closed' : 'none', reason: 'live_swaps' };
     }
-    const bs = bandsStateOf(state);
+    let bs = bandsStateOf(state);
     const limits = runtimeLimitsOf(state);
     const counted = await repo.bandsOfMode(db, MODE, COUNTED);
     const inFlight = await repo.pendingPost(db, MODE);
     const effective = m ? m.effective : null;
-    const removal = removalTrigger({ state, band, limits, effective, nowMs });
+    const removal = removalInForce({ state, band, limits, effective, nowMs });
     const holds = bandHolds({ state, nowMs, effective, hasValuation: Boolean(m && m.val), unvalued: Boolean(bs.unvaluedSince), tradePending: await tradePending(blocked) });
     await writeSummary({ band, read, counted, inFlight, nowMs });
     const killed = Boolean(state && state.kill);
     const portfolio = strip(m && m.portfolio ? m.portfolio : await getPortfolio(db, MODE));
+    // A stronger removal in force behind a due one bands_on lifts (the market state behind bands_off's,
+    // say) takes its place in removeDue at once, where a bands_on cannot drop it, whatever this step
+    // goes on to do (Task 14 fix round 1). It alerts as any removal waiting for a post does.
+    if (removal && bs.removeDue && removal.reason !== bs.removeDue.reason) {
+      const due = removalDue(removal.reason, new Date(nowMs), Boolean(removal.returnCapital));
+      await patchState(db, { 'bands.removeDue': due });
+      bs = { ...bs, removeDue: due };
+    }
 
     // A removal waiting for its own removal post raises no alert (Plan ruling 29).
     if (removal && inFlight && inFlight.purpose === 'remove') return { moved: false, action: 'none', reason: 'removal_in_flight' };

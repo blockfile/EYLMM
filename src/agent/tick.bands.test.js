@@ -547,6 +547,25 @@ test('a pause with removeBands removes the ladder at step 1 and keeps it removed
   assert.equal(await db.collection('band_posts').countDocuments({ purpose: 'place' }), 1, 'the pause holds placement');
 });
 
+// Spec §A9 (Task 14 fix round 1, Minor 2): bandsMaxPct set to 0 is a removal that returns the
+// capital, as bands_off is.
+test('a limits command setting bandsMaxPct to 0 removes the landed ladder (max_pct_zero) and returns the capital', async () => {
+  const a = await bandAgent();
+  await landedLadder(a);
+  await insertCommand(db, { type: 'limits', body: { bandsMaxPct: 0 }, by: OPERATOR });
+  await a.tick();
+  const [cmd] = await commandsById();
+  assert.deepEqual([cmd.type, cmd.status, cmd.result.limits.bandsMaxPct], ['limits', 'applied', 0]);
+  const removal = await db.collection('band_posts').findOne({ purpose: 'remove' });
+  assert.equal(removal && removal.reason, 'max_pct_zero', 'the removal is posted on the same tick');
+  await a.tick(); // the removal lands
+  await a.tick(); // nothing counted: the capital goes back
+  assert.equal(await db.collection('bands').countDocuments({ mode: 'paper', status: 'removed' }), 6);
+  const back = bandsOf(await getPortfolio(db, 'paper'));
+  assert.ok(BigInt(back.movedOutQuoteRaw) > 0n && BigInt(back.movedOutTokenRaw) > 0n, 'a cap of 0 returned the capital');
+  assert.equal(await db.collection('band_posts').countDocuments({ purpose: 'place' }), 1, 'nothing is placed again at 0');
+});
+
 // Spec §A10.4: commands queued while the agent was down apply at start, before recovery; a removal
 // among them is posted there through the same hook, not left for the first tick's band step.
 test('start() posts an operator removal queued while the agent was down (removal: posted)', async () => {
