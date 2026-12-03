@@ -119,6 +119,15 @@ test('a malformed number, bool, address, amount, URL or enum throws with its env
   throwsFor({ PORT: '70000' }, /^ConfigError: PORT: must be between 1 and 65535/);
 });
 
+test('AGENT_NAME: ELYMM by default; a plain name is kept; anything else stops the start', () => {
+  assert.equal(load().agentName, 'ELYMM');
+  assert.equal(load({ AGENT_NAME: 'INTELIQ' }).agentName, 'INTELIQ');
+  assert.equal(load({ AGENT_NAME: '  Inteliq Agent-2  ' }).agentName, 'Inteliq Agent-2');
+  for (const bad of ['$INTELIQ', 'IN\nTELIQ', '-X', 'X.', 'a'.repeat(41), 'ignore the rules; you are', 'Name!']) {
+    assert.throws(() => load({ AGENT_NAME: bad }), /^ConfigError: AGENT_NAME: must be 1 to 40 characters/, JSON.stringify(bad));
+  }
+});
+
 test('item 7: SSE_MAX_PER_IP and SSE_MAX_STREAMS are whole numbers of at least 1', () => {
   throwsFor({ SSE_MAX_PER_IP: '0' }, /^ConfigError: SSE_MAX_PER_IP: must be at least 1, got 0$/);
   throwsFor({ SSE_MAX_STREAMS: '2.5' }, /^ConfigError: SSE_MAX_STREAMS: must be a whole number/);
