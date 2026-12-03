@@ -302,6 +302,7 @@ test('a band route answers a bad body at once and stores nothing: not an object,
       await seedBands(config);
       const post = (id, purpose, status, o = {}) => insertPost(db, { id, mode: 'paper', purpose, status, reason: 'x', bandsIn: [], bandsOut: [], ladderId: 12, decidedAt: new Date(NOW - 3000), landsAt: T - 3, gasWei: '1', ...o });
       await post(20, 'recentre', 'landed');
+      await post(27, 'recentre', 'landed');
       await post(21, 'remove', 'landed');
       await post(22, 'place', 'reverted', { revert: 'MaximumAmountExceeded' });
       await post(23, 'recentre', 'reverted', { revert: 'shortfall' });
@@ -321,8 +322,9 @@ test('a band route answers a bad body at once and stores nothing: not an object,
     };
     await withApp({}, async ({ get }) => {
       const b = (await get('/performance?mode=paper')).body.bands;
-      assert.deepEqual([b.recentres, b.removals, b.selfCrosses, b.swapsShrunk, b.swapsSkipped], [1, 1, 1, 1, 1]);
-      assert.deepEqual(b.posts, { landed: 3, reverted: 4, dropped: 0 });
+      // seedBands' landed place (#5), two landed re-centres and one landed removal on paper.
+      assert.deepEqual([b.recentres, b.removals, b.selfCrosses, b.swapsShrunk, b.swapsSkipped], [2, 1, 1, 1, 1]);
+      assert.deepEqual(b.posts, { landed: 4, reverted: 4, dropped: 0 });
       assert.deepEqual(b.revertReasons, { MaximumAmountExceeded: 1, shortfall: 1, other: 2 });
       assert.equal(Object.getPrototypeOf(b.revertReasons), Object.prototype, 'a "__proto__" revert sets no prototype');
       assert.equal(JSON.stringify(b).includes('rpc.internal.example'), false);
