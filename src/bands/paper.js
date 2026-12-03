@@ -124,20 +124,21 @@ function swapFees({ swap, prev, bands, seedLiquidity, poolInfo }) {
 // liquidity. A move the seed cannot hold runs to v4's price limit in the swap's direction, as the
 // guard counts it. Throws when the read has no price (with its LP fee). src/exec/paper.js's
 // paperFill gets this from the agent: the learner loads that file and must load no band code.
-// → { startSqrtPriceX96, endSqrtPriceX96 }, decimal strings.
+// → { startSqrtPriceX96, endSqrtPriceX96 }, decimal strings; with no end, `why` there is none (the
+// fill's pathError, final review T8).
+const NO_SEED = 'the read has no seed liquidity';
 function fillPath({ read, proposal, poolInfo }) {
   const start = sqrtOrNull(read && read.sqrtPriceX96);
   if (start === null) throw new Error('fillPath: the read has no price');
-  let end = null;
-  if (typeof read.seedLiquidity === 'bigint' && read.seedLiquidity > 0n) {
-    try {
-      end = postTradeTick({ proposal, read, poolInfo }).sqrtPriceX96;
-    } catch (err) {
-      if (!err.refused) throw err;
-      end = directionOf(proposal, poolInfo) > 0 ? MAX_SQRT_PRICE - 1n : MIN_SQRT_PRICE;
-    }
+  if (!(typeof read.seedLiquidity === 'bigint' && read.seedLiquidity > 0n)) return { startSqrtPriceX96: start.toString(), endSqrtPriceX96: null, why: NO_SEED };
+  let end;
+  try {
+    end = postTradeTick({ proposal, read, poolInfo }).sqrtPriceX96;
+  } catch (err) {
+    if (!err.refused) throw err;
+    end = directionOf(proposal, poolInfo) > 0 ? MAX_SQRT_PRICE - 1n : MIN_SQRT_PRICE;
   }
-  return { startSqrtPriceX96: start.toString(), endSqrtPriceX96: end === null ? null : end.toString() };
+  return { startSqrtPriceX96: start.toString(), endSqrtPriceX96: end.toString() };
 }
 
 module.exports = { PAPER_GAS, paperPostGas, revertedMints, paperPost, landingPrice, landPaperPost, swapFees, fillPath };

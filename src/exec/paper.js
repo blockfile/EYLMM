@@ -58,7 +58,9 @@ function pathErrorOf(stage, err) {
 // pool at the landing block, and `fillPath` (src/bands/paper.js's, passed in by the agent: the
 // learner's replay loads this file and must load no band code) computes the path from that read.
 // Both fields null when either fails, with the reason in `pathError` ('read: …' or 'path: …') so a
-// systematic cause shows: the fill stands, and bands:check counts it unchecked.
+// systematic cause shows: the fill stands, and bands:check counts it unchecked. A path with no end
+// (a read with no seed liquidity) keeps its start, and fillPath's `why` as its pathError (final
+// review T8).
 async function pathAt({ readPathAt, fillPath }, blockNumber, proposal, poolInfo) {
   const none = (stage, err) => ({ startSqrtPriceX96: null, endSqrtPriceX96: null, pathError: pathErrorOf(stage, err) });
   let read;
@@ -69,7 +71,10 @@ async function pathAt({ readPathAt, fillPath }, blockNumber, proposal, poolInfo)
   }
   try {
     const path = fillPath({ read, proposal, poolInfo });
-    return { startSqrtPriceX96: path.startSqrtPriceX96 ?? null, endSqrtPriceX96: path.endSqrtPriceX96 ?? null, pathError: null };
+    const start = path.startSqrtPriceX96 ?? null;
+    const end = path.endSqrtPriceX96 ?? null;
+    const pathError = start === null || end === null ? pathErrorOf('path', path.why || 'the path has no end') : null;
+    return { startSqrtPriceX96: start, endSqrtPriceX96: end, pathError };
   } catch (err) {
     return none('path', err);
   }

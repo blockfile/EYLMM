@@ -267,4 +267,12 @@ test('the quote is read at the landing block, whichever block that is', async ()
     const odd = await fillWith(rpc, { readPathAt: async () => { throw 'not an Error'; }, fillPath }); // eslint-disable-line no-throw-literal
     assert.equal(odd.pathError, 'read: not an Error');
   });
+
+  test('a path with a start but no end, from a read with no seed liquidity, records why in pathError (final review, T8)', async () => {
+    const { rpc } = routerRpc({ quote: () => 996n * E18, estimateGas: () => '0x30d40' });
+    for (const seedLiquidity of [0n, undefined]) {
+      const unseeded = await fillWith(rpc, { readPathAt: async () => ({ sqrtPriceX96: sqrtAtTick(105004), seedLiquidity, lpFee: 0 }), fillPath });
+      assert.deepEqual([unseeded.startSqrtPriceX96, unseeded.endSqrtPriceX96, unseeded.pathError], [sqrtAtTick(105004).toString(), null, 'path: the read has no seed liquidity'], `seed ${seedLiquidity}`);
+    }
+  });
 }

@@ -214,7 +214,7 @@ const BUY = { action: 'buy', amountInRaw: (5n * E18).toString(), feePips: 10000 
 test('fillPath: the read\'s price, moved by the fill\'s input through the seed\'s liquidity (spec §A5.8)', () => {
   assert.deepEqual(paper.fillPath({ read: READ, proposal: BUY, poolInfo: pool }), { startSqrtPriceX96: s(105004).toString(), endSqrtPriceX96: '15028325566912989927209486491620' });
   for (const seedLiquidity of [0n, undefined, 5]) {
-    assert.deepEqual(paper.fillPath({ read: { ...READ, seedLiquidity }, proposal: BUY, poolInfo: pool }), { startSqrtPriceX96: s(105004).toString(), endSqrtPriceX96: null }, `seed ${seedLiquidity}: no end`);
+    assert.deepEqual(paper.fillPath({ read: { ...READ, seedLiquidity }, proposal: BUY, poolInfo: pool }), { startSqrtPriceX96: s(105004).toString(), endSqrtPriceX96: null, why: 'the read has no seed liquidity' }, `seed ${seedLiquidity}: no end`);
   }
   for (const sqrtPriceX96 of [undefined, 0n, MAX_SQRT_PRICE]) {
     assert.throws(() => paper.fillPath({ read: { ...READ, sqrtPriceX96 }, proposal: BUY, poolInfo: pool }), /price/);

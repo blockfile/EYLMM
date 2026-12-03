@@ -320,4 +320,33 @@ test('init takes its options as optional (review Minor 8)', async () => {
     assert.equal(warned().length, 2, 'again after 5 min');
     assert.equal(await db.collection('events').countDocuments({ type: 'band_self_cross' }), 1);
   });
+
+  // Final review (T13): the trade's mark landed, then the band_self_cross event failed. The event is
+  // not sent again, so the next check logs an error naming the trade and its bands for the operator.
+  test('a fill marked a self-cross whose event was lost is logged as an error, naming the trade and its bands, when it is next checked (final review, T13)', async () => {
+    let armed = true;
+    const flaky = dbOverriding(db, 'events', 'insertOne', (call, args) => {
+      if (armed && args[0] && args[0].type === 'band_self_cross') {
+        armed = false;
+        return Promise.reject(new Error('injected: the event write failed'));
+      }
+      return call(...args);
+    });
+    const log = quietLog();
+    const rt = make({ db: flaky, log });
+    await rt.init(poolInfoFixture(), { v1Table: STATE_TABLE });
+    await getState(db, config);
+    await insertBands(db, [bid]);
+    const trade = await fill();
+    await assert.rejects(rt.detectFill({ mode: 'paper', trade, nowMs: D * 1000 }), /injected: the event write failed/);
+    assert.deepEqual((await db.collection('trades').findOne({ id: trade.id })).selfCross.bandIds, [74], 'the mark landed');
+    assert.equal(log.lines.filter((l) => l.level === 'error').length, 0, 'selfCross\'s own error log comes after the event');
+
+    assert.deepEqual(await rt.detectUnchecked({ mode: 'paper', nowMs: D * 1000 + 5000 }), { checked: 1, failed: 0 });
+    const errors = log.lines.filter((l) => l.level === 'error');
+    assert.equal(errors.length, 1, JSON.stringify(log.lines));
+    assert.match(errors[0].message, new RegExp(`trade #${trade.id}\\b.*#74`));
+    assert.equal((await db.collection('trades').findOne({ id: trade.id })).crossChecked, true);
+    assert.equal(await db.collection('events').countDocuments({ type: 'band_self_cross' }), 0, 'the event is not sent again');
+  });
 }

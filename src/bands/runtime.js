@@ -75,14 +75,20 @@ function createBandRuntime({ config, db, readRpc, now, log, live = createLiveStu
   // trade is marked crossChecked, so it is checked once (Task 13 fix round 1); a throw leaves it
   // for the next tick. A fill read back that already carries its `selfCross` was acted on: its
   // check mark is what failed, so it is only marked checked, and the hold, the removal and the
-  // event are not raised again (a bands_on given meanwhile stands; Task 13 fix round 2).
+  // event are not raised again (a bands_on given meanwhile stands; Task 13 fix round 2). What failed
+  // may have been its band_self_cross event, which is not sent again: so an error names the trade and
+  // its bands for the operator (final review, T13).
   async function detectFill({ mode, trade, nowMs }) {
     if (!trade || trade.status !== 'filled') return { crossed: [] };
     const checked = async (out) => {
       if (trade.id !== null && trade.id !== undefined) await markCrossChecked(db, trade.id);
       return out;
     };
-    if (trade.selfCross) return checked({ crossed: [...(trade.selfCross.bandIds || [])] });
+    if (trade.selfCross) {
+      const bandIds = [...(trade.selfCross.bandIds || [])];
+      log.error(`self-cross: ${mode} trade #${trade.id} was marked crossing own band(s) #${bandIds.join(', #')} on an earlier check that did not finish; every band was removed and held until bands_on then, and its band_self_cross event may not have gone out`);
+      return checked({ crossed: bandIds });
+    }
     if (!trade.startSqrtPriceX96 || !trade.endSqrtPriceX96) {
       log.warn(`trade #${trade.id} has no stored price path (${trade.pathError || 'no reason recorded'}), so it cannot be checked for a self-cross`);
       return checked({ crossed: [], unchecked: true });
