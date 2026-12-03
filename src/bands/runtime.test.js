@@ -247,3 +247,77 @@ test('init takes its options as optional (review Minor 8)', async () => {
     assert.deepEqual(st.bands.removeDue, { reason: 'self_cross', at: new Date(D * 1000), alertedAt: null, returnCapital: false });
   });
 }
+
+// Task 13 fix round 2: the step 2 check of stored fills (detectUnchecked).
+{
+  const { sqrtAtTick: at } = require('../market/v4math');
+  const { insertTrade } = require('../db/trades');
+  const { getState, patchState } = require('../db/state');
+  const { dbOverriding } = require('../../test/helpers/dbProxy');
+  const D = 1_800_000_000;
+  const bid = { id: 74, mode: 'paper', status: 'live', side: 'bid', tickLower: 105600, tickUpper: 105800, liquidity: '1', liveAt: new Date((D - 10) * 1000), removedAt: null };
+  const fill = (o = {}) => insertTrade(db, { mode: 'paper', status: 'filled', side: 'sell', blockTime: D, txHash: null, crossChecked: false, startSqrtPriceX96: at(105500).toString(), endSqrtPriceX96: at(105700).toString(), ...o });
+
+  // Minor 1: a cross whose own writes all landed is never raised again. Here the write that marks the
+  // fill checked fails once, after the cross was raised (hold, removal, the trade's mark, the event);
+  // a bands_on then lifts the hold. The next check finds the fill marked and only marks it checked.
+  test('a fill whose cross was raised but not marked checked is only marked checked on the next check: one event, and the hold is not set again', async () => {
+    let armed = true;
+    const flaky = dbOverriding(db, 'trades', 'updateOne', (call, args) => {
+      const set = args[1] && args[1].$set;
+      if (armed && set && set.crossChecked === true && !set.selfCross) {
+        armed = false;
+        return Promise.reject(new Error('injected: the check mark failed'));
+      }
+      return call(...args);
+    });
+    const rt = make({ db: flaky });
+    await rt.init(poolInfoFixture(), { v1Table: STATE_TABLE });
+    await getState(db, config);
+    await insertBands(db, [bid]);
+    const trade = await fill();
+    await assert.rejects(rt.detectFill({ mode: 'paper', trade, nowMs: D * 1000 }), /injected: the check mark failed/);
+    let stored = await db.collection('trades').findOne({ id: trade.id });
+    assert.deepEqual([stored.selfCross.bandIds, stored.crossChecked], [[74], false]);
+    const first = (await getState(db, config)).bands;
+    assert.equal(first.hold.reason, 'self_cross');
+    await patchState(db, { 'bands.hold': null }); // bands_on, in that window
+
+    const out = await rt.detectUnchecked({ mode: 'paper', nowMs: D * 1000 + 5000 });
+    assert.equal(await db.collection('events').countDocuments({ type: 'band_self_cross' }), 1, 'raised once');
+    stored = await db.collection('trades').findOne({ id: trade.id });
+    assert.equal(stored.crossChecked, true);
+    assert.deepEqual(stored.selfCross.at, first.removeDue.at, 'the trade\'s mark is the first one');
+    const after = (await getState(db, config)).bands;
+    assert.deepEqual([after.hold, after.removeDue.at], [null, first.removeDue.at], 'the bands_on stands, and the removal is not written again');
+    assert.deepEqual(out, { checked: 1, failed: 0 });
+  });
+
+  // Minor 2: one fill whose check always fails holds up no other, and is warned about at most every
+  // 5 min while it keeps failing.
+  test('a stored fill whose check always fails holds up no other, and is warned about at most every 5 minutes', async () => {
+    const log = quietLog();
+    const rt = make({ log });
+    await rt.init(poolInfoFixture(), { v1Table: STATE_TABLE });
+    await getState(db, config);
+    await insertBands(db, [bid]);
+    const broken = await fill({ startSqrtPriceX96: 'not a price' });
+    const crossing = await fill();
+    const clear = await fill({ startSqrtPriceX96: at(105300).toString(), endSqrtPriceX96: at(105500).toString() });
+    const warned = () => log.lines.filter((l) => l.level === 'warn' && l.message.startsWith(`checking trade #${broken.id} for a self-cross failed: `));
+
+    assert.deepEqual(await rt.detectUnchecked({ mode: 'paper', nowMs: D * 1000 }), { checked: 2, failed: 1 });
+    const crossed = await db.collection('trades').findOne({ id: crossing.id });
+    assert.deepEqual([crossed.crossChecked, crossed.selfCross.bandIds], [true, [74]], 'the fill after the broken one was checked');
+    assert.equal((await db.collection('trades').findOne({ id: clear.id })).crossChecked, true);
+    assert.equal((await db.collection('trades').findOne({ id: broken.id })).crossChecked, false, 'left for the next check');
+    assert.equal(warned().length, 1);
+
+    assert.deepEqual(await rt.detectUnchecked({ mode: 'paper', nowMs: D * 1000 + 60_000 }), { checked: 0, failed: 1 });
+    assert.deepEqual(await rt.detectUnchecked({ mode: 'paper', nowMs: D * 1000 + 299_999 }), { checked: 0, failed: 1 });
+    assert.equal(warned().length, 1, 'not again within 5 min');
+    await rt.detectUnchecked({ mode: 'paper', nowMs: D * 1000 + 300_000 });
+    assert.equal(warned().length, 2, 'again after 5 min');
+    assert.equal(await db.collection('events').countDocuments({ type: 'band_self_cross' }), 1);
+  });
+}

@@ -8,7 +8,7 @@ const { tickAtSqrt } = require('../market/v4math');
 const { crossedBands } = require('./selfCross');
 const { createBookValuer } = require('./valueBook');
 const { createBandStep } = require('./step');
-const { removalPatch } = require('./state');
+const { removalPatch, REMOVAL_ALERT_MS } = require('./state');
 
 // The band runtime (stage 3 spec §A1.3, §A6): what the tick calls. It reads no key and builds no
 // send context. Part B's live work goes through `live`; Part A's is createLiveStub().
@@ -36,6 +36,7 @@ function createBandRuntime({ config, db, readRpc, now, log, live = createLiveStu
   let loaded = false;
   const valuer = createBookValuer({ config, db, now, log, live });
   const stepper = createBandStep({ config, db, readRpc, now, log });
+  const checkWarnedAt = new Map(); // a stored fill whose check keeps failing → when it was last warned about
 
   // Step 0 (spec §A6): the band state can be read, then Part B's checks. The guard stays unknown
   // until this has run (spec §A5.2).
@@ -72,13 +73,16 @@ function createBandRuntime({ config, db, readRpc, now, log, live = createLiveStu
   // A fill with no stored path cannot be checked: it is answered `unchecked`, with a warning, never
   // as a clear one. Once the check has run (a cross acted on, or nothing found, or no path), the
   // trade is marked crossChecked, so it is checked once (Task 13 fix round 1); a throw leaves it
-  // for the next tick.
+  // for the next tick. A fill read back that already carries its `selfCross` was acted on: its
+  // check mark is what failed, so it is only marked checked, and the hold, the removal and the
+  // event are not raised again (a bands_on given meanwhile stands; Task 13 fix round 2).
   async function detectFill({ mode, trade, nowMs }) {
     if (!trade || trade.status !== 'filled') return { crossed: [] };
     const checked = async (out) => {
       if (trade.id !== null && trade.id !== undefined) await markCrossChecked(db, trade.id);
       return out;
     };
+    if (trade.selfCross) return checked({ crossed: [...(trade.selfCross.bandIds || [])] });
     if (!trade.startSqrtPriceX96 || !trade.endSqrtPriceX96) {
       log.warn(`trade #${trade.id} has no stored price path (${trade.pathError || 'no reason recorded'}), so it cannot be checked for a self-cross`);
       return checked({ crossed: [], unchecked: true });
@@ -91,11 +95,27 @@ function createBandRuntime({ config, db, readRpc, now, log, live = createLiveStu
 
   // The fills of `mode` stored for a check that has not run (crossChecked false): a step 12 whose
   // booking threw, or a crash, before its detection. Each is checked now, oldest first, booked or
-  // not (Task 13 fix round 1). → the number checked.
+  // not (Task 13 fix round 1). A fill whose check throws is left for the next tick and never holds
+  // up the ones after it; while it keeps failing it is warned about at most every 5 min (Task 13 fix
+  // round 2). → { checked, failed }.
   async function detectUnchecked({ mode, nowMs }) {
-    const left = await uncheckedFills(db, mode);
-    for (const trade of left) await detectFill({ mode, trade, nowMs });
-    return left.length;
+    let checked = 0;
+    let failed = 0;
+    for (const trade of await uncheckedFills(db, mode)) {
+      try {
+        await detectFill({ mode, trade, nowMs });
+        checkWarnedAt.delete(trade.id);
+        checked += 1;
+      } catch (err) {
+        failed += 1;
+        const last = checkWarnedAt.get(trade.id);
+        if (last === undefined || nowMs - last >= REMOVAL_ALERT_MS) {
+          checkWarnedAt.set(trade.id, nowMs);
+          log.warn(`checking trade #${trade.id} for a self-cross failed: ${err.message}; tried again every tick, and warned about at most every 5 min`);
+        }
+      }
+    }
+    return { checked, failed };
   }
 
   // Step 4 (spec §A5.8): each new `ours` swap's path, from the swap before it to its own price. With a
