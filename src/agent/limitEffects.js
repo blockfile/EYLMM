@@ -28,25 +28,29 @@ function probationKeyOf(state) {
   return `${activeId}@${Number.isFinite(until.getTime()) ? until.toISOString() : String(probation.until)}`;
 }
 
-// Stage 3 spec §A8.5 (Task 12 review): a probation is judged on its own losses. On its first
-// valuation with a band book, the trading part's day start and peak become its measure and its trips
-// are cleared; the row keeps which probation that was (`trading.probation`), so it happens once, and
-// while the key is there a book that closes and reopens keeps the part's own baselines (rollTrading).
-// Once that probation is over the key goes, and a row with no book mirrors the total again. The
-// total's baselines are not touched: its limits still pause and kill on every loss.
+// Stage 3 spec §A8.5 (Task 12 review, final review I1): a probation is judged on its own losses. On
+// its first valuation on a row that has had a band book (one now, or `p.bands` from an earlier one),
+// the trading part's day start and peak become its measure and its trips are cleared; the row keeps
+// which probation that was (`trading.probation`), so it happens once, and while the key is there a
+// book that closes and reopens keeps the part's own baselines (rollTrading). So a probation that
+// starts while the book is closed is judged from its own start too, never on the total's day start or
+// peak that band P&L from before the close moved. Once that probation is over the key goes, and a row
+// with no book mirrors the total again. A row that never had a band book keeps stage 2's rule: no key,
+// and the total judges the rollback. The total's baselines are not touched: its limits still pause
+// and kill on every loss.
 function probationBaselines(state, p, val, hasBook) {
   if (!p.trading) return p;
   const key = probationKeyOf(state);
-  // With no book, a key of another probation is dropped too: the part judges a rollback only for the
-  // probation that re-baselined it (lossLimits), and the one in force re-baselines it once the book
-  // reopens.
+  const hadBook = hasBook || Boolean(p.bands);
+  // On a row that never had a book, a key of another probation is dropped too: the part judges a
+  // rollback only for the probation that re-baselined it (lossLimits).
   const stale = p.trading.probation !== undefined && p.trading.probation !== key;
-  if (key === null || (!hasBook && stale)) {
+  if (key === null || (!hadBook && stale)) {
     if (p.trading.probation === undefined) return p;
     const { probation, ...trading } = p.trading;
     return { ...p, trading };
   }
-  if (!hasBook || p.trading.probation === key || !Number.isFinite(val.tradingMeasureQuote)) return p;
+  if (!hadBook || p.trading.probation === key || !Number.isFinite(val.tradingMeasureQuote)) return p;
   const m = val.tradingMeasureQuote;
   return { ...p, trading: { ...p.trading, dayStartCapitalQuote: m, peakCapitalQuote: m, tripped: {}, probation: key } };
 }
@@ -166,9 +170,9 @@ function createLimitEffects({ db, config, log, now }) {
   // → { portfolio, commit }: the portfolio, re-baselined, and the async `commit` that clears the
   // flag, notes the commands and sends the status. The caller runs it once the portfolio is saved:
   // a crash before that leaves the flag, and the next tick re-baselines again (s1b-44).
-  // With a band book (`hasBook`) a probation's first valuation also re-baselines the trading part, and
-  // a probation that is over has its key dropped (probationBaselines); the row carries that in the
-  // save, so it needs no commit.
+  // On a row that has had a band book (`hasBook`, or `bands` on the row) a probation's first valuation
+  // also re-baselines the trading part, and a probation that is over has its key dropped
+  // (probationBaselines); the row carries that in the save, so it needs no commit.
   async function rebaseline({ state, mode, portfolio: given, val, nowMs, hasBook = false }) {
     const portfolio = probationBaselines(state, given, val, hasBook);
     const asked = state.rebaseline || {};
