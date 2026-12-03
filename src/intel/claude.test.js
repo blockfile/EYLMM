@@ -371,3 +371,15 @@ test('an events insert that throws after the intel row is stored still counts th
   assert.equal(await db.collection('intel').countDocuments(), 2, 'its row is stored too');
   assert.equal(intel.inFlight(), false);
 });
+
+test('AGENT_NAME names the agent in the system prompt; the default sends the prompt byte for byte', () => {
+  const a = { trigger: 'schedule', rulesState: 'calm', summaryInput: {} };
+  assert.equal(buildRequest(config(), a).system[0].text, SYSTEM_PROMPT);
+  assert.equal(buildRequest({ ...config(), agentName: 'ELYMM' }, a).system[0].text, SYSTEM_PROMPT);
+  const named = buildRequest({ ...config(), agentName: 'INTELIQ' }, a).system[0].text;
+  assert.doesNotMatch(named, /ELYMM/);
+  assert.match(named, /^You are the market reader for INTELIQ, a disclosed market-making agent\./);
+  assert.match(named, /You may only make INTELIQ more careful/);
+  assert.equal(named, SYSTEM_PROMPT.replace(/ELYMM/g, 'INTELIQ'));
+  assert.equal(buildRequest({ ...config(), agentName: 'INTELIQ' }, a).system[0].text, named, 'byte-stable: it is the cached prefix');
+});

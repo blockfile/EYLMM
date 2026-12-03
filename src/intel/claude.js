@@ -4,12 +4,15 @@ const { INTEL_SCHEMA, validateIntel, boundIntel } = require('./schema');
 const { costOf, timeoutCostUsd, spentToday } = require('./budget');
 const { insertIntel, latestIntel, intelView } = require('../db/intel');
 const { emitEvent } = require('../db/events');
+const { withAgentName } = require('../agentName');
 
 const Anthropic = sdk.default || sdk;
 const MAX_TOKENS = 16000;
 const TRIGGERS = ['schedule', 'anomaly', 'operator'];
 
-// Fixed and byte-stable: it is the cached prefix, so it holds no dates, ids or config values.
+// Fixed and byte-stable: it is the cached prefix, so it holds no dates, ids or config values. The one
+// exception is the agent's name: buildRequest puts AGENT_NAME in place of ELYMM (src/agentName.js),
+// which is fixed for a deployment, so the prefix stays the same from call to call.
 const SYSTEM_PROMPT = [
   'You are the market reader for ELYMM, a disclosed market-making agent. ELYMM trades one token on Montra, a launchpad on the Elysium chain where each token trades in a single Uniswap v4 pool. It trades from one public wallet, publishes its limits, decisions and trades, and never hides who is trading.',
   '',
@@ -105,7 +108,7 @@ function buildRequest(config, { trigger, rulesState, summaryInput }) {
     max_tokens: MAX_TOKENS,
     thinking: { type: 'adaptive' },
     output_config: { format: { type: 'json_schema', schema: INTEL_SCHEMA } },
-    system: [{ type: 'text', text: SYSTEM_PROMPT, cache_control: { type: 'ephemeral' } }],
+    system: [{ type: 'text', text: withAgentName(SYSTEM_PROMPT, config.agentName), cache_control: { type: 'ephemeral' } }],
     messages: [{ role: 'user', content: text }],
   };
 }

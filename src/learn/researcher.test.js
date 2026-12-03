@@ -373,3 +373,18 @@ test('the template lists the changes and the evidence, stays under 120 words and
   assert.match(long, /and 12 more/);
   assert.match(templateExplanation(changes, {}), /edgeBps 50 to 62\.5/);
 });
+
+test('AGENT_NAME names the agent in both system prompts; the default sends them byte for byte', async () => {
+  const named = { ...config(), agentName: 'INTELIQ' };
+  const { r, client } = setup([okReply(REPLY), okReply({ text: 'We widened edgeBps from 50 to 60.' })], named);
+  await r.research(input());
+  await r.explain({ changes: [{ param: 'edgeBps', from: 50, to: 60 }], evidence: {} });
+  const [research, explain] = client.calls.map((c) => c.system[0].text);
+  assert.equal(research, RESEARCH_SYSTEM_PROMPT.replace(/ELYMM/g, 'INTELIQ'));
+  assert.equal(explain, EXPLAIN_SYSTEM_PROMPT.replace(/ELYMM/g, 'INTELIQ'));
+  for (const t of [research, explain]) assert.doesNotMatch(t, /ELYMM/);
+  assert.match(research, /^You are the research assistant for INTELIQ, a disclosed market-making agent/);
+  const plain = setup([okReply(REPLY)], { ...config(), agentName: 'ELYMM' });
+  await plain.r.research(input());
+  assert.equal(plain.client.calls[0].system[0].text, RESEARCH_SYSTEM_PROMPT);
+});

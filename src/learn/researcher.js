@@ -4,13 +4,15 @@ const { getVersions } = require('../strategy/versions');
 const { costOf, timeoutCostUsd } = require('../intel/budget');
 const { callWithTimeout, describeError, pickUsage, readJsonReply } = require('../intel/claude');
 const { RESEARCH_SCHEMA, EXPLAIN_SCHEMA, validateResearch, validateExplain, MAX_EXPLAIN_WORDS } = require('./schema');
+const { withAgentName } = require('../agentName');
 
 const MAX_TOKENS = 16000;
 const PARAM_NAMES = new Set(PARAMS.map((p) => p.name));
 const MAX_TEMPLATE_CHANGES = 8;
 
 // Fixed and byte-stable (the cached prefix): no dates, ids or config values. The ranges, the step
-// bound and the data come in the user message.
+// bound and the data come in the user message. callModel puts AGENT_NAME in place of ELYMM
+// (src/agentName.js), fixed for a deployment, so each prompt stays the same from call to call.
 const RESEARCH_SYSTEM_PROMPT = [
   'You are the research assistant for ELYMM, a disclosed market-making agent that trades one token on Montra (one Uniswap v4 pool per token on the Elysium chain) from one public wallet. ELYMM trades by a versioned strategy: a small set of numbers and switches. Once per cycle you study how the active version performed and propose a few changes to test.',
   '',
@@ -141,7 +143,7 @@ function createResearcher({ client, db, config, now = Date.now, log }) {
       max_tokens: MAX_TOKENS,
       thinking: { type: 'adaptive' },
       output_config: { format: { type: 'json_schema', schema } },
-      system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }],
+      system: [{ type: 'text', text: withAgentName(system, config.agentName), cache_control: { type: 'ephemeral' } }],
       messages: [{ role: 'user', content: user }],
     };
     let res = null;

@@ -103,6 +103,8 @@ Under pm2, run each as its own app (three: the agent, the server and the learner
 
 Without `ANTHROPIC_API_KEY`, the agent reads the market by rules alone and says so in `GET /api/status`. The learner then searches by numbers alone and explains a winner from a fixed template.
 
+**The name Claude uses.** Claude's market reads, the learner's research and its explanations call the agent by `AGENT_NAME` (default `ELYMM`). These texts are public: they appear in `GET /api/market`, `/api/decisions`, `/api/intel` and `/api/strategy/versions`, and in the event stream. A site that runs under another brand sets it, for example `AGENT_NAME=INTELIQ`. It must be 1 to 40 letters, digits, spaces, dots, dashes or underscores, starting and ending with a letter or digit, or the agent, the API and the learner refuse to start. The repository, the processes and the logs keep the name ELYMM.
+
 **A market read that times out still counts against its budget.** Aborting stops the agent's wait, not Anthropic's work, so a timed-out read books an upper-bound cost against `INTEL_DAILY_BUDGET_USD`: every byte of its input as a token at the input price, plus its whole `max_tokens` at the output price. Any other failure books what it used. The spend is booked even if saving the read fails.
 
 Without `OPERATOR_API_KEY`, the operator routes answer 503. When it is set, it must be at least 24 characters, or both processes refuse to start (the error names the variable, never the key).

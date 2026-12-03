@@ -2,6 +2,7 @@
 const { isIP } = require('node:net');
 const { isAddress, parseUnits, ZeroAddress } = require('ethers');
 const { PARAMS } = require('./strategy/params');
+const { DEFAULT_AGENT_NAME, AGENT_NAME_RE } = require('./agentName');
 
 // loadConfig(env) is a pure function of the env object it is given: it never reads process.env
 // (the entry files pass process.env after dotenv). Fail-closed: a value that is set but cannot be
@@ -306,6 +307,12 @@ function loadConfig(env = {}) {
     fail('OPERATOR_API_KEY', `must be at least ${OPERATOR_KEY_MIN} characters (got ${operatorApiKey.length})`);
   }
 
+  // The name Claude's prompts give the agent (src/agentName.js). Plain text only: it goes into them.
+  const agentName = r.str('AGENT_NAME', DEFAULT_AGENT_NAME);
+  if (!AGENT_NAME_RE.test(agentName)) {
+    fail('AGENT_NAME', 'must be 1 to 40 characters: letters, digits, spaces, dots, dashes or underscores, starting and ending with a letter or digit');
+  }
+
   const config = {
     mongoUri,
     mongoDb: r.str('MONGODB_DB', 'elymm'),
@@ -315,6 +322,7 @@ function loadConfig(env = {}) {
     registry: r.address('REGISTRY', DEFAULT_REGISTRY),
     chainId: 99901,
     anthropicApiKey: r.str('ANTHROPIC_API_KEY'),
+    agentName,
     tickMs: r.num('TICK_MS', 5000, INT(1000)),
     depthEveryTicks: r.num('DEPTH_EVERY_TICKS', 6, INT(1)),
     paper,
