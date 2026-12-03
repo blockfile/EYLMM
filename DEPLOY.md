@@ -1,0 +1,369 @@
+# Deploying ELYMM to Ubuntu 24.04
+
+API host: **https://api.inteliqmarkets.com**, serving the site at **https://inteliqmarkets.com**.
+
+Three PM2 processes over one MongoDB (a hosted URI), all run from `/var/www/elymm`:
+
+| Process | Port | Reachable from |
+| --- | --- | --- |
+| `elymm-api` (`server.js`) | 3200 | the internet, through nginx at the API host |
+| `elymm-agent` (`agent.js`) | none | nothing: it only reads the chain and MongoDB |
+| `elymm-learner` (`learner.js`, optional) | none | nothing |
+
+**Everything below runs as root.** That means one account and one pm2 daemon. pm2 keeps a separate daemon for each user, and mixing accounts is what leaves `pm2 list` empty while the agent is actually running.
+- If your provider logs you in as `ubuntu`, run `sudo -i` once and stay in that shell.
+- The config files are written with `sudo tee`, which also works as root.
+
+**This deployment trades on paper.**
+- `LIVE_SWAPS_ALLOWED` and `LIVE_FUNDING_ALLOWED` stay `false`, and no wallet key goes on the server.
+- Going live needs the owner's explicit go-ahead. It is not part of this guide; see "Paper and live" in `README.md`.
+
+**Before you start:**
+1. **DNS.** Point a DNS `A` record for `api.inteliqmarkets.com` at the server's public IP, and let it propagate (`dig +short api.inteliqmarkets.com`). Certbot cannot issue a certificate until it resolves.
+2. **The code on GitHub.** The server clones the branch you deploy, so that branch must be pushed first.
+
+## 1. Base prep
+
+```bash
+apt update && apt upgrade -y
+apt install -y curl git ufw ca-certificates
+timedatectl set-timezone UTC
+```
+
+If `/var/run/reboot-required` exists afterwards, `reboot` and log back in.
+
+## 2. Firewall
+
+Allow only SSH and web traffic.
+- **Port 3200 stays closed.** The API listens on every interface, so the firewall is what keeps 3200 private. Only nginx reaches it.
+- **Allow the ports by number,** not by the `'Nginx Full'` profile. That profile doesn't exist until nginx is installed in step 8. Here its rule would fail silently and leave ufw enabled with only SSH open. Certbot would then time out.
+
+```bash
+ufw allow OpenSSH
+ufw allow 80/tcp
+ufw allow 443/tcp
+ufw enable
+ufw status
+```
+
+On a cloud provider with its own firewall (DigitalOcean, AWS, Hetzner), open 80 and 443 there too. That firewall sits in front of ufw: it drops traffic before the server sees it, and every check on the box still looks fine.
+
+## 3. Node.js 24 LTS + npm + PM2
+
+`package.json` requires Node 22 or later, and the test suite runs on Node 24. Ubuntu's own repo ships an older Node, so install from NodeSource; npm comes with it.
+
+```bash
+curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
+apt install -y nodejs
+npm install -g pm2
+node -v && npm -v && pm2 -v
+```
+
+## 4. MongoDB: a hosted URI (Atlas), nothing to install
+
+ELYMM uses no change streams and no transactions, so any `MONGODB_URI` works. In Atlas:
+
+1. **Database Access:** create a user with read and write access.
+2. **Network Access:** add the server's public IP only, never `0.0.0.0/0`. To get it, run `curl -4 -s ifconfig.me` on the server.
+3. **Connect → Drivers:** copy the connection string. You will put it in `.env` in step 6:
+
+   ```ini
+   MONGODB_URI=mongodb+srv://USER:PASSWORD@CLUSTER.xxxxx.mongodb.net/?retryWrites=true&w=majority
+   MONGODB_DB=elymm
+   ```
+
+   A password with special characters must be URL-encoded: `@` → `%40`, `:` → `%3A`, `/` → `%2F`, `#` → `%23`.
+
+**A missing IP allowlist is the most common reason a fresh deployment seems to hang.** The driver waits out its server-selection timeout on every connect, and PM2 restarts the process into the same wait.
+
+## 5. Clone into /var/www
+
+```bash
+mkdir -p /var/www
+cd /var/www
+git clone -b feat/stage-2 https://github.com/blockfile/EYLMM.git elymm
+cd /var/www/elymm
+npm ci --omit=dev
+```
+
+**Which branch:**
+- **`feat/stage-2`** until it is merged; after that, `main` (`git checkout main`).
+- **`feat/stage-3`** for paper bands. See the stage 3 note in step 6.
+
+`--omit=dev` skips the test-only in-memory MongoDB, about a 100 MB download the server doesn't need.
+
+Let the clone finish. If it is interrupted, there is no `package-lock.json` yet, and `npm ci` fails with `npm ci can only install with an existing package-lock.json`. That looks like a broken repo, but it isn't.
+
+**If the repository is private,** clone it with a read-only deploy key:
+
+```bash
+ssh-keygen -t ed25519 -C "elymm-server" -f ~/.ssh/elymm_deploy -N ""
+cat ~/.ssh/elymm_deploy.pub     # GitHub → the repo → Settings → Deploy keys → Add (leave write access off)
+
+tee -a ~/.ssh/config > /dev/null <<'SSH'
+Host github.com
+  IdentityFile ~/.ssh/elymm_deploy
+  IdentitiesOnly yes
+SSH
+chmod 600 ~/.ssh/config
+
+cd /var/www
+git clone -b feat/stage-2 git@github.com:blockfile/EYLMM.git elymm
+```
+
+## 6. Configure
+
+```bash
+cd /var/www/elymm
+cp .env.example .env
+nano .env
+chmod 600 .env
+```
+
+Values for this deployment. Leave every other line at the default `.env.example` shows.
+
+```ini
+MONGODB_URI=                   # from step 4
+MONGODB_DB=elymm
+
+TOKEN=                         # the token's address on Elysium (its Montra launch)
+MONTRA_RPC_URL=https://rpc.montramarkets.xyz
+READ_RPC_URL=                  # optional: a provider's Elysium node for reads
+
+ANTHROPIC_API_KEY=             # optional: blank reads the market by rules alone
+
+PAPER_START_QUOTE=             # required: the paper portfolio's starting quote, in quote units
+MIN_TRADE_QUOTE=               # required: the smallest trade, in quote units
+
+LIVE_SWAPS_ALLOWED=false
+LIVE_FUNDING_ALLOWED=false
+FUNDING_MODE=off
+
+PORT=3200
+CORS_ORIGINS=https://inteliqmarkets.com,https://www.inteliqmarkets.com
+OPERATOR_API_KEY=              # generated below
+API_TRUST_PROXY=loopback       # nginx on this machine: rate limits see the real client address
+```
+
+Generate the operator key rather than inventing one. It must be at least 24 characters, or both the API and the agent refuse to start:
+
+```bash
+sed -i "s|^OPERATOR_API_KEY=.*|OPERATOR_API_KEY=$(openssl rand -hex 32)|" .env
+```
+
+**The operator key never goes into the frontend.**
+- Anyone holding it can pause, resume or kill the agent and change its limits.
+- Send operator commands from this server (step 11), or from a server-side function, never from a browser.
+
+**A bad or missing required value stops the start,** with an error naming the variable. The error never prints a key.
+
+**TLS verification is never turned off,** here or anywhere. If a request to an RPC fails with a certificate or connection error, fix the cause (DNS, a proxy, the clock) rather than disabling the check.
+
+**Stage 3 (`feat/stage-3`, paper bands):** also set `BANDS_MAX_PCT=40` (the default).
+- Keep `SLIPPAGE_BPS` at or below `BAND_GUARD_SPACINGS` × 100 (100 by default), or the agent refuses to start.
+- After about 72 hours of band time, `npm run bands:check` audits the run.
+
+### Check before starting
+
+The first command is read-only:
+- it checks that both RPCs answer Elysium's chain id;
+- it resolves the pool and reads it;
+- it quotes a buy and a sell, and reads the claimable fees;
+- it never signs anything.
+
+It doesn't touch the database, so the second command tests Atlas on its own.
+
+```bash
+cd /var/www/elymm
+npm run check
+node -e "require('dotenv').config();const{MongoClient}=require('mongodb');new MongoClient(process.env.MONGODB_URI).connect().then(c=>c.db(process.env.MONGODB_DB).command({ping:1}).then(()=>{console.log('Atlas OK');return c.close()})).catch(e=>{console.error('Atlas FAILED:',e.message);process.exit(1)})"
+```
+
+## 7. PM2: one command for all three
+
+The repo ships `ecosystem.config.js`.
+- The agent gets 200 s to finish a tick and give its lock back; the learner gets 300 s to finish its step.
+- Restarts are spaced 10 s apart.
+- To leave out the optional learner: run `pm2 delete elymm-learner && pm2 save` after starting.
+
+```bash
+cd /var/www/elymm
+pm2 start ecosystem.config.js
+pm2 save
+pm2 status
+```
+
+Run these two **once**, then never again:
+
+```bash
+pm2 startup systemd         # prints ONE line: run it, then `pm2 save`
+pm2 install pm2-logrotate   # keeps the logs from filling the disk
+```
+
+Check that everything is up. Use `--nostream`, or the logs command tails forever. The API connects to MongoDB before it listens, so wait for the port:
+
+```bash
+pm2 logs --nostream --lines 30
+until curl -sf http://127.0.0.1:3200/api/health >/dev/null; do sleep 1; done
+curl -s http://127.0.0.1:3200/api/health
+```
+
+`agentAlive: true` means the agent has ticked within the last 30 seconds. Right after a start it can take a moment.
+
+## 8. nginx
+
+```bash
+apt install -y nginx
+```
+
+This site proxies port 3200 only. The live event stream (`/api/stream`) gets its own block with buffering off, or events would arrive in bursts.
+
+```bash
+sudo tee /etc/nginx/sites-available/api.inteliqmarkets.com > /dev/null <<'NGINX'
+server {
+    listen 80;
+    listen [::]:80;
+    server_name api.inteliqmarkets.com;
+
+    access_log /var/log/nginx/elymm.access.log;
+    error_log  /var/log/nginx/elymm.error.log;
+
+    client_max_body_size 1m;
+
+    location / {
+        proxy_pass http://127.0.0.1:3200;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 30s;
+    }
+
+    # Server-sent events: no buffering, and long reads (the API sends a keep-alive line).
+    location = /api/stream {
+        proxy_pass http://127.0.0.1:3200;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection        '';
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 1h;
+    }
+}
+NGINX
+
+ln -s /etc/nginx/sites-available/api.inteliqmarkets.com /etc/nginx/sites-enabled/
+rm -f /etc/nginx/sites-enabled/default
+nginx -t
+systemctl reload nginx
+curl http://api.inteliqmarkets.com/api/health
+```
+
+`X-Forwarded-For` and `API_TRUST_PROXY=loopback` work as a pair. Each client gets its own rate limit and stream cap, instead of every client sharing nginx's.
+
+## 9. Certbot / HTTPS
+
+The site is HTTPS, so the API must be too: a browser on an HTTPS page refuses to fetch an `http://` API, because that is mixed content.
+
+```bash
+snap install core && snap refresh core
+snap install --classic certbot
+ln -sf /snap/bin/certbot /usr/bin/certbot
+
+certbot --nginx -d api.inteliqmarkets.com --redirect \
+  -m you@example.com --agree-tos --no-eff-email
+
+certbot renew --dry-run
+systemctl list-timers | grep certbot
+```
+
+## 10. Verify
+
+```bash
+curl https://api.inteliqmarkets.com/api/health
+curl https://api.inteliqmarkets.com/api/status
+curl https://api.inteliqmarkets.com/api/market
+
+# CORS: must echo the site's origin back
+curl -s -H "Origin: https://inteliqmarkets.com" -D- -o /dev/null \
+  https://api.inteliqmarkets.com/api/status | grep -i access-control-allow-origin
+
+# The event stream: events keep arriving (Ctrl+C to stop)
+curl -N https://api.inteliqmarkets.com/api/stream
+
+# Port 3200 must NOT be reachable from outside
+curl -m 5 http://api.inteliqmarkets.com:3200/api/health   # must fail or time out
+```
+
+**What to expect:**
+- `/api/market` answers `503 no_data` until the agent writes its first snapshot.
+- For about 3 minutes after each start, the market state reads `unknown` and nothing trades. That is deliberate: the agent waits for enough price history before it trusts a calm reading.
+- Every API path starts with `/api/`. The frontend's base URL is `https://api.inteliqmarkets.com`.
+
+## 11. Operator commands (from the server only)
+
+```bash
+cd /var/www/elymm
+export OPERATOR_API_KEY=$(grep -E '^OPERATOR_API_KEY=' .env | cut -d= -f2-)
+
+# Pause: no new trades, funding cycles or gas top-ups until a resume
+curl -s -X POST -H "x-api-key: $OPERATOR_API_KEY" -H "content-type: application/json" \
+  -d '{"reason":"maintenance"}' http://127.0.0.1:3200/api/operator/pause
+
+curl -s -X POST -H "x-api-key: $OPERATOR_API_KEY" -H "content-type: application/json" \
+  -d '{}' http://127.0.0.1:3200/api/operator/resume
+```
+
+A command is stored, and the agent applies it on its next tick. Every operator route, with its body and answers, is in `docs/API.md`.
+
+## Redeploying
+
+```bash
+cd /var/www/elymm
+git pull
+npm ci --omit=dev
+pm2 restart ecosystem.config.js --update-env
+
+# WAIT before checking anything. `pm2 restart` returns as soon as it signals the processes, and the
+# API connects to MongoDB before it listens: a curl on the next line can get a 502 from nginx.
+until curl -sf https://api.inteliqmarkets.com/api/health >/dev/null; do sleep 1; done
+curl -s https://api.inteliqmarkets.com/api/status | head -c 300
+```
+
+The agent may take a while to stop, because it finishes its tick first. After a hard crash, it also waits for its old lease to expire before it takes the lock again (see Troubleshooting).
+
+## Troubleshooting
+
+**Everything hangs, or PM2 keeps restarting.**
+- **The cause:** almost always the database. The driver waits out its server-selection timeout, the process exits, PM2 restarts it, and it waits again.
+- **Check:** run `pm2 logs --nostream --lines 40` and `pm2 status`. A climbing restart count is the tell.
+- **Fix:** on Atlas, the usual cause is that the server's IP isn't on the access list (step 4).
+
+**The agent logs `waiting for the agent lock (…)`.** It found a lease it doesn't hold, usually left by an agent that crashed or was killed.
+- It takes the lock once that lease has been over for 5 s.
+- If another agent keeps renewing it for about 120 s, it exits with `another ELYMM agent holds the lock (…) and kept it for 2 leases: stop it first`.
+- That means a second agent really is running against this database: a second pm2 daemon, or a laptop pointed at the same Atlas URI. Only one may run, so stop the other one.
+
+**`pm2 list` is empty, but the agent is running.** There are two pm2 daemons, because something was started under another account. Everything here runs as root: check with `whoami` before any pm2 command.
+
+**The site shows placeholder data, but the API works.** Almost always CORS. `CORS_ORIGINS` must contain the exact origin, including `https://`, and `www.` if the site is served there. Confirm with the `Origin:` curl in step 10.
+
+**Operator routes answer `503 operator_disabled`.** `OPERATOR_API_KEY` is blank. Set it (step 6), then run `pm2 restart elymm-api elymm-agent --update-env`.
+
+**`pm2 logs` never returns.** That is not a hang; it tails. Press Ctrl+C, and use `pm2 logs --nostream --lines 50` for a one-shot read.
+
+**`npm ci` says it needs an existing package-lock.json.** The clone didn't finish. Run it again and let it complete.
+
+**Certbot: `Timeout during connect (likely firewall problem)`.** Port 80 can't be reached from the internet. The domain resolving rules out DNS. Check in this order:
+
+```bash
+ufw status verbose                    # 80/tcp and 443/tcp must be ALLOW
+ss -tlnp | grep -E ':80|:443'         # nginx must be listening
+systemctl status nginx --no-pager
+```
+
+If ufw and nginx both look right, the block is the cloud provider's own firewall, which sits in front of ufw. Open 80 and 443 in its panel.
