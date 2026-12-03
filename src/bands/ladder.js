@@ -165,10 +165,10 @@ const since = (nowSec, d) => (d === null || d === undefined ? Infinity : nowSec 
 // What the band step does this tick (spec §A4.3), in order: a removal ahead of everything (it waits
 // only for a post in flight); then holds; then a post in flight; then place or re-centre, at most
 // once per BAND_MIN_RECENTER_SEC. `book.placeable` names the sides planLadder would place a band on
-// at the budget's targets now (Plan ruling 10). A removal waits for a post in flight before it asks
-// whether anything is counted: that post may still land bands that none of the counted ones show (its
-// bands are written after it, and a revert's fail before it resolves), so `nothing_to_remove`, which
-// clears removeDue, is only answered with no post in flight.
+// now, at the funded sizes the post would place (Plan ruling 10, final review M1). A removal waits
+// for a post in flight before it asks whether anything is counted: that post may still land bands
+// that none of the counted ones show (its bands are written after it, and a revert's fail before it
+// resolves), so `nothing_to_remove`, which clears removeDue, is only answered with no post in flight.
 function decideBands({ nowSec, read, settings, bandsState, counted, inFlight, effective, v1Table, holds, removal, book }) {
   if (removal) {
     if (inFlight) return { action: 'none', reason: 'removal_waits_for_post' };

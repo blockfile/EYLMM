@@ -787,3 +787,25 @@ test('cannot_plan and nothing_provable warn once, then at most every 5 min; a ne
     assert.equal((await getState(db, config)).bands.removeDue.reason, 'state_manipulated');
   });
 }
+
+// --- Final review fix wave ---
+
+test('a side placeable at its target but not at what the book can fund is not wanted: no "sides" re-centre every interval (final review M1)', async () => {
+  // Bid target 24 (40% of 100 × 0.6): 8 a band, just above BAND_MIN_QUOTE 7.7. The book holds 22.8 idle
+  // (95%: no move in), so each funded bid is 7.45 and is dropped. The asks are funded by the ask band.
+  const cfg = liveConfig({ BANDS_MAX_PCT: '40', BAND_MIN_QUOTE: '7.7' });
+  await getState(db, cfg);
+  const ask = { id: 1, mode: 'paper', ladderId: 1, side: 'ask', index: 0, holds: 'currency1', tickLower: 104400, tickUpper: 104600, liquidity: '130290000000000000000000', amountRaw: '1', status: 'live', liveAt: new Date(NOW - 1000_000), removedAt: null };
+  const h = holdings(ask, s(105004), pool);
+  await repo.insertBands(db, [ask]);
+  const row = { ...newPortfolio({ startQuoteRaw: 37n * E18, startTokenRaw: 1000n * E18, day: '2026-12-03', avgCost: RHO }), dayStartCapitalQuote: 100, peakCapitalQuote: 100,
+    bands: { quoteRaw: (228n * E18 / 10n).toString(), tokenRaw: '0', marks: { 1: { sqrtPriceX96: s(105004).toString(), quoteRaw: h.quoteRaw.toString(), tokenRaw: h.tokenRaw.toString(), feesQuoteRaw: '0', feesTokenRaw: '0' } } } };
+  await savePortfolio(db, 'paper', row);
+  await patchState(db, { 'bands.ladder': { id: 1, mode: 'paper', centreTick: 105000, decidedAt: new Date(NOW - 1000_000), landedAt: new Date(NOW - 1000_000), returnPending: false }, 'bands.lastPostAt': new Date(NOW - 1000_000) });
+  const st = createBandStep({ config: cfg, db, readRpc: rpc, now: () => NOW, log: quietLog() });
+  st.setPool(pool, STATE_TABLE);
+  const mm = m({ portfolio: row, tradingLiquidationQuoteRaw: 0n, val: { capitalQuote: 100, tokenValueShare: 0.4, rho: RHO, bandBookQuote: 38, tradingCapitalQuote: 62 } });
+  const out = await st.step({ state: await getState(db, cfg), swapMode: 'paper', m: mm, nowMs: NOW, blocked: false, lockOrStop });
+  assert.deepEqual([out.action, out.reason], ['none', 'steady']);
+  assert.equal(await repo.pendingPost(db, 'paper'), null, 'no post: the asks are not burned and minted again for nothing');
+});

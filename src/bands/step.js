@@ -122,9 +122,12 @@ function createBandStep({ config, db, readRpc, now, log }) {
     budget: { askTokenRaw: budget.askTokenRaw, bidQuoteRaw: budget.bidQuoteRaw, rho: budget.rho, minQuote: Number(settings.minQuote) },
   });
 
-  // Plan ruling 10: the sides planLadder would place a band on at the budget's targets now.
-  function placeableSides({ read, sides, targets, rho }) {
-    const plan = ladderFor(read, sides, { askTokenRaw: targets.askTokenRaw, bidQuoteRaw: targets.bidQuoteRaw, rho });
+  // Plan ruling 10: the sides planLadder would place a band on now, at the funded sizes executePost
+  // places (the budget's `askTokenRaw` and `bidQuoteRaw`: each target within what the book can use,
+  // final review M1), not the targets: a side the book cannot fund over BAND_MIN_QUOTE is not wanted,
+  // so it neither places nor re-centres every interval for a post that leaves it empty again.
+  function placeableSides({ read, sides, budget, rho }) {
+    const plan = ladderFor(read, sides, { askTokenRaw: budget.askTokenRaw, bidQuoteRaw: budget.bidQuoteRaw, rho });
     return { asks: plan.bands.some((b) => b.side === 'ask'), bids: plan.bands.some((b) => b.side === 'bid') };
   }
 
@@ -361,7 +364,7 @@ function createBandStep({ config, db, readRpc, now, log }) {
       const budget = budgetFor({ m, portfolio, burning: inPool(counted), limits });
       let placeable;
       try {
-        placeable = placeableSides({ read, sides, targets: budget.targets, rho: m.val.rho });
+        placeable = placeableSides({ read, sides, budget, rho: m.val.rho });
       } catch (err) {
         warnEvery('cannot_plan', nowMs, `the band ladder cannot be planned on this read, so nothing is placed or re-centred: ${err.message}`);
         return { moved: false, action: 'none', reason: 'cannot_plan' };

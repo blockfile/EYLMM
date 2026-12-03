@@ -355,12 +355,12 @@ An internal move is a `band_moves` row: currency, amount, direction, and (live) 
 1. **Removal.** Any trigger in §A9 → `remove_all`, ahead of everything, even with no market read.
 2. **Holds.** Any hold in §A9 → `none`.
 3. **In flight.** A post in flight → `none`. A removal decided meanwhile waits in `state.bands.removeDue`.
-4. **Place.** No counted bands, a fresh read, `BAND_MIN_RECENTER_SEC` (300) since both `lastPostAt` and `removedAt`, and at least one **placeable** side → `place`. A side is placeable when `planLadder`, at the budget's targets, leaves at least one band on it (plan ruling 10). With no placeable side the answer is `none` (`nothing_to_place`).
+4. **Place.** No counted bands, a fresh read, `BAND_MIN_RECENTER_SEC` (300) since both `lastPostAt` and `removedAt`, and at least one **placeable** side → `place`. A side is placeable when `planLadder`, at the sizes the post would place (each target within what the book can use, the budget's funded `askTokenRaw` and `bidQuoteRaw`), leaves at least one band on it (plan ruling 10, final review M1). With no placeable side the answer is `none` (`nothing_to_place`).
 5. **Re-centre.** Counted bands, `BAND_MIN_RECENTER_SEC` since `lastPostAt`, and any of these:
    - **moved:** `|T0 − ladder.centreTick| ≥ R × S`, with `R = BAND_RECENTER_SPACINGS` (2);
    - **converted:** a band holds only the other currency;
    - **over the cap:** the book is worth more than 1.1 × `B`;
-   - **sides:** a side the state turned off still has bands, or a placeable side has none. A side that cannot be placed (every bid past the opening, say) never triggers a re-centre, so the trigger cannot loop.
+   - **sides:** a side the state turned off still has bands, or a placeable side has none. A side that cannot be placed (every bid past the opening, say, or every bid the book can fund under `BAND_MIN_QUOTE`) never triggers a re-centre, so the trigger cannot loop.
 
 **Why `R ≤ G + 1`.** The price enters the nearest band only after `T0` has moved `G + 1` spacings toward it (review M5), so the move trigger fires first.
 
