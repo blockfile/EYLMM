@@ -368,9 +368,10 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       db, config, poolInfo, mode, read, readAt: m.readAt, now, proposal, limits: runtimeLimitsOf(state), state, effective,
       capitalQuote: val.capitalQuote, tradingCapitalQuote: val.tradingCapitalQuote, portfolio, balances, stateTable: strategy.view.table, guard,
     });
-    // With a band book only the trading part's measure (step 9's) makes a probation's rollback due: a
-    // trip here, on the total, pauses or kills but never makes it due (stage 3 spec §A8.5).
-    await applyEffects(checks.effects || [], { mode, nowMs, rollbackEffects: m.hasBook ? [] : null });
+    // When step 9 judged the rollback on the trading part's measure (a band book, or a book closed
+    // during the probation that re-baselined it: `m.rollbackEffects` is then an array), a trip here,
+    // on the total, pauses or kills but never makes it due (stage 3 spec §A8.5).
+    await applyEffects(checks.effects || [], { mode, nowMs, rollbackEffects: m.hasBook || Array.isArray(m.rollbackEffects) ? [] : null });
     if (!checks.ok) {
       await writeDecision({ ...base, proposal, checks: checks.results, outcome: 'blocked' }, nowMs);
       return;

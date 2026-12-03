@@ -37,7 +37,11 @@ function probationKeyOf(state) {
 function probationBaselines(state, p, val, hasBook) {
   if (!p.trading) return p;
   const key = probationKeyOf(state);
-  if (key === null) {
+  // With no book, a key of another probation is dropped too: the part judges a rollback only for the
+  // probation that re-baselined it (lossLimits), and the one in force re-baselines it once the book
+  // reopens.
+  const stale = p.trading.probation !== undefined && p.trading.probation !== key;
+  if (key === null || (!hasBook && stale)) {
     if (p.trading.probation === undefined) return p;
     const { probation, ...trading } = p.trading;
     return { ...p, trading };
@@ -106,21 +110,25 @@ function createLimitEffects({ db, config, log, now }) {
   // The loss limits on every tick that has a valuation, whatever the engine proposes, so a loss
   // that builds while it waits still pauses or kills (and so stops funding too), on the total
   // capital (spec 5.2). Stored limits that are not an object read as none (runtimeLimitsOf): each
-  // loss check then fails closed. With a band book the trading part's measure runs too, on its own
-  // baselines (stage 3 spec §A8.5, Plan ruling 1), and only it can make a probation's rollback due:
+  // loss check then fails closed. With a band book, or while the trading part carries the key of the
+  // probation that re-baselined it (the book closed meanwhile: its measure is then the total, its
+  // baselines still its own), the trading part's measure runs too, on its own baselines (stage 3 spec
+  // §A8.5, Plan ruling 1, Task 12 re-review 2), and only it can make a probation's rollback due:
   // a trip of a kind not already in force on the stored row (`trading.tripped`, the ledger of record:
   // step 9 saved it just before). A breach that stands is not a new trip, so it neither rolls back a
   // probation that started after it nor sets a refused rollback again on every tick. The state is
   // written before the new trips are kept on the row: a crash between the two makes the trip new
   // again on the next tick, so it is never lost. A stored row that cannot be read counts no trip in
   // force, so the total's effects always go in; a trip that cannot be kept is logged, and found new
-  // again next time. Only `trading.tripped` is written (an older copy passed in never overwrites the
-  // row), except when no row is stored yet: the one passed in is saved, its trips with it.
-  // → { rollbackEffects: the new trips (null without a book), portfolio: the row as now stored }.
+  // again next time. Only each new kind under `trading.tripped` is written (an older copy passed in, or
+  // a failed read, never overwrites the row or another kind), except when no row is stored yet: the
+  // one passed in is saved, its trips with it.
+  // → { rollbackEffects: the new trips (null when the total judges the rollback), portfolio: the row
+  // with its trips }.
   async function lossLimits({ state, mode, portfolio, val, nowMs, hasBook = false }) {
     const limits = runtimeLimitsOf(state);
     const total = lossEffects({ capitalQuote: val.capitalQuote, portfolio, limits, nowMs });
-    if (!hasBook) {
+    if (!hasBook && !(portfolio.trading && portfolio.trading.probation)) {
       await applyEffects(total, { mode, nowMs });
       return { rollbackEffects: null, portfolio };
     }
@@ -134,10 +142,12 @@ function createLimitEffects({ db, config, log, now }) {
     const fresh = lossEffects({ capitalQuote: val.tradingMeasureQuote, portfolio: trading, limits, nowMs }).filter((e) => !inForce[tripKind(e)]);
     await applyEffects(total, { mode, nowMs, rollbackEffects: fresh });
     if (!fresh.length) return { rollbackEffects: fresh, portfolio };
-    for (const e of fresh) inForce[tripKind(e)] = true;
-    const out = { ...portfolio, trading: { ...trading, tripped: inForce } };
+    const kinds = [...new Set(fresh.map(tripKind))];
+    const tripped = { ...trippedOf(portfolio), ...inForce };
+    for (const k of kinds) tripped[k] = true;
+    const out = { ...portfolio, trading: { ...trading, tripped } };
     try {
-      if (!(await setTradingTrips(db, mode, inForce))) await savePortfolio(db, mode, out);
+      if (!(await setTradingTrips(db, mode, kinds))) await savePortfolio(db, mode, out);
     } catch (err) {
       log.error(`the ${mode} row's new trading trips could not be kept, and count as new again next time: ${err.message}`);
       return { rollbackEffects: fresh, portfolio };

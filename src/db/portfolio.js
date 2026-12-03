@@ -11,10 +11,13 @@ async function savePortfolio(db, mode, portfolio) {
   return doc;
 }
 
-// The trading part's trips in force (stage 3 spec §A8.5), written alone so an older copy of the row
-// never overwrites what is stored. → false when there is no row of `mode` to write them on.
-async function setTradingTrips(db, mode, tripped) {
-  const r = await db.collection('portfolio').updateOne({ _id: mode }, { $set: { 'trading.tripped': tripped } });
+// New trips of the trading part (stage 3 spec §A8.5), each kind with its own $set, so neither an older
+// copy of the row nor a trip of another kind stored meanwhile is ever overwritten. → false when there
+// is no row of `mode` to write them on.
+async function setTradingTrips(db, mode, kinds) {
+  const set = {};
+  for (const k of kinds) set[`trading.tripped.${k}`] = true;
+  const r = await db.collection('portfolio').updateOne({ _id: mode }, { $set: set });
   return r.matchedCount === 1;
 }
 
