@@ -2069,7 +2069,7 @@ Paper bands on or off. Body `{ "on": true }` (the command `bands_on`), or `{ "on
 - **`bands_on`'s result** is `{ "cleared": [...] }`. It names what it cleared: `"bands_off"` (the switch), or `"bands_remove_all"` or `"self_cross"` (the hold, and its removal if one was waiting). It is empty when there was nothing to clear.
 - **`bands_off`'s result** is `{ "removal": "posted" | "due" | "nothing_to_remove" }`. The removal is stored in the state before the agent tries to post it, so it is never lost:
   - `posted`: the agent posted the removal on the tick that applied the command;
-  - `due`: it could not be posted on that tick, most often because a band post is in flight. It stays stored, and a later tick posts it. While it waits for a post in flight, a `band_post_failed` event (`reason` `removal_blocked`, `retrying: true`) says so, at once and every 5 min;
+  - `due`: it could not be posted on that tick, most often because a band post is in flight. It stays stored, and a later tick posts it. While it waits (for a post in flight, or because every band counted is one it cannot prove, such as an `unknown` band an operator must repair), a `band_post_failed` event (`reason` `removal_blocked`, `retrying: true`) says so, at once and every 5 min;
   - `nothing_to_remove`: there was no band to remove.
 - These commands apply under a kill too.
 

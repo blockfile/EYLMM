@@ -260,7 +260,7 @@ bands: {
   hold: null | { reason, at, by },              // bands_remove_all, a self-cross, repeated drops (B2.3): waits for bands_on
   removeDue: null | { reason, at, alertedAt },  // a removal decided and not yet sent
   ladder: null | { id, mode, centreTick, decidedAt, landedAt },
-  lastPostAt: null | Date, removedAt: null | Date,
+  lastPostAt: null | Date, removedAt: null | Date,  // chain times: the decision read's block time, the landing's (final review M7)
   unvaluedSince: null | Date,                   // §A8.6
   summary: null | { mode, why, count, pending, lpStage, lpStageName, at },   // written by the band step every tick
 }

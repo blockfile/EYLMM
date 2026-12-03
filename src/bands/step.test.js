@@ -809,3 +809,79 @@ test('a side placeable at its target but not at what the book can fund is not wa
   assert.deepEqual([out.action, out.reason], ['none', 'steady']);
   assert.equal(await repo.pendingPost(db, 'paper'), null, 'no post: the asks are not burned and minted again for nothing');
 });
+
+test('a place post booked on the row but not yet written is closed as landed when swaps go live: no mark is orphaned, every mint is removed, the capital is conserved (final review M2)', async () => {
+  await getState(db, config);
+  await savePortfolio(db, 'paper', paperRow());
+  const rt = createBandRuntime({ config, db, readRpc: rpc, now: () => NOW, log: quietLog() });
+  await rt.init(pool, { v1Table: STATE_TABLE });
+  assert.equal((await rt.step({ state: await getState(db, config), swapMode: 'paper', m: m(), nowMs: NOW, blocked: false, lockOrStop })).action, 'place');
+  const post = await repo.pendingPost(db, 'paper');
+  // Step 9 lands the post on the row and saves it; its commit (the documents) never runs: a crash.
+  const landed = await rt.valueBook({
+    mode: 'paper', read: read({ blockNumber: 105, blockTime: T + 5, baseFeePerGas: 10n ** 9n }), portfolio: await getPortfolio(db, 'paper'),
+    state: await getState(db, config), nowMs: NOW + 5000, ingestCursor: 105,
+  });
+  await savePortfolio(db, 'paper', landed.portfolio);
+  const row = await getPortfolio(db, 'paper');
+  const mints = await repo.bandsOfMode(db, 'paper', ['pending_mint']);
+  assert.equal(mints.length, 6);
+  assert.equal(Object.keys(bandsOf(row).marks).length, 6, 'the row holds the landed mints');
+  const want = { quoteRaw: BigInt(row.quoteRaw) + BigInt(bandsOf(row).quoteRaw), tokenRaw: BigInt(row.tokenRaw) + BigInt(bandsOf(row).tokenRaw) };
+  for (const b of mints) {
+    const h = holdings(b, s(105004), pool);
+    want.quoteRaw += h.quoteRaw;
+    want.tokenRaw += h.tokenRaw;
+  }
+  const out = await rt.step({ state: await getState(db, config), swapMode: 'live', m: m({ read: read({ blockNumber: 106, blockTime: T + 6 }) }), nowMs: NOW + 6000, lockOrStop });
+  assert.equal(out.action, 'closed');
+  const p = await getPortfolio(db, 'paper');
+  assert.deepEqual(bandsOf(p).marks, {}, 'no orphaned mark');
+  assert.deepEqual([p.quoteRaw, p.tokenRaw], [want.quoteRaw.toString(), want.tokenRaw.toString()], 'the positions came back to the paper row');
+  for (const b of mints) {
+    const doc = await repo.getBand(db, b.id);
+    assert.equal(doc.status, 'removed', `band #${b.id}`);
+    assert.equal(doc.liveAt.getTime(), post.landsAt * 1000, 'live from its landing');
+    assert.ok(doc.returned && BigInt(doc.returned.quoteRaw) + BigInt(doc.returned.tokenRaw) > 0n, 'its figures are returned');
+  }
+  assert.equal((await repo.getPost(db, post.id)).status, 'landed', 'the row booked it landed');
+  assert.deepEqual((await events('band_removed')).map((e) => e.reason), ['live_swaps']);
+});
+
+test('lastPostAt is the decision read\'s chain time, not the server clock: a clock that trails the chain does not shorten BAND_MIN_RECENTER_SEC (final review M7)', async () => {
+  await getState(db, config);
+  await savePortfolio(db, 'paper', paperRow());
+  const behind = NOW - 100_000; // the server clock trails the chain by 100 s
+  const out = await run({ nowMs: behind });
+  assert.equal(out.action, 'place');
+  assert.equal((await getState(db, config)).bands.lastPostAt.getTime(), T * 1000, 'the read\'s block time');
+});
+
+test('a removal that can prove no band alerts as a blocked removal: band_post_failed (removal_blocked, retrying) at once and every 5 min, and stays due (final review M8)', async () => {
+  await getState(db, config);
+  await repo.insertBands(db, [live(2, { status: 'unknown' })]);
+  await patchState(db, { kill: { reason: 'x', at: new Date(NOW), by: 'operator' } });
+  const at = async (nowMs) => stepper().step({ state: await getState(db, config), swapMode: 'paper', m: null, nowMs, lockOrStop });
+  assert.equal((await at(NOW)).reason, 'nothing_provable');
+  assert.deepEqual(await events('band_post_failed'), [{ mode: 'paper', postId: null, purpose: 'remove', reason: 'removal_blocked', revert: null, retrying: true }]);
+  const due = (await getState(db, config)).bands.removeDue;
+  assert.deepEqual([due.reason, due.alertedAt.getTime()], ['kill', NOW]);
+  await at(NOW + 60_000);
+  assert.equal((await events('band_post_failed')).length, 1, 'not again within 5 min');
+  await at(NOW + 300_000);
+  assert.equal((await events('band_post_failed')).length, 2, 'again after 5 min');
+});
+
+test('a due removal goes ahead when the trades, sends or stored row cannot be read: holds are only asked for with no removal in force (final review M9)', async () => {
+  await getState(db, config);
+  await patchState(db, { kill: { reason: 'x', at: new Date(NOW), by: 'operator' } });
+  for (const [name, method] of [['trades', 'findOne'], ['sends', 'find'], ['portfolio', 'findOne']]) {
+    await clearDatabase(db);
+    await getState(db, config);
+    await patchState(db, { kill: { reason: 'x', at: new Date(NOW), by: 'operator' } });
+    await repo.insertBands(db, [live(5)]);
+    const out = await stepper({ db: failing(name, method) }).step({ state: await getState(db, config), swapMode: 'paper', m: null, nowMs: NOW, lockOrStop });
+    assert.deepEqual([out.action, out.reason], ['remove_all', 'kill'], `${name}.${method} down`);
+    assert.deepEqual((await repo.pendingPost(db, 'paper')).bandsOut, [5]);
+  }
+});

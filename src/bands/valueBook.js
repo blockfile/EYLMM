@@ -279,7 +279,7 @@ function createBookValuer({ config, db, now, log, live }) {
       const booked = bookedOf(p, post.id);
       let outcome;
       if (booked) {
-        outcome = { status: booked.status, revert: booked.revert, gasWei: booked.gasWei ?? null, returned: booked.returned || [] };
+        outcome = bookedOutcome(booked);
       } else {
         const landing = landingPrice({ lastSwap: prev, post, read });
         const returned = returnedOf(p, burning, landing, poolInfo); // the marks before the landing
@@ -312,7 +312,7 @@ function createBookValuer({ config, db, now, log, live }) {
     const book = bookValue({ bands: valued, portfolio: p, sqrtPriceX96: read.sqrtPriceX96, poolInfo, zeroFees: new Set(unknown.map((b) => b.id)) });
 
     const commit = async () => {
-      if (landed) await commitLanding(landed, bs, nowMs);
+      if (landed) await commitLanding({ db, log }, landed, bs, nowMs);
       if (fills.length) {
         const docs = [];
         for (const f of fills) docs.push({ id: await nextSeq(db, 'band_fill'), at: new Date(nowMs), ...f });
@@ -332,37 +332,54 @@ function createBookValuer({ config, db, now, log, live }) {
     return { ok: true, portfolio: p, book, hasBook: true, degraded, commit };
   }
 
-  // A landed or reverted post's documents, state and events. The post's own status is written last:
-  // a commit cut short leaves it pending, and the next read (finding it booked on the row) writes every
-  // document again. Each write is safe to repeat; an event may then go out twice.
-  async function commitLanding({ post, outcome, minting, burning }, bs, nowMs) {
-    const at = new Date(post.landsAt * 1000);
-    const set = { status: outcome.status, revert: outcome.revert, resolvedAt: new Date(nowMs) };
-    if (outcome.gasWei !== null) set.gasWei = String(outcome.gasWei);
-    if (outcome.status === 'landed') {
-      for (const band of minting) await repo.setBandStatus(db, band.id, { from: ['pending_mint'], to: 'live', set: { liveAt: at } });
-      for (const band of burning) {
-        await repo.setBandStatus(db, band.id, { from: ['pending_burn'], to: 'removed', set: { removedAt: at, reason: post.reason, returned: returnedFor(outcome, band) } });
-      }
-      if (post.purpose === 'remove') {
-        await patchState(db, { 'bands.removedAt': at, 'bands.ladder': null });
-      } else {
-        const ladder = bs.ladder && bs.ladder.id === post.ladderId ? bs.ladder : { id: post.ladderId, mode: 'paper', centreTick: post.centreTick, decidedAt: post.decidedAt };
-        await patchState(db, { 'bands.ladder': { ...ladder, landedAt: at, returnPending: post.purpose === 'recentre' } });
-        await emitEvent(db, 'band_placed', { mode: 'paper', postId: post.id, purpose: post.purpose, ladderId: post.ladderId, bands: minting.map((b) => brief(b, 'live')) });
-      }
-      if (burning.length) await emitEvent(db, 'band_removed', { mode: 'paper', postId: post.id, reason: post.reason, bands: burning.map((b) => brief(b, 'removed')) });
-    } else {
-      for (const band of minting) await repo.setBandStatus(db, band.id, { from: ['pending_mint'], to: 'failed', set: { reason: outcome.revert } });
-      for (const band of burning) await repo.setBandStatus(db, band.id, { from: ['pending_burn'], to: 'live', set: { burnPostId: null } });
-      if (post.purpose !== 'remove') await patchState(db, { 'bands.ladder': post.prevLadder ?? null });
-      await emitEvent(db, 'band_post_failed', { mode: 'paper', postId: post.id, purpose: post.purpose, reason: 'reverted', revert: outcome.revert, retrying: false });
-      log.warn(`band post #${post.id} (${post.purpose}) reverted: ${outcome.revert}`);
-    }
-    await repo.setPostStatus(db, post.id, { set });
-  }
-
   return { setPool, valueBook };
 }
 
-module.exports = { createBookValuer, returnedOf, NO_USABLE_PRICE };
+// A landed or reverted post's documents, state and events. The post's own status is written last:
+// a commit cut short leaves it pending, and the next read (finding it booked on the row) writes every
+// document again. Each write is safe to repeat; an event may then go out twice.
+async function commitLanding({ db, log }, { post, outcome, minting, burning }, bs, nowMs) {
+  const at = new Date(post.landsAt * 1000);
+  const set = { status: outcome.status, revert: outcome.revert, resolvedAt: new Date(nowMs) };
+  if (outcome.gasWei !== null) set.gasWei = String(outcome.gasWei);
+  if (outcome.status === 'landed') {
+    for (const band of minting) await repo.setBandStatus(db, band.id, { from: ['pending_mint'], to: 'live', set: { liveAt: at } });
+    for (const band of burning) {
+      await repo.setBandStatus(db, band.id, { from: ['pending_burn'], to: 'removed', set: { removedAt: at, reason: post.reason, returned: returnedFor(outcome, band) } });
+    }
+    if (post.purpose === 'remove') {
+      await patchState(db, { 'bands.removedAt': at, 'bands.ladder': null });
+    } else {
+      const ladder = bs.ladder && bs.ladder.id === post.ladderId ? bs.ladder : { id: post.ladderId, mode: 'paper', centreTick: post.centreTick, decidedAt: post.decidedAt };
+      await patchState(db, { 'bands.ladder': { ...ladder, landedAt: at, returnPending: post.purpose === 'recentre' } });
+      await emitEvent(db, 'band_placed', { mode: 'paper', postId: post.id, purpose: post.purpose, ladderId: post.ladderId, bands: minting.map((b) => brief(b, 'live')) });
+    }
+    if (burning.length) await emitEvent(db, 'band_removed', { mode: 'paper', postId: post.id, reason: post.reason, bands: burning.map((b) => brief(b, 'removed')) });
+  } else {
+    for (const band of minting) await repo.setBandStatus(db, band.id, { from: ['pending_mint'], to: 'failed', set: { reason: outcome.revert } });
+    for (const band of burning) await repo.setBandStatus(db, band.id, { from: ['pending_burn'], to: 'live', set: { burnPostId: null } });
+    if (post.purpose !== 'remove') await patchState(db, { 'bands.ladder': post.prevLadder ?? null });
+    await emitEvent(db, 'band_post_failed', { mode: 'paper', postId: post.id, purpose: post.purpose, reason: 'reverted', revert: outcome.revert, retrying: false });
+    log.warn(`band post #${post.id} (${post.purpose}) reverted: ${outcome.revert}`);
+  }
+  await repo.setPostStatus(db, post.id, { set });
+}
+
+// A post's outcome as the row booked it (Plan ruling 5): the figures its documents are written with.
+const bookedOutcome = (booked) => ({ status: booked.status, revert: booked.revert, gasWei: booked.gasWei ?? null, returned: booked.returned || [] });
+
+// The post in flight when the row already booked it (a commit cut short, or a crash, after step 9
+// saved the row): its documents written now, from the row's booking, as the next valuation would
+// write them (final review M2). Its mints and burns are found among `counted` as the walk finds them:
+// an unknown band is never minted, and a burn is one still in the pool. → true when it was written.
+async function commitBooked({ db, log, portfolio, pending, counted, bs, nowMs }) {
+  const booked = pending ? bookedOf(portfolio, pending.id) : null;
+  if (!booked) return false;
+  const byId = new Map(counted.map((b) => [b.id, b]));
+  const minting = pending.bandsIn.map((id) => byId.get(id)).filter((b) => b && b.status !== 'unknown');
+  const burning = pending.bandsOut.map((id) => byId.get(id)).filter((b) => b && IN_POOL.includes(b.status));
+  await commitLanding({ db, log }, { post: pending, outcome: bookedOutcome(booked), minting, burning }, bs, nowMs);
+  return true;
+}
+
+module.exports = { createBookValuer, returnedOf, commitBooked, NO_USABLE_PRICE };

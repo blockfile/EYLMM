@@ -14,7 +14,7 @@ const { bandsOf, shiftTrading } = require('../exec/portfolio');
 const { holdings, markBand, burnBand, moveCapital } = require('./book');
 const { openingTickOf, planLadder, bandBudget, bandSides, decideBands, SIZE_MARGIN_PCT } = require('./ladder');
 const { paperPost } = require('./paper');
-const { returnedOf } = require('./valueBook');
+const { returnedOf, commitBooked } = require('./valueBook');
 const { poolCheck, lpStageName } = require('./settings');
 const { bandsStateOf, bandModeOf, removalInForce, removalDue, bandHolds, COUNTED, IN_POOL, REMOVAL_ALERT_MS } = require('./state');
 
@@ -46,9 +46,9 @@ function createBandStep({ config, db, readRpc, now, log }) {
   // What the trading part keeps back from a move in: its gas reserve, when HYPE is the quote.
   const reserves = () => ({ quoteRaw: poolInfo.quoteIsNative ? config.gas.reserveHype : 0n, tokenRaw: 0n });
   let movesSaved = 0; // moves written to the paper row so far: a step that throws says whether it moved capital
-  // A condition that repeats every tick (a read the ladder cannot be planned on, a removal with no
-  // band it can prove) warns once, then at most every 5 min, like the blocked-removal alert; the
-  // episode ends (and the next one warns at once) when the condition clears.
+  // A condition that repeats every tick (a read the ladder cannot be planned on) warns once, then at
+  // most every 5 min, like the blocked-removal alert; the episode ends (and the next one warns at
+  // once) when the condition clears.
   const warnedAt = new Map();
   function warnEvery(kind, nowMs, message) {
     const last = warnedAt.get(kind);
@@ -160,28 +160,31 @@ function createBandStep({ config, db, readRpc, now, log }) {
   }
 
   // A removal that cannot go now (spec §A9, Plan ruling 29): kept in removeDue and retried every
-  // tick, with band_post_failed (removal_blocked) at once and every 5 min.
-  async function keepRemovalDue({ bs, removal, nowMs }) {
+  // tick, with band_post_failed (removal_blocked) at once and every 5 min; `why` it waits goes in the
+  // warning that comes with each alert.
+  async function keepRemovalDue({ bs, removal, nowMs, why = 'waits for the post in flight' }) {
     const due = bs.removeDue ? { ...bs.removeDue } : { reason: removal.reason, at: new Date(nowMs), alertedAt: null, returnCapital: Boolean(removal.returnCapital) };
     const last = due.alertedAt ? new Date(due.alertedAt).getTime() : null;
     if (last === null || nowMs - last >= REMOVAL_ALERT_MS) {
       await emitEvent(db, 'band_post_failed', { mode: MODE, postId: null, purpose: 'remove', reason: 'removal_blocked', revert: null, retrying: true });
-      log.warn(`removing the bands (${due.reason}) waits for the post in flight; tried again every tick`);
+      log.warn(`removing the bands (${due.reason}) ${why}; tried again every tick`);
       due.alertedAt = new Date(nowMs);
     }
     await patchState(db, { 'bands.removeDue': due });
   }
 
   // A removal post burning every in-pool band. An unknown band cannot be proven, so it is not burned
-  // (Plan ruling 23). With no read (an operator's removal, or a tick whose market step failed) it is
-  // decided at the clock's time and lands at the price of its landing read. → the step's answer.
-  async function postRemoval({ counted, reason, read, nowMs, bs }) {
+  // (Plan ruling 23): a removal with no band it can prove is a blocked removal, kept due and alerted
+  // as one (spec §A9, final review M8). With no read (an operator's removal, or a tick whose market
+  // step failed) it is decided at the clock's time and lands at the price of its landing read.
+  // → the step's answer.
+  async function postRemoval({ counted, reason, returnCapital = false, read, nowMs, bs }) {
     const burning = inPool(counted);
     if (!burning.length) {
-      warnEvery('nothing_provable', nowMs, `removing the bands (${reason}): no band in the pool to burn, ${counted.map((b) => `#${b.id} ${b.status}`).join(', ')} cannot be proven; an operator repairs them (Plan ruling 23)`);
+      const why = `has no band in the pool to burn: ${counted.map((b) => `#${b.id} ${b.status}`).join(', ')} cannot be proven, and an operator repairs them (Plan ruling 23)`;
+      await keepRemovalDue({ bs, removal: { reason, returnCapital }, nowMs, why });
       return { moved: false, action: 'none', reason: 'nothing_provable' };
     }
-    warnedAt.delete('nothing_provable');
     const postId = await nextSeq(db, 'band_post');
     const { post } = paperPost({
       postId, purpose: 'remove', ladderId: bs.ladder ? bs.ladder.id : null, planned: [], burnIds: burning.map((b) => b.id), bandIds: [], reason,
@@ -236,9 +239,12 @@ function createBandStep({ config, db, readRpc, now, log }) {
     await repo.insertPost(db, { ...post, decidedBlock: read.blockNumber, centreTick: plan.centreTick });
     await repo.insertBands(db, bands);
     for (const band of burning) await repo.setBandStatus(db, band.id, { from: ['live'], to: 'pending_burn', set: { burnPostId: postId } });
+    // lastPostAt is the decision read's chain time: decideBands measures BAND_MIN_RECENTER_SEC against
+    // the next read's block time, so a server clock that trails the chain must not shorten it (final
+    // review M7).
     await patchState(db, {
       'bands.ladder': { id: ladderId, mode: MODE, centreTick: plan.centreTick, decidedAt: new Date(nowMs), landedAt: null, returnPending: false },
-      'bands.lastPostAt': new Date(nowMs),
+      'bands.lastPostAt': new Date(Number.isFinite(read.blockTime) ? read.blockTime * 1000 : nowMs),
     });
     log.info(`band ${action} #${postId} (${reason}): ${bands.length} band(s) at T0 ${plan.centreTick}${burning.length ? `, ${burning.length} burned` : ''}`);
     return { moved, action, reason, postId };
@@ -253,12 +259,19 @@ function createBandStep({ config, db, readRpc, now, log }) {
   // band (Plan ruling 23) is not closed: it stays, with its mark, for an operator, and is not closed
   // again on every tick. Each burned band's `returned` is written before the row is saved and its
   // status after, so a crash between them keeps it: the redo, whose row has no mark left for the band,
-  // does not write it again.
+  // does not write it again. A post in flight that the row already booked (step 9 saved its landing or
+  // revert, then its documents were never written) is written first, from the row's booking, as the
+  // next valuation would (final review M2): its landed mints are in the pool on the row, marked, so
+  // they are closed with the rest, never failed with their marks left behind.
   async function closePaperBook({ read, nowMs, reason }) {
     const stored = strip(await getPortfolio(db, MODE));
     if (!stored) return false;
-    const counted = await repo.bandsOfMode(db, MODE, COUNTED);
-    const pending = await repo.pendingPost(db, MODE);
+    let counted = await repo.bandsOfMode(db, MODE, COUNTED);
+    let pending = await repo.pendingPost(db, MODE);
+    if (await commitBooked({ db, log, portfolio: stored, pending, counted, bs: bandsStateOf(await getState(db, config)), nowMs })) {
+      counted = await repo.bandsOfMode(db, MODE, COUNTED);
+      pending = await repo.pendingPost(db, MODE);
+    }
     const removed = inPool(counted);
     const b0 = bandsOf(stored);
     const idleLeft = big(b0.quoteRaw) > 0n || big(b0.tokenRaw) > 0n;
@@ -333,10 +346,14 @@ function createBandStep({ config, db, readRpc, now, log }) {
     const inFlight = await repo.pendingPost(db, MODE);
     const effective = m ? m.effective : null;
     const removal = removalInForce({ state, band, limits, effective, nowMs });
-    const holds = bandHolds({ state, nowMs, effective, hasValuation: Boolean(m && m.val), unvalued: Boolean(bs.unvaluedSince), tradePending: await tradePending(blocked) });
+    // A removal goes ahead of holds and of everything the row is read for (final review M9): the holds'
+    // reads (trades, sends) and the stored row are asked for only with no removal in force, so a read
+    // that fails never stands in front of a due removal. With a removal the row is only used to return
+    // capital once nothing is counted, which needs step 9's valuation and so its row.
+    const holds = removal ? [] : bandHolds({ state, nowMs, effective, hasValuation: Boolean(m && m.val), unvalued: Boolean(bs.unvaluedSince), tradePending: await tradePending(blocked) });
     await writeSummary({ band, read, counted, inFlight, nowMs });
     const killed = Boolean(state && state.kill);
-    const portfolio = strip(m && m.portfolio ? m.portfolio : await getPortfolio(db, MODE));
+    const portfolio = m && m.portfolio ? strip(m.portfolio) : removal ? null : strip(await getPortfolio(db, MODE));
     // A stronger removal in force behind a due one bands_on lifts (the market state behind bands_off's,
     // say) takes its place in removeDue at once, where a bands_on cannot drop it, whatever this step
     // goes on to do (Task 14 fix round 1). It alerts as any removal waiting for a post does.
@@ -376,7 +393,7 @@ function createBandStep({ config, db, readRpc, now, log }) {
       nowSec: read ? read.blockTime : Math.floor(nowMs / 1000), read, settings, bandsState: bs, counted, inFlight: Boolean(inFlight),
       effective, v1Table, holds, removal, book,
     });
-    if (decision.action === 'remove_all') return postRemoval({ counted, reason: decision.reason, read, nowMs, bs });
+    if (decision.action === 'remove_all') return postRemoval({ counted, reason: decision.reason, returnCapital: Boolean(removal.returnCapital), read, nowMs, bs });
     if (decision.reason === 'nothing_to_remove') {
       if (bs.removeDue) await patchState(db, { 'bands.removeDue': null });
       // Plan ruling 11: bands_off and a cap of 0 return the capital once nothing is counted, under a
