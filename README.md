@@ -143,6 +143,34 @@ The event stream (`GET /api/stream`) is capped, because each open stream polls M
 
 **Connecting a frontend.** Set `CORS_ORIGINS` to the site's origin (for example `https://app.example`; comma-separate several). The browser can then call the public routes and read the `Retry-After` header on a 429. Never call the operator routes (`/api/operator/*`) from browser code: the `OPERATOR_API_KEY` would be shipped to every visitor. Keep the key on your server and call the operator routes from there, behind your own proxy or backend.
 
+## Paper bands and `npm run bands:check`
+
+**Paper bands are resting liquidity, simulated.** The agent keeps a ladder of range bands near the price, booked against the real pool as if they were in it. Nothing is sent for them in this build: there is no band wallet, no band key and no band transaction.
+- **The ladder.** Up to 3 bands a side (`BAND_COUNT`), each one spacing wide (`BAND_WIDTH_SPACINGS`; a spacing is 200 ticks), the first a gap of 2 spacings from the price (`BAND_GAP_SPACINGS`). Asks hold the token above the price, bids hold the quote below it. No bid goes past the opening price.
+- **The budget.** The book holds at most `bandsMaxPct` of capital (`BANDS_MAX_PCT`, 40%). Capital moves in from the trading part only as far as the bands placed need it, and after a re-centre whatever the book holds above 1.1 times its target goes back. Moves make no profit or loss. The swap engine sizes its swaps on the trading part alone.
+- **Fills and fees.** A swap that moves the price through a band converts it, as the pool would. Each tick books every band's holdings at the pool's price, and its share of the LP fees of the pool's recorded swaps: fees are booked only while the pool is `LpActive` (LP stage 4), and never from the agent's own swaps.
+- **Re-centring.** When the price has moved 2 spacings from the ladder's centre (`BAND_RECENTER_SPACINGS`), a band holds only the other currency, or the book is above 1.1 times its cap, the ladder is burned and placed again around the price, at most once every 300 seconds (`BAND_MIN_RECENTER_SEC`). A paper post lands 3 seconds after it is decided (`BAND_PAPER_LATENCY_SEC`) and pays paper gas, from the trading quote when HYPE is the quote.
+- **Removal.** Every band is removed when the market reads `manipulated` or `unknown` (a cold start reads `unknown` for about 3 minutes, so expect a removal and a fresh placement after each restart), on a kill or a loss-limit pause, when the book cannot be valued for 600 seconds, and when one of the agent's own swaps crosses a band (a self-cross, which also holds placement until bands are switched on again).
+
+**Swaps are fitted to the bands.** A swap must never trade through the agent's own liquidity. Before the checks, a swap whose price would reach a band's guard (`BAND_GUARD_SPACINGS`) is shrunk to the room left, or waits `band_room` when there is no room worth `MIN_TRADE_QUOTE`. The `band_in_range` check then refuses any swap still inside a band, too close behind one, or reaching one. Every paper fill stores its price path (from the pool read at its block, moved through the seed's liquidity, which overstates the move) and is checked against the bands live at its time.
+
+**Switching them.** `POST /api/operator/bands` with `{"on": false, "reason": "..."}` removes every band and, unless the agent is killed, returns the book's capital; `{"on": true}` switches them back on. `POST /api/operator/bands/remove-all` removes every band but keeps the capital in the book, and holds placement. `PUT /api/operator/limits` with `{"bandsMaxPct": 20}` sets the book's share; `{"bandsMaxPct": 0}` removes every band and returns the capital. `GET /api/bands` shows the book (see [Operating](#operating)).
+
+**The paper acceptance check.** After a paper run, check it:
+
+```bash
+npm run bands:check   # read-only over MongoDB; exits 1 when a criterion fails
+```
+
+It needs only `MONGODB_URI` and `MONGODB_DB` (and reads `BAND_MIN_RECENTER_SEC`): no key and no RPC, and it never writes or sends anything. It prints its report, then each failure with what failed. It checks:
+- **Executed paths.** Every paper fill's stored path, against each paper band's live interval as it finally stood. A cross is handled only when the agent marked the trade a self-cross and every band it crossed was removed; any other cross fails (`unhandled_cross`), and so does a swap of the trading key through a live band (there are none in this build). A fill with no stored path is counted `unchecked`, with its reason. The shadow's fills, and swaps marked ours through `OURS_ADDRESS`, are checked the same way and reported apart, never failing.
+- **The cap.** Every placement and re-centre placed at most `bandsMaxPct` of capital (`over_cap_placed`), and the book never stayed above 1.1 times its cap for longer than `BAND_MIN_RECENTER_SEC` (`over_cap_held`).
+- **The book.** On the paper row, per currency, moved in − moved out + the fills' net + collected fees = idle + the bands' holdings, within 2 raw units per landed mint (`reconcile`). No `band_moves` row holds more than the row booked (`moves_ledger`). The row is the ledger of record: a crash can leave a booked move without its `band_moves` row, or a fill without its `band_fills` document, and the report shows such a gap without failing.
+- **Removals.** No removal post stayed pending 60 seconds past its landing time (`removal_stuck`), and a removal due for 5 minutes has had its alert (`removal_unalerted`).
+- **The run.** At least 72 hours of paper swaps with paper bands, from the first landed post to the last paper trade (`too_short`), with at least one placement, one re-centre, one full conversion and one removal landed (`no_place`, `no_recentre`, `no_conversion`, `no_removal`).
+
+Its report lists the posts by outcome and the mint revert share, the fills by LP stage and the fees, the re-centres an hour, the swaps shrunk, skipped and blocked by `band_in_range`, and the fills booked while one of the agent's own swaps moved the price. **No band goes live until `bands:check` passes over such a run** (spec §B11.2).
+
 ## Going live
 
 Every live action needs two keys turned on: one in the environment and one at runtime.
@@ -371,11 +399,13 @@ src/market                 pool reads, price math, depth, swap ingest, metrics, 
 src/intel                  rules classifier, Claude's read, merge, budget
 src/engine, src/risk       reference price, signal, proposal; the risk checks
 src/exec                   paper fills, live swaps, portfolio and P&L
+src/bands                  paper bands: the ladder, the budget, the self-cross guard and fit, the book, paper posts, the band step
 src/funding                creator-fee funding and the gas top-up
 src/agent                  the tick, operator commands, recovery, the shadow trial
 src/strategy               strategy parameters and ranges, and the versions
 src/learn                  the learner: corpus, measuring, replay, search, Claude's research, the cycle
 src/api                    Express app (createApp mounts the operator router through its `operator` option), public, learning and operator routes, SSE
 scripts/check.js           read-only smoke test (npm run check)
+scripts/bandsCheck.js      the paper acceptance check, read-only over MongoDB (npm run bands:check)
 docs/API.md                the frontend developer's reference
 ```

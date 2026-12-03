@@ -10,7 +10,8 @@
     "agent": "node agent.js",
     "learner": "node learner.js",
     "test": "node --test --import ./test/helpers/noNetwork.js \"src/**/*.test.js\" \"test/**/*.test.js\" \"scripts/**/*.test.js\"",
-    "check": "node scripts/check.js"
+    "check": "node scripts/check.js",
+    "bands:check": "node scripts/bandsCheck.js"
   },
   "engines": {
     "node": ">=22"
