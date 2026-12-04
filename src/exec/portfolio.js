@@ -79,9 +79,11 @@ function valuation(portfolio, { liquidationQuoteRaw, poolInfo }) {
   };
 }
 
-function rollDay(portfolio, { day, capitalQuote }) {
+// `peakBasisQuote` is what may raise the drawdown peak: the capital, unless support mode leaves out
+// the fees it was given (src/engine/support.js peakBasisQuote, support spec 6.3).
+function rollDay(portfolio, { day, capitalQuote, peakBasisQuote = capitalQuote }) {
   const p = copy(portfolio);
-  if (Number.isFinite(capitalQuote)) p.peakCapitalQuote = Math.max(p.peakCapitalQuote || 0, capitalQuote);
+  if (Number.isFinite(peakBasisQuote)) p.peakCapitalQuote = Math.max(p.peakCapitalQuote || 0, peakBasisQuote);
   // No roll while the capital is unknown: the next finite valuation rolls it.
   if (p.day !== day && !Number.isFinite(capitalQuote)) return { portfolio: p, closedDay: null };
   if (p.day === day) {

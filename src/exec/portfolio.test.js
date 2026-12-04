@@ -137,3 +137,11 @@ test('a non-finite capital on a day roll does not roll: no NaN day start or end 
   assert.equal(r.portfolio.day, '2026-12-01');
   assert.equal(r.portfolio.dayStartCapitalQuote, p.dayStartCapitalQuote);
 });
+
+test('rollDay: a peak basis under the capital (support mode leaving its fees out) raises the peak only to the basis', () => {
+  const a = rollDay(start(), { day: '2026-12-01', capitalQuote: 110, peakBasisQuote: 100 });
+  assert.equal(a.portfolio.peakCapitalQuote, 100);
+  assert.equal(a.portfolio.dayStartCapitalQuote, 110, 'the day start is the capital, as before');
+  assert.equal(rollDay(a.portfolio, { day: '2026-12-01', capitalQuote: 120 }).portfolio.peakCapitalQuote, 120, 'left out, the basis is the capital');
+  assert.equal(rollDay(a.portfolio, { day: '2026-12-01', capitalQuote: 120, peakBasisQuote: NaN }).portfolio.peakCapitalQuote, 100);
+});

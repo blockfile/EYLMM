@@ -11,6 +11,8 @@ const { readBalances, quoteExactInAt } = require('../market/pool');
 const { toNum, toRaw } = require('../market/price');
 const { getPortfolio, savePortfolio } = require('../db/portfolio');
 const { newPortfolio } = require('../exec/portfolio');
+const { STATE_ID } = require('../db/state');
+const { readSupport, supportStarted } = require('../engine/support');
 const { emitEvent } = require('../db/events');
 const { insertFunding, updateFunding } = require('../db/funding');
 const { createSendsRepo } = require('../db/sends');
@@ -225,6 +227,24 @@ async function recipientCycle({ ctxTrading, ctxFee, poolInfo, config, step, reco
 // live row keeps the keys it booked last (fundingBooked), written in the same save as the booking, so
 // a step booked at once is never booked again by recovery (bookLandedFunding), nor twice by either.
 const FUNDING_BOOKED_KEEP = 50;
+const SUPPORT_KEYS_KEEP = 50;
+
+// Support mode (support spec 6.1, 6.3): while it is on and started, each funding step booked here is
+// counted on state.support, once by its key: money in to feesInQuote, money out to the owner to
+// outQuote. The count and the key go in one atomic update, so a booking repeated by recovery after a
+// crash is not counted twice. → whether support mode counts this booking (its fees then do not raise
+// the peak).
+async function countSupportFunding(db, amount, key) {
+  const coll = db.collection('state');
+  const doc = await coll.findOne({ _id: STATE_ID }, { projection: { support: 1 } });
+  if (!supportStarted(readSupport(doc && doc.support))) return false;
+  const field = amount >= 0 ? 'support.feesInQuote' : 'support.outQuote';
+  await coll.updateOne(
+    { _id: STATE_ID, 'support.on': true, 'support.fundingKeys': { $ne: key } },
+    { $inc: { [field]: Math.abs(amount) }, $push: { 'support.fundingKeys': { $each: [key], $slice: -SUPPORT_KEYS_KEEP } } },
+  );
+  return true;
+}
 
 async function bookFunding(db, poolInfo, signedRaw, nowMs, key) {
   if (typeof key !== 'string' || !key) throw new Error('bookFunding needs the step\'s key, "<fundingId>:<step>"');
@@ -234,6 +254,9 @@ async function bookFunding(db, poolInfo, signedRaw, nowMs, key) {
   const booked = Array.isArray(p.fundingBooked) ? p.fundingBooked : [];
   if (booked.includes(key)) return;
   const amount = (signedRaw < 0n ? -1 : 1) * toNum(signedRaw < 0n ? -signedRaw : signedRaw, poolInfo.quoteDecimals);
+  // Support mode counts it first, by the same key: should the save below fail, recovery books it
+  // again here and the count is not doubled.
+  const support = await countSupportFunding(db, amount, key);
   const out = {
     ...p, fundingQuote: (Number(p.fundingQuote) || 0) + amount, fundingBooked: [...booked, key].slice(-FUNDING_BOOKED_KEEP), updatedAt: new Date(nowMs),
   };
@@ -241,7 +264,9 @@ async function bookFunding(db, poolInfo, signedRaw, nowMs, key) {
   // and the next valuation re-baselines it to the capital then (the more careful baseline: a later
   // loss counts from there).
   if (p.dayStartCapitalQuote > 0) out.dayStartCapitalQuote = Math.max(0, p.dayStartCapitalQuote + amount);
-  if (p.peakCapitalQuote > 0) out.peakCapitalQuote = Math.max(0, p.peakCapitalQuote + amount);
+  // While support mode counts it, money in does not raise the peak (support spec 6.3): spending the
+  // fees it was given never trips the kill. A sweep out still lowers it.
+  if (p.peakCapitalQuote > 0 && !(support && amount > 0)) out.peakCapitalQuote = Math.max(0, p.peakCapitalQuote + amount);
   await savePortfolio(db, 'live', out);
 }
 
