@@ -147,14 +147,15 @@ async function writeOnce(db, row, fields, nowMs) {
   return { row: { ...row, lastWritten: { sig, atMs: nowMs } }, decision };
 }
 
-// The tick's step 12 for the shadow: propose with its strategy, check, fill on paper.
+// The tick's step 12 for the shadow: propose with its strategy, check, fill on paper. `depthCap`
+// is the main decision's depth sizing cap (null while SIZE_TO_DEPTH is off).
 // → { row, decision }.
-async function decide({ db, config, poolInfo, read, readAt, effective, strategy, versionId, limits, row, val, ref, nowMs, now, readRpc, waitForBlock, from }) {
+async function decide({ db, config, poolInfo, read, readAt, effective, strategy, versionId, limits, row, val, ref, nowMs, now, readRpc, waitForBlock, from, depthCap = null }) {
   const base = { mode: SHADOW, versionId, blockNumber: read.blockNumber, mid: read.mid, ref: ref ? ref.value : null, effective };
   const balances = paperBalances(row, { poolInfo, config });
   let proposal;
   try {
-    const signal = decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits, strategy });
+    const signal = decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits, strategy, depthCap });
     proposal = await buildProposal({ rpc: readRpc, poolInfo, poolRead: read, signal, balances, engine: config.engine });
   } catch (err) {
     return writeOnce(db, row, { ...base, proposal: null, outcome: 'error', error: err.message }, nowMs);
@@ -195,10 +196,11 @@ async function decide({ db, config, poolInfo, read, readAt, effective, strategy,
 // tick's market read and effective state); `paused` is true while the agent itself is paused or
 // killed (step 12 does not run then, and neither does the shadow's decision). `seedBalances`
 // ({ quoteRaw, tokenRaw }) are the balances of the row the agent trades on (paper, or live when it
-// trades live), used only when a trial starts. → the decision written, or null.
+// trades live), used only when a trial starts. `depthCap` is the main decision's depth sizing cap
+// (depth sizing spec 5.1), null while SIZE_TO_DEPTH is off. → the decision written, or null.
 async function runShadow({
   db, config, poolInfo, read, readAt, effective, shadowStrategy, versionId, startedAt = null, limits, paused = false,
-  seedBalances = null, nowMs, now = () => nowMs, readRpc, waitForBlock, from = null,
+  seedBalances = null, nowMs, now = () => nowMs, readRpc, waitForBlock, from = null, depthCap = null,
 }) {
   if (!versionId || !shadowStrategy) return null;
   // The row of this trial, seeded on its first tick: a trial is its version and its start.
@@ -235,7 +237,7 @@ async function runShadow({
   let decision = null;
   if (!paused && !activePauses(shadowStateOf(row), nowMs).length) {
     ({ row, decision } = await decide({
-      db, config, poolInfo, read, readAt, effective, strategy: shadowStrategy, versionId, limits, row, val, ref, nowMs, now, readRpc, waitForBlock, from,
+      db, config, poolInfo, read, readAt, effective, strategy: shadowStrategy, versionId, limits, row, val, ref, nowMs, now, readRpc, waitForBlock, from, depthCap,
     }));
   }
   await savePortfolio(db, SHADOW, row);

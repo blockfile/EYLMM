@@ -1,0 +1,201 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { ROUTER } = require('../montra/abi');
+const { toNum } = require('../market/price');
+const { patchState } = require('../db/state');
+const { baselineParams, withParam, diffParams } = require('../strategy/params');
+const { ensureBaseline, insertCandidate, setVersionStatus } = require('../strategy/versions');
+const { createAgent } = require('./tick');
+const { W, liveConfig, quietLog } = require('../../test/helpers/liveWorld');
+const { NOT_SEEDED, trading, OWNER, agentFor, dipAndTick, lock, setupDb } = require('../../test/helpers/agentHarness');
+
+let db;
+setupDb((d) => { db = d; });
+
+// Depth sizing (depth sizing spec 5.2, 5.3, 9). The fake pool's price impact is linear: a trade of q
+// quote moves it q / depthQuote, so a pool of depthQuote 1000 takes 7 quote at 70 bps. The paper
+// capital is 1000 at MAX_TRADE_PCT 5: today's probe and largest trade are 50, 500 bps on that pool,
+// past THIN_IMPACT_BPS and MAX_IMPACT_BPS (both 100). One probe per tick here (DEPTH_EVERY_TICKS 1).
+const ON = { SIZE_TO_DEPTH: 'true', DEPTH_EVERY_TICKS: '1' };
+const OFF = { DEPTH_EVERY_TICKS: '1' };
+const SMALL = { depthQuote: 1000 };
+
+// The 1x amount of every depth probe (the third of its six quotes, the 1x buy), in quote units.
+const isProbe = (reqs) => reqs.length === 6 && reqs.every((r) => r.method === 'eth_call' && String(r.params[0].to).toLowerCase() === W.router.toLowerCase());
+const oneX = (reqs) => toNum(ROUTER.decodeFunctionData('quoteExactIn', reqs[2].params[0].data)[2], 18);
+const probing = (into) => (rpc) => ({ ...rpc, call: (m, p) => rpc.call(m, p), batch: (reqs) => { if (isProbe(reqs)) into.push(oneX(reqs)); return rpc.batch(reqs); } });
+
+const near = (a, b, why, tol = 1e-6) => assert.ok(Math.abs(a - b) <= tol, `${why}: ${a} is not ${b}`);
+const lastDecision = () => db.collection('decisions').find({ mode: 'paper' }).sort({ id: -1 }).limit(1).next();
+const ownSnapshots = () => db.collection('snapshots').find(NOT_SEEDED).sort({ at: 1 }).toArray();
+const failing = (d) => d.checks.filter((c) => !c.ok).map((c) => c.code);
+const ticks = async (a, n) => { for (let i = 0; i < n; i += 1) { a.clock.advance(5000); await a.agent.tick(); } };
+
+test('off: every probe is today\'s amount and no snapshot carries a probeQuote; the small pool reads thin and today\'s dip trade fails price_impact', async () => {
+  const probes = [];
+  const a = await agentFor({ env: OFF, world: SMALL, readRpc: probing(probes) });
+  await dipAndTick(a);
+  await a.agent.tick();
+  assert.deepEqual(probes, [50, 50, 50, 50]);
+  const snaps = await ownSnapshots();
+  assert.ok(snaps.every((s) => !('probeQuote' in s)), 'no probeQuote is stored with the setting off');
+  assert.ok(snaps.every((s) => s.rulesState === 'thin'));
+  const d = await lastDecision();
+  assert.deepEqual([d.proposal.action, d.outcome, failing(d)], ['buy', 'blocked', ['price_impact']]);
+  assert.ok(!('depthCapQuote' in d));
+  assert.equal(await db.collection('trades').countDocuments(), 0);
+});
+
+test('on: the first probe is today\'s amount, the next is taken at the fitted amount; the pool then reads calm and the dip trade passes every check', async () => {
+  const probes = [];
+  const a = await agentFor({ env: ON, world: SMALL, readRpc: probing(probes) });
+  await dipAndTick(a);
+  await a.agent.tick();
+  // 50 moves this pool 500 bps; its 0.25x probe (12.5) 125 bps: past the 70 bps target, so the cap is
+  // the straight line through the origin, 12.5 x 70 / 125 = 7.
+  assert.equal(probes.length, 4);
+  assert.equal(probes[0], 50);
+  for (const p of probes.slice(1)) near(p, 7, 'the fitted probe');
+  const snaps = await ownSnapshots();
+  assert.equal(snaps[0].probeQuote, 50, 'the stored depth carries the amount it was taken at');
+  near(snaps[1].probeQuote, 7, 'the second probe');
+  assert.equal(snaps[0].rulesState, 'thin', '1x at 50: 500 bps');
+  assert.ok(snaps.slice(1).every((s) => s.rulesState === 'calm'), snaps.map((s) => s.rulesState).join(','));
+  const t = await db.collection('trades').findOne();
+  assert.ok(t, 'a trade');
+  const d = await db.collection('decisions').findOne({ id: t.decisionId });
+  assert.deepEqual([d.proposal.action, d.outcome, failing(d)], ['buy', 'paper_filled', []]);
+  // The cap of 7 times |d| / 2t at calm (d is about -1.5%, t 0.9%).
+  near(d.proposal.t, 0.009, 'calm\'s band', 1e-12);
+  near(d.proposal.amountInQuote, 7 * Math.min(1, Math.abs(d.proposal.d) / (2 * d.proposal.t)), 'the capped size', 1e-5);
+  assert.ok(d.proposal.impactBps < 100, `impact ${d.proposal.impactBps} bps is under MAX_IMPACT_BPS`);
+});
+
+test('on: the probe never goes under MIN_TRADE_QUOTE, and a pool where even that is thin stays thin and waits pool_too_thin', async () => {
+  const probes = [];
+  // A pool of 50: 50 is all of it, 12.5 moves it 2500 bps, so the cap is 0.35, under the minimum of 1.
+  const a = await agentFor({ env: ON, world: { depthQuote: 50 }, readRpc: probing(probes) });
+  await dipAndTick(a);
+  await a.agent.tick();
+  assert.deepEqual(probes, [50, 1, 1, 1]);
+  const snaps = await ownSnapshots();
+  assert.ok(snaps.every((s) => s.rulesState === 'thin'), '1x at 1 still moves it 200 bps');
+  const d = await lastDecision();
+  assert.deepEqual([d.effective.state, d.outcome, d.proposal.reason], ['thin', 'wait', 'pool_too_thin']);
+  assert.equal(await db.collection('trades').countDocuments(), 0);
+});
+
+test('on: the fitted size grows back at most 4 times per probe when liquidity returns, and never past today\'s amount', async () => {
+  const probes = [];
+  const a = await agentFor({ env: ON, world: SMALL, readRpc: probing(probes) });
+  await lock(a);
+  await a.agent.tick();
+  await ticks(a, 1);
+  a.world.state.depthQuote = 1e6; // deep again
+  await ticks(a, 4);
+  assert.equal(probes.length, 6);
+  assert.equal(probes[0], 50);
+  near(probes[1], 7, 'fitted to the small pool');
+  near(probes[2], 7, 'taken at the small pool\'s cap');
+  near(probes[3], 28, 'that probe read every size under the target: 4 x 7');
+  assert.equal(probes[4], 50, '4 x 28 is past today\'s amount');
+  assert.equal(probes[5], 50);
+});
+
+test('on: the target follows the effective MAX_IMPACT_BPS limit (a runtime value the operator set)', async () => {
+  const probes = [];
+  const a = await agentFor({ env: ON, world: SMALL, readRpc: probing(probes) });
+  await patchState(db, { 'limits.maxImpactBps': 50 }); // 35 bps: 12.5 x 35 / 125
+  await lock(a);
+  await a.agent.tick();
+  await ticks(a, 1);
+  assert.equal(probes[0], 50);
+  near(probes[1], 3.5, 'MAX_IMPACT_BPS 50');
+});
+
+test('on: the target follows the classifier\'s THIN_IMPACT_BPS (the active version\'s)', async () => {
+  const probes = [];
+  const a = await agentFor({ env: { ...ON, THIN_IMPACT_BPS: '60' }, world: SMALL, readRpc: probing(probes) });
+  await lock(a);
+  await a.agent.tick();
+  await ticks(a, 1);
+  near(probes[1], 12.5 * (42 / 125), 'THIN_IMPACT_BPS 60: 42 bps');
+});
+
+test('on, with no usable cap (MAX_IMPACT_BPS 0 leaves no target): the dip waits no_depth, where off it would be refused by price_impact', async () => {
+  const a = await agentFor({ env: { SIZE_TO_DEPTH: 'true' } });
+  await patchState(db, { 'limits.maxImpactBps': 0 });
+  await dipAndTick(a);
+  await a.agent.tick();
+  const d = await lastDecision();
+  assert.deepEqual([d.effective.state, d.outcome, d.proposal.reason], ['calm', 'wait', 'no_depth']);
+  assert.equal(await db.collection('trades').countDocuments(), 0);
+});
+
+// A restart: the agent before it stored its depth probes; the new one, with the setting on, starts
+// from the newest stored probe when it can read its amount and it is fresh (spec 5.2).
+async function restarted(a, env, probes) {
+  const config = liveConfig({ ...ON, ...env });
+  return createAgent({ config, db, readRpc: probing(probes)(a.world.rpc), wallets: { trading }, now: a.clock.now, sleep: a.clock.sleep, log: quietLog(), owner: OWNER });
+}
+
+test('restart with a stored depth that has no probeQuote (stored with the setting off): the first probe is today\'s amount, the next is fitted', async () => {
+  const a = await agentFor({ env: OFF, world: SMALL });
+  await lock(a);
+  await a.agent.tick();
+  await ticks(a, 1);
+  const probes = [];
+  const b = await restarted(a, {}, probes);
+  await ticks({ clock: a.clock, agent: b }, 2);
+  assert.equal(probes[0], 50, 'no cap until the next probe');
+  near(probes[1], 7, 'then fitted');
+});
+
+test('restart with a stored depth and its probeQuote: the first probe is already fitted; one older than the depth age limit is not trusted', async () => {
+  const a = await agentFor({ env: ON, world: SMALL });
+  await lock(a);
+  await a.agent.tick();
+  await ticks(a, 1);
+  const fresh = [];
+  const b = await restarted(a, {}, fresh);
+  await ticks({ clock: a.clock, agent: b }, 1);
+  near(fresh[0], 7, 'a restart does not lose it');
+
+  // Down for 10 minutes: the newest stored probe is past depthMaxAgeSec (5 min here).
+  a.clock.advance(10 * 60_000);
+  await lock(a);
+  const old = [];
+  const c = await restarted(a, {}, old);
+  await ticks({ clock: a.clock, agent: c }, 1);
+  assert.equal(old[0], 50, 'a stale stored probe gives no cap');
+});
+
+test('restart with the setting off never reads the stored probe: today\'s amount', async () => {
+  const a = await agentFor({ env: ON, world: SMALL });
+  await lock(a);
+  await a.agent.tick();
+  await ticks(a, 1);
+  const probes = [];
+  const b = await restarted(a, { SIZE_TO_DEPTH: 'false' }, probes);
+  await ticks({ clock: a.clock, agent: b }, 2);
+  assert.deepEqual(probes, [50, 50]);
+});
+
+test('on: the shadow gets the same cap as the main decision', async () => {
+  const a = await agentFor({ env: ON, world: SMALL });
+  await ensureBaseline(db, a.config);
+  const base = baselineParams(a.config);
+  const params = withParam(base, 'edgeBps', 60); // t = 2 x 0.2% + 60 bps = 1%
+  const v = await insertCandidate(db, { config: a.config, params, parentId: 'v1.0', cycleId: null, changes: diffParams(base, params) });
+  await setVersionStatus(db, v._id, 'shadow');
+  await patchState(db, { strategy: { activeId: 'v1.0', shadowId: v._id, shadowStartedAt: new Date(a.clock.now()), probation: null } });
+  await dipAndTick(a);
+  await a.agent.tick();
+  const st = await db.collection('trades').findOne({ mode: 'shadow' });
+  assert.ok(st, 'the shadow traded');
+  const sd = await db.collection('decisions').findOne({ id: st.decisionId });
+  assert.deepEqual([sd.outcome, failing(sd)], ['shadow_filled', []]);
+  near(sd.proposal.t, 0.01, 'the shadow\'s own band', 1e-12);
+  near(sd.proposal.amountInQuote, 7 * Math.min(1, Math.abs(sd.proposal.d) / (2 * sd.proposal.t)), 'the shadow\'s size from the same cap of 7', 1e-5);
+});

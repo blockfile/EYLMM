@@ -44,4 +44,42 @@ function depthCapQuote(input) {
   };
 }
 
-module.exports = { depthCapQuote };
+// Spec 3: the target impact, DEPTH_TARGET_PCT % of the smaller of the effective MAX_IMPACT_BPS limit
+// and the classifier's THIN_IMPACT_BPS. → bps, or null when an input is not a finite number or the
+// target is not above 0 (a MAX_IMPACT_BPS of 0 takes no trade at all): no cap is trusted then.
+function depthTargetBps({ targetPct, maxImpactBps, thinImpactBps } = {}) {
+  if (![targetPct, maxImpactBps, thinImpactBps].every(isNum)) return null;
+  const bps = (targetPct / 100) * Math.min(maxImpactBps, thinImpactBps);
+  return bps > 0 ? bps : null;
+}
+
+const NO_CAP = Object.freeze({ buy: null, sell: null });
+
+// Spec 5.3, what the tick works from once per tick (and the status shows): null while the setting
+// (config.depthSizing) is off, so every decision is today's. On: the target, the 1x amount the
+// stored depth was taken at, and the cap per side. A stale probe (`stale` anything but false), no
+// probe, a probe without its amount or no target trusts no cap: both sides null, and a decision
+// then waits no_depth. → null | { targetBps, probeQuote, cap: { buy, sell } }.
+function depthSizingOf({ settings, depth, probeQuote, stale, maxImpactBps, thinImpactBps } = {}) {
+  if (!settings || settings.on !== true) return null;
+  const targetBps = depthTargetBps({ targetPct: settings.targetPct, maxImpactBps, thinImpactBps });
+  const fit = stale === false ? depthCapQuote({ depth, probeQuote, targetBps }) : null;
+  return {
+    targetBps,
+    probeQuote: isNum(probeQuote) && probeQuote > 0 ? probeQuote : null,
+    cap: fit ? { buy: fit.buy, sell: fit.sell } : { ...NO_CAP },
+  };
+}
+
+// Spec 5.2: the next probe's 1x amount with the setting on. `capitalCap` is today's amount (the
+// largest trade the capital and the limits allow); with a cap on both sides it is
+// max(minTradeQuote, min(capitalCap, cap.buy, cap.sell)), so the probes home in on the size the agent
+// would trade and the 4x probe always looks above it. No cap yet (the first probe, a side null), or
+// a capitalCap that is not above 0 (no probe, as today): capitalCap.
+function fittedProbeQuote({ capitalCap, cap, minTradeQuote }) {
+  const usable = (x) => isNum(x) && x >= 0;
+  if (!(capitalCap > 0) || !cap || typeof cap !== 'object' || !usable(cap.buy) || !usable(cap.sell)) return capitalCap;
+  return Math.max(minTradeQuote, Math.min(capitalCap, cap.buy, cap.sell));
+}
+
+module.exports = { depthCapQuote, depthTargetBps, depthSizingOf, fittedProbeQuote };

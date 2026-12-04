@@ -28,6 +28,17 @@ test('snapshots: latest is the newest, since is ascending from a date, with an o
   assert.deepEqual(lean[0], { blockTime: T / 1000, mid: 1 });
 });
 
+test('latestProbe: the newest snapshot that holds a depth probe, with its time, the probe and the amount it was taken at', async () => {
+  assert.equal(await M.latestProbe(db), null, 'none yet');
+  const depth = [{ mult: 0.25, buyImpactBps: 1, sellImpactBps: 1 }, { mult: 1, buyImpactBps: 4, sellImpactBps: 4 }, { mult: 4, buyImpactBps: 16, sellImpactBps: 16 }];
+  await M.insertSnapshot(db, { at: new Date(T), mid: 1, depth, probeQuote: 50 });
+  await M.insertSnapshot(db, { at: new Date(T + 5000), mid: 1, depth: null, probeQuote: null });
+  await M.insertSnapshot(db, { at: new Date(T + 10_000), mid: 1, seeded: true });
+  assert.deepEqual(await M.latestProbe(db), { at: new Date(T), depth, probeQuote: 50 });
+  await M.insertSnapshot(db, { at: new Date(T + 15_000), mid: 1, depth });
+  assert.deepEqual(await M.latestProbe(db), { at: new Date(T + 15_000), depth }, 'one stored without its amount has none');
+});
+
 test('insertAnomalies returns only the new ones and never overwrites a stored key', async () => {
   const first = await M.insertAnomalies(db, [anomaly('k1', T), anomaly('k2', T)]);
   assert.deepEqual(first.map((a) => a.key), ['k1', 'k2']);

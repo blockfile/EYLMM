@@ -12,9 +12,10 @@ const { buildSummary } = require('../intel/summary');
 const { updateRef } = require('../engine/reference');
 const { newPortfolio, valuation, rollDay, utcDay } = require('../exec/portfolio');
 const { readSupport, peakBasisQuote } = require('../engine/support');
+const { depthSizingOf, fittedProbeQuote } = require('../engine/depthSize');
 const { patchState } = require('../db/state');
 const { emitEvent } = require('../db/events');
-const { insertSnapshot, latestSnapshot, snapshotsSince, insertAnomalies, liveAnomalies } = require('../db/market');
+const { insertSnapshot, latestSnapshot, latestProbe, snapshotsSince, insertAnomalies, liveAnomalies } = require('../db/market');
 const { swapsSince } = require('../db/swaps');
 const { latestIntel } = require('../db/intel');
 const { latestTrackRecord } = require('../learn/trackRecord');
@@ -45,6 +46,12 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
   let reread = new Set(); // the swaps (txHash:logIndex) of the block the cursor stopped short of (M12)
   let depth = null; // the latest depth probe
   let depthAt = null; // when it was made (ms): one too old reads as unknown (final review M5)
+  let depthProbeQuote = null; // the 1x amount it was taken at (depth sizing spec 5.2)
+  // With SIZE_TO_DEPTH on: the newest probe a run before this one stored ({ depth, at, probeQuote }),
+  // read by seedHistory. It sizes this run's first probe and nothing else: the rules and the
+  // decisions read only this run's own probes, as they always have. Dropped at this run's first probe.
+  let storedProbe = null;
+  const sizeToDepth = Boolean(config.depthSizing && config.depthSizing.on === true);
   let points = []; // { at, blockTime, mid } of the last 24 h (and the one before), for computeMetrics
   let prevSnapshot = null;
   let lastCapital = null;
@@ -61,6 +68,24 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     prevSnapshot = await latestSnapshot(db);
     points = await snapshotsSince(db, new Date(now() - DAY_MS), { projection: { _id: 0, at: 1, blockTime: 1, mid: 1 } });
     if (!points.length && prevSnapshot) points = [{ at: prevSnapshot.at, blockTime: prevSnapshot.blockTime, mid: prevSnapshot.mid }];
+    if (sizeToDepth) {
+      const p = await latestProbe(db);
+      storedProbe = p ? { depth: p.depth, at: p.at instanceof Date ? p.at.getTime() : NaN, probeQuote: p.probeQuote ?? null } : null;
+    }
+  }
+
+  // Depth sizing (spec 5.2): the cap the last probe gives for sizing the next one: this run's latest,
+  // or before its first the one a restart found stored. One older than the depth age limit (or with
+  // no time) gives none, and so does one stored without its amount. → depthSizingOf's cap.
+  function lastCap({ nowMs, limits, strategy }) {
+    const last = depth !== null ? { depth, at: depthAt, probeQuote: depthProbeQuote } : storedProbe;
+    if (!last) return null;
+    const stale = !((nowMs - last.at) / 1000 <= depthMaxAgeSec(config.depthEveryTicks, config.tickMs / 1000));
+    const sizing = depthSizingOf({
+      settings: config.depthSizing, depth: last.depth, probeQuote: last.probeQuote, stale,
+      maxImpactBps: limits.maxImpactBps, thinImpactBps: { ...config.intel, ...strategy.view.classifier }.thinImpactBps,
+    });
+    return sizing ? sizing.cap : null;
   }
 
   // Whether a funding send is signed or sent but not settled (step 2 left it so).
@@ -137,17 +162,24 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
       }
     }
 
-    // 5. Depth every DEPTH_EVERY_TICKS, probed at the largest trade the limits allow.
+    // 5. Depth every DEPTH_EVERY_TICKS, probed at the largest trade the limits allow. With
+    // SIZE_TO_DEPTH on, at the size the last probe says the pool takes at the target, within that
+    // and never under MIN_TRADE_QUOTE (depth sizing spec 5.2); today's amount until there is a cap.
     let probed = null;
+    let probedQuote = null;
     if ((ticks - 1) % config.depthEveryTicks === 0) {
       const capital = lastCapital ?? Number(config.paper.startQuote);
       let probeQuote = (capital * limits.maxTradePct) / 100;
       if (limits.maxTradeQuote !== null && limits.maxTradeQuote !== undefined) probeQuote = Math.min(probeQuote, limits.maxTradeQuote);
+      if (sizeToDepth) probeQuote = fittedProbeQuote({ capitalCap: probeQuote, cap: lastCap({ nowMs, limits, strategy }), minTradeQuote: Number(config.engine.minTradeQuote) });
       if (probeQuote > 0) {
         try {
           probed = await probeDepth(readRpc, poolInfo, { probeQuote, mid: read.mid, totalFee: read.totalFee, buyFee: read.buyFee, blockTag: read.blockNumber });
           depth = probed;
           depthAt = nowMs;
+          depthProbeQuote = probeQuote;
+          probedQuote = probeQuote;
+          storedProbe = null;
         } catch (err) {
           log.warn(`depth probe failed: ${err.message}`);
         }
@@ -258,12 +290,15 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     if (rb) await rb.commit();
     if (!holdBaselines) await lossLimits({ state, mode, portfolio, val, nowMs });
 
-    // 10. The snapshot and the tick event. `effective` and `valuation` are kept for the API.
+    // 10. The snapshot and the tick event. `effective` and `valuation` are kept for the API. With
+    // SIZE_TO_DEPTH on, the depth probe is stored with the 1x amount it was taken at (`probeQuote`,
+    // null on a tick that did not probe), so a restart does not lose it (depth sizing spec 5.2).
     const snapshot = {
       at: new Date(nowMs), blockNumber: read.blockNumber, blockTime: read.blockTime, mid: read.mid,
       ref: ref ? ref.value : null, d: ref && ref.value > 0 ? (read.mid - ref.value) / ref.value : null,
       totalFee: read.totalFee, buyFee: read.buyFee, earlyBuyFeeUntil: read.earlyBuyFeeUntil, tick: read.tick,
-      activeLiquidity: String(read.activeLiquidity), depth: probed, metrics, rulesState: rules.state, effectiveState: effective.state,
+      activeLiquidity: String(read.activeLiquidity), depth: probed, ...(sizeToDepth ? { probeQuote: probedQuote } : {}),
+      metrics, rulesState: rules.state, effectiveState: effective.state,
       effective: { source: effective.source, reasons: effective.reasons, suggest: effective.suggest, intelId: effective.intelId },
       valuation: { mode, ...val, liquidationQuoteRaw: String(liquidationQuoteRaw) },
     };
@@ -273,7 +308,9 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     points = keepSince(points, nowSec - 86400);
     points.push({ at: snapshot.at, blockTime: snapshot.blockTime, mid: snapshot.mid });
     await patchState(db, { ref, ingestCursor: cursor, lastGoodReadAt: new Date(readAt) });
-    return { read, readAt, balances, portfolio, val, effective, ref, snapshot };
+    // `probe`: the depth the rules read this tick, the amount it was taken at and whether it is
+    // stale, for depth sizing's cap (tick.js, depth sizing spec 5.3).
+    return { read, readAt, balances, portfolio, val, effective, ref, snapshot, probe: { depth, probeQuote: depthProbeQuote, stale: depthStale } };
   }
 
   return { setPool, seedHistory, market };

@@ -9,6 +9,7 @@ const { buildAllowlist, guardAllowlist } = require('../send/allowlist');
 const { resolvePool } = require('../market/pool');
 const { decideSignal } = require('../engine/signal');
 const { readSupport, supportOverlay, supportTable } = require('../engine/support');
+const { depthSizingOf } = require('../engine/depthSize');
 const { buildProposal } = require('../engine/propose');
 const { paperFill } = require('../exec/paper');
 const { liveSwap, BarredError } = require('../exec/live');
@@ -336,7 +337,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
 
   // Step 12: propose, check, execute. A fill is booked and saved as it is recorded (recordStep12).
   // Every decision and trade it writes carries the strategy version it ran (stage 2 spec 3.2).
-  async function trade({ state, mode, nowMs, m, strategy }) {
+  // `depthCap` is depth sizing's cap for this tick (null while SIZE_TO_DEPTH is off).
+  async function trade({ state, mode, nowMs, m, strategy, depthCap = null }) {
     const { read, balances, val, effective, ref, portfolio } = m;
     const base = { mode, versionId: strategy.id, blockNumber: read.blockNumber, mid: read.mid, ref: ref ? ref.value : null, effective };
     // Support mode's overlay (support spec 4): null while it is off or not started, and then the
@@ -345,7 +347,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     const stateTable = support ? supportTable(strategy.view.table) : strategy.view.table;
     let proposal;
     try {
-      const signal = decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits: runtimeLimitsOf(state), strategy: strategy.view, support });
+      const signal = decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits: runtimeLimitsOf(state), strategy: strategy.view, support, depthCap });
       proposal = await buildProposal({ rpc: readRpc, poolInfo, poolRead: read, signal, balances, engine: config.engine });
     } catch (err) {
       await writeDecision({ ...base, proposal: null, outcome: 'error', error: err.message }, nowMs);
@@ -395,7 +397,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // paper. It gets the read RPC only, never a send context. A failure is logged and never stops the
   // tick; a lost lock does. The state is read again: step 12 may have paused the agent. While a
   // rollback is due it is paused as the agent is (final review item 2).
-  async function shadowStep({ state, mode, nowMs, m }) {
+  // `depthCap` is the main decision's depth sizing cap: the shadow gets the same (depth sizing spec 5.1).
+  async function shadowStep({ state, mode, nowMs, m, depthCap = null }) {
     if (!strategyStateOf(state).shadowId) return null;
     await lockOrStop();
     if (stopping) return null;
@@ -410,7 +413,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
         limits: runtimeLimitsOf(current), paused: activePauses(current, nowMs).length > 0 || m.effective.suggest.pause_minutes > 0 || Boolean(rollbackDueOf(current)),
         // A new trial starts from the balances of the row the agent trades on (paper, or live when
         // it trades live): the row it will be compared against (final review item 3).
-        seedBalances: { quoteRaw: m.portfolio.quoteRaw, tokenRaw: m.portfolio.tokenRaw }, nowMs, now, readRpc, waitForBlock, from: tradingAddress,
+        seedBalances: { quoteRaw: m.portfolio.quoteRaw, tokenRaw: m.portfolio.tokenRaw }, nowMs, now, readRpc, waitForBlock, from: tradingAddress, depthCap,
       });
     } catch (err) {
       log.warn(`shadow ${shadowId}: ${err.message}`);
@@ -480,6 +483,16 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // 11.
     const moved = await funding({ state, mode, nowMs, m, sendsBlocked });
 
+    // Depth sizing (depth sizing spec 5.3): the cap, once per tick, from the depth the rules read, the
+    // amount it was taken at, the effective MAX_IMPACT_BPS and the active version's THIN_IMPACT_BPS.
+    // Null while SIZE_TO_DEPTH is off (every decision is today's); on, a stale or missing probe gives
+    // { buy: null, sell: null }, and a decision then waits no_depth. The shadow gets the same cap.
+    const sizing = m ? depthSizingOf({
+      settings: config.depthSizing, depth: m.probe.depth, probeQuote: m.probe.probeQuote, stale: m.probe.stale,
+      maxImpactBps: runtimeLimitsOf(state).maxImpactBps, thinImpactBps: { ...config.intel, ...strategy.view.classifier }.thinImpactBps,
+    }) : null;
+    const depthCap = sizing ? sizing.cap : null;
+
     // 12. Not while paused, killed, stopping or behind an unsettled send. Nor live on a tick whose
     // funding or top-up moved money: step 3's balances are stale. Step 9 already saved the portfolio;
     // a fill is booked onto the row as stored (recordStep12).
@@ -487,12 +500,12 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // limit, and must not trade again (once its daily-loss pause ends, say) before it is rolled back.
     const paused = activePauses(state, nowMs).length > 0 || (m && m.effective.suggest.pause_minutes > 0);
     const canTrade = m && !sendsBlocked && !settleFailed && !paused && !rollbackDueOf(state) && !stopping && !(moved && mode === 'live') && (mode === 'paper' || ctxs.trading);
-    if (canTrade) await trade({ state, mode, nowMs, m, strategy });
+    if (canTrade) await trade({ state, mode, nowMs, m, strategy, depthCap });
 
     // A loss limit that step 12's checks set rolls back as well, before the shadow decides; then the
     // shadow (stage 2 spec 4.2), on paper, on this tick's read and effective state.
     if (canTrade) state = await rollbackIfDue({ nowMs });
-    if (m && !stopping) await shadowStep({ state, mode, nowMs, m });
+    if (m && !stopping) await shadowStep({ state, mode, nowMs, m, depthCap });
 
     // 13.
     await patchState(db, { lastTickAt: new Date(nowMs) });

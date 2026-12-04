@@ -13,6 +13,12 @@ function latestSnapshot(db) {
   return db.collection('snapshots').findOne({}, { sort: { at: -1, _id: -1 } });
 }
 
+// The newest snapshot that holds a depth probe: { at, depth, probeQuote } (probeQuote is stored with
+// SIZE_TO_DEPTH on only, so an older one may lack it), or null. Depth sizing reads it at a restart.
+function latestProbe(db) {
+  return db.collection('snapshots').findOne({ depth: { $ne: null } }, { sort: { at: -1, _id: -1 }, projection: { _id: 0, at: 1, depth: 1, probeQuote: 1 } });
+}
+
 function snapshotsSince(db, sinceDate, { projection } = {}) {
   return db.collection('snapshots')
     .find({ at: { $gte: sinceDate } }, projection ? { projection } : {})
@@ -47,4 +53,4 @@ function anomaliesPage(db, { limit = 50, before = null } = {}) {
   return db.collection('anomalies').find(filter).sort({ _id: -1 }).limit(pageSize(limit)).toArray();
 }
 
-module.exports = { insertSnapshot, latestSnapshot, snapshotsSince, insertAnomalies, liveAnomalies, anomaliesPage };
+module.exports = { insertSnapshot, latestSnapshot, latestProbe, snapshotsSince, insertAnomalies, liveAnomalies, anomaliesPage };

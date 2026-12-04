@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { depthCapQuote } = require('./depthSize');
+const { depthCapQuote, depthTargetBps, depthSizingOf, fittedProbeQuote } = require('./depthSize');
 
 const close = (a, b, why = '') => assert.ok(Math.abs(a - b) < 1e-9, `${why} ${a} is not ${b}`);
 // A probe in probeDepth's shape: buy and sell impacts at 0.25, 1 and 4 times the 1x amount.
@@ -112,4 +112,68 @@ test('the cap is never above 4 times the probe amount, and is above 0 whenever a
       }
     }
   }
+});
+
+// ---- The target, the tick's view, the next probe (spec 3, 5.2, 5.3) ----
+
+test('depthTargetBps: DEPTH_TARGET_PCT of the smaller of the effective MAX_IMPACT_BPS and the classifier\'s THIN_IMPACT_BPS', () => {
+  assert.equal(depthTargetBps({ targetPct: 70, maxImpactBps: 100, thinImpactBps: 100 }), 70);
+  assert.equal(depthTargetBps({ targetPct: 70, maxImpactBps: 200, thinImpactBps: 100 }), 70);
+  assert.equal(depthTargetBps({ targetPct: 70, maxImpactBps: 50, thinImpactBps: 100 }), 35);
+  assert.equal(depthTargetBps({ targetPct: 90, maxImpactBps: 100, thinImpactBps: 150 }), 90);
+  close(depthTargetBps({ targetPct: 0.5, maxImpactBps: 100, thinImpactBps: 60 }), 0.3);
+});
+
+test('depthTargetBps: an input that is not a finite number, or a target that is not above 0, is no target (null)', () => {
+  const good = { targetPct: 70, maxImpactBps: 100, thinImpactBps: 100 };
+  for (const [k, v] of [['maxImpactBps', undefined], ['maxImpactBps', null], ['maxImpactBps', NaN], ['maxImpactBps', '100'], ['maxImpactBps', 0], ['maxImpactBps', -5],
+    ['thinImpactBps', undefined], ['thinImpactBps', Infinity], ['thinImpactBps', 0], ['targetPct', undefined], ['targetPct', 0], ['targetPct', NaN]]) {
+    assert.equal(depthTargetBps({ ...good, [k]: v }), null, `${k} ${String(v)}`);
+  }
+  assert.equal(depthTargetBps(), null);
+});
+
+// What tick.js and the status read: null while the setting is off, else the target, the probe's
+// 1x amount and the cap, each null when it is not known.
+const PROBE = Object.freeze({ depth: depthOf([10, 50, 200], [140, 300, 900]), probeQuote: 100, stale: false, maxImpactBps: 100, thinImpactBps: 100 });
+const ON = Object.freeze({ on: true, targetPct: 70 });
+
+test('depthSizingOf: off (or no settings) is null, whatever the probe says', () => {
+  for (const settings of [undefined, null, { on: false, targetPct: 70 }, { on: 'true', targetPct: 70 }, { targetPct: 70 }]) {
+    assert.equal(depthSizingOf({ settings, ...PROBE }), null, JSON.stringify(settings));
+  }
+});
+
+test('depthSizingOf: on, a fresh probe gives the target, its 1x amount and the cap per side', () => {
+  const v = depthSizingOf({ settings: ON, ...PROBE });
+  assert.deepEqual(Object.keys(v), ['targetBps', 'probeQuote', 'cap']);
+  assert.deepEqual([v.targetBps, v.probeQuote], [70, 100]);
+  close(v.cap.buy, 140);
+  close(v.cap.sell, 12.5);
+});
+
+test('depthSizingOf: on, a stale probe, no probe, a probe without its amount or no target trusts no cap (both sides null)', () => {
+  const none = { buy: null, sell: null };
+  assert.deepEqual(depthSizingOf({ settings: ON, ...PROBE, stale: true }), { targetBps: 70, probeQuote: 100, cap: none });
+  assert.deepEqual(depthSizingOf({ settings: ON, ...PROBE, depth: null, probeQuote: null }), { targetBps: 70, probeQuote: null, cap: none });
+  assert.deepEqual(depthSizingOf({ settings: ON, ...PROBE, probeQuote: undefined }), { targetBps: 70, probeQuote: null, cap: none });
+  assert.deepEqual(depthSizingOf({ settings: ON, ...PROBE, maxImpactBps: undefined }), { targetBps: null, probeQuote: 100, cap: none });
+  assert.deepEqual(depthSizingOf({ settings: ON, ...PROBE, maxImpactBps: 0 }), { targetBps: null, probeQuote: 100, cap: none });
+  assert.deepEqual(depthSizingOf({ settings: ON, ...PROBE, stale: 'no' }).cap, none, 'a staleness that is not false is stale');
+  assert.deepEqual(depthSizingOf({ settings: ON, ...PROBE, depth: depthOf([10, 50, 200], [NaN, 300, 900]) }).cap.sell, null, 'a side it cannot read stays null');
+});
+
+test('fittedProbeQuote: with a cap on both sides, the smaller cap within today\'s amount, never under MIN_TRADE_QUOTE', () => {
+  assert.equal(fittedProbeQuote({ capitalCap: 50, cap: { buy: 7, sell: 9 }, minTradeQuote: 1 }), 7);
+  assert.equal(fittedProbeQuote({ capitalCap: 50, cap: { buy: 200, sell: 300 }, minTradeQuote: 1 }), 50, 'today\'s amount bounds it');
+  assert.equal(fittedProbeQuote({ capitalCap: 50, cap: { buy: 0.35, sell: 0.5 }, minTradeQuote: 1 }), 1, 'the floor');
+  assert.equal(fittedProbeQuote({ capitalCap: 50, cap: { buy: 0, sell: 3 }, minTradeQuote: 1 }), 1);
+});
+
+test('fittedProbeQuote: no cap yet, or a side without one, is today\'s amount; so is an amount that is not above 0 (no probe, as today)', () => {
+  for (const cap of [null, undefined, { buy: null, sell: 7 }, { buy: 7, sell: null }, { buy: NaN, sell: 7 }, { buy: 7 }, { buy: -1, sell: 7 }, 'cap']) {
+    assert.equal(fittedProbeQuote({ capitalCap: 50, cap, minTradeQuote: 1 }), 50, JSON.stringify(cap));
+  }
+  for (const capitalCap of [0, -5]) assert.equal(fittedProbeQuote({ capitalCap, cap: { buy: 7, sell: 7 }, minTradeQuote: 1 }), capitalCap);
+  assert.ok(Number.isNaN(fittedProbeQuote({ capitalCap: NaN, cap: { buy: 7, sell: 7 }, minTradeQuote: 1 })));
 });
