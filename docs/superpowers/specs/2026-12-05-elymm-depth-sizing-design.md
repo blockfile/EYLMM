@@ -28,7 +28,7 @@ Per side, with points `(size_k, impact_k)` = `(mult_k × probeQuote, impactBps_k
 1. Any impact that is not a finite number: that side is `null` (unknown).
 2. Treat an impact below 0 as 0.
 3. If the smallest probe's impact is above the target: `cap = size_0 × target / impact_0` (a straight line through the origin; impact grows at least linearly with size while liquidity does not get deeper further out, and the risk check on the real quote catches the other case).
-4. Otherwise find the largest `k` with `impact_k <= target`. If it is the last probe: `cap = size_last` (never above what was measured). Otherwise interpolate linearly between `k` and `k+1` to the target. If `impact_{k+1} <= impact_k` (not monotonic), `cap = size_k`.
+4. Otherwise (the smallest probe is at or under the target) walk the probes in ascending size and stop at the first one over the target: `k` is the probe before it, and the cap is interpolated linearly between `k` and `k+1` to the target. Never trust a later probe beyond that first crossing, even if it reads under the target. If no probe is over the target, `cap = size_last` (never above what was measured). If `impact_{k+1} <= impact_k` (not monotonic), `cap = size_k`; with `k` found this way it cannot happen, and the guard only avoids a division by zero.
 5. A refused probe is 10000 bps and needs no special case.
 
 The function returns `null` when `depth` is not a list holding all three mults, or `probeQuote` or `targetBps` is not a finite number above 0.
@@ -37,7 +37,7 @@ The function returns `null` when `depth` is not a list holding all three mults, 
 
 ### 5.1 The decision (`decideSignal`)
 
-A new optional input `depthCap` (`{ buy, sell }` or null), default null. With a cap for the trade's side, `maxTrade = min(maxTrade, cap)`, before the scaling by `d`, the row, the suggestion and `sizeScale`. If `maxTrade` is then under `engine.minTradeQuote`, the result is `wait` with reason `pool_too_thin`. With `SIZE_TO_DEPTH=true` and no usable cap for the side (null, or that side null), the result is `wait` with reason `no_depth` (fail closed). The shadow gets the same cap as the main decision. The replay does not pass one (section 8).
+A new optional input `depthCap` (`{ buy, sell }` or null), default null. With a cap for the trade's side, `maxTrade = min(maxTrade, cap)`, before the scaling by `d`, the row, the suggestion and `sizeScale`. If the cap itself is under `engine.minTradeQuote`, the result is `wait` with reason `pool_too_thin`. When the capital (`MAX_TRADE_PCT`) or `MAX_TRADE_QUOTE` is what puts the trade under the minimum, the reason stays `below_min_trade`, as with the setting off. With `SIZE_TO_DEPTH=true` and no usable cap for the side (null, or that side null), the result is `wait` with reason `no_depth` (fail closed). The shadow gets the same cap as the main decision. The replay does not pass one (section 8).
 
 ### 5.2 The probe (`marketStep`, step 5)
 

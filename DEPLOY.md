@@ -174,22 +174,24 @@ On a pool that is small next to the capital, the trade the capital asks for (`MA
    DEPTH_TARGET_PCT=70            # % of the smaller of MAX_IMPACT_BPS and THIN_IMPACT_BPS (70 bps by default)
    ```
 
-2. **Remove a hand-set `MAX_TRADE_QUOTE`, unless you want it.** A fixed cap you set to keep trades small on this pool is no longer needed: the depth cap follows the pool as it grows or shrinks. Leave `MAX_TRADE_QUOTE=` blank. Keep it if you also want a fixed ceiling: the smaller of the two applies.
-3. **Set `MIN_TRADE_QUOTE` to the smallest trade worth making**, in quote units: one whose pool fee and gas the move it answers can pay for. It is also the smallest probe. When the pool takes less than that at the target impact, the agent waits (`pool_too_thin`) instead of trading dust.
+2. **Leave `MAX_TRADE_QUOTE` as it is.** It remains a fixed upper backstop: depth sizing only ever lowers the size under it, the smaller of the two applies, so it may stay set, and on real funds you should leave it set. On paper it can be blank.
+3. **Set `MIN_TRADE_QUOTE` to the smallest trade worth making**, in quote units: one whose pool fee and gas the move it answers can pay for. It is also the smallest probe. When the pool takes less than that at the target impact, the agent waits (`pool_too_thin`) instead of trading dust. Once the probe is fitted, a small pool is no longer classed `thin` because of the agent's capital; it is `thin` only when even `MIN_TRADE_QUOTE` moves the price `THIN_IMPACT_BPS` or more. So `MIN_TRADE_QUOTE` is the setting that says "this pool is too small to trade in". All other limits (window move, volume share, net buy, trades per hour, loss limits) apply unchanged.
 4. **Restart all three** (the API reads `SIZE_TO_DEPTH` from the same `.env` for `GET /api/status`):
 
    ```bash
    pm2 restart ecosystem.config.js --update-env
    ```
 
-   The limits are copied from `.env` only on the agent's first start with a new database. If the database already stores a `maxTradeQuote` (`GET /api/limits`) and you blanked `MAX_TRADE_QUOTE` in step 2, clear the stored one too, after the restart (the key is exported as in step 11):
+   The limits are copied from `.env` only on the agent's first start with a new database. If you blanked `MAX_TRADE_QUOTE` on paper and the database already stores a `maxTradeQuote` (`GET /api/limits`), clear the stored one too, after the restart (the key is exported as in step 11):
 
    ```bash
    curl -s -X PUT -H "x-api-key: $OPERATOR_API_KEY" -H "content-type: application/json" \
      -d '{"maxTradeQuote":null}' http://127.0.0.1:3200/api/operator/limits
    ```
 
-5. **Watch it.** `GET /api/status` → `depthSizing` shows `on: true`, the target (`targetBps`), the probe's 1x amount (`probeQuote`) and the caps (`buyCapQuote`, `sellCapQuote`). The first probe after the restart is at the capital's amount, so for one probe interval (`DEPTH_EVERY_TICKS`, 6 ticks of about 5 s) the market can still read `thin`; then `probeQuote` comes down to about the caps. In `GET /api/decisions`, a wait `pool_too_thin` means even `MIN_TRADE_QUOTE` is too much for the pool, and `no_depth` that there is no fresh probe to size from.
+5. **Watch it.** `GET /api/status` → `depthSizing` shows `on: true`, the target (`targetBps`), the probe's 1x amount (`probeQuote`) and the caps (`buyCapQuote`, `sellCapQuote`). The first probe after the restart is at the capital's amount, so for one probe interval (`DEPTH_EVERY_TICKS`, 6 ticks of about 5 s) the market can still read `thin`; then `probeQuote` comes down to about the caps. In `GET /api/decisions`, a wait `pool_too_thin` means the pool's cap for that side is under `MIN_TRADE_QUOTE` (even the minimum is too much for the pool), `no_depth` that there is no fresh probe or no target to size from, and `below_min_trade` that the capital or `MAX_TRADE_QUOTE` is what puts the trade under the minimum.
+
+   Known limits: after a sudden large loss of liquidity the cap can be too high for 2 or 3 probes, during which `price_impact` refuses the proposals; one probe amount serves both sides, so a side the pool refuses holds the other side down; a pool that refuses even the minimum probe keeps the agent waiting until it stops refusing.
 
 ### Check before starting
 

@@ -124,6 +124,60 @@ test('on: the target follows the classifier\'s THIN_IMPACT_BPS (the active versi
   near(probes[1], 12.5 * (42 / 125), 'THIN_IMPACT_BPS 60: 42 bps');
 });
 
+// An active strategy version whose classifier reads THIN_IMPACT_BPS 60, with the env left at its 100.
+async function withThinVersion(a, thinImpactBps) {
+  await ensureBaseline(db, a.config);
+  const base = baselineParams(a.config);
+  const params = withParam(base, 'thinImpactBps', thinImpactBps);
+  const v = await insertCandidate(db, { config: a.config, params, parentId: 'v1.0', cycleId: null, changes: diffParams(base, params) });
+  await setVersionStatus(db, 'v1.0', 'retired');
+  await setVersionStatus(db, v._id, 'active');
+  await patchState(db, { strategy: { activeId: v._id, shadowId: null, shadowStartedAt: null, probation: null } });
+}
+
+test('on: the target uses the ACTIVE version\'s THIN_IMPACT_BPS, not only the env value (the probe\'s size and the tick\'s cap)', async () => {
+  const probes = [];
+  const a = await agentFor({ env: ON, world: SMALL, readRpc: probing(probes) });
+  await withThinVersion(a, 60); // env THIN_IMPACT_BPS stays 100: target 70 bps; the version's 60 gives 42 bps
+  await dipAndTick(a);
+  await a.agent.tick();
+  assert.equal(probes[0], 50);
+  for (const p of probes.slice(1)) near(p, 12.5 * (42 / 125), 'the probe is fitted to 42 bps (the env alone would give 7)');
+  const t = await db.collection('trades').findOne();
+  assert.ok(t, 'a trade');
+  const d = await db.collection('decisions').findOne({ id: t.decisionId });
+  near(d.depthCapQuote, 4.2, 'the tick\'s cap is the version\'s: 4.2, not the env\'s 7');
+  near(d.proposal.amountInQuote, 4.2 * Math.min(1, Math.abs(d.proposal.d) / (2 * d.proposal.t)), 'the capped size', 1e-5);
+});
+
+test('on: a probe that throws leaves the stored depth and its probeQuote the last good pair', async () => {
+  const probes = [];
+  let probeCalls = 0;
+  const throwing = (rpc) => ({
+    ...rpc,
+    call: (m, p) => rpc.call(m, p),
+    batch: (reqs) => {
+      if (isProbe(reqs)) { probes.push(oneX(reqs)); probeCalls += 1; if (probeCalls === 2) throw new Error('probe down'); }
+      return rpc.batch(reqs);
+    },
+  });
+  const a = await agentFor({ env: ON, world: SMALL, readRpc: throwing });
+  await lock(a);
+  await a.agent.tick(); // probe 1, at 50: good
+  await ticks(a, 1); // probe 2, fitted to 7: throws
+  await ticks(a, 1); // probe 3
+  assert.equal(probes.length, 3);
+  assert.equal(probes[0], 50);
+  near(probes[1], 7, 'the attempt that threw');
+  near(probes[2], 7, 'sized from the last good pair (depth at 50, amount 50): 7. A failed probe\'s amount recorded with the old depth would give 0.98, floored to 1');
+  const snaps = await ownSnapshots();
+  assert.equal(snaps[0].probeQuote, 50);
+  assert.ok(snaps[0].depth, 'the first probe is stored');
+  assert.equal(snaps[1].depth, null, 'the failed probe stored no depth');
+  assert.equal(snaps[1].probeQuote, null, 'and no amount');
+  near(snaps[2].probeQuote, 7, 'the next good probe stores its own amount');
+});
+
 test('on, with no usable cap (MAX_IMPACT_BPS 0 leaves no target): the dip waits no_depth, where off it would be refused by price_impact', async () => {
   const a = await agentFor({ env: { SIZE_TO_DEPTH: 'true' } });
   await patchState(db, { 'limits.maxImpactBps': 0 });

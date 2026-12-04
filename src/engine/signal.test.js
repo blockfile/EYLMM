@@ -339,6 +339,20 @@ test('depth sizing: a cap under MIN_TRADE_QUOTE waits pool_too_thin, and records
   assert.deepEqual([small.reason, small.depthCapQuote], ['below_min_trade', 1], 'a part step under the minimum is today\'s below_min_trade');
 });
 
+test('depth sizing: pool_too_thin only when the depth cap itself is under MIN_TRADE_QUOTE; a capital or MAX_TRADE_QUOTE under the minimum stays below_min_trade', () => {
+  // 5% of 10 is 0.5, under the minimum of 1; the pool's cap (100) is not what limits it.
+  const lowCapital = sig({ capitalQuote: 10, depthCap: capped(100) });
+  assert.deepEqual([lowCapital.action, lowCapital.reason, lowCapital.depthCapQuote], ['wait', 'below_min_trade', 100]);
+  const lowMax = sig({ limits: { ...LIMITS, maxTradeQuote: 0.5 }, depthCap: capped(100) });
+  assert.deepEqual([lowMax.action, lowMax.reason, lowMax.depthCapQuote], ['wait', 'below_min_trade', 100]);
+  assert.equal(sig({ capitalQuote: 10, depthCap: capped(1) }).reason, 'below_min_trade', 'a cap at the minimum is not too thin');
+  // The same with the setting off: today's reason.
+  assert.equal(sig({ capitalQuote: 10 }).reason, 'below_min_trade');
+  // The pool's cap under the minimum is the pool, whatever the capital.
+  assert.equal(sig({ capitalQuote: 10, depthCap: capped(0.5) }).reason, 'pool_too_thin');
+  assert.equal(sig({ limits: { ...LIMITS, maxTradeQuote: 0.5 }, depthCap: capped(0.5) }).reason, 'pool_too_thin');
+});
+
 test('depth sizing: on, with no usable cap for the trade\'s side, it waits no_depth (fail closed)', () => {
   for (const depthCap of [capped(null), capped(null, 30), capped(NaN, 30), capped(Infinity, 30), capped(-1, 30), capped('20', 30), capped(undefined, 30), { sell: 30 }, {}, true, 5, 'cap', []]) {
     const s = sig({ depthCap });

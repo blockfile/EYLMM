@@ -20,7 +20,7 @@ const stage1Strategy = (engine) => ({ edgeBps: engine.edgeBps, targetTokenPct: e
 // the replay, which never passes one), and then every line decides as it did before it. While it is
 // on, the tick passes { buy, sell } to the decision and the shadow alike, a side null when the last
 // probe cannot say: the largest trade is capped on the trade's side before any scaling, a cap under
-// MIN_TRADE_QUOTE waits pool_too_thin, and a side with no usable cap waits no_depth (fail closed).
+// MIN_TRADE_QUOTE waits pool_too_thin (a capital or MAX_TRADE_QUOTE under it stays below_min_trade), and a side with no usable cap waits no_depth (fail closed).
 // Once a cap is applied, the result carries it as depthCapQuote.
 function decideSignal({ mid, ref, totalFee, capitalQuote, tokenValueShare, effective, engine, limits, strategy = null, support = null, depthCap = null }) {
   const s = strategy || stage1Strategy(engine);
@@ -59,7 +59,9 @@ function decideSignal({ mid, ref, totalFee, capitalQuote, tokenValueShare, effec
     if (!(typeof side === 'number' && Number.isFinite(side) && side >= 0)) return wait('no_depth', d, tSide);
     capQuote = side;
     maxTrade = Math.min(maxTrade, capQuote);
-    if (!(maxTrade >= Number(engine.minTradeQuote))) return { ...wait('pool_too_thin', d, tSide), depthCapQuote: capQuote };
+    // pool_too_thin names the pool: only when its cap is itself under the minimum. A capital or a
+    // MAX_TRADE_QUOTE under the minimum is today's below_min_trade, as with the setting off.
+    if (capQuote < Number(engine.minTradeQuote)) return { ...wait('pool_too_thin', d, tSide), depthCapQuote: capQuote };
   }
   const withCap = (r) => (capQuote === null ? r : { ...r, depthCapQuote: capQuote });
   const sizeScale = Math.min(1, Math.max(0, s.sizeScale));
