@@ -109,6 +109,18 @@ function supportView(stored) {
   };
 }
 
+// Depth sizing (depth sizing spec 6), in GET /api/status and the status event. Always there. `on` is
+// this deployment's SIZE_TO_DEPTH; while it is off every other field is null, whatever a run with
+// it on left in the state. While it is on, the values the agent stored at its last tick
+// (state.depthSizing): the target impact, the 1x amount of the probe the caps come from, and the
+// cap per side, each null when unknown (or not a finite number).
+const DEPTH_SIZING_OFF = Object.freeze({ on: false, targetBps: null, probeQuote: null, buyCapQuote: null, sellCapQuote: null });
+function depthSizingView(config, stored) {
+  if (!(config && config.depthSizing && config.depthSizing.on === true)) return { ...DEPTH_SIZING_OFF };
+  const s = stored !== null && typeof stored === 'object' && !Array.isArray(stored) ? stored : {};
+  return { on: true, targetBps: num(s.targetBps), probeQuote: num(s.probeQuote), buyCapQuote: num(s.buyCapQuote), sellCapQuote: num(s.sellCapQuote) };
+}
+
 function statusView({ config, state, effectiveState = null, nowMs }) {
   const s = state || {};
   const info = s.info || {};
@@ -142,6 +154,7 @@ function statusView({ config, state, effectiveState = null, nowMs }) {
     killed: Boolean(s.kill),
     kill: s.kill ? { reason: safeError(s.kill.reason), at: iso(s.kill.at), by: s.kill.by === 'agent' ? 'agent' : 'operator' } : null,
     support: supportView(s.support),
+    depthSizing: depthSizingView(config, s.depthSizing),
     token: config.token,
     pool: pool ? {
       poolId: pool.poolId, hook: pool.hook, quote: pool.quote, quoteIsNative: pool.quoteIsNative,

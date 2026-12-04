@@ -337,10 +337,11 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
 
   // Step 12: propose, check, execute. A fill is booked and saved as it is recorded (recordStep12).
   // Every decision and trade it writes carries the strategy version it ran (stage 2 spec 3.2).
-  // `depthCap` is depth sizing's cap for this tick (null while SIZE_TO_DEPTH is off).
+  // `depthCap` is depth sizing's cap for this tick (null while SIZE_TO_DEPTH is off). A decision
+  // that applied one records it as depthCapQuote (depth sizing spec 6).
   async function trade({ state, mode, nowMs, m, strategy, depthCap = null }) {
     const { read, balances, val, effective, ref, portfolio } = m;
-    const base = { mode, versionId: strategy.id, blockNumber: read.blockNumber, mid: read.mid, ref: ref ? ref.value : null, effective };
+    let base = { mode, versionId: strategy.id, blockNumber: read.blockNumber, mid: read.mid, ref: ref ? ref.value : null, effective };
     // Support mode's overlay (support spec 4): null while it is off or not started, and then the
     // decision and the checks are today's. Its table goes to the `state` check as well.
     const support = supportOverlay(readSupport(state.support), config);
@@ -348,6 +349,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     let proposal;
     try {
       const signal = decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits: runtimeLimitsOf(state), strategy: strategy.view, support, depthCap });
+      if (signal.depthCapQuote !== undefined) base = { ...base, depthCapQuote: signal.depthCapQuote };
       proposal = await buildProposal({ rpc: readRpc, poolInfo, poolRead: read, signal, balances, engine: config.engine });
     } catch (err) {
       await writeDecision({ ...base, proposal: null, outcome: 'error', error: err.message }, nowMs);
@@ -487,10 +489,11 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // amount it was taken at, the effective MAX_IMPACT_BPS and the active version's THIN_IMPACT_BPS.
     // Null while SIZE_TO_DEPTH is off (every decision is today's); on, a stale or missing probe gives
     // { buy: null, sell: null }, and a decision then waits no_depth. The shadow gets the same cap.
-    const sizing = m ? depthSizingOf({
-      settings: config.depthSizing, depth: m.probe.depth, probeQuote: m.probe.probeQuote, stale: m.probe.stale,
+    // A tick whose market read failed has no probe: no cap (and no decision either).
+    const sizing = depthSizingOf({
+      settings: config.depthSizing, ...(m ? m.probe : {}),
       maxImpactBps: runtimeLimitsOf(state).maxImpactBps, thinImpactBps: { ...config.intel, ...strategy.view.classifier }.thinImpactBps,
-    }) : null;
+    });
     const depthCap = sizing ? sizing.cap : null;
 
     // 12. Not while paused, killed, stopping or behind an unsettled send. Nor live on a tick whose
@@ -507,8 +510,10 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     if (canTrade) state = await rollbackIfDue({ nowMs });
     if (m && !stopping) await shadowStep({ state, mode, nowMs, m, depthCap });
 
-    // 13.
-    await patchState(db, { lastTickAt: new Date(nowMs) });
+    // 13. With SIZE_TO_DEPTH on, what this tick's cap came from, for the status (depth sizing spec 6);
+    // with it off the state gets nothing new.
+    const shown = sizing ? { depthSizing: { targetBps: sizing.targetBps, probeQuote: sizing.probeQuote, buyCapQuote: sizing.cap.buy, sellCapQuote: sizing.cap.sell } } : {};
+    await patchState(db, { lastTickAt: new Date(nowMs), ...shown });
     await lockOrStop();
     log.debug(`tick ${ticks} ${mode}${m ? ` mid ${m.read.mid}` : ' (no read)'}`);
   }

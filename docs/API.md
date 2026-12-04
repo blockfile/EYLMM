@@ -151,6 +151,7 @@ What the agent is doing and why.
   "killed": false,
   "kill": null,
   "support": {"on": true, "since": "2026-12-01T09:00:00.000Z", "budgetPct": 10, "startQuote": 1000, "floorQuote": 875, "budgetLeftQuote": 75, "feesInQuote": 40, "offAt": null, "offReason": null},
+  "depthSizing": {"on": true, "targetBps": 70, "probeQuote": 7, "buyCapQuote": 7, "sellCapQuote": 6.5},
   "token": "0x7e57000000000000000000000000000000007e57",
   "pool": {
     "poolId": "0x6f1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091",
@@ -1543,6 +1544,7 @@ Examples of `data`, one per type:
   "pauses": [{"by": "operator", "reason": "maintenance", "until": null}],
   "killed": false,
   "kill": null,
+  "depthSizing": {"on": false, "targetBps": null, "probeQuote": null, "buyCapQuote": null, "sellCapQuote": null},
   "token": "0x7e57000000000000000000000000000000007e57",
   "pool": {
     "poolId": "0x6f1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091",

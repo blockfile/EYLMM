@@ -3,10 +3,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { ROUTER } = require('../montra/abi');
 const { toNum } = require('../market/price');
-const { patchState } = require('../db/state');
+const { getState, patchState } = require('../db/state');
 const { baselineParams, withParam, diffParams } = require('../strategy/params');
 const { ensureBaseline, insertCandidate, setVersionStatus } = require('../strategy/versions');
 const { createAgent } = require('./tick');
+const { statusView } = require('../api/serialize');
 const { W, liveConfig, quietLog } = require('../../test/helpers/liveWorld');
 const { NOT_SEEDED, trading, OWNER, agentFor, dipAndTick, lock, setupDb } = require('../../test/helpers/agentHarness');
 
@@ -198,4 +199,74 @@ test('on: the shadow gets the same cap as the main decision', async () => {
   assert.deepEqual([sd.outcome, failing(sd)], ['shadow_filled', []]);
   near(sd.proposal.t, 0.01, 'the shadow\'s own band', 1e-12);
   near(sd.proposal.amountInQuote, 7 * Math.min(1, Math.abs(sd.proposal.d) / (2 * sd.proposal.t)), 'the shadow\'s size from the same cap of 7', 1e-5);
+});
+
+// ---- What it shows: the status and the decision document (depth sizing spec 6) ----
+
+test('off: the state gets no depthSizing block and no decision document a depthCapQuote', async () => {
+  const a = await agentFor({ env: OFF, world: SMALL });
+  await dipAndTick(a);
+  await a.agent.tick();
+  assert.ok(!('depthSizing' in (await getState(db, a.config))));
+  const decisions = await db.collection('decisions').find().toArray();
+  assert.ok(decisions.length > 0);
+  assert.ok(decisions.every((d) => !('depthCapQuote' in d)));
+  assert.deepEqual(statusView({ config: a.config, state: await getState(db, a.config), nowMs: a.clock.now() }).depthSizing, {
+    on: false, targetBps: null, probeQuote: null, buyCapQuote: null, sellCapQuote: null,
+  });
+});
+
+test('on: each tick stores the target, the probe amount and the caps the status shows', async () => {
+  const a = await agentFor({ env: ON, world: SMALL });
+  await lock(a);
+  await a.agent.tick();
+  let s = (await getState(db, a.config)).depthSizing;
+  assert.deepEqual(Object.keys(s), ['targetBps', 'probeQuote', 'buyCapQuote', 'sellCapQuote']);
+  assert.deepEqual([s.targetBps, s.probeQuote], [70, 50], 'the first probe, at today\'s amount');
+  near(s.buyCapQuote, 7, 'its buy cap');
+  near(s.sellCapQuote, 7, 'its sell cap');
+  await ticks(a, 1);
+  s = (await getState(db, a.config)).depthSizing;
+  near(s.probeQuote, 7, 'the fitted probe');
+  near(s.buyCapQuote, 7, 'its cap');
+  const view = statusView({ config: a.config, state: await getState(db, a.config), nowMs: a.clock.now() }).depthSizing;
+  assert.deepEqual(view, { on: true, ...s });
+});
+
+test('on: the decision document records the cap it applied, the shadow\'s the same; a wait for no cap records none', async () => {
+  const a = await agentFor({ env: ON, world: SMALL });
+  await ensureBaseline(db, a.config);
+  const base = baselineParams(a.config);
+  const params = withParam(base, 'edgeBps', 60);
+  const v = await insertCandidate(db, { config: a.config, params, parentId: 'v1.0', cycleId: null, changes: diffParams(base, params) });
+  await setVersionStatus(db, v._id, 'shadow');
+  await patchState(db, { strategy: { activeId: 'v1.0', shadowId: v._id, shadowStartedAt: new Date(a.clock.now()), probation: null } });
+  await dipAndTick(a);
+  await a.agent.tick();
+  const t = await db.collection('trades').findOne({ mode: 'paper' });
+  const d = await db.collection('decisions').findOne({ id: t.decisionId });
+  near(d.depthCapQuote, 7, 'the main decision\'s cap');
+  const st = await db.collection('trades').findOne({ mode: 'shadow' });
+  const sd = await db.collection('decisions').findOne({ id: st.decisionId });
+  assert.equal(sd.depthCapQuote, d.depthCapQuote, 'the shadow\'s cap is the same');
+  // The inside_band waits of the first ticks applied no cap (the band came first).
+  const waits = await db.collection('decisions').find({ mode: 'paper', outcome: 'wait' }).toArray();
+  assert.ok(waits.length > 0 && waits.every((w) => w.proposal.reason === 'inside_band' && !('depthCapQuote' in w)));
+});
+
+test('on: a pool_too_thin wait records the cap; a no_depth wait has none to record', async () => {
+  const a = await agentFor({ env: ON, world: { depthQuote: 50 } });
+  await dipAndTick(a);
+  await a.agent.tick();
+  const thin = await lastDecision();
+  assert.equal(thin.proposal.reason, 'pool_too_thin');
+  near(thin.depthCapQuote, 0.35, 'what the probe at 1 says the pool takes at 70 bps');
+
+  const b = await agentFor({ env: { SIZE_TO_DEPTH: 'true' } });
+  await patchState(db, { 'limits.maxImpactBps': 0 });
+  await dipAndTick(b);
+  await b.agent.tick();
+  const none = await lastDecision();
+  assert.equal(none.proposal.reason, 'no_depth');
+  assert.ok(!('depthCapQuote' in none));
 });

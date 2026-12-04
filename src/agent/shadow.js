@@ -148,14 +148,16 @@ async function writeOnce(db, row, fields, nowMs) {
 }
 
 // The tick's step 12 for the shadow: propose with its strategy, check, fill on paper. `depthCap`
-// is the main decision's depth sizing cap (null while SIZE_TO_DEPTH is off).
+// is the main decision's depth sizing cap (null while SIZE_TO_DEPTH is off); a decision it applied
+// to keeps the cap as `depthCapQuote`, as the agent's own decision does.
 // → { row, decision }.
 async function decide({ db, config, poolInfo, read, readAt, effective, strategy, versionId, limits, row, val, ref, nowMs, now, readRpc, waitForBlock, from, depthCap = null }) {
-  const base = { mode: SHADOW, versionId, blockNumber: read.blockNumber, mid: read.mid, ref: ref ? ref.value : null, effective };
+  let base = { mode: SHADOW, versionId, blockNumber: read.blockNumber, mid: read.mid, ref: ref ? ref.value : null, effective };
   const balances = paperBalances(row, { poolInfo, config });
   let proposal;
   try {
     const signal = decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits, strategy, depthCap });
+    if (signal.depthCapQuote !== undefined) base = { ...base, depthCapQuote: signal.depthCapQuote };
     proposal = await buildProposal({ rpc: readRpc, poolInfo, poolRead: read, signal, balances, engine: config.engine });
   } catch (err) {
     return writeOnce(db, row, { ...base, proposal: null, outcome: 'error', error: err.message }, nowMs);
