@@ -197,6 +197,38 @@ All of this is in `docs/API.md`:
   - A database error a step earlier, while the agent reads the trade to check your command, is not caught that way: it fails the whole tick closed (nothing is read or traded after it). Your command stays pending, and it and the commands behind it are applied on a later tick. At start, the agent stops instead, and pm2 restarts it.
   - `GET /api/trades` shows `settledBy: "operator"` on a trade you settled.
 
+## Support mode
+
+An opt-in overlay on the strategy, for our own single-token deployment (`docs/superpowers/specs/2026-12-04-elymm-support-mode-design.md`).
+
+While it is on, the agent:
+- trades on smaller moves;
+- leans towards buying dips;
+- blocks trades whose price move a front-runner could profit from;
+- spends a budget plus the creator fees it claims.
+
+Then it turns itself off, and the agent goes back to its strategy.
+
+It changes none of the integrity limits: trade gaps, trades per hour, volume share, net buying, impact, window move, the loss limits and the state machine all still apply. It makes no scheduled, patterned or self-matching trades: every trade still answers a move of the price away from the reference.
+
+- **Two keys.** The deployment key `SUPPORT_MODE_ALLOWED` defaults to `false`, and nothing changes without it. Set it to `true`, then send `POST /api/operator/support` with `{"on": true}`. `{"on": false}` turns it off at any time. The steps are in [DEPLOY.md](DEPLOY.md), "Support mode".
+- **The budget.**
+  - It is `SUPPORT_BUDGET_PCT` (10% by default) of the capital at the agent's first settled valuation after it is turned on, on the row the agent trades on. Until then the start is pending.
+  - The floor is `start × (1 − budget %) − max(0, swept − fees claimed)`. A sweep to the owner counts against the claimed fees first, so only a sweep beyond them lowers the floor (live start only).
+  - At or below the floor, support mode turns itself off (`budget_spent`). A kill (`kill`), a switch between paper and live (`mode_changed`), or the deployment key taken away (`not_allowed`) also turn it off. Turning it on while it is on changes nothing and does not refresh the budget. It is rejected while the agent is killed.
+- **The fees.** Every creator fee the funding cycle moves into the trading wallet while support mode is on is spendable on top of the budget. It raises the day's starting capital, so the daily-loss pause still paces the spending. The drawdown peak's basis is `capital − max(0, fees − swept)`, so spending the fees never trips the kill. Fee claims are booked on the live row only, so a paper run's budget does not grow from fees. To keep the fees in the trading wallet, set `FUNDING_AI_PCT=100` and an `AI_MAX_CAPITAL_QUOTE` high enough to hold them.
+- **Settings:**
+  - `SUPPORT_BAND_FEE_MULT` and `SUPPORT_EDGE_BPS` set the band: one pool fee plus 10 bps by default, never under one fee;
+  - `SUPPORT_SELL_MULT` is how much bigger a rise a sale needs (1.5 times the band);
+  - `SUPPORT_TARGET_TOKEN_PCT` is the inventory target (60%);
+  - `SUPPORT_FRONTRUN_PCT` is the front-running guard's share of a round trip's fees (80%). The guard bounds the price move of our same-side trades over 60 minutes, and is exact only inside one liquidity range;
+  - `SUPPORT_BUDGET_PCT` is the budget (above 0, at most 25).
+- **Watching it:**
+  - `GET /api/status` → `support` (`floorQuote`, `budgetLeftQuote`, `feesInQuote`; no `by`);
+  - the `support` events on the stream;
+  - each decision's `reason` (ends in `support mode`) and checks (`frontrun_guard`).
+- **The learner.** While support mode is on, auto mode activates no version and logs that it skipped. You can still approve one.
+
 ## Learning
 
 Stage 1 trades by a fixed table: the same market gets the same response forever. Stage 2 lets the agent learn from how that response has worked out, within fences that keep it safe. **The learner is optional.** Without it the agent runs its active strategy version, which is `v1.0` until one is promoted, exactly as it did before.

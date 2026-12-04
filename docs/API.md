@@ -191,6 +191,19 @@ What the agent is doing and why.
 
   `until` is `null` when only a command can clear the pause.
 - `killed` and `kill`: a stop that only an operator's `resume` with `{"confirm":"resume-after-kill"}` clears. `kill.by` is `"operator"`, or `"agent"` when the agent set it: the drawdown limit, or the pool's fee recipient becoming the trading wallet (`kill.reason` says which).
+- `support`: support mode (see [`POST /api/operator/support`](#post-apioperatorsupport)). It is always there. Before it was ever on, `on` is `false` and every other field is `null`. The public view has no `by` and no funding keys.
+  - `on`: whether it is on now.
+  - `since`: when its start was fixed, in chain time. It is `null` until the agent's first settled valuation after it was turned on.
+  - `budgetPct` and `startQuote`: the budget, and the capital it counts from (the paper row's capital on paper, the live row's live). `startQuote` is `null` until the start is fixed.
+  - `floorQuote`: `startQuote × (1 − budgetPct / 100) − max(0, swept − feesInQuote)`, where `swept` is what the funding cycle sent from the trading wallet to the owner while it was on. A sweep counts against the fees first, so a fee that passes straight through to the owner changes nothing, and only a sweep beyond the fees lowers the floor. Only a live start has sweeps. When the capital falls to the floor, support mode turns itself off.
+  - `budgetLeftQuote`: the capital at the agent's last valuation less `floorQuote`, never below 0.
+  - `feesInQuote`: the creator fees the funding cycle moved into the trading wallet while it was on. Fee claims are booked on the live row only, so on paper they show here but do not raise the paper capital or the budget.
+  - `offAt` and `offReason`: when and why it turned off. Both are `null` while it is on. `offReason` is one of:
+    - `"operator"`: an operator turned it off;
+    - `"budget_spent"`: the capital fell to the floor;
+    - `"kill"`: the agent was killed (by an operator or by the agent itself);
+    - `"mode_changed"`: the agent switched between paper and live, and the start was the other row's capital;
+    - `"not_allowed"`: the deployment no longer sets `SUPPORT_MODE_ALLOWED=true`.
 - `token`, `pool`, `quoteSymbol`: the token and its Montra pool. `pool` is `null` until the agent has run once.
 - `tradingWallet`: ELYMM's own trading wallet. It is `null` when no trading key is loaded (paper only).
 - `effectiveState`: the market state the agent is acting on. See [Market states](#market-states).
@@ -1481,6 +1494,7 @@ es.addEventListener('learning', () => reloadStrategy()); // then GET /api/strate
 | `intel` | every Claude read, including failed ones | one `GET /api/intel` item |
 | `funding` | a funding cycle ends, fails, is left waiting on a send, or is abandoned | one `GET /api/funding` item |
 | `status` | at agent start, on each operator command, when the agent pauses, kills or is barred by itself, when a resume re-baselines a limit, when the stored limits are re-clamped at start or one is found corrupt, when a pending live trade becomes stuck, and when a held send stays in a block with no receipt (`send_stuck`) | a `GET /api/status` object plus `command` and `reason` |
+| `support` | support mode's start is fixed, or it turns off (by an operator, by itself, or with a kill) | a `GET /api/status` → `support` object |
 | `learning` | a learning cycle finishes, a shadow trial starts, a version is proposed, activated, rejected or rolled back, or a probation passes | `{ reason, versionId, cycleId, detail }` (below) |
 
 In a `tick` event, `depth` is that tick's probe, or `null` on a tick that did not probe. `GET /api/market` always shows the latest probe.
@@ -1496,6 +1510,7 @@ In a `status` event:
   - `"limits_clamped"`: at start, stored limits were brought within this deployment's ceilings and floors, or a missing one was filled (`GET /api/limits` shows the values);
   - `"limits_corrupt"`: at start, a stored limit was not a valid number. It is left as it is, and the agent pauses trading (`pauses` → `"limits_corrupt"`) until a `PUT /api/operator/limits` sets it;
   - `"recipient_is_trading"`: the pool's fee recipient became the trading wallet, and the agent killed itself;
+  - `"support"`: support mode's start was fixed at a valuation, or it turned itself off (`support.offReason` says why). A `support` event follows. An operator's `on: false` or `kill` shows as the command instead, with no `reason`;
   - `"trade_stuck"`: a pending live trade's fill could not be read after 10 tries (the matching `trade` event has `stuck: true`);
   - `"send_stuck"`: a send the node returns in a block, 10 times, but never with its receipt, that the agent cannot settle by itself (a funding send, or a swap whose `Swap` log is not there either). Nothing new is sent until it settles; it settles by its receipt once the read RPC (`READ_RPC_URL`, or `MONTRA_RPC_URL` when that is blank: the agent's log names it) points at a node that returns it. Sent once per send.
 
@@ -1548,6 +1563,12 @@ Examples of `data`, one per type:
   "command": {"id": 1, "type": "pause", "status": "applied", "result": {"paused": true}},
   "reason": null
 }
+```
+
+`support`
+
+```json
+{"on": false, "since": "2026-12-01T09:00:00.000Z", "budgetPct": 10, "startQuote": 1000, "floorQuote": 900, "budgetLeftQuote": 0, "feesInQuote": 0, "offAt": "2026-12-01T11:40:00.000Z", "offReason": "budget_spent"}
 ```
 
 `tick`
@@ -1885,7 +1906,7 @@ The command's `result` lists what was cleared (`cleared`) and which baselines we
 
 ### `POST /api/operator/kill`
 
-Body `{ "reason": "…" }`. It stops trading and funding until a `resume` with the confirm.
+Body `{ "reason": "…" }`. It stops trading and funding until a `resume` with the confirm. It also turns support mode off, in the same write (`offReason` `"kill"`). So does a kill by the agent (the drawdown limit, or the fee recipient becoming the trading wallet).
 
 ### `POST /api/operator/live`
 
@@ -1902,6 +1923,55 @@ Turning one on answers `409 not_allowed_by_env` when the deployment forbids it:
 Turning off is always allowed. Live trading also needs a trading key, so `GET /api/status` → `mode` is the final word.
 
 `learning: true` answers `409 not_allowed_by_env` unless the deployment sets `LEARN_AUTO_ALLOWED=true`. Turning it on only lets the learner activate a proposed version without you; it does not turn live trading on.
+
+### `POST /api/operator/support`
+
+Body `{ "on": true|false }`. This is the runtime switch of support mode, an overlay on the active strategy. While it is on, the agent:
+- trades on smaller moves;
+- leans towards buying dips;
+- blocks trades whose price move a front-runner could profit from (`frontrun_guard`, see [Risk checks](#risk-checks));
+- spends a budget plus the creator fees it claims, then turns itself off.
+
+**What it does not change.** Support mode changes none of the integrity limits (see below). It makes no scheduled, patterned or self-matching trades: every trade still answers a move of the price away from the reference, and has to pass every check.
+
+It needs two keys. `on: true` answers `422 support_not_allowed` unless the deployment sets `SUPPORT_MODE_ALLOWED=true` (the default is off, and nothing changes without it):
+
+```json
+{
+  "error": {"code": "support_not_allowed", "message": "SUPPORT_MODE_ALLOWED is not true on this deployment"}
+}
+```
+
+`on: false` is always accepted. A body with anything but a boolean `on` answers `400 bad_request`.
+
+The agent applies the command on its next tick:
+- **On**, from off, stores support mode with no start yet. The result is `{"on": true, "budgetPct": 10}`.
+  - The start is fixed at the agent's first settled valuation after that: `since` (chain time), `startQuote` (the capital of the row it trades on) and the row's mode (paper or live). Until then `since` and `startQuote` are `null`, and the overlay does not apply. The budget is `SUPPORT_BUDGET_PCT` of that capital.
+  - While the agent is killed, the command is rejected `killed`.
+- **On while on**, and **off while off**, change nothing (`"unchanged": true`). The budget is never refreshed.
+- **Off** turns it off at once (`offReason` `"operator"`).
+
+It turns itself off, and a `support` event follows:
+- when the capital falls to `floorQuote` (`"budget_spent"`);
+- on any kill (`"kill"`);
+- when the agent switches between paper and live (`"mode_changed"`): the start was the other row's capital, and this check runs before any decision;
+- when the deployment no longer allows it (`"not_allowed"`).
+
+A pause does not turn it off. Afterwards the next decision uses the strategy as it is without support mode. Turn it on again for a fresh budget from the capital at that moment.
+
+While it is on and started:
+- The band's base is `SUPPORT_BAND_FEE_MULT` pool fees (never under one) plus `SUPPORT_EDGE_BPS`, instead of two fees plus `EDGE_BPS`. On a 1% pool that is 1.1% with the defaults, against 2.5% with `EDGE_BPS` at its default of 50. The market state's and Claude's multipliers apply as before.
+- A sale needs `SUPPORT_SELL_MULT` times the band. The inventory target is `SUPPORT_TARGET_TOKEN_PCT`.
+- In `trending_down` it buys too, on 1.5 times the band and at half size. `manipulated` and `unknown` still never trade.
+- A decision's `reason` ends in `support mode`, and its checks include `frontrun_guard`.
+- The creator fees the funding cycle claims are spendable on top of the budget (only on the live row):
+  - They raise the day's starting capital, so the daily-loss pause still paces the spending.
+  - The drawdown peak's basis is `capital − max(0, feesInQuote − swept)`, so spending the fees never trips the drawdown kill.
+  - They do not raise the floor.
+
+The integrity limits behind every other check do not change: the trade gaps, trades per hour, volume share, net buying, impact, window move, the loss limits and the state machine.
+
+While it is on, the learner's auto mode activates no version (it logs that it skipped). An operator's approval still applies, and support mode runs over the new version.
 
 ### `PUT /api/operator/limits`
 
@@ -2049,7 +2119,7 @@ From most to least careful:
 | `unknown` | does not trade. |
 | `volatile` | trades smaller, and only on bigger moves. |
 | `thin` | trades smaller, and only on bigger moves. |
-| `trending_down` | does not buy, and sells only on bigger moves. |
+| `trending_down` | does not buy, and sells only on bigger moves. While support mode is on, it also buys, on 1.5 times the band and at half size. |
 | `trending_up` | trades a little smaller, and only on bigger moves. |
 | `calm` | trades normally. |
 
@@ -2059,5 +2129,7 @@ These seven are a closed set: every `state`, `effectiveState` and `rules`/`effec
 
 Every buy or sell runs all 16 checks, in this order, and any failure blocks it:
 `paused`, `stale_data`, `anti_snipe`, `opposite_side_gap`, `min_trade_gap`, `trades_per_hour`, `trade_size`, `price_impact`, `window_move`, `volume_share`, `net_buy`, `balance`, `daily_loss`, `drawdown`, `state`, `band_in_range`.
+
+While support mode is on and started, a 17th check, `frontrun_guard`, runs right after `window_move`. It bounds the price move of our own trades, not their slippage (the mid moves about twice a fill's slippage). For each trade the price move is `((1 + impactBps / 10000)² − 1) × 10000` bps (an impact below 0 counts as 0). The sum over our trades on the same side in the last 60 minutes, plus this trade's, must not exceed `SUPPORT_FRONTRUN_PCT` % (80 by default) of `2 × totalFee`, a round trip's fees: 160 bps on a 1% pool. The sum is exact only inside one liquidity range. An unknown pool fee, setting, impact or same-side history blocks too, and the block reason says which.
 
 The limits behind them are in `GET /api/limits`.

@@ -320,6 +320,57 @@ curl -s -X POST -H "x-api-key: $OPERATOR_API_KEY" -H "content-type: application/
 
 A command is stored, and the agent applies it on its next tick. Every operator route, with its body and answers, is in `docs/API.md`.
 
+### Support mode
+
+Support mode is an opt-in overlay on the strategy (README, "Support mode"). While it is on, the agent:
+- trades on smaller moves;
+- leans towards buying dips;
+- refuses trades whose price move a front-runner could profit from;
+- spends a budget plus the creator fees it claims, then switches itself off.
+
+It changes none of the integrity limits or the loss limits, and it makes no scheduled, patterned or self-matching trades. The deployment key defaults to off, and nothing changes without it. Try it on paper first.
+
+1. **The deployment key.** In `.env`, set `SUPPORT_MODE_ALLOWED=true`. The other `SUPPORT_*` settings keep their defaults unless you change them (see `.env.example`). Then restart:
+
+   ```bash
+   pm2 restart ecosystem.config.js --update-env
+   ```
+
+2. **Fund it with the claimed creator fees** (optional). Automatic funding must already run: `FUNDING_MODE`, `LIVE_FUNDING_ALLOWED=true` and the runtime `funding` switch. Then set `FUNDING_AI_PCT=100`, and an `AI_MAX_CAPITAL_QUOTE` high enough to hold the fees, so they stay in the trading wallet for support mode to spend. Restart as above.
+3. **Turn it on, on paper.** Leave the runtime `swaps` switch off, so the agent trades on paper, and send:
+
+   ```bash
+   curl -s -X POST -H "x-api-key: $OPERATOR_API_KEY" -H "content-type: application/json" \
+     -d '{"on":true}' http://127.0.0.1:3200/api/operator/support
+   ```
+
+   The budget (`SUPPORT_BUDGET_PCT`, 10% by default) counts from the paper capital at the agent's first settled valuation after that, within a few ticks (about 5 s each). Until then `since` is `null`. Fee claims are booked on the live row only: on paper they show in `feesInQuote`, but the paper capital and the budget do not grow with them.
+4. **Watch it.** Check these:
+   - `GET /api/status` → `support` shows `since`, `startQuote`, `floorQuote`, `budgetLeftQuote` and `feesInQuote`:
+
+     ```bash
+     curl -s http://127.0.0.1:3200/api/status
+     ```
+
+   - `GET /api/decisions`: a decision made in support mode has a reason ending in `support mode`, and `frontrun_guard` among its checks;
+   - the event stream sends a `support` event when support mode starts or stops.
+5. **Turn it off** at any time:
+
+   ```bash
+   curl -s -X POST -H "x-api-key: $OPERATOR_API_KEY" -H "content-type: application/json" \
+     -d '{"on":false}' http://127.0.0.1:3200/api/operator/support
+   ```
+
+   It also turns itself off:
+   - when its budget is spent (`offReason` `budget_spent`);
+   - on a kill (`kill`);
+   - when the agent switches between paper and live (`mode_changed`);
+   - when `SUPPORT_MODE_ALLOWED` is no longer true (`not_allowed`).
+
+   Turning it on while it is on changes nothing, and does not refresh the budget. Turn it off and on again for a fresh budget from the capital at that moment. While the agent is killed, turning it on is rejected.
+
+Going live is the existing switch, `POST /api/operator/live {"swaps": true}`. Support mode turns off when the agent switches from paper to live (`mode_changed`). Turn it on again once the agent trades live, so that its budget counts from the live capital.
+
 ## Redeploying
 
 ```bash

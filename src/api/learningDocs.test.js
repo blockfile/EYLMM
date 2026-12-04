@@ -134,3 +134,27 @@ test('the stream\'s learning example has the shape of the event the agent emits 
   assert.deepEqual(shapeDiff(real, doc), []);
   assert.deepEqual(shapeDiff(real.detail, doc.detail), [], 'detail is a free map elsewhere, but this example\'s is the activated shape');
 });
+
+test('support mode is documented: its route, its status field and reason, its event, its risk check, and its settings', () => {
+  assert.ok(DOC.includes('\n### `POST /api/operator/support`\n'), 'the route has its section');
+  assert.match(DOC, /\| `support` \|/, 'the stream table lists the support event');
+  assert.ok(DOC.includes('`"support"`'), 'the status reason is documented');
+  assert.ok(DOC.includes('`frontrun_guard`'), 'the risk check is documented');
+  const started = {
+    on: true, since: new Date(NOW - 3_600_000), startQuote: 1000, budgetPct: 10, feesInQuote: 40, outQuote: 25, capitalQuote: 950, mode: 'live',
+    by: 'ab12cd34', at: new Date(NOW - 3_700_000), offAt: null, offReason: null, fundingKeys: [],
+  };
+  const real = eventView({ seq: 1, type: 'support', data: { support: started } }, { config, pool: POOL, nowMs: NOW }).data;
+  assert.deepEqual(shapeDiff(real, streamExample('support')), []);
+  assert.deepEqual(shapeDiff(real, streamExample('status').support), [], 'the stream\'s status example carries it too');
+  assert.deepEqual(shapeDiff(real, exampleUnder('`GET /api/status`').support), [], 'the status example carries it too');
+  assert.ok(!('by' in real) && !('fundingKeys' in real), 'the public view leaves out by and fundingKeys');
+  for (const reason of ['operator', 'budget_spent', 'kill', 'mode_changed', 'not_allowed']) assert.ok(DOC.includes(`"${reason}"`), `the turn-off reason ${reason} is documented`);
+  const read = (f) => fs.readFileSync(path.join(__dirname, '..', '..', f), 'utf8');
+  const [readme, env, deploy] = [read('README.md'), read('.env.example'), read('DEPLOY.md')];
+  for (const name of ['SUPPORT_MODE_ALLOWED', 'SUPPORT_BUDGET_PCT', 'SUPPORT_BAND_FEE_MULT', 'SUPPORT_EDGE_BPS', 'SUPPORT_SELL_MULT', 'SUPPORT_TARGET_TOKEN_PCT', 'SUPPORT_FRONTRUN_PCT']) {
+    assert.match(readme, new RegExp(`\\b${name}\\b`), `${name} is missing from the README`);
+    assert.match(env, new RegExp(`^# .*\\n${name}=|^${name}=`, 'm'), `${name} is missing from .env.example`);
+  }
+  for (const s of ['SUPPORT_MODE_ALLOWED=true', '/api/operator/support', 'FUNDING_AI_PCT=100', 'AI_MAX_CAPITAL_QUOTE', '"on":false']) assert.ok(deploy.includes(s), `DEPLOY.md says ${s}`);
+});
