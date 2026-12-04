@@ -43,11 +43,12 @@ test('readSupport: an off support is kept for the status, each unsound field as 
   assert.deepEqual([...OFF_REASONS], ['operator', 'budget_spent', 'kill', 'mode_changed', 'not_allowed']);
 });
 
-test('the floor: the start less the budget, less the sweeps of a live start; fees in never move it; what is left is never below 0', () => {
+test('the floor: the start less the budget, less the sweeps beyond the fees of a live start; fees in never move it; what is left is never below 0', () => {
   assert.equal(floorQuote(readSupport(PENDING)), null);
   assert.equal(floorQuote(readSupport(STARTED)), 900);
   assert.equal(floorQuote(readSupport({ ...STARTED, feesInQuote: 300 })), 900, 'fees raise the capital, not the floor');
-  assert.equal(floorQuote(readSupport({ ...STARTED, mode: 'live', feesInQuote: 300, outQuote: 120 })), 780);
+  assert.equal(floorQuote(readSupport({ ...STARTED, mode: 'live', feesInQuote: 300, outQuote: 120 })), 900, 'a sweep inside the fees given is not a loss');
+  assert.equal(floorQuote(readSupport({ ...STARTED, mode: 'live', feesInQuote: 100, outQuote: 120 })), 880, 'only the part of a sweep beyond the fees lowers it');
   assert.equal(floorQuote(readSupport({ ...STARTED, outQuote: 120 })), 900, 'on paper, the live wallet\'s sweeps are not the paper row\'s');
   const s = readSupport({ ...STARTED, capitalQuote: 950 });
   assert.equal(budgetLeftQuote(s), 50);
@@ -91,4 +92,72 @@ test('peakBasisQuote: the capital less the fees it was given, only while support
   assert.equal(peakBasisQuote({ support: readSupport({ ...STARTED, mode: 'live', feesInQuote: 40, on: false }), mode: 'live', capitalQuote: 1040 }), 1040);
   assert.equal(peakBasisQuote({ support: null, mode: 'live', capitalQuote: 1040 }), 1040);
   assert.ok(Number.isNaN(peakBasisQuote({ support: live, mode: 'live', capitalQuote: NaN })));
+});
+
+const live = (x) => readSupport({ ...STARTED, mode: 'live', ...x });
+
+test('the floor and the peak basis: a sweep counts against the fees first (fix pass 1)', () => {
+  // Pass-through: 300 collected and 300 swept to the owner. The wallet's own money is still 900 above the floor.
+  const pass = live({ feesInQuote: 300, outQuote: 300, capitalQuote: 1000 });
+  assert.equal(floorQuote(pass), 900);
+  assert.equal(budgetLeftQuote(pass), 100);
+  assert.equal(peakBasisQuote({ support: pass, mode: 'live', capitalQuote: 1000 }), 1000);
+  // Fees kept.
+  const kept = live({ feesInQuote: 300, outQuote: 0, capitalQuote: 1300 });
+  assert.equal(floorQuote(kept), 900);
+  assert.equal(budgetLeftQuote(kept), 400);
+  assert.equal(peakBasisQuote({ support: kept, mode: 'live', capitalQuote: 1300 }), 1000);
+  // A partial sweep.
+  const part = live({ feesInQuote: 300, outQuote: 100, capitalQuote: 1200 });
+  assert.equal(floorQuote(part), 900);
+  assert.equal(budgetLeftQuote(part), 300);
+  assert.equal(peakBasisQuote({ support: part, mode: 'live', capitalQuote: 1200 }), 1000);
+  // A sweep with no fees: the wallet's own money left.
+  const own = live({ feesInQuote: 0, outQuote: 100, capitalQuote: 900 });
+  assert.equal(floorQuote(own), 800);
+  assert.equal(budgetLeftQuote(own), 100);
+  assert.equal(peakBasisQuote({ support: own, mode: 'live', capitalQuote: 900 }), 900);
+});
+
+test('the helpers take what readSupport returns: a raw stored document is not started', () => {
+  assert.equal(supportStarted({ on: true }), false);
+  assert.equal(supportStarted({ on: true, since: 'yesterday', startQuote: 1000 }), false);
+  assert.equal(supportOverlay({ on: true, since: 'yesterday' }, allowed), null);
+  assert.equal(supportOverlay({ on: true }, allowed), null);
+  assert.equal(floorQuote({ on: true, since: 'yesterday', startQuote: 1000, budgetPct: 10 }), null);
+  assert.equal(floorQuote({ on: true, since: T, startQuote: 'x', budgetPct: 10 }), null);
+  assert.equal(floorQuote({ on: true, since: T, startQuote: 1000, budgetPct: 90 }), null);
+});
+
+test('budgetLeftQuote is never above the capital and never below 0', () => {
+  const swept = live({ feesInQuote: 0, outQuote: 950 }); // floor 900 - 950 = -50
+  assert.equal(floorQuote(swept), -50);
+  assert.equal(budgetLeftQuote(swept, 40), 40, 'not above what the wallet holds');
+  assert.equal(budgetLeftQuote(swept, 0), 0);
+  assert.equal(budgetLeftQuote(swept, -5), 0);
+});
+
+test('readSupport: the unsound-field checks hold on a pending document too, and a negative sweep reads as off', () => {
+  for (const bad of [{ budgetPct: 0 }, { budgetPct: 26 }, { budgetPct: 'x' }, { feesInQuote: -1 }, { outQuote: -1 }, { outQuote: NaN }, { fundingKeys: 'k' }]) {
+    assert.equal(readSupport({ ...PENDING, ...bad }), null, JSON.stringify(bad));
+  }
+  assert.equal(readSupport({ ...STARTED, outQuote: -0.01 }), null);
+  assert.equal(readSupport({ ...STARTED, budgetPct: 25 }).budgetPct, 25, 'the boundary is allowed');
+  assert.equal(readSupport({ ...STARTED, budgetPct: 25.01 }), null);
+});
+
+test('supportOverlay is frozen; supportTable changes the rows only through trending_down', () => {
+  assert.ok(Object.isFrozen(supportOverlay(readSupport(STARTED), allowed)));
+  const t = supportTable({ ...STATE_TABLE, trending_down: { thresholdMult: 9, sizeMult: 9, allowBuys: false, allowSells: false } });
+  assert.equal(t.manipulated, STATE_TABLE.manipulated);
+  assert.equal(t.trending_down, SUPPORT_TRENDING_DOWN);
+  // A table that tried to let manipulated and unknown trade: rowFor still refuses.
+  const loose = supportTable({ ...STATE_TABLE, manipulated: { thresholdMult: 1, sizeMult: 1, allowBuys: true, allowSells: true }, unknown: { thresholdMult: 1, sizeMult: 1, allowBuys: true, allowSells: true } });
+  assert.equal(rowFor('manipulated', loose).sizeMult, 0);
+  assert.equal(rowFor('unknown', loose).sizeMult, 0);
+});
+
+test('peakBasisQuote: a paper start never takes the live basis, even on the live row', () => {
+  const paperStart = readSupport({ ...STARTED, mode: 'paper', feesInQuote: 40 });
+  assert.equal(peakBasisQuote({ support: paperStart, mode: 'live', capitalQuote: 1040 }), 1040);
 });

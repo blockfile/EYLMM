@@ -47,24 +47,29 @@ function readSupport(stored) {
   return s.since !== null && s.startQuote !== null && s.mode !== null ? s : null;
 }
 
+// Every helper below takes what readSupport returns, never the stored document. As a guard, a start
+// counts only with a real Date, so a raw { on: true } or a string `since` is not started.
 // On, and its start fixed: the overlay applies, the floor is checked, funding is counted.
-const supportStarted = (s) => Boolean(s && s.on && s.since !== null);
+const supportStarted = (s) => Boolean(s && s.on && s.since instanceof Date && Number.isFinite(s.since.getTime()));
 
-// Spec 6.1: floorQuote = startQuote × (1 − budgetPct / 100) − outQuote. Sweeps lower it only for a
-// live start: on paper, funding moves the live wallet's money, never the paper row's.
-// → a number, or null before the start is fixed.
+// Spec 6.1 as fixed in fix pass 1: floorQuote = startQuote × (1 − budgetPct / 100) − max(0, outQuote −
+// feesInQuote). A sweep counts against the fees given first, so a fee that passes straight through to
+// the owner neither raises the budget nor lowers the floor; only a sweep beyond the fees (the wallet's
+// own money) does. Only for a live start: on paper, funding moves the live wallet's money, never the
+// paper row's. → a number, or null before the start is fixed.
 function floorQuote(s) {
-  if (!s || s.since === null || s.startQuote === null || s.budgetPct === null) return null;
-  const out = s.mode === 'live' ? s.outQuote ?? 0 : 0;
-  return s.startQuote * (1 - s.budgetPct / 100) - out;
+  if (!s || !(s.since instanceof Date) || !finite(s.startQuote) || !(s.startQuote > 0)) return null;
+  if (!(finite(s.budgetPct) && s.budgetPct > 0 && s.budgetPct <= MAX_BUDGET_PCT)) return null;
+  const beyond = s.mode === 'live' ? Math.max(0, (s.outQuote ?? 0) - (s.feesInQuote ?? 0)) : 0;
+  return s.startQuote * (1 - s.budgetPct / 100) - beyond;
 }
 
-// Spec 9: the capital less the floor, never below 0. The capital defaults to the last valuation the
+// Spec 9: the capital less the floor, never below 0 and never above the capital. The capital defaults to the last valuation the
 // agent stored on it. → a number, or null when either is unknown.
 function budgetLeftQuote(s, capitalQuote = s ? s.capitalQuote : null) {
   const floor = floorQuote(s);
   if (floor === null || !finite(capitalQuote)) return null;
-  return Math.max(0, capitalQuote - floor);
+  return Math.max(0, Math.min(capitalQuote, capitalQuote - floor));
 }
 
 // What decideSignal and the risk checks take while support mode is on, started and allowed by the
@@ -86,10 +91,10 @@ function supportTable(table) {
 }
 
 // Spec 6.3: while support mode is on for the live row, the drawdown peak follows the capital less
-// the fees it was given (feesInQuote), so spending them never trips the kill. Any other time, the
-// capital itself.
+// the fees it was given and kept: max(0, feesInQuote − outQuote), since a sweep counts against the
+// fees first. Spending them never trips the kill. Any other time, the capital itself.
 function peakBasisQuote({ support, mode, capitalQuote }) {
-  if (supportStarted(support) && support.mode === 'live' && mode === 'live' && finite(capitalQuote)) return capitalQuote - (support.feesInQuote ?? 0);
+  if (supportStarted(support) && support.mode === 'live' && mode === 'live' && finite(capitalQuote)) return capitalQuote - Math.max(0, (support.feesInQuote ?? 0) - (support.outQuote ?? 0));
   return capitalQuote;
 }
 

@@ -27,7 +27,7 @@ function decideSignal({ mid, ref, totalFee, capitalQuote, tokenValueShare, effec
   const suggest = clampSuggest(effective && effective.suggest);
   const d = (mid - refValue) / refValue;
   const c = support ? (Math.max(1, support.bandFeeMult) * totalFee) / 1e6 : (2 * totalFee) / 1e6;
-  const edgeBps = support ? support.edgeBps : s.edgeBps;
+  const edgeBps = support ? Math.max(0, support.edgeBps) : s.edgeBps;
   const t = (c + edgeBps / 1e4) * (row.thresholdMult ?? 1) * suggest.threshold_mult;
   if (row.sizeMult === 0) return wait(`state_${state}`, d, t);
   if (!(capitalQuote > 0)) return wait('no_capital', d, t);

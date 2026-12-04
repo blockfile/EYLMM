@@ -116,10 +116,10 @@ While support mode is on:
 The floor is:
 
 ```
-floorQuote = startQuote × (1 − budgetPct / 100) − outQuote
+floorQuote = startQuote × (1 − budgetPct / 100) − max(0, outQuote − feesInQuote)
 ```
 
-Every claimed fee is spendable on top of the budget: fees raise the capital but not the floor. Money swept to the owner lowers the floor by the same amount, so a sweep is never counted as a loss.
+Every claimed fee that stays in the wallet is spendable on top of the budget: fees raise the capital but not the floor. A sweep counts against the fees first: a fee that passes straight through to the owner (collected, then swept) is neither spendable nor a loss, so only the part of the sweeps beyond the fees lowers the floor, and a sweep of the wallet's own money is never counted as a loss. Example: a start of 1000, a 10% budget, 300 collected and 300 swept leave the floor at 900 and the budget left at 100.
 
 ### 6.2 Switching itself off
 
@@ -134,7 +134,7 @@ The operator turns it on again for a fresh budget from the capital at that momen
 ### 6.3 The pauses still pace the spending
 
 - **Daily-loss pause.** The funding cycle raises the day-start capital by each fee it brings in (`src/funding/claim.js`), so spending today's fees counts towards the 5% daily pause. A single sell-off cannot drain the fees in one day.
-- **Drawdown kill.** Today the funding cycle also raises the drawdown peak by each fee. While support mode is on it does not, so spending the fees the agent was given does not trip the 15% kill. The kill still guards the base capital. When support mode turns off, the peak becomes the higher of the stored peak and the capital at that moment.
+- **Drawdown kill.** Today the funding cycle also raises the drawdown peak by each fee. While support mode is on it does not, so spending the fees the agent was given does not trip the 15% kill. The peak follows the capital less the fees kept, `max(0, feesInQuote − outQuote)`: a sweep counts against the fees first, as in the floor, so fees that passed through to the owner leave the basis at the capital. The kill still guards the base capital. When support mode turns off, the peak becomes the higher of the stored peak and the capital at that moment.
 
 ### 6.4 Settings to fund support mode
 

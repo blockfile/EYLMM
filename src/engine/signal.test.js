@@ -196,6 +196,7 @@ test('support mode: on a 1% pool the band is one fee plus 10 bps (1.1%), against
 test('support mode: the band never drops below one pool fee, whatever SUPPORT_BAND_FEE_MULT says', () => {
   close(sup({ support: { ...SUPPORT, bandFeeMult: 0.5 }, mid: 0.98 }).t, 0.011);
   close(sup({ support: { ...SUPPORT, bandFeeMult: 2, edgeBps: 0 }, mid: 0.98 }).t, 0.02);
+  close(sup({ support: { ...SUPPORT, edgeBps: -50 }, mid: 0.98 }).t, 0.01, 'a negative edge cannot put the band under one fee');
 });
 
 test('support mode: a sale needs SUPPORT_SELL_MULT times the band, and is sized and reported on that threshold', () => {
@@ -239,4 +240,33 @@ test('support mode keeps the active version\'s other rows, and Claude\'s suggest
   const careful = sup({ mid: 0.95, effective: eff('calm', { threshold_mult: 2, size_mult: 0.5, allow_buys: false }) });
   close(careful.t, 0.022);
   assert.equal(careful.reason, 'buys_off');
+});
+
+test('support mode: the sell multiplier never drops below 1', () => {
+  assert.equal(sup({ support: { ...SUPPORT, sellMult: 0.5 }, mid: 1.008 }).reason, 'inside_band', '0.8% is under the floored 1.1%');
+});
+
+test('support mode: a malformed overlay never trades below one fee and never buys on a rise', () => {
+  for (const bad of [{ edgeBps: -50 }, { edgeBps: -1e6 }, { bandFeeMult: 0 }, { bandFeeMult: -3 }, { sellMult: -2 }]) {
+    const o = { ...SUPPORT, ...bad };
+    assert.ok(sup({ support: o, mid: 1.05 }).action !== 'buy', JSON.stringify(bad));
+    assert.ok(sup({ support: o, mid: 1.005 }).action === 'wait', JSON.stringify(bad));
+    assert.ok(sup({ support: o, mid: 0.995 }).action === 'wait', JSON.stringify(bad));
+    assert.ok(sup({ support: o, mid: 0.9 }).t >= 0.01 - 1e-12, JSON.stringify(bad));
+  }
+  for (const bad of [{ bandFeeMult: NaN }, { edgeBps: NaN }, { bandFeeMult: undefined }, { edgeBps: undefined }, { targetTokenPct: undefined }]) {
+    assert.equal(sup({ support: { ...SUPPORT, ...bad }, mid: 0.9 }).action, 'wait', JSON.stringify(bad));
+    assert.equal(sup({ support: { ...SUPPORT, ...bad }, mid: 1.1 }).action, 'wait', JSON.stringify(bad));
+  }
+  for (const bad of [{ sellMult: NaN }, { sellMult: undefined }]) assert.equal(sup({ support: { ...SUPPORT, ...bad }, mid: 1.1 }).action, 'wait', JSON.stringify(bad));
+});
+
+test('support mode: a refused or too small sale reports the sell threshold', () => {
+  const table = { ...STATE_TABLE, volatile: { thresholdMult: 1, sizeMult: 1, allowBuys: true, allowSells: false } };
+  const off = sup({ mid: 1.1, effective: eff('volatile'), strategy: { edgeBps: 50, targetTokenPct: 50, sizeScale: 1, table } });
+  assert.equal(off.reason, 'sells_off');
+  close(off.t, 0.0165);
+  const small = sup({ mid: 1.0166, capitalQuote: 1 });
+  assert.equal(small.reason, 'below_min_trade');
+  close(small.t, 0.0165);
 });

@@ -108,10 +108,10 @@ The spec leaves these open. Each is decided here, with the reason, and the tasks
     - every funding step booked into the live row while support mode is on and started is counted once, by the step's key (`<fundingId>:<step>`): money in goes to `feesInQuote`, money out to the owner goes to `outQuote`;
     - this holds in paper mode too, as spec §11 asks;
     - the count and the step's key go in one atomic update of `state`, so a booking retried by recovery is never counted twice.
-13. **The floor subtracts `outQuote` only for a live start, and the peak basis subtracts `feesInQuote` only on the live row.** Funding moves the live wallet's money, never the paper row's. A paper floor lowered by a live sweep would let support mode spend more on paper than it was given.
+13. **The floor subtracts `max(0, outQuote − feesInQuote)` only for a live start, and the peak basis subtracts `max(0, feesInQuote − outQuote)` only on the live row** (fix pass 1: a sweep counts against the fees first, so a fee passed through to the owner moves neither). Funding moves the live wallet's money, never the paper row's. A paper floor lowered by a live sweep would let support mode spend more on paper than it was given.
 14. **"The peak is not raised by the fees" needs two changes:**
     - `bookFunding` skips the peak raise for money in while support mode counts it;
-    - `rollDay`'s running maximum uses a basis, the capital less `feesInQuote` (live row, support mode on), because otherwise the next valuation raises the peak to the capital, fees included, anyway.
+    - `rollDay`'s running maximum uses a basis, the capital less `max(0, feesInQuote − outQuote)` (live row, support mode on), because otherwise the next valuation raises the peak to the capital, fees included, anyway.
 
     A sweep still lowers the peak, as today. When support mode turns off, the next valuation's basis is the capital again, so the peak becomes the higher of the stored peak and the capital "at that moment" (spec §6.3).
 15. **`budgetLeftQuote` uses the capital of the last valuation.** The support step stores it as `support.capitalQuote` each tick it changes, because the server has no valuation of its own.
@@ -144,11 +144,12 @@ These are notes for the owner. None of them blocks the plan, which handles each 
 
 1. **Spec §6.3 ("while support mode is on it does not raise the peak").** Skipping the raise in `bookFunding` is not enough. `rollDay` raises the peak to the capital on every valuation, so the fees would reach the peak on the next tick. See interpretation 14.
 2. **Spec §11 ("a funding claim … in paper mode, raises the day start but not the peak").** Funding books only to the live row, in paper mode too. The paper row's day start and peak never see fees, so the test checks the live row's.
-3. **Spec §6.1 (the floor less `outQuote`) in paper mode.** A sweep moves money out of the live wallet, not the paper row. Read literally, it would lower a paper floor. See interpretation 13.
+3. **Spec §6.1 (the floor less the sweeps beyond the fees) in paper mode.** A sweep moves money out of the live wallet, not the paper row. Read literally, it would lower a paper floor. See interpretation 13.
 4. **Spec §3's `422`** differs from the repo's `409 not_allowed_by_env` for every other environment refusal. Kept as specified.
 5. **Spec §3's `startQuote` ("capital at that moment")** cannot be read when the command is applied, because the command step has no valuation. See interpretation 1.
 6. **Spec §3's three `offReason` values** cover no switch between paper and live, and no deployment key taken away. See interpretations 4 and 5.
 7. **Spec §6.2 ("each decision checks the floor").** A paused agent makes no decision. See interpretation 11.
+8. **Fix pass 1 (floor and peak basis).** Tasks 7-11 must use `floorQuote = start × (1 − b) − max(0, outQuote − feesInQuote)` and the peak basis `capital − max(0, feesInQuote − outQuote)` (through `support.js`) wherever their text below shows the old formula.
 
 ## Shared shapes (every task uses these names exactly)
 
@@ -182,11 +183,12 @@ support: { allowed: false, budgetPct: 10, bandFeeMult: 1, edgeBps: 10, sellMult:
 
 - `readSupport(stored)` → the normalised support (the fields above but `fundingKeys`), or `null` (absent or unreadable: off).
 - `supportStarted(s)` → `true` when on and `since` is set.
-- `floorQuote(s)` → `startQuote × (1 − budgetPct / 100) − (mode === 'live' ? outQuote : 0)`, or `null`.
+- `floorQuote(s)` → `startQuote × (1 − budgetPct / 100) − (mode === 'live' ? max(0, outQuote − feesInQuote) : 0)`, or `null` (fix pass 1: a sweep counts against the fees first).
 - `budgetLeftQuote(s, capitalQuote = s.capitalQuote)` → `max(0, capital − floor)`, or `null`.
 - `supportOverlay(s, config)` → `null`, or the frozen `{ bandFeeMult, edgeBps, sellMult, targetTokenPct, frontrunPct }`.
 - `supportTable(table)` → the table with `trending_down` set to `SUPPORT_TRENDING_DOWN`.
-- `peakBasisQuote({ support, mode, capitalQuote })` → a number.
+- `peakBasisQuote({ support, mode, capitalQuote })` → a number: the capital less `max(0, feesInQuote − outQuote)` for a live start on the live row, else the capital.
+- Every helper takes what `readSupport` returns, never the stored document. `budgetLeftQuote` is within [0, capital].
 - `OFF_REASONS`, `SUPPORT_TRENDING_DOWN`.
 
 ### Events and views
