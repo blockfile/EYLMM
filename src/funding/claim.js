@@ -12,7 +12,7 @@ const { toNum, toRaw } = require('../market/price');
 const { getPortfolio, savePortfolio } = require('../db/portfolio');
 const { newPortfolio } = require('../exec/portfolio');
 const { STATE_ID } = require('../db/state');
-const { readSupport, supportStarted } = require('../engine/support');
+const { fundingPeakDeltaQuote, readSupport, supportStarted } = require('../engine/support');
 const { emitEvent } = require('../db/events');
 const { insertFunding, updateFunding } = require('../db/funding');
 const { createSendsRepo } = require('../db/sends');
@@ -231,19 +231,30 @@ const SUPPORT_KEYS_KEEP = 50;
 
 // Support mode (support spec 6.1, 6.3): while it is on and started, each funding step booked here is
 // counted on state.support, once by its key: money in to feesInQuote, money out to the owner to
-// outQuote. The count and the key go in one atomic update, so a booking repeated by recovery after a
-// crash is not counted twice. → whether support mode counts this booking (its fees then do not raise
-// the peak).
+// outQuote. The count and the key go in one conditional findOneAndUpdate, so a booking repeated by
+// recovery after a crash is not counted twice. -> null when support mode does not count this booking
+// (off, not started, unreadable, or the update matched nothing); otherwise the counts as they were
+// before it (readSupport's shape), which fundingPeakDeltaQuote turns into the peak's movement. A
+// booking whose key is already there was counted by an earlier try that did not reach the save: its
+// counts before are the current ones less its own amount (recovery books before any later step, so
+// nothing else has moved them).
 async function countSupportFunding(db, amount, key) {
   const coll = db.collection('state');
   const doc = await coll.findOne({ _id: STATE_ID }, { projection: { support: 1 } });
-  if (!supportStarted(readSupport(doc && doc.support))) return false;
+  const now = doc && readSupport(doc.support);
+  if (!supportStarted(now)) return null;
+  const mag = Math.abs(amount);
+  if (Array.isArray(doc.support.fundingKeys) && doc.support.fundingKeys.includes(key)) {
+    return amount >= 0 ? { ...now, feesInQuote: Math.max(0, now.feesInQuote - mag) } : { ...now, outQuote: Math.max(0, now.outQuote - mag) };
+  }
   const field = amount >= 0 ? 'support.feesInQuote' : 'support.outQuote';
-  await coll.updateOne(
-    { _id: STATE_ID, 'support.on': true, 'support.fundingKeys': { $ne: key } },
-    { $inc: { [field]: Math.abs(amount) }, $push: { 'support.fundingKeys': { $each: [key], $slice: -SUPPORT_KEYS_KEEP } } },
+  const before = await coll.findOneAndUpdate(
+    { _id: STATE_ID, 'support.on': true, 'support.since': { $type: 'date' }, 'support.fundingKeys': { $ne: key } },
+    { $inc: { [field]: mag }, $push: { 'support.fundingKeys': { $each: [key], $slice: -SUPPORT_KEYS_KEEP } } },
+    { returnDocument: 'before', projection: { support: 1 } },
   );
-  return true;
+  const read = before && readSupport(before.support);
+  return supportStarted(read) ? read : null;
 }
 
 async function bookFunding(db, poolInfo, signedRaw, nowMs, key) {
@@ -264,9 +275,10 @@ async function bookFunding(db, poolInfo, signedRaw, nowMs, key) {
   // and the next valuation re-baselines it to the capital then (the more careful baseline: a later
   // loss counts from there).
   if (p.dayStartCapitalQuote > 0) out.dayStartCapitalQuote = Math.max(0, p.dayStartCapitalQuote + amount);
-  // While support mode counts it, money in does not raise the peak (support spec 6.3): spending the
-  // fees it was given never trips the kill. A sweep out still lowers it.
-  if (p.peakCapitalQuote > 0 && !(support && amount > 0)) out.peakCapitalQuote = Math.max(0, p.peakCapitalQuote + amount);
+  // While support mode counts it, the peak moves by support.js's rule (support spec 6.3, the ruled
+  // basis): the fees do not raise it, and a sweep lowers it only beyond the fees. No peak arithmetic
+  // of its own here for a counted booking; otherwise the amount, as before.
+  if (p.peakCapitalQuote > 0) out.peakCapitalQuote = Math.max(0, p.peakCapitalQuote + (support ? fundingPeakDeltaQuote(support, amount) : amount));
   await savePortfolio(db, 'live', out);
 }
 

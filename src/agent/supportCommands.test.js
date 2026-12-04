@@ -100,3 +100,25 @@ test('an operator kill turns support mode off in the same write, with a support 
   assert.deepEqual((await db.collection('events').find({}).sort({ seq: 1 }).toArray()).map((e) => e.type), ['status', 'support']);
   assert.deepEqual((await listCommands(db, { limit: 1 }))[0].result, { killed: true });
 });
+
+test('an on queued while the key was set, applied after the key was removed, is refused by the agent and leaves state.support alone', async () => {
+  await getState(db, allowed);
+  await insertCommand(db, { type: 'support', body: { on: true }, by: 'ab12cd34' }); // queued with the deployment key set
+  await applyCommands({ db, config: liveConfig(), nowMs: NOW }); // the agent restarted without it
+  const cmd = (await listCommands(db, { limit: 1 }))[0];
+  assert.equal(cmd.status, 'rejected');
+  assert.match(JSON.stringify(cmd.result), /support_not_allowed/);
+  assert.equal((await getState(db, allowed)).support ?? null, null);
+  assert.equal(await db.collection('events').countDocuments({ type: 'support' }), 0);
+});
+
+test('a kill on a support that has not started yet (since null) turns it off with offReason kill, and keeps the start empty', async () => {
+  await getState(db, allowed);
+  await patchState(db, { support: { ...ON, since: null, startQuote: null, mode: null, capitalQuote: null } });
+  await insertCommand(db, { type: 'kill', body: { reason: 'odd fills' }, by: 'ab12cd34' });
+  await applyCommands({ db, config: allowed, nowMs: NOW });
+  const { support, kill } = await getState(db, allowed);
+  assert.ok(kill.reason);
+  assert.deepEqual([support.on, support.offReason, support.offAt, support.since, support.startQuote], [false, 'kill', AT, null, null]);
+  assert.deepEqual((await db.collection('events').find({}).sort({ seq: 1 }).toArray()).map((e) => e.type), ['status', 'support']);
+});

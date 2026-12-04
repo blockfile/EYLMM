@@ -98,4 +98,21 @@ function peakBasisQuote({ support, mode, capitalQuote }) {
   return capitalQuote;
 }
 
-module.exports = { readSupport, supportStarted, floorQuote, budgetLeftQuote, supportOverlay, supportTable, peakBasisQuote, OFF_REASONS, SUPPORT_TRENDING_DOWN };
+// Spec 6.3 with the ruled basis: how far one counted funding booking moves the stored drawdown peak.
+// The basis is the capital less the fees kept, so the peak moves only by the part of the booking that
+// is not fees: by -(the change in max(0, outQuote - feesInQuote)), from the counts before the booking
+// to the counts after it. A fee that passes straight through (in, then out) moves it by 0; a sweep
+// beyond the fees lowers it by the excess; money in that refills an earlier excess raises it back.
+// `before` is readSupport's answer as it stood before the booking was counted; amount is signed
+// (money in +, a sweep to the owner -). Anything but a live start moves by the amount, as with
+// support mode off: funding and sweeps matter only for a live start (the plan's interpretation 13).
+function fundingPeakDeltaQuote(before, amount) {
+  if (!before || before.mode !== 'live' || !finite(amount)) return amount;
+  const fees = before.feesInQuote ?? 0;
+  const out = before.outQuote ?? 0;
+  const beyond = (f, o) => Math.max(0, o - f);
+  const after = amount >= 0 ? beyond(fees + amount, out) : beyond(fees, out - amount);
+  return beyond(fees, out) - after;
+}
+
+module.exports = { fundingPeakDeltaQuote, readSupport, supportStarted, floorQuote, budgetLeftQuote, supportOverlay, supportTable, peakBasisQuote, OFF_REASONS, SUPPORT_TRENDING_DOWN };

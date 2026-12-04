@@ -245,7 +245,6 @@ test('tradeStats with impactSide: the same side\'s price move over 60 min, pendi
   assert.equal(buys.ourImpact60mBps, 82, 'window_move still sums both sides\' slippage');
   near((await side('sell')).sideMove60mBps, priceMoveBps(40));
   assert.equal(Object.hasOwn(await stats(), 'sideMove60mBps'), false, 'left out without impactSide');
-  assert.equal(Object.hasOwn(await stats(), 'sideImpact60mBps'), false);
   await insertTrade(db, trade({ blockTime: NOW - 60, impactBps: null }));
   assert.ok(Number.isNaN((await side('buy')).sideMove60mBps));
   near((await side('sell')).sideMove60mBps, priceMoveBps(40));

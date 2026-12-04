@@ -392,6 +392,10 @@ async function applyCommands({ db, config, nowMs, settleTrade = null, log = null
       status = 'applied';
       result = out.result;
     }
+    // Accepted gap (review M5-1): a crash between the write above and this finish leaves the command
+    // pending. It is planned again from the state it already wrote, which finds support mode off, so
+    // the turn-off's `support` event is lost and a replayed `off` answers `unchanged: true`. The
+    // repo's status events have the same gap; the turn-off itself and its offReason are intact.
     if (!(await finishCommand(db, cmd.id, { status, result }))) continue;
     const command = { id: cmd.id, type: cmd.type, status, result };
     await emitStatus(db, config, { command });

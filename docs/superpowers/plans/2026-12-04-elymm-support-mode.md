@@ -110,10 +110,10 @@ The spec leaves these open. Each is decided here, with the reason, and the tasks
     - the count and the step's key go in one atomic update of `state`, so a booking retried by recovery is never counted twice.
 13. **The floor subtracts `max(0, outQuote − feesInQuote)` only for a live start, and the peak basis subtracts `max(0, feesInQuote − outQuote)` only on the live row** (fix pass 1: a sweep counts against the fees first, so a fee passed through to the owner moves neither). Funding moves the live wallet's money, never the paper row's. A paper floor lowered by a live sweep would let support mode spend more on paper than it was given.
 14. **"The peak is not raised by the fees" needs two changes:**
-    - `bookFunding` skips the peak raise for money in while support mode counts it;
+    - `bookFunding` moves the peak, for a booking support mode counts on a live start, by `fundingPeakDeltaQuote` (support.js): `-Δ max(0, outQuote − feesInQuote)` (fix pass 3). The fees do not raise it, a fee that passes through to the owner leaves it, a sweep beyond the fees lowers it by the excess, and money in that refills an earlier excess raises it back. A paper start, or a booking not counted, moves it by the amount as today;
     - `rollDay`'s running maximum uses a basis, the capital less `max(0, feesInQuote − outQuote)` (live row, support mode on), because otherwise the next valuation raises the peak to the capital, fees included, anyway.
 
-    A sweep still lowers the peak, as today. When support mode turns off, the next valuation's basis is the capital again, so the peak becomes the higher of the stored peak and the capital "at that moment" (spec §6.3).
+    When support mode turns off, the next valuation's basis is the capital again, so the peak becomes the higher of the stored peak and the capital "at that moment" (spec §6.3).
 15. **`budgetLeftQuote` uses the capital of the last valuation.** The support step stores it as `support.capitalQuote` each tick it changes, because the server has no valuation of its own.
 16. **The public `support` object is always present.** Before support mode was ever on, `on` is `false` and every other field is `null`. A stored support document that cannot be read shows as off.
 17. **When `support` events and status events fire:**

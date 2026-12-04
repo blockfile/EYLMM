@@ -161,3 +161,15 @@ test('peakBasisQuote: a paper start never takes the live basis, even on the live
   const paperStart = readSupport({ ...STARTED, mode: 'paper', feesInQuote: 40 });
   assert.equal(peakBasisQuote({ support: paperStart, mode: 'live', capitalQuote: 1040 }), 1040);
 });
+
+test('fundingPeakDeltaQuote: the peak moves by minus the change in the net sweep beyond fees; any start but a live one moves by the amount', () => {
+  const { fundingPeakDeltaQuote: delta } = require('./support');
+  const live = (feesInQuote, outQuote) => ({ mode: 'live', feesInQuote, outQuote });
+  assert.equal(delta(live(300, 0), -300), 0, 'a fee passing through');
+  assert.equal(delta(live(0, 0), 300), 0, 'fees kept');
+  assert.equal(delta(live(100, 0), -160), -60, 'a sweep beyond the fees');
+  assert.equal(delta(live(0, 100), 50), 50, 'money in refilling an excess sweep');
+  assert.equal(delta(live(0, 100), 250), 100, 'only the excess comes back');
+  assert.equal(delta({ mode: 'paper', feesInQuote: 0, outQuote: 0 }, 40), 40);
+  assert.equal(delta(null, -40), -40);
+});
