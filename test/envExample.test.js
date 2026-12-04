@@ -41,6 +41,13 @@ test('.env.example, with its blanks filled, is a valid configuration that matche
     JSON.parse(JSON.stringify(fromDefaults, (k, v) => (typeof v === 'bigint' ? v.toString() : v))));
 });
 
+test('.env.example lists the depth sizing settings, off, with a comment on each', () => {
+  assert.equal(example.SIZE_TO_DEPTH, 'false');
+  assert.equal(example.DEPTH_TARGET_PCT, '70');
+  const text = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
+  for (const name of ['SIZE_TO_DEPTH', 'DEPTH_TARGET_PCT']) assert.match(text, new RegExp(`^# .*\\n${name}=`, 'm'), `${name} has a comment line above it`);
+});
+
 test('the LEARN_RANGE_ example in .env.example, when switched on, is a valid narrowed range', () => {
   const text = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
   const m = text.match(/^# (LEARN_RANGE_EDGE_BPS=\d+,\d+)\r?$/m);

@@ -386,3 +386,27 @@ test('a support setting outside its range stops the start with its name and the 
   throwsFor({ SUPPORT_FRONTRUN_PCT: '0' }, /^ConfigError: SUPPORT_FRONTRUN_PCT: must be above 0 and at most 100, got 0$/);
   throwsFor({ SUPPORT_MODE_ALLOWED: 'yes please' }, /^ConfigError: SUPPORT_MODE_ALLOWED: must be true or false, got "yes please"$/);
 });
+
+// ---- Depth sizing (depth sizing spec 3) ----
+
+test('depth sizing: off by default with a 70% target; both settings are read', () => {
+  assert.deepEqual({ ...load().depthSizing }, { on: false, targetPct: 70 });
+  const c = load({ SIZE_TO_DEPTH: 'true', DEPTH_TARGET_PCT: '90' });
+  assert.deepEqual({ ...c.depthSizing }, { on: true, targetPct: 90 });
+  assert.deepEqual({ ...load({ SIZE_TO_DEPTH: 'false', DEPTH_TARGET_PCT: '0.5' }).depthSizing }, { on: false, targetPct: 0.5 });
+  assert.ok(Object.isFrozen(c.depthSizing));
+});
+
+test('depth sizing changes no other setting: the engine, the limits and the classifier are as without it', () => {
+  const off = load();
+  const on = load({ SIZE_TO_DEPTH: 'true', DEPTH_TARGET_PCT: '50' });
+  for (const k of ['engine', 'limits', 'ceilings', 'intel', 'support']) assert.deepEqual(on[k], off[k], k);
+});
+
+test('a depth sizing setting outside its range stops the start with its name and the range', () => {
+  throwsFor({ DEPTH_TARGET_PCT: '0' }, /^ConfigError: DEPTH_TARGET_PCT: must be above 0 and at most 90, got 0$/);
+  throwsFor({ DEPTH_TARGET_PCT: '90.5' }, /^ConfigError: DEPTH_TARGET_PCT: must be above 0 and at most 90, got 90.5$/);
+  throwsFor({ DEPTH_TARGET_PCT: '-5' }, /^ConfigError: DEPTH_TARGET_PCT: must be above 0 and at most 90, got -5$/);
+  throwsFor({ DEPTH_TARGET_PCT: 'most' }, /^ConfigError: DEPTH_TARGET_PCT: not a number: "most"$/);
+  throwsFor({ SIZE_TO_DEPTH: 'maybe' }, /^ConfigError: SIZE_TO_DEPTH: must be true or false, got "maybe"$/);
+});

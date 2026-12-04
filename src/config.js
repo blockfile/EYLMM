@@ -366,6 +366,14 @@ function loadConfig(env = {}) {
       targetTokenPct: r.num('SUPPORT_TARGET_TOKEN_PCT', 60, { min: 50, max: 80 }),
       frontrunPct: r.num('SUPPORT_FRONTRUN_PCT', 80, { gt: 0, max: 100 }),
     },
+    // Depth sizing (depth sizing spec 3). Off: every probe and trade is sized as before. On: the
+    // largest trade is also capped by what the last depth probe says the pool takes at targetPct % of
+    // the smaller of the effective MAX_IMPACT_BPS and the classifier's THIN_IMPACT_BPS, and the next
+    // probe is taken at that size. Not a runtime limit: no limit changes, and a trade only gets smaller.
+    depthSizing: {
+      on: r.bool('SIZE_TO_DEPTH', false),
+      targetPct: r.num('DEPTH_TARGET_PCT', 70, { gt: 0, max: 90 }),
+    },
     api: {
       port: r.num('PORT', 3200, INT(1, 65_535)),
       corsOrigins: r.list('CORS_ORIGINS'),
