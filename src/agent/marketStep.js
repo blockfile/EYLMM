@@ -11,6 +11,7 @@ const { createIntel } = require('../intel/claude');
 const { buildSummary } = require('../intel/summary');
 const { updateRef } = require('../engine/reference');
 const { newPortfolio, valuation, rollDay, utcDay } = require('../exec/portfolio');
+const { readSupport, peakBasisQuote } = require('../engine/support');
 const { patchState } = require('../db/state');
 const { emitEvent } = require('../db/events');
 const { insertSnapshot, latestSnapshot, snapshotsSince, insertAnomalies, liveAnomalies } = require('../db/market');
@@ -230,7 +231,9 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     const holdBaselines = mode === 'live' && (await fundingSendUnsettled());
     let rb = null;
     if (!holdBaselines) {
-      const rolled = rollDay(portfolio, { day: utcDay(nowMs), capitalQuote: val.capitalQuote });
+      // Support mode on the live row leaves the fees it was given out of the peak (support spec 6.3).
+      const peakBasis = peakBasisQuote({ support: readSupport(state.support), mode, capitalQuote: val.capitalQuote });
+      const rolled = rollDay(portfolio, { day: utcDay(nowMs), capitalQuote: val.capitalQuote, peakBasisQuote: peakBasis });
       portfolio = rolled.portfolio;
       if (rolled.closedDay) await upsertDaily(db, mode, rolled.closedDay);
       rb = await rebaseline({ state, mode, portfolio, val, nowMs });

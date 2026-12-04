@@ -8,6 +8,7 @@ const { SendError } = require('../send/sender');
 const { buildAllowlist, guardAllowlist } = require('../send/allowlist');
 const { resolvePool } = require('../market/pool');
 const { decideSignal } = require('../engine/signal');
+const { readSupport, supportOverlay, supportTable } = require('../engine/support');
 const { buildProposal } = require('../engine/propose');
 const { paperFill } = require('../exec/paper');
 const { liveSwap, BarredError } = require('../exec/live');
@@ -29,6 +30,8 @@ const { rollbackDueOf } = require('./commandShared');
 const { createLimitEffects } = require('./limitEffects');
 const { createPendingTrades } = require('./pendingTrades');
 const { createMarketStep } = require('./marketStep');
+const { createSupportStep } = require('./supportStep');
+const { supportOffPatch, emitSupport } = require('./supportCommands');
 const { validateParams } = require('../strategy/params');
 const { ensureBaseline, baselineRanges, learnRangesOf, strategyStateOf } = require('../strategy/versions');
 const { version: VERSION } = require('../../package.json');
@@ -90,6 +93,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   const { setPool: setMarketPool, seedHistory, market } = createMarketStep({
     config, db, readRpc, anthropicClient, now, log, tradingAddress, rebaseline, lossLimits,
   });
+  // Support mode (supportStep.js): its start and its end, on each tick's valuation.
+  const supportStep = createSupportStep({ db, config, log });
 
   // Once, before the first tick (and retried by the next tick if it failed): the pool, the startup
   // checks of spec 6.1, the send allowlist on both senders, and what the server may show.
@@ -205,8 +210,11 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     const s = await getState(db, config);
     if (s.kill) return true;
     const reason = 'the pool\'s fee recipient is now the trading wallet: ELYMM never lets the fee-recipient wallet trade (spec 5.2)';
-    await patchState(db, { kill: { reason, at: new Date(nowMs), by: 'agent' } });
+    // The kill turns support mode off in the same write (support spec 3).
+    const off = supportOffPatch(s, 'kill', new Date(nowMs));
+    await patchState(db, { kill: { reason, at: new Date(nowMs), by: 'agent' }, ...off });
     await emitStatus(db, config, { reason: 'recipient_is_trading' });
+    if (Object.keys(off).length) await emitSupport(db);
     log.error(`killed: ${reason}`);
     return true; // the kill itself stops every send
   }
@@ -331,9 +339,13 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   async function trade({ state, mode, nowMs, m, strategy }) {
     const { read, balances, val, effective, ref, portfolio } = m;
     const base = { mode, versionId: strategy.id, blockNumber: read.blockNumber, mid: read.mid, ref: ref ? ref.value : null, effective };
+    // Support mode's overlay (support spec 4): null while it is off or not started, and then the
+    // decision and the checks are today's. Its table goes to the `state` check as well.
+    const support = supportOverlay(readSupport(state.support), config);
+    const stateTable = support ? supportTable(strategy.view.table) : strategy.view.table;
     let proposal;
     try {
-      const signal = decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits: runtimeLimitsOf(state), strategy: strategy.view });
+      const signal = decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits: runtimeLimitsOf(state), strategy: strategy.view, support });
       proposal = await buildProposal({ rpc: readRpc, poolInfo, poolRead: read, signal, balances, engine: config.engine });
     } catch (err) {
       await writeDecision({ ...base, proposal: null, outcome: 'error', error: err.message }, nowMs);
@@ -347,7 +359,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // pauses, this row, and the active version's state table.
     const checks = await checkProposal({
       db, config, poolInfo, mode, read, readAt: m.readAt, now, proposal, limits: runtimeLimitsOf(state), state, effective,
-      capitalQuote: val.capitalQuote, portfolio, balances, stateTable: strategy.view.table,
+      capitalQuote: val.capitalQuote, portfolio, balances, stateTable, support,
     });
     await applyEffects(checks.effects || [], { mode, nowMs });
     if (!checks.ok) {
@@ -461,6 +473,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // Stage 2 spec 4.3: a loss limit step 9 set during probation rolls the new version back now,
     // before any decision.
     state = await rollbackIfDue({ state: await getState(db, config), nowMs });
+    // Support mode (support spec 6.2): its start, or its end (a kill, the budget spent), on this
+    // tick's valuation, before funding counts on it and before any decision.
+    state = await supportStep({ state, mode, nowMs, m, settled: !sendsBlocked && !settleFailed });
 
     // 11.
     const moved = await funding({ state, mode, nowMs, m, sendsBlocked });

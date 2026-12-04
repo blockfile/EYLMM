@@ -5,6 +5,7 @@ const { noteCommand } = require('../db/commands');
 const { clampLimits, runtimeLimitsOf } = require('../risk/limits');
 const { emitStatus, corruptLimitsPause } = require('./commands');
 const { lossEffects, lossTrips } = require('./checkContext');
+const { supportOffPatch, emitSupport } = require('./supportCommands');
 const { strategyStateOf } = require('../strategy/versions');
 const { rebaselineExpired, commandIdsOf, rollbackDueOf } = require('./commandShared');
 
@@ -48,13 +49,15 @@ function createLimitEffects({ db, config, log, now }) {
     if (!trips.pause && !trips.kill) return;
     const patch = {};
     if (trips.pause) patch['pauses.daily_loss'] = trips.pause;
-    if (trips.kill) patch.kill = { ...trips.kill, by: 'agent' };
+    // A kill turns support mode off in the same write (support spec 3).
+    if (trips.kill) Object.assign(patch, { kill: { ...trips.kill, by: 'agent' } }, supportOffPatch(s, 'kill', new Date(nowMs)));
     if (strategyStateOf(s).probation && !rollbackDueOf(s)) {
       const limits = [trips.pause && 'daily_loss', trips.kill && 'drawdown'].filter(Boolean).join(' and ');
       patch['strategy.rollbackDue'] = { reason: `loss_limit: ${limits} on the ${mode} row`, at: new Date(nowMs) };
     }
     await patchState(db, patch);
     await emitStatus(db, config, { reason: 'risk' });
+    if (patch['support.on'] === false) await emitSupport(db);
     log.warn([trips.pause, trips.kill].filter(Boolean).map((p) => p.reason).join('; '));
   }
 
