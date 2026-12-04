@@ -16,7 +16,13 @@ const stage1Strategy = (engine) => ({ edgeBps: engine.edgeBps, targetTokenPct: e
 // sellMult times the band (never less than the band), the inventory target is its targetTokenPct,
 // and trending_down buys (supportTable). A side's own threshold sizes its trade and is the `t`
 // returned. The shadow and the replay never pass it.
-function decideSignal({ mid, ref, totalFee, capitalQuote, tokenValueShare, effective, engine, limits, strategy = null, support = null }) {
+// `depthCap` is depth sizing's cap (depth sizing spec 5.1): null while SIZE_TO_DEPTH is off (and in
+// the replay, which never passes one), and then every line decides as it did before it. While it is
+// on, the tick passes { buy, sell } to the decision and the shadow alike, a side null when the last
+// probe cannot say: the largest trade is capped on the trade's side before any scaling, a cap under
+// MIN_TRADE_QUOTE waits pool_too_thin, and a side with no usable cap waits no_depth (fail closed).
+// Once a cap is applied, the result carries it as depthCapQuote.
+function decideSignal({ mid, ref, totalFee, capitalQuote, tokenValueShare, effective, engine, limits, strategy = null, support = null, depthCap = null }) {
   const s = strategy || stage1Strategy(engine);
   const refValue = ref !== null && typeof ref === 'object' ? ref.value : ref;
   const state = effective && effective.state ? effective.state : 'unknown';
@@ -45,12 +51,23 @@ function decideSignal({ mid, ref, totalFee, capitalQuote, tokenValueShare, effec
 
   let maxTrade = (capitalQuote * limits.maxTradePct) / 100;
   if (limits.maxTradeQuote !== null && limits.maxTradeQuote !== undefined) maxTrade = Math.min(maxTrade, Number(limits.maxTradeQuote));
+  // Depth sizing: a cap on this side can only lower the largest trade. Anything but a finite number
+  // of at least 0 (null, NaN, text, a depthCap that is not an object) is no usable cap.
+  let capQuote = null;
+  if (depthCap !== null && depthCap !== undefined) {
+    const side = typeof depthCap === 'object' ? depthCap[action] : undefined;
+    if (!(typeof side === 'number' && Number.isFinite(side) && side >= 0)) return wait('no_depth', d, tSide);
+    capQuote = side;
+    maxTrade = Math.min(maxTrade, capQuote);
+    if (!(maxTrade >= Number(engine.minTradeQuote))) return { ...wait('pool_too_thin', d, tSide), depthCapQuote: capQuote };
+  }
+  const withCap = (r) => (capQuote === null ? r : { ...r, depthCapQuote: capQuote });
   const sizeScale = Math.min(1, Math.max(0, s.sizeScale));
   const sizeQuote = maxTrade * Math.min(1, Math.abs(d) / (2 * tSide)) * row.sizeMult * suggest.size_mult * sizeScale;
-  if (!(sizeQuote >= Number(engine.minTradeQuote))) return wait('below_min_trade', d, tSide);
+  if (!(sizeQuote >= Number(engine.minTradeQuote))) return withCap(wait('below_min_trade', d, tSide));
 
   const reason = `d ${(d * 100).toFixed(2)}% beyond t ${(tSide * 100).toFixed(2)}%, skew ${skew.toFixed(2)}${support ? ', support mode' : ''}`;
-  return { action, reason, d, t: tSide, sizeQuote, state };
+  return withCap({ action, reason, d, t: tSide, sizeQuote, state });
 }
 
 module.exports = { decideSignal };

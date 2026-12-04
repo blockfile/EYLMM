@@ -270,3 +270,106 @@ test('support mode: a refused or too small sale reports the sell threshold', () 
   assert.equal(small.reason, 'below_min_trade');
   close(small.t, 0.0165);
 });
+
+// ---- Depth sizing (depth sizing spec 5.1) ----
+// `depthCap` is what the tick passes with SIZE_TO_DEPTH on: { buy, sell } in quote units, a side null
+// when the last probe cannot say. Left out or null (the setting off, the replay), nothing changes.
+const capped = (buy, sell = buy) => ({ buy, sell });
+
+test('depth sizing: no cap (left out, null or undefined) decides exactly as today over a grid of markets, states, inventories, suggests and support mode', () => {
+  let trades = 0;
+  for (const mid of [0.8, 0.9, 0.95, 0.97, 0.99, 1, 1.01, 1.03, 1.05, 1.1, 1.2]) {
+    for (const state of [...STATE_ORDER, 'sideways']) {
+      for (const tokenValueShare of [0, 0.25, 0.5, 0.75, 1]) {
+        for (const suggest of [{}, { threshold_mult: 2, size_mult: 0.5 }, { allow_buys: false }]) {
+          for (const support of [null, SUPPORT]) {
+            const args = { mid, ref: 1, totalFee: 10000, capitalQuote: 1000, tokenValueShare, effective: eff(state, suggest), engine: ENGINE, limits: LIMITS, support };
+            const today = decideSignal(args);
+            const why = JSON.stringify({ mid, state, tokenValueShare, suggest, support: Boolean(support) });
+            assert.deepEqual(decideSignal({ ...args, depthCap: null }), today, why);
+            assert.deepEqual(decideSignal({ ...args, depthCap: undefined }), today, why);
+            assert.ok(!('depthCapQuote' in today), why);
+            if (today.action !== 'wait') trades += 1;
+          }
+        }
+      }
+    }
+  }
+  assert.ok(trades > 100, `the grid reaches buys and sells (${trades})`);
+});
+
+test('depth sizing: a cap above the largest trade changes nothing but records the cap it was given', () => {
+  for (const mid of [0.9, 0.9625, 1.05]) {
+    const today = sig({ mid });
+    const s = sig({ mid, depthCap: capped(1000) });
+    assert.deepEqual(s, { ...today, depthCapQuote: 1000 });
+  }
+});
+
+test('depth sizing: a cap shrinks the largest trade, on the trade\'s own side only', () => {
+  const buy = sig({ depthCap: capped(20, 30) });
+  assert.deepEqual([buy.action, buy.sizeQuote, buy.depthCapQuote], ['buy', 20, 20]);
+  assert.equal(buy.reason, 'd -5.00% beyond t 2.50%, skew 0.00', 'the reason is today\'s');
+  const sell = sig({ mid: 1.05, depthCap: capped(20, 30) });
+  assert.deepEqual([sell.action, sell.sizeQuote, sell.depthCapQuote], ['sell', 30, 30]);
+});
+
+test('depth sizing: the cap comes before the scaling by d, the state row, Claude\'s size_mult and sizeScale', () => {
+  close(sig({ mid: 0.9625, depthCap: capped(20) }).sizeQuote, 20 * 0.75);
+  close(sig({ mid: 0.9, effective: eff('volatile'), depthCap: capped(20) }).sizeQuote, 20 * 0.5);
+  close(sig({ mid: 0.9, effective: eff('calm', { size_mult: 0.5 }), depthCap: capped(20) }).sizeQuote, 10);
+  close(sig({ depthCap: capped(20), strategy: learned({ sizeScale: 0.5 }) }).sizeQuote, 10);
+});
+
+test('depth sizing: MAX_TRADE_QUOTE and the cap, the smaller wins', () => {
+  assert.equal(sig({ limits: { ...LIMITS, maxTradeQuote: 20 }, depthCap: capped(30) }).sizeQuote, 20);
+  assert.equal(sig({ limits: { ...LIMITS, maxTradeQuote: 20 }, depthCap: capped(10) }).sizeQuote, 10);
+  assert.equal(sig({ capitalQuote: 200, depthCap: capped(30) }).sizeQuote, 10, '5% of 200 is under the cap');
+});
+
+test('depth sizing: a cap under MIN_TRADE_QUOTE waits pool_too_thin, and records the cap', () => {
+  const s = sig({ depthCap: capped(0.5) });
+  assert.deepEqual(s, { action: 'wait', reason: 'pool_too_thin', d: s.d, t: s.t, sizeQuote: 0, state: 'calm', depthCapQuote: 0.5 });
+  close(s.d, -0.05);
+  close(s.t, 0.025);
+  assert.equal(sig({ mid: 1.05, depthCap: capped(30, 0.99) }).reason, 'pool_too_thin');
+  assert.equal(sig({ depthCap: capped(0) }).reason, 'pool_too_thin');
+  assert.equal(sig({ depthCap: capped(1) }).sizeQuote, 1, 'a cap at MIN_TRADE_QUOTE trades on a full step');
+  const small = sig({ mid: 0.9625, depthCap: capped(1) });
+  assert.deepEqual([small.reason, small.depthCapQuote], ['below_min_trade', 1], 'a part step under the minimum is today\'s below_min_trade');
+});
+
+test('depth sizing: on, with no usable cap for the trade\'s side, it waits no_depth (fail closed)', () => {
+  for (const depthCap of [capped(null), capped(null, 30), capped(NaN, 30), capped(Infinity, 30), capped(-1, 30), capped('20', 30), capped(undefined, 30), { sell: 30 }, {}, true, 5, 'cap', []]) {
+    const s = sig({ depthCap });
+    assert.deepEqual([s.action, s.reason, s.sizeQuote], ['wait', 'no_depth', 0], JSON.stringify(depthCap));
+    assert.ok(!('depthCapQuote' in s), 'no cap applied');
+    close(s.t, 0.025);
+  }
+  assert.equal(sig({ mid: 1.05, depthCap: capped(null, 30) }).sizeQuote, 30, 'the sell side still has its cap');
+  assert.equal(sig({ mid: 1.05, depthCap: capped(30, null) }).reason, 'no_depth');
+});
+
+test('depth sizing: the waits that come before sizing still come first', () => {
+  const none = capped(null);
+  assert.equal(sig({ mid: 0.98, depthCap: none }).reason, 'inside_band');
+  assert.equal(sig({ mid: 0.5, effective: eff('unknown'), depthCap: none }).reason, 'state_unknown');
+  assert.equal(sig({ mid: 0.9, effective: eff('trending_down'), depthCap: none }).reason, 'buys_off');
+  assert.equal(sig({ capitalQuote: 0, depthCap: none }).reason, 'no_capital');
+  assert.equal(sig({ mid: 0, depthCap: none }).reason, 'no_price');
+});
+
+test('depth sizing with support mode: the band and the target are support mode\'s, the size is capped', () => {
+  const s = sup({ mid: 0.985, depthCap: capped(10) });
+  assert.equal(s.action, 'buy');
+  close(s.t, 0.011);
+  close(s.sizeQuote, 10 * (0.015 / 0.022));
+  assert.equal(s.depthCapQuote, 10);
+  assert.match(s.reason, /, support mode$/);
+  // trending_down buys in support mode at half size, on 1.5x the band: half of the capped 10.
+  close(sup({ mid: 0.95, effective: eff('trending_down'), depthCap: capped(10) }).sizeQuote, 5);
+  // A sale needs 1.5x the band, and is capped on its own side.
+  close(sup({ mid: 1.04, depthCap: capped(10, 6) }).sizeQuote, 6);
+  assert.equal(sup({ mid: 0.985, depthCap: capped(null, 10) }).reason, 'no_depth');
+  assert.equal(sup({ mid: 0.985, depthCap: capped(0.2) }).reason, 'pool_too_thin');
+});
