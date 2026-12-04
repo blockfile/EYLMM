@@ -498,3 +498,23 @@ test('auto mode does not activate while support mode is on, and logs that it ski
   await patchState(db, { 'support.on': false, 'support.offReason': 'operator', 'support.offAt': new Date(T0 + 120_000) });
   assert.deepEqual((await checkTrials({ db, config, nowMs: T0 + 180_000, log })).map((a) => [a.type, a.body]), [['strategy_activate', { versionId: 'v1.1' }]], 'once it is off, auto mode goes on');
 });
+
+// M9-1 (fix pass 4): a support_on refusal is transient (support mode was switched on between the
+// learner's read and the agent's), so it does not count as a permanent refusal: once support mode is
+// off, auto mode queues the activation again.
+test('an activation refused with support_on is queued again once support mode is off; another refusal still is not', async () => {
+  const { finishCommand } = require('../db/commands');
+  const config = testConfig({ LEARN_AUTO_ALLOWED: 'true' });
+  await versions(config);
+  await setVersionStatus(db, 'v1.1', 'proposed');
+  await patchState(db, { 'switches.learning': true, startedAt: new Date(Date.now() - HOUR) });
+  const [first] = await checkTrials({ db, config, nowMs: T0 });
+  assert.equal(first.type, 'strategy_activate');
+  const [cmd] = await db.collection('commands').find().toArray();
+  await finishCommand(db, cmd.id, { status: 'rejected', result: { code: 'support_on', message: 'support mode is on' } });
+  const again = await checkTrials({ db, config, nowMs: T0 + 60_000 });
+  assert.deepEqual(again.map((a) => [a.type, a.body]), [['strategy_activate', { versionId: 'v1.1' }]], 'support_on is transient');
+  const second = await db.collection('commands').find().sort({ id: -1 }).limit(1).next();
+  await finishCommand(db, second.id, { status: 'rejected', result: { code: 'not_allowed_by_env', message: 'auto activation needs LEARN_AUTO_ALLOWED=true' } });
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 120_000 }), [], 'any other refusal still stands');
+});

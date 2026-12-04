@@ -71,6 +71,15 @@ test('GET /api/status -> support: off and null before it was ever on; then the s
   });
 });
 
+test('GET /api/status -> support: a pending start (on, start not fixed) shows the budget and leaves the start, floor and what is left null', async () => {
+  await withApp({}, async ({ base }) => {
+    await patchState(db, { support: { ...STARTED, since: null, startQuote: null, capitalQuote: null, mode: null, feesInQuote: 0, outQuote: 0, fundingKeys: [] } });
+    const v = (await request(base, '/api/status')).body.support;
+    assert.deepEqual(v, { ...OFF, on: true, budgetPct: 10, feesInQuote: 0 });
+    assert.deepEqual([v.startQuote, v.floorQuote, v.budgetLeftQuote, v.since], [null, null, null, null]);
+  });
+});
+
 test('the public support view carries no operator id and no funding keys', async () => {
   await withApp({}, async ({ base }) => {
     await patchState(db, { support: STARTED });
@@ -79,6 +88,19 @@ test('the public support view carries no operator id and no funding keys', async
     const text = JSON.stringify(res.body);
     assert.ok(!text.includes('ab12cd34') && !text.includes('to-owner') && !text.includes('fundingKeys'));
   });
+});
+
+test('the support event and the status event leak no operator id and no funding keys either, and carry exactly the nine fields', () => {
+  const config = liveConfig();
+  const ctx = { config, pool: POOL, nowMs: NOW };
+  const support = eventView({ seq: 7, type: 'support', data: { support: STARTED } }, ctx);
+  const status = eventView({ seq: 9, type: 'status', data: { state: { support: STARTED }, effectiveState: null, command: null, reason: 'support' } }, ctx);
+  assert.deepEqual(Object.keys(support.data).sort(), Object.keys(OFF).sort());
+  assert.deepEqual(Object.keys(status.data.support).sort(), Object.keys(OFF).sort());
+  for (const [name, view] of [['support event', support], ['status event', status]]) {
+    const text = JSON.stringify(view);
+    for (const secret of ['ab12cd34', 'to-owner', '4:to-owner', 'fundingKeys', '"by"']) assert.ok(!text.includes(secret), `the ${name} leaks ${secret}`);
+  }
 });
 
 test('a support event renders as GET /api/status -> support; a status event carries it too', () => {

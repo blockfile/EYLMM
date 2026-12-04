@@ -194,6 +194,8 @@ async function refusedSinceStart(db, versionId, startedAt) {
   const [last] = await db.collection('commands').find({ type: 'strategy_activate', by: 'learner', 'body.versionId': versionId, status: { $ne: 'pending' } })
     .sort({ id: -1 }).limit(1).toArray();
   if (!last || last.status !== 'rejected') return false;
+  // support_on is transient (support mode was switched on between the learner's read and the agent's): not a refusal of the version.
+  if (last.result && last.result.code === 'support_on') return false;
   const since = startedAt ? new Date(startedAt).getTime() : -Infinity;
   return !(new Date(last.appliedAt).getTime() < since);
 }
