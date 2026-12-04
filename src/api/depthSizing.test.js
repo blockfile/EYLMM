@@ -83,3 +83,22 @@ test('docs/API.md shows depthSizing in the status example and the stream\'s stat
   const stream = doc.slice(doc.indexOf('\nExamples of `data`, one per type:\n'));
   assert.match(stream.slice(0, stream.indexOf('\n`support`\n')), /"depthSizing": \{"on": /);
 });
+
+test('depth sizing is documented: its settings, how to run on a small pool, the status field, the two wait reasons, the decision\'s cap and the replay\'s limit', () => {
+  const read = (f) => fs.readFileSync(path.join(__dirname, '..', '..', f), 'utf8').replace(/\r\n/g, '\n');
+  const [readme, deploy, api] = [read('README.md'), read('DEPLOY.md'), read('docs/API.md')];
+  for (const name of ['SIZE_TO_DEPTH', 'DEPTH_TARGET_PCT']) assert.match(readme, new RegExp(`\\b${name}\\b`), `${name} is missing from the README`);
+  // .env.example points at this section by name. A heading is ## or ###: a bash comment in a code
+  // block starts with a single #. The section runs from the line after its heading to the next one.
+  const at = deploy.search(/^##+ .*A small pool/m);
+  assert.ok(at >= 0, 'DEPLOY.md has a section "A small pool"');
+  const rest = deploy.slice(deploy.indexOf('\n', at));
+  const end = rest.search(/^##+ /m);
+  const section = end < 0 ? rest : rest.slice(0, end);
+  for (const s of ['SIZE_TO_DEPTH=true', 'MAX_TRADE_QUOTE', 'MIN_TRADE_QUOTE']) assert.ok(section.includes(s), `DEPLOY.md's small pool section says ${s}`);
+  assert.match(api, /\n- `depthSizing`: /, 'the status field is described');
+  const waits = api.split('\n').find((l) => l.includes('For a wait, one of `inside_band`'));
+  for (const reason of ['pool_too_thin', 'no_depth']) assert.ok(waits.includes(`\`${reason}\``), `the wait reason ${reason} is listed`);
+  assert.ok(api.includes('`depthCapQuote`'), 'the decision document\'s cap is documented');
+  for (const [name, doc] of [['README.md', readme], ['docs/API.md', api]]) assert.match(doc, /replay[^\n]*(depth cap|SIZE_TO_DEPTH)/, `${name} says the replay does not size to depth`);
+});

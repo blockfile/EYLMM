@@ -163,6 +163,34 @@ sed -i "s|^OPERATOR_API_KEY=.*|OPERATOR_API_KEY=$(openssl rand -hex 32)|" .env
 - Keep `SLIPPAGE_BPS` at or below `BAND_GUARD_SPACINGS` × 100 (100 by default), or the agent refuses to start.
 - After about 72 hours of band time, `npm run bands:check` audits the run.
 
+### A small pool
+
+On a pool that is small next to the capital, the trade the capital asks for (`MAX_TRADE_PCT`, 5% of it by default) moves the price past `THIN_IMPACT_BPS` and `MAX_IMPACT_BPS` (100 bps each by default). The rules then read the market `thin`, any trade would fail `price_impact`, and the agent never trades (README, "A small pool (depth sizing)"). Depth sizing caps each trade at what the pool takes at a target impact, 70 bps with the defaults. It only makes trades smaller: every risk limit stays as it is.
+
+1. **Turn it on.** In `.env`:
+
+   ```ini
+   SIZE_TO_DEPTH=true
+   DEPTH_TARGET_PCT=70            # % of the smaller of MAX_IMPACT_BPS and THIN_IMPACT_BPS (70 bps by default)
+   ```
+
+2. **Remove a hand-set `MAX_TRADE_QUOTE`, unless you want it.** A fixed cap you set to keep trades small on this pool is no longer needed: the depth cap follows the pool as it grows or shrinks. Leave `MAX_TRADE_QUOTE=` blank. Keep it if you also want a fixed ceiling: the smaller of the two applies.
+3. **Set `MIN_TRADE_QUOTE` to the smallest trade worth making**, in quote units: one whose pool fee and gas the move it answers can pay for. It is also the smallest probe. When the pool takes less than that at the target impact, the agent waits (`pool_too_thin`) instead of trading dust.
+4. **Restart all three** (the API reads `SIZE_TO_DEPTH` from the same `.env` for `GET /api/status`):
+
+   ```bash
+   pm2 restart ecosystem.config.js --update-env
+   ```
+
+   The limits are copied from `.env` only on the agent's first start with a new database. If the database already stores a `maxTradeQuote` (`GET /api/limits`) and you blanked `MAX_TRADE_QUOTE` in step 2, clear the stored one too, after the restart (the key is exported as in step 11):
+
+   ```bash
+   curl -s -X PUT -H "x-api-key: $OPERATOR_API_KEY" -H "content-type: application/json" \
+     -d '{"maxTradeQuote":null}' http://127.0.0.1:3200/api/operator/limits
+   ```
+
+5. **Watch it.** `GET /api/status` → `depthSizing` shows `on: true`, the target (`targetBps`), the probe's 1x amount (`probeQuote`) and the caps (`buyCapQuote`, `sellCapQuote`). The first probe after the restart is at the capital's amount, so for one probe interval (`DEPTH_EVERY_TICKS`, 6 ticks of about 5 s) the market can still read `thin`; then `probeQuote` comes down to about the caps. In `GET /api/decisions`, a wait `pool_too_thin` means even `MIN_TRADE_QUOTE` is too much for the pool, and `no_depth` that there is no fresh probe to size from.
+
 ### Check before starting
 
 The first command is read-only:

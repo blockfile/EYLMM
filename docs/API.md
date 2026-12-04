@@ -205,6 +205,11 @@ What the agent is doing and why.
     - `"kill"`: the agent was killed (by an operator or by the agent itself);
     - `"mode_changed"`: the agent switched between paper and live, and the start was the other row's capital;
     - `"not_allowed"`: the deployment no longer sets `SUPPORT_MODE_ALLOWED=true`.
+- `depthSizing`: trade sizes that fit the pool (`SIZE_TO_DEPTH`; README, "A small pool (depth sizing)"). It is always there. With the setting off, `on` is `false` and every other field is `null`. With it on, the values are the agent's at its last tick, and each is `null` until the agent has one:
+  - `on`: whether the deployment sets `SIZE_TO_DEPTH=true` (this server's `.env`, which must be the agent's).
+  - `targetBps`: the target impact: `DEPTH_TARGET_PCT` percent of the smaller of the effective `maxImpactBps` limit and the active version's `thinImpactBps`.
+  - `probeQuote`: the 1x amount, in quote units, of the depth probe the caps come from. Once the probes are fitted it is about the smaller cap, never under `MIN_TRADE_QUOTE`.
+  - `buyCapQuote` and `sellCapQuote`: the largest buy and sell, in quote units, that the probe says the pool takes at `targetBps`. A trade is never larger; the capital's own limits (`maxTradePct`, `maxTradeQuote`) can make it smaller. `null` when the probe is missing, older than three probe intervals (at least 5 minutes), or could not read that side: a trade on that side then waits `no_depth`.
 - `token`, `pool`, `quoteSymbol`: the token and its Montra pool. `pool` is `null` until the agent has run once.
 - `tradingWallet`: ELYMM's own trading wallet. It is `null` when no trading key is loaded (paper only).
 - `effectiveState`: the market state the agent is acting on. See [Market states](#market-states).
@@ -636,9 +641,10 @@ What the agent decided, newest first, paged by `id`. `mode` (`paper`, `live` or 
   - `minOut` is the least the trade may receive: below it, the trade reverts;
   - `impactBps` is the price impact beyond the fee;
   - `d` and `t` are the deviation and the threshold it crossed;
-  - `reason`: for a buy or a sell, a sentence such as `"d -1.49% beyond t 0.90%, skew -0.50"`. In support mode a buy or a sell carries the suffix `, support mode`. For a wait, one of `inside_band`, `no_price`, `no_capital`, `buys_off`, `sells_off`, `below_min_trade`, `no_tokens`, `state_manipulated` or `state_unknown`.
+  - `reason`: for a buy or a sell, a sentence such as `"d -1.49% beyond t 0.90%, skew -0.50"`. In support mode a buy or a sell carries the suffix `, support mode`. For a wait, one of `inside_band`, `no_price`, `no_capital`, `buys_off`, `sells_off`, `below_min_trade`, `no_tokens`, `state_manipulated`, `state_unknown`, `pool_too_thin` or `no_depth`. The last two come only with `SIZE_TO_DEPTH=true`: `pool_too_thin` when the trade capped to the pool's depth is under `MIN_TRADE_QUOTE`, and `no_depth` when there is no usable depth cap for the trade's side (see [`GET /api/status`](#get-apistatus), `depthSizing`).
 - `checks`: every risk check, in order, with `ok` and a `detail`. See [Risk checks](#risk-checks).
 - `tradeId`: the trade this decision made, if any.
+- `depthCapQuote`: with `SIZE_TO_DEPTH=true`, every decision sized under a depth cap, the agent's or the shadow's, keeps the cap it used for its side in its stored document, in quote units: a buy, a sell, a block, and a wait at or after the sizing (`pool_too_thin` included). A wait decided before the size (`inside_band`, `state_unknown`, `no_depth` and the like) has none. This answer does not show it, so a decision's shape is the same with the setting on or off; read it from the database's `decisions` collection, and the current caps from `GET /api/status` → `depthSizing`.
 - `versionId`: the strategy version that made the decision (for a shadow decision, the version on trial). `null` on a decision from before versions existed.
 
 A wait or a block that repeats unchanged is written again at most every 5 minutes.
@@ -1009,7 +1015,7 @@ The strategy the agent trades now, and what is being tried. A strategy is a set 
   - `explanation`: Claude's plain-language reason, at most about 120 words. It is a fixed template listing the changes when Claude was not available, and `null` on the baseline.
   - `reason`: why a version was rejected or rolled back, `null` otherwise: a version that moves to any other status loses it. A version the agent found still `active` at start, after a rollback to the active version was cut short, is `rolled_back` with `"reconciled at start: a rollback to <id> was cut short"`.
   - `evidence`: what the learner measured. Its fields vary, and any can be `null` (all are on the baseline). The scores are in percent of capital over one recorded day: return, less the worst drawdown, less a small penalty for straying from `targetTokenPct`. Every version starts each day from the same position (the capital split at the active version's `targetTokenPct`), and a shadow trial from the balances of the row it is compared against, so a different target is reached only by trading.
-    - `replay`: the version's mean scores on recorded markets.
+    - `replay`: the version's mean scores on recorded markets. The replay sizes trades without the depth cap, even with `SIZE_TO_DEPTH=true`, and keeps its own impact model: on a small pool its trades are larger than the live agent's.
       - `training` covers the days it was searched on. `validation` covers held-out days: `winPct` is the share of those days on which it beat the version it was measured against. `baseline` is that version, on the same days.
       - Each has `n` days and `breached`, the number of days on which the drawdown limit would have killed it.
       - `segments` lists each day's score. It appears only here and in [`GET /api/strategy/versions/:id`](#get-apistrategyversionsid); a list of versions leaves it out.

@@ -71,6 +71,7 @@ Montra's site already gives wallets Elysium's own RPC, and is ready to tell them
 | Variable | What | Default |
 | --- | --- | --- |
 | `MAX_TRADE_PCT`, `MAX_TRADE_QUOTE` | The largest trade, as a share of capital and in quote units | 5%, no cap |
+| `SIZE_TO_DEPTH`, `DEPTH_TARGET_PCT` | Also cap the largest trade at what the pool takes at a target impact; see [A small pool](#a-small-pool-depth-sizing) | off, 70% |
 | `HARD_MAX_*` | Ceilings the operator's runtime limits can never pass | see `.env.example` |
 | `AI_MAX_CAPITAL_QUOTE` | The most the trading wallet may hold; the rest of any funding goes to `OWNER_ADDRESS` | required for live funding |
 | `GAS_RESERVE_HYPE`, `GAS_TOPUP_HYPE` | The HYPE the trading wallet keeps for gas, and how much one top-up buys | 0.05, 0.2 |
@@ -233,6 +234,24 @@ It changes none of the integrity limits: trade gaps, trades per hour, volume sha
   - each decision's `reason` (ends in `support mode`) and checks (`frontrun_guard`).
 - **The learner.** While support mode is on, auto mode activates no version and logs that it skipped. You can still approve one.
 
+## A small pool (depth sizing)
+
+On a small pool, the trade the capital asks for (`MAX_TRADE_PCT` of it) moves the price too far. The 1x depth probe is taken at that same amount, so the rules read the pool as `thin`, and any trade would fail `price_impact`: the agent never trades, however much capital it has. `SIZE_TO_DEPTH=true` sizes trades to the pool instead (`docs/superpowers/specs/2026-12-05-elymm-depth-sizing-design.md`). How to set it up: [DEPLOY.md](DEPLOY.md), "A small pool".
+
+- **The cap.** The largest trade is the smaller of the capital's (`MAX_TRADE_PCT`, `MAX_TRADE_QUOTE`) and what the last depth probe says the pool takes at the target impact, for that side. The cap comes before everything that scales a trade down (the deviation, the state row, Claude's size suggestion, `sizeScale`).
+- **The target impact.** `DEPTH_TARGET_PCT` (70% by default, above 0 and at most 90) of the smaller of the effective `maxImpactBps` limit and the active version's `thinImpactBps` (`THIN_IMPACT_BPS` until the learner moves it): 70 bps with the defaults. An operator's `PUT /api/operator/limits` or a new version moves it on the next tick.
+- **How the cap is read from the probe.** The probe measures the impact of a buy and a sell at 0.25, 1 and 4 times its amount. Between two probes the cap is a straight line between them. Below the smallest, it is a straight line through zero. It is never above the largest probe (4 times the amount), so the cap can grow back by at most 4 times per probe when liquidity returns. A probe the pool refused counts as 10000 bps. A side whose impact could not be read is unknown, and a trade on that side waits (`no_depth`): an unknown cap never means no cap.
+- **The probe follows the trade.** The next probe's 1x amount is the smaller of the capital's largest trade and the two caps, but never under `MIN_TRADE_QUOTE`; with either cap unknown, it is the capital's amount, as before. So the 1x impact the rules read is that of a trade the agent would really make: once fitted, a small pool no longer reads `thin` because the capital is large. A pool where even `MIN_TRADE_QUOTE` moves the price `THIN_IMPACT_BPS` or more still reads `thin`. The probe amount is stored with the probe, so a restart keeps it while the probe is fresh; a probe stored without it (from before this setting) gives no cap until the next probe. The first probe after turning it on is at the capital's amount, so for one probe interval (`DEPTH_EVERY_TICKS` ticks) the pool can still read `thin`.
+- **It only makes trades smaller.** No limit changes or is skipped: every risk check, `price_impact` included, runs on the exact quote of every proposal as before. It does not make a pool deeper: on a pool that takes 20 units at the target, trades are 20 units.
+- **Two new waits.** `pool_too_thin`: the capped trade is under `MIN_TRADE_QUOTE`. `no_depth`: there is no usable cap for the side (no probe yet, a probe older than three probe intervals, or a side that could not be read). Both wait; neither trades.
+- **Watching it:**
+  - `GET /api/status` → `depthSizing`: `on`, the target in bps, the probe's 1x amount and the buy and sell caps of the last tick;
+  - a decision the cap applied to keeps it in MongoDB as `depthCapQuote` (the `decisions` collection; `GET /api/decisions` does not show it).
+- **Known limits.**
+  - The straight-line estimate is exact only inside one liquidity range. The `price_impact` check on the real quote is the authority: a proposal over the limit is refused as before, and the next probe corrects the cap.
+  - The learner's replay does not apply the depth cap (see [Learning](#learning)).
+- With `SIZE_TO_DEPTH=false` (the default) every tick, decision, probe and stored document is exactly as before; only `GET /api/status` and the `status` event gain the `depthSizing` field, with every value but `on` null.
+
 ## Learning
 
 Stage 1 trades by a fixed table: the same market gets the same response forever. Stage 2 lets the agent learn from how that response has worked out, within fences that keep it safe. **The learner is optional.** Without it the agent runs its active strategy version, which is `v1.0` until one is promoted, exactly as it did before.
@@ -273,6 +292,8 @@ Stage 1 trades by a fixed table: the same market gets the same response forever.
 **Every version starts from the same position.** Each replayed day starts every version, the active one and each candidate, from `LEARN_REPLAY_CAPITAL_QUOTE` split at the active version's `targetTokenPct`. A candidate with another target has to trade its way there through the engine, paying the fees and impact, rather than being handed its own split for free: otherwise a lower target would win every falling market on price direction alone. A shadow trial likewise starts from the actual balances of the row it is compared against (the paper row, or the live row when the agent trades live). Each version's inventory deviation is still measured against its own target.
 
 **A known limit: the replay's own-token market includes our own live swaps.** The own token's recorded swaps are replayed as they happened, ours included. Once the agent trades live, the recorded price path and pool volume carry its own impact, so a candidate is replayed on a market partly shaped by the active version it is compared with, and the volume-share check counts our live volume as the pool's. Paper fills never move the pool, and the other tokens' history has none of our swaps. The replay also does not model Montra's floor on sells at the opening price; the model-error gate is what catches a pool where it matters.
+
+**A known limit: the replay does not size to depth.** The replay sizes trades without the depth cap, even with `SIZE_TO_DEPTH=true`, and keeps its own impact model. On a small pool its replayed trades are therefore larger than the live agent's, and a candidate is judged on trades the agent would not make.
 
 **A failed cycle is tried again after 1 hour,** not a whole interval later (an RPC outage, say). Each new attempt is a new cycle, so it can repeat the Claude research call: up to 24 times a day, and never past `LEARN_DAILY_BUDGET_USD`. Set that budget to 0 to turn Claude off.
 
