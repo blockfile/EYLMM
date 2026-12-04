@@ -9,6 +9,7 @@ const { limitBounds, limitKindError, clampLimits, isPlainObject } = require('../
 const { STRATEGY_TYPES, LEARNER_TYPES, rawOf, refuse, actor, rebaselineExpired, commandIdsOf } = require('./commandShared');
 const { replayOf, keepRollbackDue, planStrategy, rollbackTargetOf, strategyContext } = require('./strategyCommands');
 const { settleRefusal, settleContext, settleOutcome } = require('./settleCommands');
+const { planSupport, supportOffPatch, emitSupport } = require('./supportCommands');
 
 // Operator commands (spec 7, 8). The server validates what needs no agent state (body shape,
 // ceilings, env switches) with validateCommand and inserts a `commands` row; the agent applies
@@ -205,6 +206,14 @@ function validateCommand(type, body, config) {
       if (why) return bad(why);
       return { ok: true, body: { tradeId: b.tradeId, amountOutRaw: String(out), reason: b.reason.trim() } };
     }
+    // Support mode's runtime switch (support spec 3): on needs the deployment key, off never does.
+    case 'support': {
+      const extra = onlyKeys(b, ['on']);
+      if (extra) return bad(`unknown field "${extra}"`);
+      if (typeof b.on !== 'boolean') return bad('on: true or false');
+      if (b.on && !config.support.allowed) return { ok: false, status: 422, code: 'support_not_allowed', message: 'SUPPORT_MODE_ALLOWED is not true on this deployment' };
+      return { ok: true, body: { on: b.on } };
+    }
     default:
       return bad(`unknown command "${type}"`);
   }
@@ -235,8 +244,14 @@ function planCommand(cmd, { state, config, nowMs, portfolioModes = [], versions 
   switch (cmd.type) {
     case 'pause':
       return { patch: { 'pauses.operator': { reason: v.body.reason, at, until: null } }, result: { paused: true } };
-    case 'kill':
-      return { patch: { kill: { reason: v.body.reason, at, by: cmd.by || 'operator' } }, result: { killed: true } };
+    // A kill also turns support mode off, in the same write (support spec 3).
+    case 'kill': {
+      const off = supportOffPatch(state, 'kill', at);
+      const plan = { patch: { kill: { reason: v.body.reason, at, by: cmd.by || 'operator' }, ...off }, result: { killed: true } };
+      return Object.keys(off).length ? { ...plan, supportEvent: true } : plan;
+    }
+    case 'support':
+      return planSupport(v.body, { state, config, at, by: cmd.by });
     case 'resume': {
       if (state.kill && v.body.confirm !== CONFIRM_KILL) {
         return { reject: { code: 'killed', message: `killed (${state.kill.reason}): resume with {"confirm":"${CONFIRM_KILL}"} to clear it` } };
@@ -381,6 +396,7 @@ async function applyCommands({ db, config, nowMs, settleTrade = null, log = null
     const command = { id: cmd.id, type: cmd.type, status, result };
     await emitStatus(db, config, { command });
     if (status === 'applied' && out.learning) await emitLearning(db, out.learning);
+    if (status === 'applied' && out.supportEvent) await emitSupport(db);
     done.push(command);
   }
   return done;

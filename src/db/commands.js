@@ -10,6 +10,8 @@ const COMMAND_TYPES = [
   'strategy_shadow', 'strategy_propose', 'strategy_activate', 'strategy_reject', 'strategy_probation_pass', 'strategy_rollback',
   'learning_run',
   'trade_settle',
+  // Support mode's runtime switch (support spec 3).
+  'support',
 ];
 const FINAL = ['applied', 'rejected'];
 const NO_ID = { projection: { _id: 0 } };
