@@ -176,3 +176,67 @@ test('zero fee and zero edge with mid equal to ref waits inside_band', () => {
   assert.equal(s.t, 0);
   assert.equal(s.reason, 'inside_band');
 });
+
+// ---- Support mode (support spec 4.1, 4.2) ----
+// The overlay at the spec's defaults. A 1% pool: the band is one fee plus 10 bps, 1.1%. The token
+// share is at support mode's 60% target unless a test says otherwise, so the skew is 0.
+const SUPPORT = Object.freeze({ bandFeeMult: 1, edgeBps: 10, sellMult: 1.5, targetTokenPct: 60, frontrunPct: 80 });
+const sup = (o = {}) => sig({ support: SUPPORT, tokenValueShare: 0.6, ...o });
+
+test('support mode: on a 1% pool the band is one fee plus 10 bps (1.1%), against 2.5% without it', () => {
+  close(sig({ mid: 0.985 }).t, 0.025);
+  assert.equal(sig({ mid: 0.985 }).reason, 'inside_band');
+  const s = sup({ mid: 0.985 });
+  close(s.t, 0.011);
+  assert.equal(s.action, 'buy');
+  assert.equal(s.reason, 'd -1.50% beyond t 1.10%, skew 0.00, support mode');
+  close(s.sizeQuote, 50 * (0.015 / 0.022));
+});
+
+test('support mode: the band never drops below one pool fee, whatever SUPPORT_BAND_FEE_MULT says', () => {
+  close(sup({ support: { ...SUPPORT, bandFeeMult: 0.5 }, mid: 0.98 }).t, 0.011);
+  close(sup({ support: { ...SUPPORT, bandFeeMult: 2, edgeBps: 0 }, mid: 0.98 }).t, 0.02);
+});
+
+test('support mode: a sale needs SUPPORT_SELL_MULT times the band, and is sized and reported on that threshold', () => {
+  assert.equal(sup({ mid: 1.015 }).reason, 'inside_band', '1.5% is under 1.5 x 1.1%');
+  const s = sup({ mid: 1.02 });
+  assert.equal(s.action, 'sell');
+  close(s.t, 0.0165);
+  close(s.sizeQuote, 50 * (0.02 / 0.033));
+  assert.match(s.reason, /beyond t 1\.65%, skew 0\.00, support mode$/);
+  close(sup({ mid: 0.98 }).sizeQuote, 50 * (0.02 / 0.022));
+});
+
+test('support mode: the inventory target is SUPPORT_TARGET_TOKEN_PCT in the skew term', () => {
+  // Half in the token: the skew is -0.1 against 60%, so a sale needs 1.2 x 1.65% = 1.98%.
+  assert.equal(sup({ mid: 1.019, tokenValueShare: 0.5 }).reason, 'inside_band');
+  assert.equal(sup({ mid: 1.02, tokenValueShare: 0.5 }).action, 'sell');
+  // 70% in the token: the skew is +0.1, so a buy needs 1.2 x 1.1% = 1.32%.
+  assert.equal(sup({ mid: 0.987, tokenValueShare: 0.7 }).reason, 'inside_band');
+  assert.equal(sup({ mid: 0.986, tokenValueShare: 0.7 }).action, 'buy');
+});
+
+test('support mode: trending_down buys on 1.5x the band at half size; manipulated and unknown still never trade', () => {
+  const down = eff('trending_down');
+  assert.equal(sig({ mid: 0.95, effective: down }).reason, 'buys_off', 'today trending_down never buys');
+  const s = sup({ mid: 0.95, effective: down });
+  assert.equal(s.action, 'buy');
+  close(s.t, 0.0165);
+  close(s.sizeQuote, 25);
+  assert.equal(sup({ mid: 1.05, effective: down }).action, 'sell');
+  for (const st of ['manipulated', 'unknown']) assert.equal(sup({ mid: 0.5, effective: eff(st) }).reason, `state_${st}`);
+});
+
+test('support mode keeps the active version\'s other rows, and Claude\'s suggest can still only make it more careful', () => {
+  const table = { ...STATE_TABLE, volatile: { thresholdMult: 3, sizeMult: 0.25, allowBuys: true, allowSells: false } };
+  const strategy = { edgeBps: 50, targetTokenPct: 50, sizeScale: 1, table };
+  const v = sup({ mid: 0.95, effective: eff('volatile'), strategy });
+  assert.equal(v.action, 'buy');
+  close(v.t, 0.033);
+  close(v.sizeQuote, 50 * (0.05 / 0.066) * 0.25);
+  assert.equal(sup({ mid: 1.1, effective: eff('volatile'), strategy }).reason, 'sells_off');
+  const careful = sup({ mid: 0.95, effective: eff('calm', { threshold_mult: 2, size_mult: 0.5, allow_buys: false }) });
+  close(careful.t, 0.022);
+  assert.equal(careful.reason, 'buys_off');
+});
