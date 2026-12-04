@@ -1,6 +1,7 @@
 'use strict';
 const { getVersions, versionsWithStatus, strategyStateOf, rangesAround, checkVersionParams, rollbackRefusal, latestRetired, BASELINE_ID } = require('../strategy/versions');
 const { switchesSideOn } = require('../strategy/params');
+const { readSupport } = require('../engine/support');
 const { STRATEGY_TYPES, refuse, actor, rollbackDueOf } = require('./commandShared');
 
 // The strategy commands' planner (stage 2 spec 4.1, 4.3, 9), for commands.js: the plan each
@@ -183,6 +184,9 @@ function planStrategy(type, body, { by, state, config, nowMs, versions }) {
         if (!config.learn.autoAllowed) return refuse('not_allowed_by_env', 'auto activation needs LEARN_AUTO_ALLOWED=true: on this deployment the operator approves each proposal');
         if (!(state.switches && state.switches.learning)) return refuse('learning_off', 'auto activation needs the runtime learning switch: POST /api/operator/live {"learning": true}');
         if (switchesSideOn(active.params, v.params)) return refuse('needs_operator', `${v._id} switches a side back on for a state: only the operator can approve it`);
+        // Support mode (support spec 8): no automatic activation while it is on.
+        const support = readSupport(state.support);
+        if (support && support.on) return refuse('support_on', 'support mode is on: auto mode activates no version while it is (the operator can approve one)');
       }
       // Probation (spec 4.3): the version replaced is retired and runs as the shadow until `until`.
       const until = new Date(nowMs + config.learn.probationHours * HOUR_MS);

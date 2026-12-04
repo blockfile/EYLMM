@@ -1213,3 +1213,20 @@ test('without a settleTrade (no chain reads to settle with), a trade_settle the 
   assert.deepEqual(done.map((c) => [c.id, c.type, c.status]), [[1, 'pause', 'applied'], [3, 'trade_settle', 'rejected'], [4, 'resume', 'applied']]);
   assert.deepEqual((await pendingCommands(db)).map((c) => c.id), [2]);
 });
+
+test('support mode on: the learner\'s activation is refused (support_on), the operator\'s is applied', async () => {
+  const config = await strategyWorld({ LEARN_AUTO_ALLOWED: 'true' });
+  await putVersion(config, 'v1.1', { status: 'proposed' });
+  await patchState(db, {
+    'switches.learning': true,
+    support: {
+      on: true, since: null, startQuote: null, budgetPct: 10, feesInQuote: 0, outQuote: 0, capitalQuote: null, mode: null,
+      by: 'ab12cd34', at: new Date(NOW), offAt: null, offReason: null, fundingKeys: [],
+    },
+  });
+  assert.deepEqual(codes(await runAs('learner', config, ['strategy_activate', { versionId: 'v1.1' }])), [['rejected', 'support_on']]);
+  assert.equal(await statusOf('v1.1'), 'proposed');
+  const [approved] = await run(config, ['strategy_activate', { versionId: 'v1.1' }]);
+  assert.equal(approved.status, 'applied');
+  assert.equal((await strategyNow(config)).activeId, 'v1.1');
+});

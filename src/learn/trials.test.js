@@ -477,3 +477,24 @@ test('M10: a probation past its end with no shadow row warns once, and waits for
   assert.match(warned[0], /probation of v1\.1 ended .* no shadow row of v1\.0 .*the operator passes or rolls it back/);
   assert.equal(await db.collection('commands').countDocuments(), 0);
 });
+
+// Support mode (support spec 8): auto mode does not chase profit while support mode gives it up.
+test('auto mode does not activate while support mode is on, and logs that it skipped, once', async () => {
+  const config = testConfig({ LEARN_AUTO_ALLOWED: 'true' });
+  await versions(config);
+  await setVersionStatus(db, 'v1.1', 'proposed');
+  await patchState(db, {
+    'switches.learning': true,
+    support: {
+      on: true, since: null, startQuote: null, budgetPct: 10, feesInQuote: 0, outQuote: 0, capitalQuote: null, mode: null,
+      by: 'ab12cd34', at: new Date(T0), offAt: null, offReason: null, fundingKeys: [],
+    },
+  });
+  const log = quietLog();
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0, log }), []);
+  assert.deepEqual(await checkTrials({ db, config, nowMs: T0 + 60_000, log }), []);
+  assert.equal(log.lines.filter((l) => /^auto mode skipped: support mode is on/.test(l.message)).length, 1);
+  assert.equal(await db.collection('commands').countDocuments(), 0);
+  await patchState(db, { 'support.on': false, 'support.offReason': 'operator', 'support.offAt': new Date(T0 + 120_000) });
+  assert.deepEqual((await checkTrials({ db, config, nowMs: T0 + 180_000, log })).map((a) => [a.type, a.body]), [['strategy_activate', { versionId: 'v1.1' }]], 'once it is off, auto mode goes on');
+});

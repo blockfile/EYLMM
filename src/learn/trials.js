@@ -16,6 +16,7 @@ const { getVersion, versionsWithStatus, strategyStateOf, agentRanges, checkVersi
 const { scoreOf } = require('./replay/run');
 const { stateForLearner, noteVersionEvidence, trialFills, midPoints, lossLimitBlocked, liveInWindow } = require('../db/learning');
 const { corruptLimitKeys, runtimeLimitsOf } = require('../risk/limits');
+const { readSupport } = require('../engine/support');
 
 const HOUR_MS = 3_600_000;
 const TRIAL_TYPES = ['strategy_propose', 'strategy_reject', 'strategy_activate', 'strategy_probation_pass', 'strategy_rollback'];
@@ -184,6 +185,8 @@ function keptNoTarget(version, fromMs, untilMs) {
 
 // The probations already warned about with no shadow row (`${activeId}:${untilMs}`): warned once.
 const warnedNoShadow = new Set();
+// The support mode sessions (state.support.at) whose skipped auto mode was logged: once each.
+const warnedSupport = new Set();
 
 // Whether the learner's last activation of `versionId` was refused by the agent running now: after
 // `startedAt`, its last start. A state with no start time counts every refusal.
@@ -256,7 +259,17 @@ async function checkTrials({ db, config, nowMs, log = null }) {
   // Nor one the running agent has already refused (final review M9: its own LEARN_AUTO_ALLOWED may
   // be off while this process's is on, and each check would queue it again): after the agent's next
   // start (state.startedAt; its environment may have changed) it is tried once more.
-  if (limitsOk && L.autoAllowed && state.switches && state.switches.learning === true) {
+  // Nor while support mode is on (support spec 8): it gives up the profit this chases. Logged once
+  // per session; an operator can still approve a version, and support mode applies over it.
+  const supportNow = readSupport(state.support);
+  const autoOn = limitsOk && L.autoAllowed && state.switches && state.switches.learning === true;
+  if (autoOn && supportNow && supportNow.on) {
+    const key = supportNow.at ? supportNow.at.toISOString() : 'on';
+    if (log && !warnedSupport.has(key)) {
+      warnedSupport.add(key);
+      log.info('auto mode skipped: support mode is on, so no proposed version is activated automatically (an operator can still approve one)');
+    }
+  } else if (autoOn) {
     const active = await getVersion(db, s.activeId);
     const ranges = await agentRanges(db, config, state);
     for (const v of await versionsWithStatus(db, ['proposed'])) {
