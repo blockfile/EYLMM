@@ -42,6 +42,8 @@ function operatorRouter({ db, config }) {
   r.post('/resume', submit('resume'));
   r.post('/kill', submit('kill'));
   r.post('/live', submit('live'));
+  // Support mode's runtime switch (support spec 3): { "on": true | false }.
+  r.post('/support', submit('support'));
   r.put('/limits', submit('limits'));
   r.post('/intel/run', submit('intel_run'));
   r.post('/funding/run', submit('funding_run'));

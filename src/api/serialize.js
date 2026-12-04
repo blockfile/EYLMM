@@ -7,6 +7,7 @@ const { modeOf, fundingLive } = require('../agent/commands');
 const { limitBounds, clampLimits } = require('../risk/limits');
 const { intelView } = require('../db/intel');
 const { strategyStateOf, BASELINE_ID } = require('../strategy/versions');
+const { readSupport, floorQuote, budgetLeftQuote } = require('../engine/support');
 
 // What the API shows (spec 8): amounts as decimal strings in token units plus `*Raw` integer
 // strings, times as ISO 8601 UTC, traders as short hashes, never a key, signed bytes or a full
@@ -87,6 +88,27 @@ const dec = (pool, which) => (pool ? pool[which] : null);
 const inDecimals = (side, pool) => dec(pool, side === 'sell' ? 'tokenDecimals' : 'quoteDecimals');
 const outDecimals = (side, pool) => dec(pool, side === 'sell' ? 'quoteDecimals' : 'tokenDecimals');
 
+// Support mode (support spec 9), in GET /api/status and the `support` event. Always there: before it
+// was ever on, `on` is false and every other field null, and a stored support that cannot be read
+// shows the same (it is off). Public: no `by`, no `fundingKeys`. The floor and budgetLeftQuote come
+// from the helpers in engine/support.js, which take what readSupport returns; budgetLeftQuote is the
+// capital of the agent's last valuation less the floor, never below 0.
+function supportView(stored) {
+  const s = readSupport(stored);
+  if (!s) return { on: false, since: null, budgetPct: null, startQuote: null, floorQuote: null, budgetLeftQuote: null, feesInQuote: null, offAt: null, offReason: null };
+  return {
+    on: s.on,
+    since: iso(s.since),
+    budgetPct: num(s.budgetPct),
+    startQuote: num(s.startQuote),
+    floorQuote: num(floorQuote(s)),
+    budgetLeftQuote: num(budgetLeftQuote(s)),
+    feesInQuote: num(s.feesInQuote),
+    offAt: iso(s.offAt),
+    offReason: safeError(s.offReason),
+  };
+}
+
 function statusView({ config, state, effectiveState = null, nowMs }) {
   const s = state || {};
   const info = s.info || {};
@@ -119,6 +141,7 @@ function statusView({ config, state, effectiveState = null, nowMs }) {
     pauses: active.map((p) => ({ by: p.by, reason: safeError(p.reason ?? null), until: iso(p.until) })),
     killed: Boolean(s.kill),
     kill: s.kill ? { reason: safeError(s.kill.reason), at: iso(s.kill.at), by: s.kill.by === 'agent' ? 'agent' : 'operator' } : null,
+    support: supportView(s.support),
     token: config.token,
     pool: pool ? {
       poolId: pool.poolId, hook: pool.hook, quote: pool.quote, quoteIsNative: pool.quoteIsNative,
@@ -580,6 +603,7 @@ function eventView(ev, { config, pool, nowMs }) {
     case 'funding': data = fundingView(d, pool); break;
     case 'intel': data = publicIntel(d); break; // the agent emits intelView(doc) already
     case 'learning': data = learningEventView(d); break;
+    case 'support': data = supportView(d.support); break;
     case 'status':
       data = { ...statusView({ config, state: d.state, effectiveState: d.effectiveState ?? null, nowMs }), command: safeDeep(toJson(d.command ?? null)), reason: safeError(d.reason ?? null) };
       break;
@@ -592,5 +616,5 @@ function eventView(ev, { config, pool, nowMs }) {
 module.exports = {
   toJson, scrub, safeError, safeDeep, reasonsView, statusView, marketView, historyPoint, swapView, anomalyView, decisionView, tradeView, pnlView, dailyView,
   fundingView, commandView, limitsView, eventView, intelJson, versionView, strategyView, cycleView, performanceView, trackRecordView, learningEventView,
-  PAPER_BIAS, ALIVE_MS,
+  supportView, PAPER_BIAS, ALIVE_MS,
 };
