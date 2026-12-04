@@ -363,3 +363,26 @@ test('item 6.4: a bad FUNDING_MODE echoes the trimmed lowercased value, cut to 4
   throwsFor({ FUNDING_MODE: '  Bogus  ' }, /got "bogus"$/);
   throwsFor({ FUNDING_MODE: 'x'.repeat(200) }, new RegExp(`got "${'x'.repeat(40)}\.\.\."$`));
 });
+
+// ---- Support mode (support spec 7) ----
+
+test('support mode: off by default, with the spec\'s defaults; every setting is read', () => {
+  assert.deepEqual({ ...load().support }, { allowed: false, budgetPct: 10, bandFeeMult: 1, edgeBps: 10, sellMult: 1.5, targetTokenPct: 60, frontrunPct: 80 });
+  const c = load({
+    SUPPORT_MODE_ALLOWED: 'true', SUPPORT_BUDGET_PCT: '25', SUPPORT_BAND_FEE_MULT: '2', SUPPORT_EDGE_BPS: '0',
+    SUPPORT_SELL_MULT: '3', SUPPORT_TARGET_TOKEN_PCT: '80', SUPPORT_FRONTRUN_PCT: '100',
+  });
+  assert.deepEqual({ ...c.support }, { allowed: true, budgetPct: 25, bandFeeMult: 2, edgeBps: 0, sellMult: 3, targetTokenPct: 80, frontrunPct: 100 });
+  assert.ok(Object.isFrozen(c.support));
+});
+
+test('a support setting outside its range stops the start with its name and the range', () => {
+  throwsFor({ SUPPORT_BUDGET_PCT: '0' }, /^ConfigError: SUPPORT_BUDGET_PCT: must be above 0 and at most 25, got 0$/);
+  throwsFor({ SUPPORT_BUDGET_PCT: '26' }, /^ConfigError: SUPPORT_BUDGET_PCT: must be above 0 and at most 25, got 26$/);
+  throwsFor({ SUPPORT_BAND_FEE_MULT: '0.9' }, /^ConfigError: SUPPORT_BAND_FEE_MULT: must be between 1 and 2, got 0.9$/);
+  throwsFor({ SUPPORT_EDGE_BPS: '501' }, /^ConfigError: SUPPORT_EDGE_BPS: must be between 0 and 500, got 501$/);
+  throwsFor({ SUPPORT_SELL_MULT: '3.5' }, /^ConfigError: SUPPORT_SELL_MULT: must be between 1 and 3, got 3.5$/);
+  throwsFor({ SUPPORT_TARGET_TOKEN_PCT: '45' }, /^ConfigError: SUPPORT_TARGET_TOKEN_PCT: must be between 50 and 80, got 45$/);
+  throwsFor({ SUPPORT_FRONTRUN_PCT: '0' }, /^ConfigError: SUPPORT_FRONTRUN_PCT: must be above 0 and at most 100, got 0$/);
+  throwsFor({ SUPPORT_MODE_ALLOWED: 'yes please' }, /^ConfigError: SUPPORT_MODE_ALLOWED: must be true or false, got "yes please"$/);
+});

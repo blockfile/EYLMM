@@ -355,6 +355,17 @@ function loadConfig(env = {}) {
       trendPct: r.num('TREND_PCT', 10, { gt: 0 }),
     },
     learn: learnConfig(r, env),
+    // Support mode (support spec 7): the deployment key and the overlay's settings. budgetPct is
+    // taken when it is switched on; the others are read on every decision while it is on.
+    support: {
+      allowed: r.bool('SUPPORT_MODE_ALLOWED', false),
+      budgetPct: r.num('SUPPORT_BUDGET_PCT', 10, { gt: 0, max: 25 }),
+      bandFeeMult: r.num('SUPPORT_BAND_FEE_MULT', 1, { min: 1, max: 2 }),
+      edgeBps: r.num('SUPPORT_EDGE_BPS', 10, { min: 0, max: 500 }),
+      sellMult: r.num('SUPPORT_SELL_MULT', 1.5, { min: 1, max: 3 }),
+      targetTokenPct: r.num('SUPPORT_TARGET_TOKEN_PCT', 60, { min: 50, max: 80 }),
+      frontrunPct: r.num('SUPPORT_FRONTRUN_PCT', 80, { gt: 0, max: 100 }),
+    },
     api: {
       port: r.num('PORT', 3200, INT(1, 65_535)),
       corsOrigins: r.list('CORS_ORIGINS'),
