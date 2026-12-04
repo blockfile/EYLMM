@@ -1,6 +1,7 @@
 'use strict';
 const { activePauses } = require('../db/state');
 const { rowFor } = require('../engine/states');
+const { priceMoveBps } = require('../market/price');
 
 // Spec 5.2. One pure function per check. Each fails closed: a missing or malformed input blocks.
 const ORDER = Object.freeze([
@@ -152,21 +153,27 @@ function window_move(ctx) {
   return pass(code, `${total.toFixed(2)} of ${max} bps`);
 }
 
-// Support mode only (support spec 4.3): the price impact of our trades on this side over the last
-// 60 min, plus this one's, at most SUPPORT_FRONTRUN_PCT of a round trip's fees: 2 × totalFee, in bps
-// (100 pips are 1 bp). A scalper who runs ahead of those trades then pays more in fees than they
-// move the price. An unknown fee, share or same-side history blocks.
+// Support mode only (support spec 4.3): the price move of our trades on this side over the last
+// 60 min, plus this one's, at most SUPPORT_FRONTRUN_PCT of a round trip's fees: 2 × totalFee, in
+// bps (100 pips are 1 bp). A fill's impactBps is its slippage against the mid, and the mid moves
+// about twice that, so each trade's impact goes through priceMoveBps first (tradeStats does it for
+// the history). A scalper who runs ahead of those trades then pays more in fees than they move the
+// price. An unknown fee, setting, impact or same-side history blocks, and the detail says which.
+// The details are fixed strings and numbers, never a value from a request.
 function frontrun_guard(ctx) {
   const code = 'frontrun_guard';
   const fee = num(ctx.poolRead && ctx.poolRead.totalFee);
   const pct = num(ctx.support && ctx.support.frontrunPct);
-  const past = num(ctx.sideImpact60mBps);
-  const now = num(ctx.proposal.impactBps);
-  if (!finite(fee, pct, past, now) || fee < 0 || !(pct > 0)) return fail(code, 'fee or same-side impact history unknown');
+  const past = num(ctx.sideMove60mBps);
+  const own = priceMoveBps(ctx.proposal.impactBps);
+  if (!Number.isFinite(fee) || fee < 0) return fail(code, 'pool fee unknown');
+  if (!Number.isFinite(pct) || !(pct > 0)) return fail(code, 'frontrun setting missing');
+  if (!Number.isFinite(past)) return fail(code, 'same-side impact history unknown');
+  if (!Number.isFinite(own)) return fail(code, 'trade impact unknown');
   const max = (pct / 100) * ((2 * fee) / 100);
-  const total = Math.max(0, past) + Math.max(0, now); // a negative impact never offsets the hour
-  if (total > max) return fail(code, `our ${ctx.proposal.action} impact over 60 min would be ${total.toFixed(2)} bps > ${max.toFixed(2)} (${pct}% of a round trip's fees)`);
-  return pass(code, `${total.toFixed(2)} of ${max.toFixed(2)} bps`);
+  const total = Math.max(0, past) + own; // a negative impact never offsets the hour
+  if (total > max) return fail(code, `our ${ctx.proposal.action} price move over 60 min would be ${total.toFixed(2)} bps > ${max.toFixed(2)} (${pct}% of a round trip's fees)`);
+  return pass(code, `${total.toFixed(2)} of ${max.toFixed(2)} bps of price move`);
 }
 
 function volume_share(ctx) {

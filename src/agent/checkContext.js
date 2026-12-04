@@ -26,7 +26,7 @@ function paperBalances(row, { poolInfo, config }) {
 // is the table of the version that made the proposal. stale_data measures from the successful pool
 // read (readAt) to now(), read here at check time (final review item 14). `support` is support
 // mode's overlay (null while it is off): with it, frontrun_guard runs too, on this mode's
-// impact on the proposal's side over the last hour (support spec 4.3). → runChecks' result.
+// price move on the proposal's side over the last hour (support spec 4.3). → runChecks' result.
 async function checkProposal({
   db, config, poolInfo, mode, versionId = null, read, readAt, now, proposal, limits, state, effective, capitalQuote, portfolio, balances, stateTable, support = null,
 }) {
@@ -39,7 +39,7 @@ async function checkProposal({
     poolVol60mQuote: vol.poolVolQuote, ourVol60mQuote: stats.ourVol60mQuote, ourImpact60mBps: stats.ourImpact60mBps, netBuy24hQuote: stats.netBuy24hQuote,
     capitalQuote, peakCapitalQuote: portfolio.peakCapitalQuote, dayStartCapitalQuote: portfolio.dayStartCapitalQuote,
     balances, gasReserveHype: config.gas.reserveHype, quoteIsNative: poolInfo.quoteIsNative, bandInRange: false, stateTable,
-    ...(support ? { support, sideImpact60mBps: stats.sideImpact60mBps } : {}),
+    ...(support ? { support, sideMove60mBps: stats.sideMove60mBps } : {}),
   });
 }
 

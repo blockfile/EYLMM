@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { keccak256, toUtf8Bytes } = require('ethers');
-const { toNum, toRaw, midFromSqrt, impactBps, shortHash } = require('./price');
+const { toNum, toRaw, midFromSqrt, impactBps, priceMoveBps, shortHash } = require('./price');
 
 const Q96 = 2n ** 96n;
 const near = (a, b, rel = 1e-12) => assert.ok(Math.abs(a - b) <= rel * Math.max(1, Math.abs(b)), `${a} != ${b}`);
@@ -77,4 +77,13 @@ test('shortHash is t_ and 10 hex of keccak256 of the lowercased address', () => 
   assert.equal(shortHash(addr.toLowerCase()), h);
   assert.notEqual(shortHash('0x0000000000000000000000000000000000000001'), h);
   assert.equal(shortHash(null), null);
+});
+
+test('priceMoveBps: a fill\'s slippage against the mid becomes the price move, ((1 + i/1e4)^2 - 1) * 1e4', () => {
+  assert.equal(priceMoveBps(0), 0);
+  near(priceMoveBps(100), 201);
+  near(priceMoveBps(79), 158.6241);
+  assert.equal(priceMoveBps(-5), 0, 'a negative impact is no move');
+  assert.equal(priceMoveBps(-500), 0);
+  for (const bad of [NaN, null, undefined, 'x', Infinity]) assert.ok(Number.isNaN(priceMoveBps(bad)), `${bad} stays unknown`);
 });

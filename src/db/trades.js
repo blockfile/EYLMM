@@ -1,7 +1,7 @@
 'use strict';
 const { nextSeq } = require('./counters');
 const { plain, pageFilter, pageSize } = require('./decisions');
-const { big, toNum } = require('../market/price');
+const { big, toNum, priceMoveBps } = require('../market/price');
 
 
 async function insertTrade(db, trade) {
@@ -93,7 +93,7 @@ const UNTIMED = [
 // either: unknown means now, as for a pending trade. It would otherwise drop out of every window
 // (no range matches null, and 0 is 1970) and of the last-side lookups (null sorts last).
 // With `impactSide` ('buy' or 'sell': support mode's frontrun_guard) the answer also has
-// sideImpact60mBps: the summed impact (each at least 0) of that side's trades in the last hour,
+// sideMove60mBps: the summed price move (priceMoveBps of each impact, at least 0) of that side's trades in the last hour,
 // pending ones counted, reverts left out. One whose impact is not a number makes it NaN, which
 // blocks. Without it, the answer is exactly as before.
 async function tradeStats(db, { mode, versionId = null, blockTimeNow, quoteDecimals, impactSide = null }) {
@@ -135,7 +135,7 @@ async function tradeStats(db, { mode, versionId = null, blockTimeNow, quoteDecim
   let ourImpact60mBps = 0;
   let ourVol60mQuote = 0;
   let netBuy24hQuote = 0;
-  let sideImpact60mBps = 0;
+  let sideMove60mBps = 0;
   for (const t of recent) {
     const time = timeOf(t);
     if (!(time > blockTimeNow - 86400)) continue; // untimed, and older than the day by its `at`
@@ -146,7 +146,7 @@ async function tradeStats(db, { mode, versionId = null, blockTimeNow, quoteDecim
     if (inHour) {
       ourImpact60mBps += Math.max(0, Number(t.impactBps) || 0);
       ourVol60mQuote += quote;
-      if (t.side === impactSide) sideImpact60mBps += Number.isFinite(t.impactBps) ? Math.max(0, t.impactBps) : NaN;
+      if (t.side === impactSide) sideMove60mBps += priceMoveBps(t.impactBps); // NaN when unknown
     }
     if (t.side === 'buy') netBuy24hQuote += quote;
     else if (t.status === 'filled') netBuy24hQuote -= quote; // a pending sell never lowers net buying
@@ -160,7 +160,7 @@ async function tradeStats(db, { mode, versionId = null, blockTimeNow, quoteDecim
     ourVol60mQuote,
     netBuy24hQuote,
   };
-  return impactSide === null ? stats : { ...stats, sideImpact60mBps };
+  return impactSide === null ? stats : { ...stats, sideMove60mBps };
 }
 
 module.exports = { insertTrade, insertTradeOnce, getTrade, hasPendingTrade, unbookedTrades, markBooked, hasUnbookedTrade, tradesPage, tradeStats };

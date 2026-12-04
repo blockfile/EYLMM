@@ -3,6 +3,7 @@ const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { startMongo } = require('../../test/helpers/mongo');
 const { dbOverriding } = require('../../test/helpers/dbProxy');
+const { priceMoveBps } = require('../market/price');
 const { insertTrade, insertTradeOnce, hasPendingTrade, tradesPage, tradeStats } = require('./trades');
 
 let mongo;
@@ -20,6 +21,7 @@ const q = (n) => (BigInt(n) * E18).toString();
 // Each trade its own decision by default: trades.decisionId is unique (one trade per decision).
 let nextDecision = 1000;
 const trade = (o) => ({ mode: 'paper', decisionId: (nextDecision += 1), side: 'buy', status: 'filled', blockNumber: 1, blockTime: NOW - 10, amountInRaw: q(1), amountOutRaw: '0', quoteRaw: q(1), tokenRaw: '0', price: 1, expectedOutRaw: '0', minOutRaw: '0', slippageBps: 0, impactBps: 0, feeRaw: '0', gasWei: '0', txHash: null, at: new Date(), ...o });
+const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} != ${b}`);
 const stats = () => tradeStats(db, { mode: 'paper', blockTimeNow: NOW, quoteDecimals: 18 });
 
 test('insertTrade assigns ids; tradesPage is newest first, by mode, with before', async () => {
@@ -227,8 +229,8 @@ test('tradesPage refuses a before that is empty or zero', async () => {
   for (const before of ['', 0, '0']) await assert.rejects(tradesPage(db, { before }), /before: not a trade cursor/, `before ${JSON.stringify(before)}`);
 });
 
-// Support mode's frontrun_guard (support spec 4.3): the same side's impact in the last hour.
-test('tradeStats with impactSide: the same side\'s impact over 60 min, pending counted, reverts and older trades left out; an unknown impact is NaN', async () => {
+// Support mode's frontrun_guard (support spec 4.3): the same side's price move in the last hour.
+test('tradeStats with impactSide: the same side\'s price move over 60 min, pending counted, reverts and older trades left out; an unknown impact is NaN', async () => {
   await insertTrade(db, trade({ blockTime: NOW - 600, impactBps: 30 }));
   await insertTrade(db, trade({ status: 'pending', blockTime: null, blockNumber: null, quoteRaw: '0', amountInRaw: q(2), impactBps: 12 }));
   await insertTrade(db, trade({ side: 'sell', blockTime: NOW - 300, impactBps: 40 }));
@@ -237,11 +239,24 @@ test('tradeStats with impactSide: the same side\'s impact over 60 min, pending c
   await insertTrade(db, trade({ mode: 'live', blockTime: NOW - 100, impactBps: 90 }));
   const side = (impactSide) => tradeStats(db, { mode: 'paper', blockTimeNow: NOW, quoteDecimals: 18, impactSide });
   const buys = await side('buy');
-  assert.equal(buys.sideImpact60mBps, 42);
-  assert.equal(buys.ourImpact60mBps, 82, 'window_move still sums both sides');
-  assert.equal((await side('sell')).sideImpact60mBps, 40, 'the other side\'s trades do not count');
-  assert.equal(Object.hasOwn(await stats(), 'sideImpact60mBps'), false, 'left out without impactSide');
+  // each trade's slippage becomes a move first, then they add: 30 -> 60.09, 12 -> 24.0144
+  near(buys.sideMove60mBps, priceMoveBps(30) + priceMoveBps(12));
+  near(buys.sideMove60mBps, 84.1044);
+  assert.equal(buys.ourImpact60mBps, 82, 'window_move still sums both sides\' slippage');
+  near((await side('sell')).sideMove60mBps, priceMoveBps(40));
+  assert.equal(Object.hasOwn(await stats(), 'sideMove60mBps'), false, 'left out without impactSide');
+  assert.equal(Object.hasOwn(await stats(), 'sideImpact60mBps'), false);
   await insertTrade(db, trade({ blockTime: NOW - 60, impactBps: null }));
-  assert.ok(Number.isNaN((await side('buy')).sideImpact60mBps));
-  assert.equal((await side('sell')).sideImpact60mBps, 40);
+  assert.ok(Number.isNaN((await side('buy')).sideMove60mBps));
+  near((await side('sell')).sideMove60mBps, priceMoveBps(40));
+});
+
+test('tradeStats with impactSide: a reverted, or an older than 60 min, same-side trade with an unknown impact does not block (M2)', async () => {
+  await insertTrade(db, trade({ blockTime: NOW - 600, impactBps: 10 }));
+  await insertTrade(db, trade({ status: 'reverted', blockTime: NOW - 200, quoteRaw: '0', impactBps: null }));
+  await insertTrade(db, trade({ blockTime: NOW - 4000, impactBps: null }));
+  await insertTrade(db, trade({ blockTime: NOW - 5000, impactBps: 'x' }));
+  const buys = await tradeStats(db, { mode: 'paper', blockTimeNow: NOW, quoteDecimals: 18, impactSide: 'buy' });
+  near(buys.sideMove60mBps, priceMoveBps(10));
+  assert.ok(Number.isFinite(buys.sideMove60mBps));
 });

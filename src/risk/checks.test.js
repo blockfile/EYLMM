@@ -321,20 +321,48 @@ test('paused: a NaN or missing pause_minutes in a suggest blocks; 0 passes', () 
 // ---- frontrun_guard (support spec 4.3) ----
 const SUPPORT = Object.freeze({ bandFeeMult: 1, edgeBps: 10, sellMult: 1.5, targetTokenPct: 60, frontrunPct: 80 });
 
-test('frontrun_guard: the same side\'s impact over 60 min plus this trade\'s, at most 80% of a round trip\'s fees (160 bps on a 1% pool)', () => {
-  ok(C.frontrun_guard(riskCtx({ support: SUPPORT, sideImpact60mBps: 140 })), 'frontrun_guard'); // 140 + 20 = 160: at the limit
-  const r = C.frontrun_guard(riskCtx({ support: SUPPORT, sideImpact60mBps: 141 }));
+const { priceMoveBps } = require('../market/price');
+
+test('frontrun_guard: the same side\'s price move over 60 min plus this trade\'s, at most 80% of a round trip\'s fees (160 bps on a 1% pool)', () => {
+  // this trade: 20 bps of slippage = 40.04 bps of move
+  const own = priceMoveBps(20);
+  ok(C.frontrun_guard(riskCtx({ support: SUPPORT, sideMove60mBps: 160 - own })), 'frontrun_guard'); // exactly at the limit
+  const r = C.frontrun_guard(riskCtx({ support: SUPPORT, sideMove60mBps: 161 - own }));
   blocked(r, 'frontrun_guard');
+  assert.match(r.detail, /price move/);
   assert.match(r.detail, /161\.00 bps > 160\.00/);
-  ok(C.frontrun_guard(riskCtx({ support: SUPPORT, sideImpact60mBps: 290, poolRead: { totalFee: 20000 } })), 'frontrun_guard'); // a 2% pool: 320 bps
-  ok(C.frontrun_guard(riskCtx({ support: { ...SUPPORT, frontrunPct: 100 }, sideImpact60mBps: 180 })), 'frontrun_guard');
+  ok(C.frontrun_guard(riskCtx({ support: SUPPORT, sideMove60mBps: 319 - own, poolRead: { totalFee: 20000 } })), 'frontrun_guard'); // a 2% pool: 320 bps
+  ok(C.frontrun_guard(riskCtx({ support: { ...SUPPORT, frontrunPct: 100 }, sideMove60mBps: 199 - own })), 'frontrun_guard');
 });
 
-test('frontrun_guard: an unknown fee, share or same-side history blocks; a negative impact never offsets', () => {
+test('frontrun_guard: slippage that sums to 80 bps is about 160.6 bps of move and blocks on a 1% pool at 80%', () => {
+  // history: 79 bps of slippage in one trade (its move, 158.62); this trade: 1 bp. The old rule summed 80 <= 160.
+  const history = priceMoveBps(79);
+  const r = C.frontrun_guard(riskCtx({ support: SUPPORT, sideMove60mBps: history, proposal: { impactBps: 1 } }));
+  blocked(r, 'frontrun_guard');
+  assert.match(r.detail, /160\.62 bps > 160\.00/);
+  // just under: 78 bps then 1 bp = 156.61 + 2.0001 = 158.61
+  const under = C.frontrun_guard(riskCtx({ support: SUPPORT, sideMove60mBps: priceMoveBps(78), proposal: { impactBps: 1 } }));
+  ok(under, 'frontrun_guard');
+  assert.match(under.detail, /^158\.61 of 160\.00 bps of price move/);
+});
+
+test('frontrun_guard: an unknown fee, setting, trade impact or same-side history blocks; a negative impact never offsets', () => {
   for (const over of [
-    { poolRead: { totalFee: undefined } }, { poolRead: { totalFee: null } }, { sideImpact60mBps: NaN }, { sideImpact60mBps: undefined },
+    { poolRead: { totalFee: undefined } }, { poolRead: { totalFee: null } }, { sideMove60mBps: NaN }, { sideMove60mBps: undefined },
     { proposal: { impactBps: null } }, { support: { ...SUPPORT, frontrunPct: undefined } }, { support: null },
-  ]) blocked(C.frontrun_guard(riskCtx({ support: SUPPORT, sideImpact60mBps: 0, ...over })), 'frontrun_guard');
-  ok(C.frontrun_guard(riskCtx({ support: SUPPORT, sideImpact60mBps: -500, proposal: { impactBps: 150 } })), 'frontrun_guard');
-  blocked(C.frontrun_guard(riskCtx({ support: SUPPORT, sideImpact60mBps: -500, proposal: { impactBps: 161 } })), 'frontrun_guard');
+  ]) blocked(C.frontrun_guard(riskCtx({ support: SUPPORT, sideMove60mBps: 0, ...over })), 'frontrun_guard');
+  ok(C.frontrun_guard(riskCtx({ support: SUPPORT, sideMove60mBps: -500, proposal: { impactBps: 79 } })), 'frontrun_guard'); // 158.62 of move
+  blocked(C.frontrun_guard(riskCtx({ support: SUPPORT, sideMove60mBps: -500, proposal: { impactBps: 81 } })), 'frontrun_guard'); // 81 bps is 168.6 of move
+});
+
+test('frontrun_guard: the block message names the real cause (M3)', () => {
+  const why = (over) => C.frontrun_guard(riskCtx({ support: SUPPORT, sideMove60mBps: 0, ...over })).detail;
+  assert.match(why({ poolRead: { totalFee: undefined } }), /fee unknown/);
+  assert.match(why({ poolRead: { totalFee: -1 } }), /fee unknown/);
+  assert.match(why({ sideMove60mBps: NaN }), /impact history unknown/);
+  assert.match(why({ proposal: { impactBps: null } }), /trade impact unknown/);
+  assert.match(why({ support: null }), /frontrun setting missing/);
+  assert.match(why({ support: { ...SUPPORT, frontrunPct: 0 } }), /frontrun setting missing/);
+  assert.match(why({ sideMove60mBps: 500 }), /price move over 60 min would be 540\.04 bps > 160\.00/);
 });

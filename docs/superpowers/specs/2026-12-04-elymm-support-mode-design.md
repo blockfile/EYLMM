@@ -76,10 +76,10 @@ A narrower band cannot be exploited by trading against the agent. Anyone who sel
 
 ### 4.3 The front-running guard
 
-A scalper who buys just before a run of the agent's buys and sells after them gains the price impact of that run, less two pool fees. So support mode adds a risk check, `frontrun_guard`.
+A scalper who buys just before a run of the agent's buys and sells after them gains the price move of that run, less two pool fees. So support mode adds a risk check, `frontrun_guard`.
 
-- **Measure.** The sum of the price impact of the agent's trades on the same side in the last 60 minutes, plus this trade's.
-- **Limit.** It must stay at or below `SUPPORT_FRONTRUN_PCT` (default 80%) of a round trip's fees, that is `2 × totalFee`. With a 1% pool that is 160 bps. With a 2% pool it is 320 bps, which the existing `MAX_WINDOW_MOVE_BPS` (300) caps further.
+- **Measure.** The sum of the price move of the agent's trades on the same side in the last 60 minutes, plus this trade's. A trade's stored `impactBps` is its fill's slippage against the mid before the trade, fee excluded, not the move of the mid. In constant liquidity the average fill is the geometric mean of the price before and after the trade, so the move is `((1 + impactBps / 1e4)² − 1) × 1e4` bps. The mid moves about twice the slippage, and it is the mid a front-runner trades against. The conversion is `priceMoveBps` in `src/market/price.js`, applied to each trade (after `max(0, …)`) before they are summed.
+- **Limit.** It must stay at or below `SUPPORT_FRONTRUN_PCT` (default 80%) of a round trip's fees, that is `2 × totalFee`. With a 1% pool that is 160 bps, and it now bounds the price move (about 80 bps of summed slippage). With a 2% pool it is 320 bps, which the existing `MAX_WINDOW_MOVE_BPS` (300) caps further.
 - **Unknowns.** An unknown fee or impact history fails the check: no trade.
 - **Placement.** It runs with the other risk checks, after `price_impact` and `window_move`.
 

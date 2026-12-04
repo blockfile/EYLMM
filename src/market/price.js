@@ -63,6 +63,15 @@ function impactBps({ side, amountInRaw, amountOutRaw, mid, totalFee, poolInfo })
   return 1e4 * (1 - amountOut / (amountIn * p * (1 - totalFee / 1e6)));
 }
 
+// The price move, in bps, of a trade whose fill had `impactBps` of slippage against the mid before it
+// (fee excluded). In constant liquidity the average fill is the geometric mean of the price before and
+// after the trade, so the mid moves by (1 + i/1e4)^2 - 1: about twice the slippage (support spec 4.3).
+// A negative impact is no move (0); an impact that is not a number stays unknown (NaN).
+function priceMoveBps(impact) {
+  if (typeof impact !== 'number' || !Number.isFinite(impact)) return NaN;
+  return ((1 + Math.max(0, impact) / 1e4) ** 2 - 1) * 1e4;
+}
+
 // How a trader appears in the API and to Claude: 't_' + the first 10 hex characters of
 // keccak256 of the lowercased address string. Never the address itself.
 function shortHash(address) {
@@ -73,4 +82,4 @@ function shortHash(address) {
 // A raw amount from a stored string, a number or a bigint; a missing one is 0.
 const big = (x) => BigInt(x ?? 0);
 
-module.exports = { big, toNum, toRaw, midFromSqrt, impactBps, shortHash };
+module.exports = { big, toNum, toRaw, midFromSqrt, impactBps, priceMoveBps, shortHash };

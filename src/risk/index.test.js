@@ -85,13 +85,13 @@ test('a missing state stops the run (paused)', () => {
 test('with support mode\'s overlay, frontrun_guard runs too: 17 checks, right after window_move', () => {
   const { SUPPORT_ORDER } = require('./checks');
   const support = { bandFeeMult: 1, edgeBps: 10, sellMult: 1.5, targetTokenPct: 60, frontrunPct: 80 };
-  const r = runChecks(riskCtx({ support, sideImpact60mBps: 0 }));
+  const r = runChecks(riskCtx({ support, sideMove60mBps: 0 }));
   assert.equal(r.ok, true);
   assert.equal(r.results.length, 17);
   assert.deepEqual(r.results.map((x) => x.code), [...SUPPORT_ORDER]);
   assert.deepEqual(SUPPORT_ORDER.slice(7, 10), ['price_impact', 'window_move', 'frontrun_guard']);
   assert.deepEqual(SUPPORT_ORDER.filter((c) => c !== 'frontrun_guard'), [...ORDER], 'every other check, in the same order');
-  const over = runChecks(riskCtx({ support, sideImpact60mBps: 150 }));
+  const over = runChecks(riskCtx({ support, sideMove60mBps: 150 }));
   assert.deepEqual(over.results.filter((x) => !x.ok).map((x) => x.code), ['frontrun_guard']);
-  assert.equal(runChecks(riskCtx({ sideImpact60mBps: 150 })).results.length, 16, 'without the overlay it does not run');
+  assert.equal(runChecks(riskCtx({ sideMove60mBps: 150 })).results.length, 16, 'without the overlay it does not run');
 });

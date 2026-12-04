@@ -129,7 +129,7 @@ The spec leaves these open. Each is decided here, with the reason, and the tasks
 21. **How `frontrun_guard` measures:**
     - the same side's impact counts the trades of the current mode only (paper or live, every version, as `window_move` does);
     - pending trades count and reverted ones do not;
-    - `max(0, impact)` is summed, as `window_move` does;
+    - the measure is the price move, not the slippage: each trade's `max(0, impactBps)` goes through `priceMoveBps` (`((1 + i/1e4)² − 1) × 1e4`, in `src/market/price.js`), and the moves are summed (fix pass 2; the mid moves about twice the slippage);
     - a same-side trade in the hour whose impact is not a number makes the history unknown, so it blocks;
     - the limit uses the pool's `totalFee`, not the early-buy fee.
 22. **`frontrun_guard` appears in a decision's checks only while support mode is on (17 checks).** Off, the list is today's 16. A frontend should read check codes, not positions.
@@ -149,6 +149,7 @@ These are notes for the owner. None of them blocks the plan, which handles each 
 5. **Spec §3's `startQuote` ("capital at that moment")** cannot be read when the command is applied, because the command step has no valuation. See interpretation 1.
 6. **Spec §3's three `offReason` values** cover no switch between paper and live, and no deployment key taken away. See interpretations 4 and 5.
 7. **Spec §6.2 ("each decision checks the floor").** A paused agent makes no decision. See interpretation 11.
+8. **Spec §4.3 ("price impact" of the agent's trades).** The stored `impactBps` is a fill's slippage, about half the move of the mid. Fix pass 2 sums the price move (`priceMoveBps`). Tasks 8, 10 and 11 use the price move where their text shows summed impact.
 8. **Fix pass 1 (floor and peak basis).** Tasks 7-11 must use `floorQuote = start × (1 − b) − max(0, outQuote − feesInQuote)` and the peak basis `capital − max(0, feesInQuote − outQuote)` (through `support.js`) wherever their text below shows the old formula.
 
 ## Shared shapes (every task uses these names exactly)
@@ -838,10 +839,10 @@ Expected from `git ls-files --eol`: both lines start `i/lf    w/lf`.
 **Interfaces:**
 - Consumes: the overlay (Task 2's shape; `frontrunPct` is read here).
 - Produces:
-  - `tradeStats(db, { mode, versionId, blockTimeNow, quoteDecimals, impactSide = null })`. With `impactSide`, its answer also has `sideImpact60mBps`.
-  - `frontrun_guard(ctx)`, which reads `ctx.poolRead.totalFee`, `ctx.support.frontrunPct`, `ctx.sideImpact60mBps` and `ctx.proposal.impactBps`.
+  - `tradeStats(db, { mode, versionId, blockTimeNow, quoteDecimals, impactSide = null })`. With `impactSide`, its answer also has `sideMove60mBps`: the summed `priceMoveBps` of that side's impacts (fix pass 2; the first version summed slippage as `sideImpact60mBps`).
+  - `frontrun_guard(ctx)`, which reads `ctx.poolRead.totalFee`, `ctx.support.frontrunPct`, `ctx.sideMove60mBps` and `ctx.proposal.impactBps` (which it converts with `priceMoveBps`).
   - `SUPPORT_ORDER`: the 17 codes, with `frontrun_guard` right after `window_move`.
-  - `checkProposal({ ..., support = null })`. With `support` set, the context also carries `support` and `sideImpact60mBps`.
+  - `checkProposal({ ..., support = null })`. With `support` set, the context also carries `support` and `sideMove60mBps`.
 
 **Support mode off:**
 - `runChecks` runs `ORDER` unless `ctx.support` is set. The existing tests in `src/risk/index.test.js` still see 16 results in `ORDER`.
@@ -3010,7 +3011,7 @@ The limits behind them are in `GET /api/limits`.
 with this:
 
 ```
-While support mode is on, a 17th check runs right after `window_move`: `frontrun_guard`. It blocks a trade when the price impact of our trades on the same side over the last 60 minutes, plus this trade's, would be above `SUPPORT_FRONTRUN_PCT` (80% by default) of a round trip's fees (twice the pool's fee: 160 bps on a 1% pool). An unknown fee or impact history blocks too.
+While support mode is on, a 17th check runs right after `window_move`: `frontrun_guard`. It blocks a trade when the price move (not the slippage: the mid moves about twice a fill's slippage) of our trades on the same side over the last 60 minutes, plus this trade's, would be above `SUPPORT_FRONTRUN_PCT` (80% by default) of a round trip's fees (twice the pool's fee: 160 bps on a 1% pool). An unknown fee or impact history blocks too, and the block reason says which.
 
 The limits behind them are in `GET /api/limits`.
 ```
