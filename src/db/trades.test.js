@@ -226,3 +226,22 @@ test('tradesPage without a mode lists paper and live trades only, mode shadow li
 test('tradesPage refuses a before that is empty or zero', async () => {
   for (const before of ['', 0, '0']) await assert.rejects(tradesPage(db, { before }), /before: not a trade cursor/, `before ${JSON.stringify(before)}`);
 });
+
+// Support mode's frontrun_guard (support spec 4.3): the same side's impact in the last hour.
+test('tradeStats with impactSide: the same side\'s impact over 60 min, pending counted, reverts and older trades left out; an unknown impact is NaN', async () => {
+  await insertTrade(db, trade({ blockTime: NOW - 600, impactBps: 30 }));
+  await insertTrade(db, trade({ status: 'pending', blockTime: null, blockNumber: null, quoteRaw: '0', amountInRaw: q(2), impactBps: 12 }));
+  await insertTrade(db, trade({ side: 'sell', blockTime: NOW - 300, impactBps: 40 }));
+  await insertTrade(db, trade({ status: 'reverted', blockTime: NOW - 200, quoteRaw: '0', impactBps: 50 }));
+  await insertTrade(db, trade({ blockTime: NOW - 4000, impactBps: 70 }));
+  await insertTrade(db, trade({ mode: 'live', blockTime: NOW - 100, impactBps: 90 }));
+  const side = (impactSide) => tradeStats(db, { mode: 'paper', blockTimeNow: NOW, quoteDecimals: 18, impactSide });
+  const buys = await side('buy');
+  assert.equal(buys.sideImpact60mBps, 42);
+  assert.equal(buys.ourImpact60mBps, 82, 'window_move still sums both sides');
+  assert.equal((await side('sell')).sideImpact60mBps, 40, 'the other side\'s trades do not count');
+  assert.equal(Object.hasOwn(await stats(), 'sideImpact60mBps'), false, 'left out without impactSide');
+  await insertTrade(db, trade({ blockTime: NOW - 60, impactBps: null }));
+  assert.ok(Number.isNaN((await side('buy')).sideImpact60mBps));
+  assert.equal((await side('sell')).sideImpact60mBps, 40);
+});

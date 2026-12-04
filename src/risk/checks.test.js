@@ -317,3 +317,24 @@ test('paused: a NaN or missing pause_minutes in a suggest blocks; 0 passes', () 
   blocked(C.paused(riskCtx({ effective: { suggest: { pause_minutes: undefined } } })), 'paused');
   ok(C.paused(riskCtx({ effective: { suggest: { pause_minutes: 0 } } })), 'paused');
 });
+
+// ---- frontrun_guard (support spec 4.3) ----
+const SUPPORT = Object.freeze({ bandFeeMult: 1, edgeBps: 10, sellMult: 1.5, targetTokenPct: 60, frontrunPct: 80 });
+
+test('frontrun_guard: the same side\'s impact over 60 min plus this trade\'s, at most 80% of a round trip\'s fees (160 bps on a 1% pool)', () => {
+  ok(C.frontrun_guard(riskCtx({ support: SUPPORT, sideImpact60mBps: 140 })), 'frontrun_guard'); // 140 + 20 = 160: at the limit
+  const r = C.frontrun_guard(riskCtx({ support: SUPPORT, sideImpact60mBps: 141 }));
+  blocked(r, 'frontrun_guard');
+  assert.match(r.detail, /161\.00 bps > 160\.00/);
+  ok(C.frontrun_guard(riskCtx({ support: SUPPORT, sideImpact60mBps: 290, poolRead: { totalFee: 20000 } })), 'frontrun_guard'); // a 2% pool: 320 bps
+  ok(C.frontrun_guard(riskCtx({ support: { ...SUPPORT, frontrunPct: 100 }, sideImpact60mBps: 180 })), 'frontrun_guard');
+});
+
+test('frontrun_guard: an unknown fee, share or same-side history blocks; a negative impact never offsets', () => {
+  for (const over of [
+    { poolRead: { totalFee: undefined } }, { poolRead: { totalFee: null } }, { sideImpact60mBps: NaN }, { sideImpact60mBps: undefined },
+    { proposal: { impactBps: null } }, { support: { ...SUPPORT, frontrunPct: undefined } }, { support: null },
+  ]) blocked(C.frontrun_guard(riskCtx({ support: SUPPORT, sideImpact60mBps: 0, ...over })), 'frontrun_guard');
+  ok(C.frontrun_guard(riskCtx({ support: SUPPORT, sideImpact60mBps: -500, proposal: { impactBps: 150 } })), 'frontrun_guard');
+  blocked(C.frontrun_guard(riskCtx({ support: SUPPORT, sideImpact60mBps: -500, proposal: { impactBps: 161 } })), 'frontrun_guard');
+});

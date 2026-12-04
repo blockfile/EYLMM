@@ -8,6 +8,9 @@ const ORDER = Object.freeze([
   'trade_size', 'price_impact', 'window_move', 'volume_share', 'net_buy', 'balance',
   'daily_loss', 'drawdown', 'state', 'band_in_range',
 ]);
+// Support mode (support spec 4.3): frontrun_guard runs too, right after price_impact and window_move.
+const AFTER_WINDOW_MOVE = ORDER.indexOf('window_move') + 1;
+const SUPPORT_ORDER = Object.freeze([...ORDER.slice(0, AFTER_WINDOW_MOVE), 'frontrun_guard', ...ORDER.slice(AFTER_WINDOW_MOVE)]);
 const STALE_MS = 30000;
 const MIN_OPPOSITE_GAP_SEC = 600; // spec 5.2 and 7: never below 10 minutes, whatever the limits say
 
@@ -149,6 +152,23 @@ function window_move(ctx) {
   return pass(code, `${total.toFixed(2)} of ${max} bps`);
 }
 
+// Support mode only (support spec 4.3): the price impact of our trades on this side over the last
+// 60 min, plus this one's, at most SUPPORT_FRONTRUN_PCT of a round trip's fees: 2 × totalFee, in bps
+// (100 pips are 1 bp). A scalper who runs ahead of those trades then pays more in fees than they
+// move the price. An unknown fee, share or same-side history blocks.
+function frontrun_guard(ctx) {
+  const code = 'frontrun_guard';
+  const fee = num(ctx.poolRead && ctx.poolRead.totalFee);
+  const pct = num(ctx.support && ctx.support.frontrunPct);
+  const past = num(ctx.sideImpact60mBps);
+  const now = num(ctx.proposal.impactBps);
+  if (!finite(fee, pct, past, now) || fee < 0 || !(pct > 0)) return fail(code, 'fee or same-side impact history unknown');
+  const max = (pct / 100) * ((2 * fee) / 100);
+  const total = Math.max(0, past) + Math.max(0, now); // a negative impact never offsets the hour
+  if (total > max) return fail(code, `our ${ctx.proposal.action} impact over 60 min would be ${total.toFixed(2)} bps > ${max.toFixed(2)} (${pct}% of a round trip's fees)`);
+  return pass(code, `${total.toFixed(2)} of ${max.toFixed(2)} bps`);
+}
+
 function volume_share(ctx) {
   const code = 'volume_share';
   const pool = num(ctx.poolVol60mQuote);
@@ -250,7 +270,7 @@ function band_in_range(ctx) {
 
 const CHECKS = Object.freeze({
   paused, stale_data, anti_snipe, opposite_side_gap, min_trade_gap, trades_per_hour, trade_size, price_impact,
-  window_move, volume_share, net_buy, balance, daily_loss, drawdown, state, band_in_range,
+  window_move, frontrun_guard, volume_share, net_buy, balance, daily_loss, drawdown, state, band_in_range,
 });
 
-module.exports = { ...CHECKS, CHECKS, ORDER };
+module.exports = { ...CHECKS, CHECKS, ORDER, SUPPORT_ORDER };
