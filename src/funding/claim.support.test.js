@@ -150,6 +150,41 @@ test('the count is written before the portfolio save: a save that fails once is 
   assert.deepEqual([(await getState(db, config)).support.outQuote], [100], 'not counted twice');
 });
 
+// A db whose first portfolio write throws: a crash between the count and the save.
+const crashOnce = () => {
+  let failed = false;
+  return { collection: (name) => {
+    const c = db.collection(name);
+    if (name !== 'portfolio') return c;
+    return { findOne: (...a) => c.findOne(...a), replaceOne: async (...a) => { if (!failed) { failed = true; throw new Error('crash'); } return c.replaceOne(...a); } };
+  } };
+};
+
+test('a retry after a crash rebuilds the counts from before the booking: fees kept (in 100, then a sweep of 100) leave the peak at 1000', async () => {
+  await withSupport({ feesInQuote: 100 }, 1000);
+  await assert.rejects(bookFunding(crashOnce(), poolInfo, -100n * E18, NOW, '21:to-owner'), /crash/);
+  assert.equal(await peak(), 1000);
+  await bookFunding(db, poolInfo, -100n * E18, NOW, '21:to-owner');
+  assert.equal(await peak(), 1000, 'the sweep is within the fees kept: the peak does not move');
+  assert.deepEqual([(await getState(db, config)).support.outQuote], [100]);
+});
+
+test('a retry after a crash rebuilds the counts from before the booking: a sweep of 100 on 50 of fees lowers the peak by the 50 beyond them', async () => {
+  await withSupport({ feesInQuote: 50 }, 1000);
+  await assert.rejects(bookFunding(crashOnce(), poolInfo, -100n * E18, NOW, '22:to-owner'), /crash/);
+  await bookFunding(db, poolInfo, -100n * E18, NOW, '22:to-owner');
+  assert.equal(await peak(), 950);
+});
+
+test('a retry after a crash rebuilds the counts from before the booking: out 100, a collect of 150 raises the peak by 100', async () => {
+  await withSupport({ outQuote: 100 }, 900);
+  await assert.rejects(bookFunding(crashOnce(), poolInfo, 150n * E18, NOW, '23:collect'), /crash/);
+  assert.equal(await peak(), 900);
+  await bookFunding(db, poolInfo, 150n * E18, NOW, '23:collect');
+  assert.equal(await peak(), 1000, 'the 100 beyond the fees is refilled; the other 50 are fees kept');
+  assert.deepEqual([(await getState(db, config)).support.feesInQuote], [150]);
+});
+
 test('support turned off between the count and the retry: the portfolio books as for support off', async () => {
   await withSupport({ outQuote: 100, fundingKeys: ['20:to-owner'] }, 1000);
   await patchState(db, { 'support.on': false, 'support.offAt': new Date(NOW), 'support.offReason': 'operator' });

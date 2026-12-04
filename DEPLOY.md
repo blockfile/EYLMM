@@ -336,7 +336,7 @@ It changes none of the integrity limits or the loss limits, and it makes no sche
    pm2 restart ecosystem.config.js --update-env
    ```
 
-2. **Fund it with the claimed creator fees** (optional). Automatic funding must already run: `FUNDING_MODE`, `LIVE_FUNDING_ALLOWED=true` and the runtime `funding` switch. Then set `FUNDING_AI_PCT=100`, and an `AI_MAX_CAPITAL_QUOTE` high enough to hold the fees, so they stay in the trading wallet for support mode to spend. Restart as above.
+2. **Fund it with the claimed creator fees** (optional). Automatic funding must already run: `FUNDING_MODE`, `LIVE_FUNDING_ALLOWED=true` and the runtime `funding` switch. Then set `FUNDING_AI_PCT=100` (it is the default, so this only matters if you changed it), and an `AI_MAX_CAPITAL_QUOTE` high enough to hold the fees, so they stay in the trading wallet for support mode to spend. Restart as above.
 3. **Turn it on, on paper.** Leave the runtime `swaps` switch off, so the agent trades on paper, and send:
 
    ```bash
@@ -345,6 +345,11 @@ It changes none of the integrity limits or the loss limits, and it makes no sche
    ```
 
    The budget (`SUPPORT_BUDGET_PCT`, 10% by default) counts from the paper capital at the agent's first settled valuation after that, within a few ticks (about 5 s each). Until then `since` is `null`. Fee claims are booked on the live row only: on paper they show in `feesInQuote`, but the paper capital and the budget do not grow with them.
+
+   Three things to know before you turn it on:
+   - **The floor is a fixed amount**, set at the start (`start × (1 − budget %)`, lowered only by sweeps beyond the fees). Money you deposit while support mode is on, and unrealized gains (a token rally), sit above the floor, so support mode can spend and lose them before it turns off. Turn support mode off before a manual deposit, then on again (a new start, a fresh budget).
+   - **Fees kept lower the drawdown kill's basis.** The peak follows the capital less the fees kept in the session, so support mode can spend the kept fees without the drawdown kill firing. The daily loss pause still applies.
+   - **The public status shows the budget left** (`budgetLeftQuote`), so anyone can see how close support mode is to turning off.
 4. **Watch it.** Check these:
    - `GET /api/status` → `support` shows `since`, `startQuote`, `floorQuote`, `budgetLeftQuote` and `feesInQuote`:
 

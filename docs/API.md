@@ -635,7 +635,7 @@ What the agent decided, newest first, paged by `id`. `mode` (`paper`, `live` or 
   - `minOut` is the least the trade may receive: below it, the trade reverts;
   - `impactBps` is the price impact beyond the fee;
   - `d` and `t` are the deviation and the threshold it crossed;
-  - `reason`: for a buy or a sell, a sentence such as `"d -1.49% beyond t 0.90%, skew -0.50"`. For a wait, one of `inside_band`, `no_price`, `no_capital`, `buys_off`, `sells_off`, `below_min_trade`, `no_tokens`, `state_manipulated` or `state_unknown`.
+  - `reason`: for a buy or a sell, a sentence such as `"d -1.49% beyond t 0.90%, skew -0.50"`. In support mode a buy or a sell carries the suffix `, support mode`. For a wait, one of `inside_band`, `no_price`, `no_capital`, `buys_off`, `sells_off`, `below_min_trade`, `no_tokens`, `state_manipulated` or `state_unknown`.
 - `checks`: every risk check, in order, with `ok` and a `detail`. See [Risk checks](#risk-checks).
 - `tradeId`: the trade this decision made, if any.
 - `versionId`: the strategy version that made the decision (for a shadow decision, the version on trial). `null` on a decision from before versions existed.
@@ -1510,7 +1510,7 @@ In a `status` event:
   - `"limits_clamped"`: at start, stored limits were brought within this deployment's ceilings and floors, or a missing one was filled (`GET /api/limits` shows the values);
   - `"limits_corrupt"`: at start, a stored limit was not a valid number. It is left as it is, and the agent pauses trading (`pauses` → `"limits_corrupt"`) until a `PUT /api/operator/limits` sets it;
   - `"recipient_is_trading"`: the pool's fee recipient became the trading wallet, and the agent killed itself;
-  - `"support"`: support mode's start was fixed at a valuation, or it turned itself off (`support.offReason` says why). A `support` event follows. An operator's `on: false` or `kill` shows as the command instead, with no `reason`;
+  - `"support"`: support mode's start was fixed at a valuation, or it turned itself off (`support.offReason` says why). The agent sends the `support` event just before this status. An operator's `on: false` or `kill` shows as the command instead, with no `reason`;
   - `"trade_stuck"`: a pending live trade's fill could not be read after 10 tries (the matching `trade` event has `stuck: true`);
   - `"send_stuck"`: a send the node returns in a block, 10 times, but never with its receipt, that the agent cannot settle by itself (a funding send, or a swap whose `Swap` log is not there either). Nothing new is sent until it settles; it settles by its receipt once the read RPC (`READ_RPC_URL`, or `MONTRA_RPC_URL` when that is blank: the agent's log names it) points at a node that returns it. Sent once per send.
 

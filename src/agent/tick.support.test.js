@@ -69,6 +69,17 @@ test('the same sell-off in support mode: it buys the dip in trending_down at hal
   assert.equal(await db.collection('trades').countDocuments(), 1);
 });
 
+test('a stored "on" document that cannot be read (budgetPct "ten") reads as off: the same sell-off waits (buys_off) and trades without the overlay', async () => {
+  const a = await agentFor({ env: SUPPORT_ENV });
+  await getState(db, a.config);
+  await patchState(db, { support: { on: true, since: new Date(a.clock.now() - 60_000), startQuote: 1000, budgetPct: 'ten', feesInQuote: 0, outQuote: 0, capitalQuote: 1000, mode: 'paper', by: 'ab12cd34', at: new Date(a.clock.now() - 120_000), offAt: null, offReason: null, fundingKeys: [] } });
+  await sellOff(a);
+  const d = await lastDecision();
+  assert.deepEqual([d.effective.state, d.outcome, d.proposal.reason], ['trending_down', 'wait', 'buys_off']);
+  assert.equal(await db.collection('trades').countDocuments(), 0);
+  assert.ok(!/support mode/.test(d.proposal.reason));
+});
+
 test('the budget spent: support mode turns itself off, says so, and the same tick decides with today\'s strategy', async () => {
   const a = await agentFor({ env: SUPPORT_ENV });
   await supportOn();

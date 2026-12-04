@@ -217,6 +217,10 @@ It changes none of the integrity limits: trade gaps, trades per hour, volume sha
   - The floor is `start × (1 − budget %) − max(0, swept − fees claimed)`. A sweep to the owner counts against the claimed fees first, so only a sweep beyond them lowers the floor (live start only).
   - At or below the floor, support mode turns itself off (`budget_spent`). A kill (`kill`), a switch between paper and live (`mode_changed`), or the deployment key taken away (`not_allowed`) also turn it off. Turning it on while it is on changes nothing and does not refresh the budget. It is rejected while the agent is killed.
 - **The fees.** Every creator fee the funding cycle moves into the trading wallet while support mode is on is spendable on top of the budget. It raises the day's starting capital, so the daily-loss pause still paces the spending. The drawdown peak's basis is `capital − max(0, fees − swept)`, so spending the fees never trips the kill. Fee claims are booked on the live row only, so a paper run's budget does not grow from fees. To keep the fees in the trading wallet, set `FUNDING_AI_PCT=100` and an `AI_MAX_CAPITAL_QUOTE` high enough to hold them.
+- **Limits to know.**
+  - The floor is a fixed amount set at the start. Money deposited while support mode is on, and unrealized gains, sit above the floor and can be lost before it turns off. Turn support mode off before a manual deposit, then on again (a new start).
+  - Fees kept in the session lower the drawdown kill's basis, so support mode can spend them without the drawdown kill firing. The daily loss pause still applies.
+  - The public status shows the budget left, so anyone can see how close support mode is to turning off.
 - **Settings:**
   - `SUPPORT_BAND_FEE_MULT` and `SUPPORT_EDGE_BPS` set the band: one pool fee plus 10 bps by default, never under one fee;
   - `SUPPORT_SELL_MULT` is how much bigger a rise a sale needs (1.5 times the band);
