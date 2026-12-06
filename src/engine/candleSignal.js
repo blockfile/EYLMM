@@ -87,8 +87,11 @@ function decideCandle({ candles, mid, nowSec, ownTrades = [], jitter, settings, 
     if (!(outNet > 0)) return no(sum(run, (c) => c.counterSell) > 0 ? 'counter_traders_only' : 'no_outside_selling');
     if (mid > run[0].open) return no('recovered');
     if (!(tokenValueShare < settings.maxTokenPct / 100)) return no('inventory_full');
-    const soldAt = ownVwap(ownTrades, 'sell', since);
-    if (soldAt !== null && mid > soldAt) return no('above_last_sell');
+    // CANDLE_BUY_ABOVE_SELL: the operator lets a buy into real selling go above our recent sells.
+    if (!settings.buyAboveSell) {
+      const soldAt = ownVwap(ownTrades, 'sell', since);
+      if (soldAt !== null && mid > soldAt) return no('above_last_sell');
+    }
     flow = outNet * (settings.buySharePct / 100);
   } else {
     const run = greens;

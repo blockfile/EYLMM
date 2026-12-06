@@ -377,6 +377,8 @@ function loadConfig(env = {}) {
       // true: a dip-buy keeps its full size in volatile, thin and trending states (the row no longer
       // halves it); the limits, depth sizing and jitter still cap it. Sells keep the row.
       buyFullSize: r.bool('CANDLE_BUY_FULL_SIZE', false),
+      // Buys go only into real selling. true: also above the average price of our recent sells.
+      buyAboveSell: r.bool('CANDLE_BUY_ABOVE_SELL', false),
     },
     // Quiet-period buys (src/engine/quietBuy.js), candle mode only: off unless QUIET_BUYS=true.
     quiet: {

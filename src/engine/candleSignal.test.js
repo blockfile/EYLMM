@@ -77,6 +77,19 @@ test('never a buy above the average price of our own recent sells; an older sell
   assert.equal(decide({ ownTrades: [sold(NOW - 3601, 97)] }).action, 'buy', 'outside CANDLE_MEMORY_MIN');
 });
 
+// CANDLE_BUY_ABOVE_SELL (2026-12-06): in an uptrend our sells were all lower on the climb, so a real
+// dump was never bought back. With it on, a buy into real selling may go above our recent sells.
+test('CANDLE_BUY_ABOVE_SELL: a buy into real selling no longer waits for the price to fall under our recent sells', () => {
+  const sold = [{ side: 'sell', time: NOW - 600, quote: 50, price: 97 }];
+  const above = { ...SETTINGS, buyAboveSell: true };
+  const r = decide({ ownTrades: sold, settings: above });
+  assert.deepEqual([r.action, r.sizeQuote], ['buy', 80]);
+  waits(decide({ ownTrades: sold, settings: above, candles: [candle(100, 98)] }), 'no_outside_selling');
+  waits(decide({ ownTrades: sold, settings: above, mid: 100.5 }), 'recovered');
+  waits(decide({ ownTrades: sold, settings: above, tokenValueShare: 0.8 }), 'inventory_full');
+  waits(decide({ ownTrades: sold, settings: { ...SETTINGS, buyAboveSell: false } }), 'above_last_sell');
+});
+
 test('a buy waits once the price is back above the fall\'s start, or the inventory is full', () => {
   waits(decide({ mid: 100.5 }), 'recovered');
   waits(decide({ tokenValueShare: 0.8 }), 'inventory_full');
