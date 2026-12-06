@@ -119,3 +119,36 @@ test('rules with no reasons give an empty list plus Claude\'s', () => {
   const e = mergeStates({ rules: { state: 'calm' }, intel: read(claude({ state: 'thin' })), nowMs: NOW, intelConfig: IC });
   assert.deepEqual(e.reasons, ['claude: flow is two-way']);
 });
+
+// INTEL_CAN_HALT and INTEL_MAX_PAUSE_MIN (2026-12-06): Claude advising without stopping the bot.
+test('INTEL_CAN_HALT false: a manipulated read trades as volatile, with no pause and no side switched off; its sizing still applies', () => {
+  const advise = { ...IC, canHalt: false, maxPauseMin: 120 };
+  const suggest = { threshold_mult: 2, size_mult: 0.5, allow_buys: false, allow_sells: true, pause_minutes: 15 };
+  for (const state of ['manipulated', 'unknown']) {
+    const e = mergeStates({ rules: rules('calm'), intel: read(claude({ state, suggest })), nowMs: NOW, intelConfig: advise });
+    assert.equal(e.state, 'volatile', state);
+    assert.equal(e.source, 'claude');
+    assert.deepEqual(e.suggest, { threshold_mult: 2, size_mult: 0.5, allow_buys: true, allow_sells: true, pause_minutes: 0 });
+  }
+  const sells = mergeStates({ rules: rules('calm'), intel: read(claude({ state: 'calm', suggest: { ...suggest, allow_sells: false } })), nowMs: NOW, intelConfig: advise });
+  assert.deepEqual([sells.suggest.allow_buys, sells.suggest.allow_sells], [true, true]);
+});
+
+test('INTEL_CAN_HALT false never lifts the rules\' own stops, nor a careful Claude state below them', () => {
+  const advise = { ...IC, canHalt: false };
+  for (const state of ['manipulated', 'unknown']) {
+    const e = mergeStates({ rules: rules(state), intel: read(claude({ state: 'calm' })), nowMs: NOW, intelConfig: advise });
+    assert.deepEqual([e.state, e.source], [state, 'rules']);
+  }
+  assert.equal(mergeStates({ rules: rules('calm'), intel: read(claude({ state: 'thin' })), nowMs: NOW, intelConfig: advise }).state, 'thin');
+  assert.equal(mergeStates({ rules: rules('volatile'), intel: read(claude({ state: 'manipulated' })), nowMs: NOW, intelConfig: advise }).source, 'rules');
+});
+
+test('INTEL_MAX_PAUSE_MIN caps the pause Claude asks for; left out, it is the 120 min clamp as before', () => {
+  const ask = (pause_minutes, intelConfig) => mergeStates({ rules: rules('calm'), intel: read(claude({ state: 'manipulated', suggest: { ...NEUTRAL_SUGGEST, pause_minutes } })), nowMs: NOW, intelConfig }).suggest.pause_minutes;
+  assert.equal(ask(15, { ...IC, maxPauseMin: 5 }), 5);
+  assert.equal(ask(3, { ...IC, maxPauseMin: 5 }), 3);
+  assert.equal(ask(15, { ...IC, maxPauseMin: 0 }), 0);
+  assert.equal(ask(500, IC), 120);
+  assert.equal(mergeStates({ rules: rules('calm'), intel: read(claude({ state: 'manipulated' })), nowMs: NOW, intelConfig: { ...IC, maxPauseMin: 5 } }).state, 'manipulated', 'a capped pause still lets it halt by state');
+});

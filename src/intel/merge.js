@@ -29,13 +29,31 @@ function claudeCounts(intel, nowMs, intelConfig) {
   return Number.isFinite(at) && at <= nowMs + 60_000 && nowMs - at <= 2 * intelConfig.everyMin * 60000;
 }
 
+// What Claude's read may do (INTEL_CAN_HALT, INTEL_MAX_PAUSE_MIN). With canHalt false, Claude
+// advises only: a read of manipulated or unknown counts as volatile (it trades, at that row's
+// size), and its pause and its switching a side off are dropped. Its size_mult and threshold_mult
+// still apply, so it can still only make the engine more careful. The rules' own manipulated and
+// unknown (anomalies, missing history) are untouched: they still stop every trade. maxPauseMin caps
+// the pause it may ask for. Both left out: as before (it may halt, pause up to 120 min).
+const HALTING = Object.freeze(['manipulated', 'unknown']);
+function claudeLimited(state, suggest, intelConfig) {
+  const canHalt = intelConfig.canHalt !== false;
+  const maxPause = typeof intelConfig.maxPauseMin === 'number' && Number.isFinite(intelConfig.maxPauseMin) ? Math.max(0, intelConfig.maxPauseMin) : 120;
+  if (canHalt) return { state, suggest: { ...suggest, pause_minutes: Math.min(suggest.pause_minutes, maxPause) } };
+  return {
+    state: HALTING.includes(state) ? 'volatile' : state,
+    suggest: { ...suggest, allow_buys: true, allow_sells: true, pause_minutes: 0 },
+  };
+}
+
 function mergeStates({ rules, intel = null, nowMs, intelConfig }) {
   const rulesState = norm(rules.state);
   const reasons = [...(rules.reasons || [])];
   if (!claudeCounts(intel, nowMs, intelConfig)) {
     return { state: rulesState, source: 'rules', reasons, suggest: { ...NEUTRAL_SUGGEST }, intelId: null };
   }
-  const claudeState = norm(intel.parsed.state);
+  const limited = claudeLimited(norm(intel.parsed.state), clampSuggest(intel.parsed.suggest), intelConfig);
+  const claudeState = limited.state;
   const claudeWins = rank(claudeState) < rank(rulesState);
   const claudeReasons = Array.isArray(intel.parsed.reasons) ? intel.parsed.reasons.filter((r) => typeof r === 'string') : [];
   for (const r of claudeReasons) reasons.push(`claude: ${r}`);
@@ -43,7 +61,7 @@ function mergeStates({ rules, intel = null, nowMs, intelConfig }) {
     state: claudeWins ? claudeState : rulesState,
     source: claudeWins ? 'claude' : 'rules',
     reasons,
-    suggest: clampSuggest(intel.parsed.suggest),
+    suggest: limited.suggest,
     intelId: intel.id ?? null,
   };
 }

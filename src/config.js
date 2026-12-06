@@ -381,6 +381,10 @@ function loadConfig(env = {}) {
       volHigh: r.num('VOL_HIGH', 0.03, { gt: 0 }),
       thinImpactBps: r.num('THIN_IMPACT_BPS', 100, { gt: 0 }),
       trendPct: r.num('TREND_PCT', 10, { gt: 0 }),
+      // What Claude's read may do (src/intel/merge.js): true lets it stop trading (a manipulated or
+      // unknown read, a pause, a side switched off); false makes it advise only (it shrinks sizes).
+      canHalt: r.bool('INTEL_CAN_HALT', true),
+      maxPauseMin: r.num('INTEL_MAX_PAUSE_MIN', 120, INT(0, 120)),
     },
     learn: learnConfig(r, env),
     // Support mode (support spec 7): the deployment key and the overlay's settings. budgetPct is
