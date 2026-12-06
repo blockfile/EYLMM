@@ -31,8 +31,8 @@ function quietBuysSinceLastSell(ownTrades) {
   return trades.slice(lastSell + 1).filter((trade) => tradeSide(trade) === 'buy' && isQuietReason(trade.reason));
 }
 
-function quoteAmountOf(trade) {
-  const value = trade && (trade.sizeQuote ?? trade.quoteAmount ?? trade.amountQuote ?? trade.quote);
+function tokenAmountOf(trade) {
+  const value = trade && (trade.sizeToken ?? trade.tokenAmount ?? trade.amountToken ?? trade.tokens ?? trade.amountOut);
   const amount = Number(value);
   return Number.isFinite(amount) && amount > 0 ? amount : 0;
 }
@@ -80,13 +80,14 @@ function decideQuiet({ settings, nowSec, lastActivitySec, plan, spent24hQuote, m
   if (quietBuys.length >= SELL_EVERY) {
     if (row.allowSells === false || suggest.allow_sells === false) return wait('sells_off');
     if (!(tokenValueShare > 0)) return wait('no_inventory');
-    const accumulatedQuote = quietBuys.reduce((sum, trade) => sum + quoteAmountOf(trade), 0);
+    const accumulatedToken = quietBuys.reduce((sum, trade) => sum + tokenAmountOf(trade), 0);
+    if (!(accumulatedToken > 0)) return wait('no_bought_token_amount');
     return {
       action: 'sell',
       reason: `${REASON}: sell after ${SELL_EVERY} buys`,
       d: 0,
       t: 0,
-      sizeQuote: accumulatedQuote > 0 ? accumulatedQuote : Number(plan.sizeQuote),
+      sizeToken: accumulatedToken,
       state,
     };
   }
