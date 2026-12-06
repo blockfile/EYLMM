@@ -27,7 +27,7 @@ There are three processes, sharing one MongoDB.
 Four rules hold throughout:
 - **Claude is advisory.** The rules classify the market on every tick, and read thin or missing history as `unknown`, which never trades: a fresh start waits for 3 prices and for its 15-minute volatility to be measurable (2 one-minute returns: about 3 minutes in a row with a price), a restart after a gap waits until the gap is under half of the 15-minute and 1-hour windows (7.5 and 30 minutes), and a 1× depth probe missing or older than three probe intervals (at least 5 minutes) is not read as calm. Claude's read can only make the agent more careful, and any failure falls back to the rules. Its input holds no address (a trader is a short hash, even as a key or a padded topic, and a hex run longer than a 64-hex word, such as calldata, is cut whole), its `reasons` and `risk_flags` are cut to 5 and 10 entries of at most 300 characters, and a refusal's category is stored.
 - **Risk checks are code.** Every proposed trade runs all 16 checks, and any one can block it. The checks cover:
-  - never trading both sides within 10 minutes;
+  - never trading both sides within the opposite-side gap (5 minutes by default and never under 3 with the candle strategy; 10 minutes with the band strategy);
   - never buying in an anti-snipe window;
   - capping our share of the pool's volume, our price impact and our net buying;
   - the daily-loss and drawdown limits.
@@ -197,6 +197,23 @@ All of this is in `docs/API.md`:
   - If the agent fails while settling the trade (a database or node error, say), the command is rejected `settle_failed` and the commands behind it still apply. Send it again. If it fails only while booking a trade it has settled, the command is still applied: its result's note says so, and the agent books the trade on a later tick.
   - A database error a step earlier, while the agent reads the trade to check your command, is not caught that way: it fails the whole tick closed (nothing is read or traded after it). Your command stays pending, and it and the commands behind it are applied on a later tick. At start, the agent stops instead, and pm2 restarts it.
   - `GET /api/trades` shows `settledBy: "operator"` on a trade you settled.
+
+## The candle strategy
+
+`STRATEGY_MODE=candle` (the default on this branch) decides on the closed 1-minute candles. `STRATEGY_MODE=band` is the strategy before it: a band around a 30-minute reference price, 10 minutes between a buy and a sell.
+
+- **It buys a fall others made.** The last 1 to 3 candles are red and fell 0.5% or more, and other traders sold more than they bought. The buy is half of their net selling.
+- **It sells a rise others made, a clip at a time.** The last 2 candles are green and rose 0.5% or more. The sale is a quarter of what others net bought in the last candle, so inventory is left for the next round. With no outside buying it does not sell.
+- **It does not answer its own trades.** A fall its own sale made is not bought back, and a rise its own buy made is not sold into.
+- **It marks traders who trade against it.** A trader who took the other side within 2 minutes of its trades, 3 times in 6 hours, counts for nothing: their volume neither triggers nor sizes a trade.
+- **It does not buy above its last sells or sell under its last buys**, for 60 minutes.
+- **Its timing and size vary.** Each minute it waits a random 0 to 20 seconds and trades up to 25% smaller.
+
+Every risk check still runs on every trade. Only the opposite-side gap is shorter. An agent that already ran keeps its stored gap: lower it once with `PUT /api/operator/limits {"oppositeSideGapSec": 300}`.
+
+The learner and the shadow tune the band strategy, so they are idle in candle mode. Support mode's band settings do not apply either. The settings are the `CANDLE_*` variables in `.env.example`; the design and its limits are in `docs/superpowers/specs/2026-12-06-elymm-candle-strategy-design.md`.
+
+A decision's `reason` says why it waited: `no_move`, `no_outside_selling`, `no_outside_buying`, `own_move`, `counter_traders_only`, `above_last_sell`, `below_last_buy`, `recovered`, `reversing`, `inventory_full`, `traded_this_candle`, `jitter_delay`.
 
 ## Support mode
 

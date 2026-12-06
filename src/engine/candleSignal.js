@@ -1,0 +1,128 @@
+'use strict';
+const { rowFor } = require('./states');
+const { supportTable } = require('./support');
+const { clampSuggest } = require('../intel/merge');
+const { ownVwap, MINUTE } = require('./candles');
+
+// The candle strategy's decision (docs/superpowers/specs/2026-12-06-elymm-candle-strategy-design.md).
+// Pure. It answers in decideSignal's shape, so the proposal, the risk checks and the fills after it
+// are the ones the band strategy uses: { action, reason, d, t, sizeQuote, state [, depthCapQuote] }.
+// Here `d` is the move the closed candles made (negative for a drop) and `t` the move a trade needs.
+//
+// A buy supports the chart: the last closed candles fell, others sold more than they bought, and
+// the fall was not our own sale. A sell is a clip: the last closed candles rose on others' buying,
+// the rise was not our own buy, and it takes only a share of what others bought in the last candle,
+// so there is inventory left for the next round. Against traders who trade the other way round us:
+// their volume counts for nothing (candles.js marks them), we never buy above what we lately sold
+// at nor sell under what we lately bought at, and each minute's delay and size are jittered.
+//
+//   candles      buildCandles' closed candles, oldest first (a gap is null)
+//   ownTrades    ownTradesOf's rows
+//   jitter       jitterFor's { delaySec, size } for the minute nowSec is in
+//   settings     config.candle
+//   strategy     the active version's view: targetTokenPct is not used here, sizeScale and table are
+// The table is read with support mode's trending_down row (half size, buys allowed): holding a
+// falling chart is what this strategy is for. manipulated and unknown still never trade.
+
+const sum = (list, f) => list.reduce((a, c) => a + f(c), 0);
+const pct = (x) => `${(x * 100).toFixed(2)}%`;
+
+// The unbroken run of candles at the end of the list that all go one way (`red`: close < open),
+// at most `max` long, oldest first. Empty when the last candle is a gap or goes the other way.
+function trailingRun(candles, red, max) {
+  const run = [];
+  for (let i = candles.length - 1; i >= 0 && run.length < max; i -= 1) {
+    const c = candles[i];
+    if (!c || !(red ? c.close < c.open : c.close > c.open)) break;
+    run.unshift(c);
+  }
+  return run;
+}
+
+function decideCandle({ candles, mid, nowSec, ownTrades = [], jitter, settings, capitalQuote, tokenValueShare, effective, engine, limits, strategy, depthCap = null }) {
+  const state = effective && effective.state ? effective.state : 'unknown';
+  const wait = (reason, d = 0, t = 0) => ({ action: 'wait', reason, d, t, sizeQuote: 0, state });
+  if (!(Number.isFinite(mid) && mid > 0)) return wait('no_price');
+  const list = Array.isArray(candles) ? candles : [];
+  const last = list.length ? list[list.length - 1] : null;
+  if (!last) return wait('no_candle');
+
+  const row = rowFor(state, supportTable(strategy ? strategy.table : null));
+  const suggest = clampSuggest(effective && effective.suggest);
+  if (row.sizeMult === 0) return wait(`state_${state}`);
+  if (!(capitalQuote > 0)) return wait('no_capital');
+
+  const dropT = settings.dropBps / 1e4;
+  const riseT = settings.riseBps / 1e4;
+  const reds = trailingRun(list, true, settings.dropCandles);
+  const greens = trailingRun(list, false, settings.upCandles);
+  const drop = reds.length ? (reds[0].open - last.close) / reds[0].open : 0;
+  const rise = greens.length === settings.upCandles ? (last.close - greens[0].open) / greens[0].open : 0;
+
+  let action = 'wait';
+  if (reds.length && drop >= dropT) action = 'buy';
+  else if (greens.length === settings.upCandles && rise >= riseT) action = 'sell';
+  if (action === 'wait') return wait('no_move', reds.length ? -drop : rise, reds.length ? dropT : riseT);
+  const d = action === 'buy' ? -drop : rise;
+  const t = action === 'buy' ? dropT : riseT;
+  const no = (reason) => wait(reason, d, t);
+
+  // One trade a candle, and not before this minute's delay has passed.
+  const minuteStart = Math.floor(nowSec / MINUTE) * MINUTE;
+  if (ownTrades.some((o) => o.time >= minuteStart)) return no('traded_this_candle');
+  if (nowSec < minuteStart + jitter.delaySec) return no('jitter_delay');
+  if (action === 'buy' && !(row.allowBuys && suggest.allow_buys)) return no('buys_off');
+  if (action === 'sell' && !(row.allowSells && suggest.allow_sells)) return no('sells_off');
+
+  const since = nowSec - settings.memoryMin * 60;
+  let flow; // others' net flow that sizes the trade, in quote
+  if (action === 'buy') {
+    const run = reds;
+    const outSell = sum(run, (c) => c.outSell);
+    const outNet = outSell - sum(run, (c) => c.outBuy);
+    // A fall our own sale made is not one to buy back; nor is one only counter-traders made.
+    if (sum(run, (c) => c.ourSell) >= outSell && sum(run, (c) => c.ourSell) > 0) return no('own_move');
+    if (!(outNet > 0)) return no(sum(run, (c) => c.counterSell) > 0 ? 'counter_traders_only' : 'no_outside_selling');
+    if (mid > run[0].open) return no('recovered');
+    if (!(tokenValueShare < settings.maxTokenPct / 100)) return no('inventory_full');
+    const soldAt = ownVwap(ownTrades, 'sell', since);
+    if (soldAt !== null && mid > soldAt) return no('above_last_sell');
+    flow = outNet * (settings.buySharePct / 100);
+  } else {
+    const run = greens;
+    const outBuy = sum(run, (c) => c.outBuy);
+    if (sum(run, (c) => c.ourBuy) >= outBuy && sum(run, (c) => c.ourBuy) > 0) return no('own_move');
+    const lastNet = last.outBuy - last.outSell;
+    if (!(lastNet > 0)) return no(last.counterBuy > 0 ? 'counter_traders_only' : 'no_outside_buying');
+    if (mid < last.open) return no('reversing');
+    if (!(tokenValueShare > 0)) return no('no_tokens');
+    const boughtAt = ownVwap(ownTrades, 'buy', since);
+    if (boughtAt !== null && mid < boughtAt) return no('below_last_buy');
+    flow = lastNet * (settings.sellSharePct / 100);
+  }
+
+  // The largest trade, as the band strategy caps it (signal.js): the limits, then depth sizing.
+  let maxTrade = (capitalQuote * limits.maxTradePct) / 100;
+  if (limits.maxTradeQuote !== null && limits.maxTradeQuote !== undefined) maxTrade = Math.min(maxTrade, Number(limits.maxTradeQuote));
+  let capQuote = null;
+  if (depthCap !== null && depthCap !== undefined) {
+    const side = typeof depthCap === 'object' ? depthCap[action] : undefined;
+    if (!(typeof side === 'number' && Number.isFinite(side) && side >= 0)) return no('no_depth');
+    capQuote = side;
+    maxTrade = Math.min(maxTrade, capQuote);
+    if (capQuote < Number(engine.minTradeQuote)) return { ...no('pool_too_thin'), depthCapQuote: capQuote };
+  }
+  const withCap = (r) => (capQuote === null ? r : { ...r, depthCapQuote: capQuote });
+  const sizeScale = Math.min(1, Math.max(0, strategy ? strategy.sizeScale : 1));
+  const shrink = Math.min(1, Math.max(0, jitter.size));
+  const sizeQuote = Math.min(maxTrade, flow) * row.sizeMult * suggest.size_mult * sizeScale * shrink;
+  if (!(sizeQuote >= Number(engine.minTradeQuote))) return withCap(no('below_min_trade'));
+
+  const n = action === 'buy' ? reds.length : greens.length;
+  const reason = action === 'buy'
+    ? `${n} red candle${n > 1 ? 's' : ''} fell ${pct(drop)} on outside selling: buying ${settings.buySharePct}% of it`
+    : `${n} green candles rose ${pct(rise)} on outside buying: selling ${settings.sellSharePct}% of the last candle's`;
+  return withCap({ action, reason, d, t, sizeQuote, state });
+}
+
+module.exports = { decideCandle, trailingRun };

@@ -483,6 +483,8 @@ function liveWorld(opts = {}) {
 // that never wait. `env` overrides any variable. The result is frozen, as in production.
 function liveConfig(env = {}) {
   return loadConfig({
+    // The band strategy unless a test asks for the candle one: these worlds were built around it.
+    STRATEGY_MODE: 'band',
     MONGODB_URI: 'mongodb://127.0.0.1:27017', TOKEN: W.token, PAPER_START_QUOTE: '1000', MIN_TRADE_QUOTE: '1',
     MONTRA_RPC_URL: 'http://montra.invalid', REGISTRY: W.registry,
     SEND_PER_MIN: '1000', SEND_GAP_MS: '0', APPROVALS_PER_MIN: '1000', TRANSFERS_PER_MIN: '1000', RECEIPT_POLL_MS: '1', RECEIPT_TIMEOUT_MS: '5000',

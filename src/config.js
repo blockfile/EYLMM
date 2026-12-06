@@ -12,6 +12,12 @@ const { DEFAULT_AGENT_NAME, AGENT_NAME_RE } = require('./agentName');
 const DEFAULT_RPC = 'https://rpc.montramarkets.xyz';
 const DEFAULT_REGISTRY = '0xf1e2fa75422f889e565f3142bdbf60b28dce2aa7';
 const FUNDING_MODES = ['off', 'splitter', 'recipient'];
+// The base strategy (candle strategy spec 2): 'candle' reads closed 1-minute candles, 'band' is the
+// strategy before it (a band around the reference price). Each has its own floor under
+// OPPOSITE_SIDE_GAP_SEC: band's 10 minutes stand, candle's rounds are 3 minutes at the least.
+const STRATEGY_MODES = ['candle', 'band'];
+const MIN_OPPOSITE_GAP_SEC = { candle: 180, band: 600 };
+const DEFAULT_OPPOSITE_GAP_SEC = { candle: 300, band: 600 };
 const TRUE = ['1', 'true', 'yes', 'on'];
 const FALSE = ['0', 'false', 'no', 'off'];
 const NUMBER = /^-?\d+(\.\d+)?$/;
@@ -266,6 +272,8 @@ function loadConfig(env = {}) {
     }
   }
 
+  const strategyMode = r.oneOf('STRATEGY_MODE', 'candle', STRATEGY_MODES);
+  const minOppositeGapSec = MIN_OPPOSITE_GAP_SEC[strategyMode];
   const limits = {
     maxTradePct: r.num('MAX_TRADE_PCT', 5, PCT),
     maxTradeQuote: r.num('MAX_TRADE_QUOTE', null, { gt: 0 }),
@@ -273,7 +281,7 @@ function loadConfig(env = {}) {
     maxWindowMoveBps: r.num('MAX_WINDOW_MOVE_BPS', 300, BPS),
     maxVolumeSharePct: r.num('MAX_VOLUME_SHARE_PCT', 20, PCT),
     maxNetBuyPct24h: r.num('MAX_NET_BUY_PCT_24H', 20, PCT),
-    oppositeSideGapSec: r.num('OPPOSITE_SIDE_GAP_SEC', 600, INT(600)),
+    oppositeSideGapSec: r.num('OPPOSITE_SIDE_GAP_SEC', DEFAULT_OPPOSITE_GAP_SEC[strategyMode], INT(minOppositeGapSec)),
     minTradeGapSec: r.num('MIN_TRADE_GAP_SEC', 60, INT(0)),
     maxTradesPerHour: r.num('MAX_TRADES_PER_HOUR', 20, INT(1)),
     maxDailyLossPct: r.num('MAX_DAILY_LOSS_PCT', 5, PCT),
@@ -341,6 +349,26 @@ function loadConfig(env = {}) {
     },
     limits,
     ceilings,
+    // The base strategy and the floor it puts under the opposite-side gap (the risk check and the
+    // runtime limit both read it from here).
+    strategyMode,
+    minOppositeGapSec,
+    // The candle strategy's settings (candle strategy spec 4). Read only with STRATEGY_MODE=candle.
+    candle: {
+      dropBps: r.num('CANDLE_DROP_BPS', 50, { gt: 0, max: 5000 }),
+      riseBps: r.num('CANDLE_RISE_BPS', 50, { gt: 0, max: 5000 }),
+      dropCandles: r.num('CANDLE_DROP_CANDLES', 3, INT(1, 10)),
+      upCandles: r.num('CANDLE_UP_CANDLES', 2, INT(1, 10)),
+      buySharePct: r.num('CANDLE_BUY_SHARE_PCT', 50, PCT),
+      sellSharePct: r.num('CANDLE_SELL_SHARE_PCT', 25, PCT),
+      maxTokenPct: r.num('CANDLE_MAX_TOKEN_PCT', 80, PCT),
+      memoryMin: r.num('CANDLE_MEMORY_MIN', 60, INT(1, 1440)),
+      counterReactSec: r.num('CANDLE_COUNTER_REACT_SEC', 120, INT(1, 3600)),
+      counterMinHits: r.num('CANDLE_COUNTER_MIN_HITS', 3, INT(1, 100)),
+      counterLookbackMin: r.num('CANDLE_COUNTER_LOOKBACK_MIN', 360, INT(1, 1440)),
+      delayMaxSec: r.num('CANDLE_DELAY_MAX_SEC', 20, INT(0, 50)),
+      sizeJitterPct: r.num('CANDLE_SIZE_JITTER_PCT', 25, { min: 0, max: 90 }),
+    },
     intel: {
       model: r.str('INTEL_MODEL', 'claude-opus-5-5'),
       everyMin: r.num('INTEL_EVERY_MIN', 10, { gt: 0 }),

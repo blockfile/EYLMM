@@ -163,4 +163,19 @@ async function tradeStats(db, { mode, versionId = null, blockTimeNow, quoteDecim
   return impactSide === null ? stats : { ...stats, sideMove60mBps };
 }
 
-module.exports = { insertTrade, insertTradeOnce, getTrade, hasPendingTrade, unbookedTrades, markBooked, hasUnbookedTrade, tradesPage, tradeStats };
+// The filled trades of `mode` since `sinceSec` (chain seconds), for the candle strategy: each as
+// { side, status, blockTime, at, price, quote }, with `quote` in quote units as tradeStats counts
+// it. A filled trade with no block time comes too, whatever its age (its `at` places it).
+async function filledTradesSince(db, { mode, sinceSec, quoteDecimals }) {
+  const rows = await db.collection('trades').find({
+    mode, status: 'filled',
+    $or: [{ blockTime: { $gte: sinceSec, $lt: Infinity } }, ...UNTIMED],
+  }, { projection: { _id: 0, side: 1, status: 1, blockTime: 1, at: 1, price: 1, quoteRaw: 1, amountInRaw: 1, expectedOutRaw: 1 } }).toArray();
+  return rows.map((t) => {
+    const q = big(t.quoteRaw);
+    const quote = q > 0n ? toNum(q, quoteDecimals) : toNum(t.side === 'buy' ? big(t.amountInRaw) : big(t.expectedOutRaw), quoteDecimals);
+    return { side: t.side, status: t.status, blockTime: t.blockTime, at: t.at, price: t.price, quote };
+  });
+}
+
+module.exports = { filledTradesSince, insertTrade, insertTradeOnce, getTrade, hasPendingTrade, unbookedTrades, markBooked, hasUnbookedTrade, tradesPage, tradeStats };

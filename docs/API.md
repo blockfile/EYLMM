@@ -892,7 +892,7 @@ The runtime risk limits and how far an operator may move each one. They are publ
 | `maxWindowMoveBps` | our trades' summed impact over 60 min, plus this one, is above this |
 | `maxVolumeSharePct` | our share of the pool's 60 min volume, with this trade, is above this |
 | `maxNetBuyPct24h` | net buying over 24 h, plus this buy, is above this % of capital |
-| `oppositeSideGapSec` | the other side traded less than this many seconds ago (never under 600) |
+| `oppositeSideGapSec` | the other side traded less than this many seconds ago (never under the strategy's floor: 180 with `STRATEGY_MODE=candle`, 600 with `band`) |
 | `minTradeGapSec` | any trade happened less than this many seconds ago |
 | `maxTradesPerHour` | this many trades have happened in the last hour |
 | `maxDailyLossPct` | today's loss reaches this % of capital. It also pauses trading until 00:00 UTC. |

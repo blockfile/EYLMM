@@ -32,7 +32,14 @@ test('the minimal env gives every default of the shared config shape', () => {
   assert.deepEqual(c.engine, { refHalflifeMin: 30, edgeBps: 50, targetTokenPct: 50, minTradeQuote: '5', slippageBps: 50, deadlineSec: 60 });
   assert.deepEqual(c.limits, {
     maxTradePct: 5, maxTradeQuote: null, maxImpactBps: 100, maxWindowMoveBps: 300, maxVolumeSharePct: 20,
-    maxNetBuyPct24h: 20, oppositeSideGapSec: 600, minTradeGapSec: 60, maxTradesPerHour: 20, maxDailyLossPct: 5, maxDrawdownPct: 15,
+    maxNetBuyPct24h: 20, oppositeSideGapSec: 300, minTradeGapSec: 60, maxTradesPerHour: 20, maxDailyLossPct: 5, maxDrawdownPct: 15,
+  });
+  // The candle strategy is the base one: its settings, and its 3-minute floor under the gap.
+  assert.equal(c.strategyMode, 'candle');
+  assert.equal(c.minOppositeGapSec, 180);
+  assert.deepEqual(c.candle, {
+    dropBps: 50, riseBps: 50, dropCandles: 3, upCandles: 2, buySharePct: 50, sellSharePct: 25, maxTokenPct: 80, memoryMin: 60,
+    counterReactSec: 120, counterMinHits: 3, counterLookbackMin: 360, delayMaxSec: 20, sizeJitterPct: 25,
   });
   assert.deepEqual(c.ceilings, { maxTradePct: 10, maxImpactBps: 200, maxVolumeSharePct: 40, maxNetBuyPct24h: 40, maxDailyLossPct: 10, maxDrawdownPct: 25 });
   assert.deepEqual(c.intel, {
@@ -175,7 +182,7 @@ test('funding rules: splitter needs SPLITTER; live funding needs the cap, and th
   assert.equal(load({ LIVE_FUNDING_ALLOWED: 'true' }).live.fundingAllowed, true);
 });
 
-test('every limit must be at most its ceiling, and the opposite-side gap at least 600 s', () => {
+test('every limit must be at most its ceiling, and the opposite-side gap at least the floor of its strategy', () => {
   throwsFor({ MAX_TRADE_PCT: '11' }, /^ConfigError: MAX_TRADE_PCT: 11 is above its ceiling HARD_MAX_TRADE_PCT=10$/);
   throwsFor({ MAX_IMPACT_BPS: '201' }, /^ConfigError: MAX_IMPACT_BPS: 201 is above its ceiling HARD_MAX_IMPACT_BPS=200$/);
   throwsFor({ MAX_VOLUME_SHARE_PCT: '41' }, /^ConfigError: MAX_VOLUME_SHARE_PCT: .*HARD_MAX_VOLUME_SHARE_PCT=40$/);
@@ -184,7 +191,13 @@ test('every limit must be at most its ceiling, and the opposite-side gap at leas
   throwsFor({ MAX_DRAWDOWN_PCT: '26' }, /^ConfigError: MAX_DRAWDOWN_PCT: .*HARD_MAX_DRAWDOWN_PCT=25$/);
   throwsFor({ HARD_MAX_TRADE_PCT: '4' }, /^ConfigError: MAX_TRADE_PCT: 5 is above its ceiling HARD_MAX_TRADE_PCT=4$/);
   assert.equal(load({ MAX_TRADE_PCT: '12', HARD_MAX_TRADE_PCT: '15' }).limits.maxTradePct, 12);
-  throwsFor({ OPPOSITE_SIDE_GAP_SEC: '599' }, /^ConfigError: OPPOSITE_SIDE_GAP_SEC: must be at least 600, got 599$/);
+  // The gap's floor is the base strategy's: 3 minutes for the candle strategy, 10 for the band.
+  throwsFor({ OPPOSITE_SIDE_GAP_SEC: '179' }, /^ConfigError: OPPOSITE_SIDE_GAP_SEC: must be at least 180, got 179$/);
+  assert.equal(load({ OPPOSITE_SIDE_GAP_SEC: '180' }).limits.oppositeSideGapSec, 180);
+  throwsFor({ STRATEGY_MODE: 'band', OPPOSITE_SIDE_GAP_SEC: '599' }, /^ConfigError: OPPOSITE_SIDE_GAP_SEC: must be at least 600, got 599$/);
+  const band = load({ STRATEGY_MODE: 'band' });
+  assert.deepEqual([band.strategyMode, band.minOppositeGapSec, band.limits.oppositeSideGapSec], ['band', 600, 600]);
+  throwsFor({ STRATEGY_MODE: 'grid' }, /^ConfigError: STRATEGY_MODE: must be one of candle \| band, got "grid"$/);
 });
 
 test('the config is deep-frozen and its keys are not enumerable', () => {

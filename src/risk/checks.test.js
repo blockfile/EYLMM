@@ -366,3 +366,16 @@ test('frontrun_guard: the block message names the real cause (M3)', () => {
   assert.match(why({ support: { ...SUPPORT, frontrunPct: 0 } }), /frontrun setting missing/);
   assert.match(why({ sideMove60mBps: 500 }), /price move over 60 min would be 540\.04 bps > 160\.00/);
 });
+
+// The candle strategy's floor under the gap (config.minOppositeGapSec, carried by the context).
+test('opposite_side_gap: the context\'s floor replaces the 600 s one, and a limit under it cannot shorten it', () => {
+  ok(C.opposite_side_gap(riskCtx({ lastSellAt: ago(300), minOppositeGapSec: 180, limits: { oppositeSideGapSec: 300 } })), 'opposite_side_gap');
+  blocked(C.opposite_side_gap(riskCtx({ lastSellAt: ago(299), minOppositeGapSec: 180, limits: { oppositeSideGapSec: 300 } })), 'opposite_side_gap');
+  blocked(C.opposite_side_gap(riskCtx({ lastSellAt: ago(179), minOppositeGapSec: 180, limits: { oppositeSideGapSec: 1 } })), 'opposite_side_gap');
+  ok(C.opposite_side_gap(riskCtx({ lastSellAt: ago(180), minOppositeGapSec: 180, limits: { oppositeSideGapSec: 1 } })), 'opposite_side_gap');
+});
+test('opposite_side_gap: a floor that is not a whole number of seconds of at least 1 is the 600 s', () => {
+  for (const bad of [0, -5, 1.5, NaN, '180', null, undefined]) {
+    blocked(C.opposite_side_gap(riskCtx({ lastSellAt: ago(599), minOppositeGapSec: bad, limits: { oppositeSideGapSec: 1 } })), 'opposite_side_gap');
+  }
+});

@@ -8,6 +8,9 @@ const { SendError } = require('../send/sender');
 const { buildAllowlist, guardAllowlist } = require('../send/allowlist');
 const { resolvePool } = require('../market/pool');
 const { decideSignal } = require('../engine/signal');
+const { decideCandle } = require('../engine/candleSignal');
+const { ownTradesOf, counterTraders, buildCandles, jitterFor, MINUTE } = require('../engine/candles');
+const { filledTradesSince } = require('../db/trades');
 const { readSupport, supportOverlay, supportTable } = require('../engine/support');
 const { depthSizingOf } = require('../engine/depthSize');
 const { buildProposal } = require('../engine/propose');
@@ -82,6 +85,10 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   let lockLost = false;
   let loop = null;
   let wake = null;
+  // The candle strategy (candle strategy spec 5): on, and the secret this process draws for its
+  // jitter. Never stored and never logged: the delays and sizes cannot be worked out from outside.
+  const candleMode = config.strategyMode === 'candle';
+  const jitterSalt = crypto.randomBytes(32);
 
   // The parts of the agent kept in their own files: the strategy versions (strategyRuntime.js),
   // the writes its runtime limits make (limitEffects.js), the live trades it books
@@ -335,7 +342,31 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     return moved;
   }
 
-  // Step 12: propose, check, execute. A fill is booked and saved as it is recorded (recordStep12).
+  // The candle strategy's decision on this tick (candle strategy spec 3): our own filled trades of
+  // this mode (a paper trade is not on the chain), the traders who trade against them, the closed
+  // 1-minute candles of the tape, this minute's jitter, then decideCandle. → decideSignal's shape.
+  async function candleSignal({ state, mode, m, strategy, depthCap }) {
+    const c = config.candle;
+    const nowSec = m.read.blockTime;
+    const memorySec = Math.max(c.memoryMin, c.counterLookbackMin) * 60;
+    const rows = await filledTradesSince(db, { mode, sinceSec: nowSec - memorySec, quoteDecimals: poolInfo.quoteDecimals });
+    const ownTrades = ownTradesOf(rows, { quoteOf: (t) => t.quote, sinceSec: nowSec - memorySec });
+    const counters = counterTraders({
+      swaps: m.tape.swaps, ownTrades, nowSec, reactSec: c.counterReactSec, minHits: c.counterMinHits, lookbackSec: c.counterLookbackMin * 60, ourAddress: tradingAddress,
+    });
+    const candles = buildCandles({
+      points: m.tape.points, swaps: m.tape.swaps, ownTrades, nowSec, count: Math.max(c.dropCandles, c.upCandles), ourAddress: tradingAddress, counters,
+    });
+    return decideCandle({
+      candles, mid: m.read.mid, nowSec, ownTrades, jitter: jitterFor(Math.floor(nowSec / MINUTE), jitterSalt, { delayMaxSec: c.delayMaxSec, sizePct: c.sizeJitterPct }),
+      settings: c, capitalQuote: m.val.capitalQuote, tokenValueShare: m.val.tokenValueShare, effective: m.effective, engine: config.engine,
+      limits: runtimeLimitsOf(state), strategy: strategy.view, depthCap,
+    });
+  }
+
+  // Step 12: propose, check, execute. With STRATEGY_MODE=candle the decision is the candle
+  // strategy's (candleSignal), read with support mode's state table (trending_down buys at half
+  // size), and support mode's own overlay is not applied; everything after the decision is the same. A fill is booked and saved as it is recorded (recordStep12).
   // Every decision and trade it writes carries the strategy version it ran (stage 2 spec 3.2).
   // `depthCap` is depth sizing's cap for this tick (null while SIZE_TO_DEPTH is off). A decision
   // that applied one records it as depthCapQuote (depth sizing spec 6).
@@ -344,11 +375,11 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     let base = { mode, versionId: strategy.id, blockNumber: read.blockNumber, mid: read.mid, ref: ref ? ref.value : null, effective };
     // Support mode's overlay (support spec 4): null while it is off or not started, and then the
     // decision and the checks are today's. Its table goes to the `state` check as well.
-    const support = supportOverlay(readSupport(state.support), config);
-    const stateTable = support ? supportTable(strategy.view.table) : strategy.view.table;
+    const support = candleMode ? null : supportOverlay(readSupport(state.support), config);
+    const stateTable = support || candleMode ? supportTable(strategy.view.table) : strategy.view.table;
     let proposal;
     try {
-      const signal = decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits: runtimeLimitsOf(state), strategy: strategy.view, support, depthCap });
+      const signal = candleMode ? await candleSignal({ state, mode, m, strategy, depthCap }) : decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits: runtimeLimitsOf(state), strategy: strategy.view, support, depthCap });
       if (signal.depthCapQuote !== undefined) base = { ...base, depthCapQuote: signal.depthCapQuote };
       proposal = await buildProposal({ rpc: readRpc, poolInfo, poolRead: read, signal, balances, engine: config.engine });
     } catch (err) {
@@ -508,7 +539,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // A loss limit that step 12's checks set rolls back as well, before the shadow decides; then the
     // shadow (stage 2 spec 4.2), on paper, on this tick's read and effective state.
     if (canTrade) state = await rollbackIfDue({ nowMs });
-    if (m && !stopping) await shadowStep({ state, mode, nowMs, m, depthCap });
+    // The shadow replays the band strategy: it does not run beside the candle strategy.
+    if (m && !stopping && !candleMode) await shadowStep({ state, mode, nowMs, m, depthCap });
 
     // 13. With SIZE_TO_DEPTH on, what this tick's cap came from, for the status (depth sizing spec 6);
     // with it off the state gets nothing new.

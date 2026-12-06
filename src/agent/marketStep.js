@@ -310,7 +310,11 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     await patchState(db, { ref, ingestCursor: cursor, lastGoodReadAt: new Date(readAt) });
     // `probe`: the depth the rules read this tick, the amount it was taken at and whether it is
     // stale, for depth sizing's cap (tick.js, depth sizing spec 5.3).
-    return { read, readAt, balances, portfolio, val, effective, ref, snapshot, probe: { depth, probeQuote: depthProbeQuote, stale: depthStale } };
+    // `tape`: the day's price points and swaps, for the candle strategy's candles (tick.js).
+    return {
+      read, readAt, balances, portfolio, val, effective, ref, snapshot, probe: { depth, probeQuote: depthProbeQuote, stale: depthStale },
+      tape: { points: points.slice(), swaps },
+    };
   }
 
   return { setPool, seedHistory, market };

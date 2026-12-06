@@ -210,6 +210,13 @@ async function main() {
 
   const config = learnerConfig(process.env);
   const log = createLog({ name: 'learner', level: process.env.LOG_LEVEL || 'info' });
+  // The learner tunes the band strategy by replaying it: with the candle strategy it has nothing to
+  // learn from. It stays up (pm2 would restart an exit) and does nothing until it is stopped.
+  if (config.strategyMode === 'candle') {
+    log.warn('STRATEGY_MODE=candle: the learner tunes the band strategy only; idle until stopped (set STRATEGY_MODE=band to use it)');
+    await new Promise((resolve) => { process.on('SIGINT', resolve); process.on('SIGTERM', resolve); });
+    return;
+  }
   const { client, db } = await connect(config.mongoUri, config.mongoDb);
   try {
     await ensureIndexes(db);

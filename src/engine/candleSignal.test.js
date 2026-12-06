@@ -1,0 +1,156 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { decideCandle, trailingRun } = require('./candleSignal');
+const { STATE_TABLE } = require('./states');
+
+const SETTINGS = {
+  dropBps: 50, riseBps: 50, dropCandles: 3, upCandles: 2, buySharePct: 50, sellSharePct: 25, maxTokenPct: 80, memoryMin: 60,
+  counterReactSec: 120, counterMinHits: 3, counterLookbackMin: 360, delayMaxSec: 20, sizeJitterPct: 25,
+};
+const LIMITS = { maxTradePct: 5, maxTradeQuote: null };
+const ENGINE = { minTradeQuote: '1' };
+const NOW = 6000 + 30; // 30 s into minute 100
+const candle = (open, close, v = {}) => ({
+  minute: 0, open, close, high: Math.max(open, close), low: Math.min(open, close),
+  outBuy: 0, outSell: 0, counterBuy: 0, counterSell: 0, ourBuy: 0, ourSell: 0, ...v,
+});
+// Two red candles, 100 → 99 → 98, on 200 of outside selling against 40 of outside buying.
+const FALL = [candle(100, 100), candle(100, 99, { outSell: 120, outBuy: 40 }), candle(99, 98, { outSell: 80 })];
+// Two green candles, 100 → 101 → 102, the last on 80 of outside buying.
+const RISE = [candle(100, 100), candle(100, 101, { outBuy: 60 }), candle(101, 102, { outBuy: 80 })];
+const decide = (over = {}) => decideCandle({
+  candles: FALL, mid: 98, nowSec: NOW, ownTrades: [], jitter: { delaySec: 0, size: 1 }, settings: SETTINGS,
+  capitalQuote: 10_000, tokenValueShare: 0.5, effective: { state: 'calm' }, engine: ENGINE, limits: LIMITS,
+  strategy: { sizeScale: 1, table: STATE_TABLE }, ...over,
+});
+const waits = (r, reason) => { assert.equal(r.action, 'wait', r.reason); assert.equal(r.reason, reason); assert.equal(r.sizeQuote, 0); };
+
+test('trailingRun: the unbroken run at the end, one way only, capped, stopping at a gap', () => {
+  const [a, b, c] = [candle(3, 2), candle(2, 1), candle(1, 0.5)];
+  assert.deepEqual(trailingRun([candle(1, 2), a, b, c], true, 5), [a, b, c]);
+  assert.deepEqual(trailingRun([a, b, c], true, 2), [b, c]);
+  assert.deepEqual(trailingRun([a, null, c], true, 5), [c]);
+  assert.deepEqual(trailingRun([a, b, null], true, 5), []);
+  assert.deepEqual(trailingRun([a, b, c], false, 5), []);
+});
+
+test('a fall others made is bought: half of their net selling, in decideSignal\'s shape', () => {
+  const r = decide();
+  assert.equal(r.action, 'buy');
+  assert.equal(r.sizeQuote, 80, 'half of 200 sold less 40 bought');
+  assert.equal(r.state, 'calm');
+  assert.ok(Math.abs(r.d + 0.02) < 1e-12 && r.t === 0.005, 'd is the 2% fall, t the 0.5% a buy needs');
+  assert.match(r.reason, /^2 red candles fell 2\.00% on outside selling/);
+});
+
+test('a single red candle is enough, and a fall under the threshold waits', () => {
+  assert.equal(decide({ candles: [candle(100, 101), candle(101, 100, { outSell: 50 })], mid: 100 }).action, 'buy');
+  waits(decide({ candles: [candle(100, 99.7, { outSell: 50 })], mid: 99.7 }), 'no_move');
+  waits(decide({ candles: [candle(100, 100.2), candle(100.2, 100.3)], mid: 100.3 }), 'no_move');
+});
+
+test('no candle, a gap in the last minute, no price or no capital waits', () => {
+  waits(decide({ candles: [] }), 'no_candle');
+  waits(decide({ candles: [...FALL, null] }), 'no_candle');
+  waits(decide({ mid: NaN }), 'no_price');
+  waits(decide({ capitalQuote: 0 }), 'no_capital');
+});
+
+test('a fall our own sale made is not bought back', () => {
+  const ours = [candle(100, 100), candle(100, 98, { ourSell: 90, outSell: 30 })];
+  waits(decide({ candles: ours }), 'own_move');
+  assert.equal(decide({ candles: [candle(100, 100), candle(100, 98, { ourSell: 20, outSell: 30 })] }).action, 'buy', 'others sold more than we did');
+});
+
+test('counter-traders\' selling neither triggers nor sizes a buy', () => {
+  waits(decide({ candles: [candle(100, 98, { counterSell: 500 })] }), 'counter_traders_only');
+  waits(decide({ candles: [candle(100, 98)] }), 'no_outside_selling');
+  waits(decide({ candles: [candle(100, 98, { outSell: 30, outBuy: 30, counterSell: 500 })] }), 'counter_traders_only');
+  assert.equal(decide({ candles: [candle(100, 98, { outSell: 60, counterSell: 500 })] }).sizeQuote, 30, 'sized on the others only');
+});
+
+test('never a buy above the average price of our own recent sells; an older sell is forgotten', () => {
+  const sold = (time, price) => ({ side: 'sell', time, quote: 50, price });
+  waits(decide({ ownTrades: [sold(NOW - 600, 97)] }), 'above_last_sell');
+  assert.equal(decide({ ownTrades: [sold(NOW - 600, 98.5)] }).action, 'buy');
+  assert.equal(decide({ ownTrades: [sold(NOW - 3601, 97)] }).action, 'buy', 'outside CANDLE_MEMORY_MIN');
+});
+
+test('a buy waits once the price is back above the fall\'s start, or the inventory is full', () => {
+  waits(decide({ mid: 100.5 }), 'recovered');
+  waits(decide({ tokenValueShare: 0.8 }), 'inventory_full');
+  assert.equal(decide({ tokenValueShare: 0.79 }).action, 'buy');
+});
+
+test('a rise on others\' buying is clipped: a quarter of their net buying in the last candle', () => {
+  const r = decide({ candles: RISE, mid: 102 });
+  assert.equal(r.action, 'sell');
+  assert.equal(r.sizeQuote, 20, 'a quarter of 80');
+  assert.ok(Math.abs(r.d - 0.02) < 1e-12 && r.t === 0.005);
+  assert.match(r.reason, /^2 green candles rose 2\.00% on outside buying/);
+});
+
+test('a sell needs every one of the last CANDLE_UP_CANDLES candles green', () => {
+  waits(decide({ candles: [candle(100, 99.9), candle(99.9, 102, { outBuy: 80 })], mid: 102 }), 'no_move');
+  assert.equal(decide({ candles: [candle(100, 99.9), candle(99.9, 102, { outBuy: 80 })], mid: 102, settings: { ...SETTINGS, upCandles: 1 } }).action, 'sell');
+});
+
+test('a rise our own buy made, or one only counter-traders bought, is not sold into', () => {
+  waits(decide({ candles: [candle(100, 101, { ourBuy: 70 }), candle(101, 102, { outBuy: 60 })], mid: 102 }), 'own_move');
+  waits(decide({ candles: [candle(100, 101, { outBuy: 5 }), candle(101, 102, { counterBuy: 300 })], mid: 102 }), 'counter_traders_only');
+  waits(decide({ candles: [candle(100, 101, { outBuy: 5 }), candle(101, 102)], mid: 102 }), 'no_outside_buying');
+  waits(decide({ candles: [candle(100, 101, { outBuy: 90 }), candle(101, 102, { outBuy: 40, outSell: 40 })], mid: 102 }), 'no_outside_buying');
+});
+
+test('never a sell under the average price of our own recent buys, nor while the price gives the candle back, nor with no token', () => {
+  const bought = (price) => [{ side: 'buy', time: NOW - 600, quote: 50, price }];
+  waits(decide({ candles: RISE, mid: 102, ownTrades: bought(103) }), 'below_last_buy');
+  assert.equal(decide({ candles: RISE, mid: 102, ownTrades: bought(101.5) }).action, 'sell');
+  waits(decide({ candles: RISE, mid: 100.9 }), 'reversing');
+  waits(decide({ candles: RISE, mid: 102, tokenValueShare: 0 }), 'no_tokens');
+});
+
+test('one trade a candle, and none before the minute\'s delay has passed', () => {
+  waits(decide({ ownTrades: [{ side: 'buy', time: 6005, quote: 5, price: 90 }] }), 'traded_this_candle');
+  assert.equal(decide({ ownTrades: [{ side: 'buy', time: 5999, quote: 5, price: 90 }] }).action, 'buy');
+  waits(decide({ jitter: { delaySec: 31, size: 1 } }), 'jitter_delay');
+  assert.equal(decide({ jitter: { delaySec: 30, size: 1 } }).action, 'buy');
+});
+
+test('the size is capped by the limits, shrunk by the state row, Claude, the version and the jitter, never grown', () => {
+  assert.equal(decide({ capitalQuote: 1000 }).sizeQuote, 50, 'MAX_TRADE_PCT of the capital');
+  assert.equal(decide({ limits: { maxTradePct: 5, maxTradeQuote: 30 } }).sizeQuote, 30);
+  assert.equal(decide({ effective: { state: 'volatile' } }).sizeQuote, 40, 'the volatile row halves it');
+  assert.equal(decide({ strategy: { sizeScale: 0.5, table: STATE_TABLE } }).sizeQuote, 40);
+  assert.equal(decide({ strategy: { sizeScale: 7, table: STATE_TABLE } }).sizeQuote, 80, 'a scale above 1 is 1');
+  assert.equal(decide({ jitter: { delaySec: 0, size: 0.75 } }).sizeQuote, 60);
+  assert.equal(decide({ jitter: { delaySec: 0, size: 1.5 } }).sizeQuote, 80, 'a jitter above 1 is 1');
+  assert.equal(decide({ effective: { state: 'calm', suggest: { size_mult: 0.5 } } }).sizeQuote, 40);
+  waits(decide({ candles: [candle(100, 98, { outSell: 1 })] }), 'below_min_trade');
+});
+
+test('trending_down buys at half size (holding a falling chart is the point); manipulated and unknown never trade', () => {
+  const r = decide({ effective: { state: 'trending_down' } });
+  assert.deepEqual([r.action, r.sizeQuote], ['buy', 40]);
+  waits(decide({ effective: { state: 'manipulated' } }), 'state_manipulated');
+  waits(decide({ effective: { state: 'unknown' } }), 'state_unknown');
+  waits(decide({ effective: null }), 'state_unknown');
+  waits(decide({ strategy: { sizeScale: 1, table: 'broken' } }), 'state_calm');
+});
+
+test('Claude\'s allow_buys and allow_sells are honoured', () => {
+  waits(decide({ effective: { state: 'calm', suggest: { allow_buys: false } } }), 'buys_off');
+  waits(decide({ candles: RISE, mid: 102, effective: { state: 'calm', suggest: { allow_sells: false } } }), 'sells_off');
+});
+
+test('depth sizing caps the trade on its side, and fails closed without a usable cap', () => {
+  const capped = decide({ depthCap: { buy: 25, sell: 900 } });
+  assert.deepEqual([capped.action, capped.sizeQuote, capped.depthCapQuote], ['buy', 25, 25]);
+  waits(decide({ depthCap: { buy: null, sell: 900 } }), 'no_depth');
+  waits(decide({ depthCap: 'x' }), 'no_depth');
+  const thin = decide({ depthCap: { buy: 0.5, sell: 900 } });
+  waits(thin, 'pool_too_thin');
+  assert.equal(thin.depthCapQuote, 0.5);
+  assert.equal(decide({ candles: RISE, mid: 102, depthCap: { buy: null, sell: 8 } }).sizeQuote, 8);
+});

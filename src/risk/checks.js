@@ -13,7 +13,11 @@ const ORDER = Object.freeze([
 const AFTER_WINDOW_MOVE = ORDER.indexOf('window_move') + 1;
 const SUPPORT_ORDER = Object.freeze([...ORDER.slice(0, AFTER_WINDOW_MOVE), 'frontrun_guard', ...ORDER.slice(AFTER_WINDOW_MOVE)]);
 const STALE_MS = 30000;
-const MIN_OPPOSITE_GAP_SEC = 600; // spec 5.2 and 7: never below 10 minutes, whatever the limits say
+// Spec 5.2 and 7: never below 10 minutes, whatever the limits say. The candle strategy runs on its
+// own floor (config.minOppositeGapSec, 180 s), which the context then carries as minOppositeGapSec;
+// anything but a whole number of seconds of at least 1 there is the 10 minutes.
+const MIN_OPPOSITE_GAP_SEC = 600;
+const gapFloor = (ctx) => (Number.isInteger(ctx.minOppositeGapSec) && ctx.minOppositeGapSec >= 1 ? ctx.minOppositeGapSec : MIN_OPPOSITE_GAP_SEC);
 
 const pass = (code, detail = 'ok') => ({ ok: true, code, detail });
 const fail = (code, detail, effect) => (effect ? { ok: false, code, detail, effect } : { ok: false, code, detail });
@@ -102,7 +106,7 @@ function gapCheck(code, ctx, last, minSec, what) {
 
 function opposite_side_gap(ctx) {
   const limit = num(ctx.limits.oppositeSideGapSec);
-  const minSec = Math.max(MIN_OPPOSITE_GAP_SEC, Number.isFinite(limit) ? limit : 0);
+  const minSec = Math.max(gapFloor(ctx), Number.isFinite(limit) ? limit : 0);
   const isBuy = ctx.proposal.action === 'buy';
   return gapCheck('opposite_side_gap', ctx, isBuy ? ctx.lastSellAt : ctx.lastBuyAt, minSec, isBuy ? 'last sell' : 'last buy');
 }
