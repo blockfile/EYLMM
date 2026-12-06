@@ -12,6 +12,7 @@ const { decideCandle } = require('../engine/candleSignal');
 const { ownTradesOf, counterTraders, buildCandles, jitterFor, MINUTE } = require('../engine/candles');
 const { filledTradesSince } = require('../db/trades');
 const { quietPlan, lastActivityOf, decideQuiet, REASON: QUIET_REASON } = require('../engine/quietBuy');
+const { unwindPlan, lastBuyOf, decideUnwind } = require('../engine/unwind');
 const { readSupport, supportOverlay, supportTable } = require('../engine/support');
 const { depthSizingOf } = require('../engine/depthSize');
 const { buildProposal } = require('../engine/propose');
@@ -363,10 +364,18 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       settings: c, capitalQuote: m.val.capitalQuote, tokenValueShare: m.val.tokenValueShare, effective: m.effective, engine: config.engine,
       limits: runtimeLimitsOf(state), strategy: strategy.view, depthCap,
     });
-    // Quiet-period buys (quietBuy.js): only when the candles show no move, and nobody has traded
-    // for this trade-free stretch's drawn wait. The 24 h spend is read only once that wait is over.
-    if (!config.quiet.enabled || signal.action !== 'wait' || signal.reason !== 'no_move') return signal;
+    // Quiet-period buys (quietBuy.js) and the inventory unwind (unwind.js), at most one of them on:
+    // only when the candles show no move, and nobody has traded for the drawn wait.
+    if (signal.action !== 'wait' || signal.reason !== 'no_move') return signal;
+    if (!config.quiet.enabled && !(config.unwind && config.unwind.enabled)) return signal;
     const lastActivitySec = lastActivityOf({ swaps: m.tape.swaps, ownTrades, fallbackSec: m.tape.points.length ? m.tape.points[0].blockTime : nowSec });
+    if (config.unwind && config.unwind.enabled) {
+      const unwind = decideUnwind({
+        settings: config.unwind, nowSec, lastActivitySec, lastBuySec: lastBuyOf(ownTrades), plan: unwindPlan(lastActivitySec, jitterSalt, config.unwind), mid: m.read.mid,
+        capitalQuote: m.val.capitalQuote, tokenValueShare: m.val.tokenValueShare, effective: m.effective, engine: config.engine, limits: runtimeLimitsOf(state), depthCap,
+      });
+      return unwind || signal;
+    }
     const plan = quietPlan(lastActivitySec, jitterSalt, config.quiet);
     if (!(nowSec - lastActivitySec >= plan.waitSec)) return signal;
     const quiet = decideQuiet({

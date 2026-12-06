@@ -99,3 +99,23 @@ test('candle mode: without QUIET_BUYS a quiet pool is left alone', async () => {
   await run(a, 600);
   assert.equal((await trades()).length, 0);
 });
+
+test('candle mode: UNWIND sells a pile bit by bit in a quiet pool, never buys, and stops at its floor', async () => {
+  // 1000 of quote and 1,000,000 tokens at 0.001: half the wallet in token.
+  const a = await agentFor({ env: { ...CANDLE, UNWIND: 'true', UNWIND_MIN_SEC: '60', UNWIND_MAX_SEC: '60', UNWIND_SLICE_MIN_PCT: '10', UNWIND_SLICE_MAX_PCT: '10', UNWIND_STOP_TOKEN_PCT: '30', PAPER_START_TOKEN: '1000000' } });
+  await lock(a);
+  await run(a, 1200);
+  const rows = await trades();
+  assert.ok(rows.length >= 2, `sold in slices, got ${rows.length}`);
+  for (const t of rows) assert.deepEqual([t.mode, t.side, t.status], ['paper', 'sell', 'filled']);
+  const sold = await db.collection('decisions').find({ outcome: 'paper_filled' }).sort({ id: 1 }).toArray();
+  for (const d of sold) assert.match(d.proposal.reason, /^inventory unwind: 10\.0% of the token held, no recent buy$/);
+  assert.ok(sold[0].proposal.amountInQuote > sold[1].proposal.amountInQuote, 'each slice is a share of what is left');
+  const row = await db.collection('portfolio').findOne({ _id: 'paper' });
+  const tokenValue = (Number(BigInt(row.tokenRaw) / 10n ** 12n) / 1e6) * 0.001;
+  const quote = Number(BigInt(row.quoteRaw) / 10n ** 12n) / 1e6;
+  assert.ok(tokenValue / (tokenValue + quote) >= 0.3 - 0.005, `stopped at the floor: ${tokenValue / (tokenValue + quote)}`);
+  const last = await lastDecision();
+  assert.deepEqual([last.outcome, last.proposal.reason], ['wait', 'no_move'], 'done: quiet, not a wait for a trade too small');
+  assert.equal(a.sends.length, 0);
+});
