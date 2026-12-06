@@ -373,7 +373,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     let unwind = null;
     if (config.unwind && config.unwind.enabled) {
       unwind = decideUnwind({
-        settings: config.unwind, nowSec, lastActivitySec, lastBuySec: lastBuyOf(ownTrades), plan: unwindPlan(lastActivitySec, jitterSalt, config.unwind), mid: m.read.mid,
+        settings: config.unwind, nowSec, lastActivitySec, lastBuySec: lastBuyOf(ownTrades), ownTrades, plan: unwindPlan(lastActivitySec, jitterSalt, config.unwind), mid: m.read.mid,
         capitalQuote: m.val.capitalQuote, tokenValueShare: m.val.tokenValueShare, effective: m.effective, engine: config.engine, limits: runtimeLimitsOf(state), depthCap,
       });
       if (unwind && unwind.action !== 'wait') return unwind;
