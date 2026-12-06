@@ -123,7 +123,10 @@ function decideCandle({ candles, mid, nowSec, ownTrades = [], jitter, settings, 
   const withCap = (r) => (capQuote === null ? r : { ...r, depthCapQuote: capQuote });
   const sizeScale = Math.min(1, Math.max(0, strategy ? strategy.sizeScale : 1));
   const shrink = Math.min(1, Math.max(0, jitter.size));
-  const sizeQuote = Math.min(maxTrade, flow) * row.sizeMult * suggest.size_mult * sizeScale * shrink;
+  // CANDLE_BUY_FULL_SIZE: a dip-buy is not shrunk by the state row (volatile, thin, trending_*), so a
+  // big dump gets a buy the chart shows. A row of 0 already returned above; sells keep the row.
+  const stateMult = action === 'buy' && settings.buyFullSize === true ? 1 : row.sizeMult;
+  const sizeQuote = Math.min(maxTrade, flow) * stateMult * suggest.size_mult * sizeScale * shrink;
   if (!(sizeQuote >= Number(engine.minTradeQuote))) return withCap(no('below_min_trade'));
 
   const n = action === 'buy' ? reds.length : greens.length;

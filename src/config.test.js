@@ -40,7 +40,7 @@ test('the minimal env gives every default of the shared config shape', () => {
   assert.deepEqual(c.candle, {
     dropBps: 50, riseBps: 50, dropCandles: 3, upCandles: 2, buySharePct: 50, sellSharePct: 25, maxTokenPct: 80, memoryMin: 60,
     counterReactSec: 120, counterMinHits: 3, counterLookbackMin: 360, delayMaxSec: 20, sizeJitterPct: 25,
-    sellBelowBuy: false, heavyTokenPct: 100, heavySellSharePct: 25,
+    sellBelowBuy: false, heavyTokenPct: 100, heavySellSharePct: 25, buyFullSize: false,
   });
   assert.deepEqual(c.ceilings, { maxTradePct: 10, maxImpactBps: 200, maxVolumeSharePct: 40, maxNetBuyPct24h: 40, maxDailyLossPct: 10, maxDrawdownPct: 25 });
   assert.deepEqual(c.intel, {

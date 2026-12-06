@@ -374,6 +374,9 @@ function loadConfig(env = {}) {
       // the last candle's real buying (never less than CANDLE_SELL_SHARE_PCT). 100: off.
       heavyTokenPct: r.num('CANDLE_HEAVY_TOKEN_PCT', 100, PCT),
       heavySellSharePct: r.num('CANDLE_HEAVY_SELL_SHARE_PCT', 25, PCT),
+      // true: a dip-buy keeps its full size in volatile, thin and trending states (the row no longer
+      // halves it); the limits, depth sizing and jitter still cap it. Sells keep the row.
+      buyFullSize: r.bool('CANDLE_BUY_FULL_SIZE', false),
     },
     // Quiet-period buys (src/engine/quietBuy.js), candle mode only: off unless QUIET_BUYS=true.
     quiet: {

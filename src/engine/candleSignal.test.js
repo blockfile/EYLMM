@@ -177,3 +177,24 @@ test('heavy inventory: at CANDLE_HEAVY_TOKEN_PCT or more in token, the sell take
   waits(decide({ candles: [candle(100, 101), candle(101, 102)], mid: 102, tokenValueShare: 0.9, settings: heavy }), 'no_outside_buying');
   assert.equal(decide({ tokenValueShare: 0.5, settings: heavy }).sizeQuote, 80, 'a buy is unchanged');
 });
+
+// CANDLE_BUY_FULL_SIZE (2026-12-06): a dip-buy is not halved by the state row, so a big dump gets a
+// buy big enough to see on the chart. Sells keep the row; manipulated and unknown still never trade.
+test('CANDLE_BUY_FULL_SIZE: a buy keeps its full size in volatile, thin, trending_down and trending_up', () => {
+  const full = { ...SETTINGS, buyFullSize: true };
+  for (const state of ['volatile', 'thin', 'trending_down', 'trending_up', 'calm']) {
+    const r = decide({ effective: { state }, settings: full });
+    assert.deepEqual([r.action, r.sizeQuote], ['buy', 80], state);
+  }
+  assert.equal(decide({ effective: { state: 'volatile' } }).sizeQuote, 40, 'off: the row halves it as before');
+  assert.equal(decide({ effective: { state: 'volatile' }, settings: full, capitalQuote: 1000 }).sizeQuote, 50, 'the limits still cap it');
+  assert.equal(decide({ effective: { state: 'volatile' }, settings: full, jitter: { delaySec: 0, size: 0.75 } }).sizeQuote, 60, 'and the jitter still shrinks it');
+  assert.equal(decide({ effective: { state: 'volatile' }, settings: full, depthCap: { buy: 25, sell: 900 } }).sizeQuote, 25, 'and the depth cap');
+});
+
+test('CANDLE_BUY_FULL_SIZE: a sell still takes the row, and manipulated and unknown still never trade', () => {
+  const full = { ...SETTINGS, buyFullSize: true };
+  assert.equal(decide({ candles: RISE, mid: 102, effective: { state: 'volatile' }, settings: full }).sizeQuote, 10, 'half of the 20');
+  waits(decide({ effective: { state: 'manipulated' }, settings: full }), 'state_manipulated');
+  waits(decide({ effective: { state: 'unknown' }, settings: full }), 'state_unknown');
+});
