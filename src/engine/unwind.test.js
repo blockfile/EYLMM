@@ -40,6 +40,11 @@ test('a quiet pool with an old enough pile sells a slice of the token held', () 
   assert.equal(decide({ lastBuySec: null }).reason, 'inventory unwind: 4.0% of the token held, no recent buy');
 });
 
+test('after an unwind sell, the next eligible decision buys back half its quote', () => {
+  const r = decide({ ownTrades: [{ side: 'sell', time: NOW - 200, quote: 40, reason: 'inventory unwind: 4.0% of the token held, no buy for 16 min' }] });
+  assert.deepEqual([r.action, r.sizeQuote, r.reason], ['buy', 20, 'inventory unwind: buy back 50% of last unwind']);
+});
+
 test('nothing to unwind: switched off, not quiet long enough, a recent buy of ours, or the token at the stop', () => {
   assert.equal(decide({ settings: { ...SETTINGS, enabled: false } }), null);
   assert.equal(decide({ settings: null }), null);

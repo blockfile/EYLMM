@@ -20,7 +20,7 @@ function ownTradesOf(rows, { quoteOf, sinceSec = -Infinity } = {}) {
     const time = finite(t.blockTime) && t.blockTime > 0 ? t.blockTime : t.at instanceof Date ? t.at.getTime() / 1000 : NaN;
     if (!finite(time) || time < sinceSec) continue;
     const quote = quoteOf ? quoteOf(t) : NaN;
-    out.push({ side: t.side, time, quote: finite(quote) && quote > 0 ? quote : null, price: finite(t.price) && t.price > 0 ? t.price : null });
+    out.push({ side: t.side, time, quote: finite(quote) && quote > 0 ? quote : null, price: finite(t.price) && t.price > 0 ? t.price : null, ...(t.reason ? { reason: t.reason } : {}) });
   }
   return out.sort((a, b) => a.time - b.time);
 }

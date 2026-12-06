@@ -352,6 +352,18 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     const nowSec = m.read.blockTime;
     const memorySec = Math.max(c.memoryMin, c.counterLookbackMin) * 60;
     const rows = await filledTradesSince(db, { mode, sinceSec: nowSec - memorySec, quoteDecimals: poolInfo.quoteDecimals });
+    const decisionIds = rows.map((t) => t.decisionId).filter((id) => Number.isSafeInteger(id));
+    if (decisionIds.length) {
+      const decisions = await db.collection('decisions').find(
+        { id: { $in: decisionIds } },
+        { projection: { _id: 0, id: 1, 'proposal.reason': 1 } },
+      ).toArray();
+      const reasons = new Map(decisions.map((d) => [d.id, d.proposal && d.proposal.reason]));
+      for (const row of rows) {
+        const reason = reasons.get(row.decisionId);
+        if (reason) row.reason = reason;
+      }
+    }
     const ownTrades = ownTradesOf(rows, { quoteOf: (t) => t.quote, sinceSec: nowSec - memorySec });
     const counters = counterTraders({
       swaps: m.tape.swaps, ownTrades, nowSec, reactSec: c.counterReactSec, minHits: c.counterMinHits, lookbackSec: c.counterLookbackMin * 60, ourAddress: tradingAddress,
