@@ -76,6 +76,8 @@ function decideCandle({ candles, mid, nowSec, ownTrades = [], jitter, settings, 
 
   const since = nowSec - settings.memoryMin * 60;
   let flow; // others' net flow that sizes the trade, in quote
+  let heavy = false;
+  let sellPct = settings.sellSharePct;
   if (action === 'buy') {
     const run = reds;
     const outSell = sum(run, (c) => c.outSell);
@@ -96,9 +98,15 @@ function decideCandle({ candles, mid, nowSec, ownTrades = [], jitter, settings, 
     if (!(lastNet > 0)) return no(last.counterBuy > 0 ? 'counter_traders_only' : 'no_outside_buying');
     if (mid < last.open) return no('reversing');
     if (!(tokenValueShare > 0)) return no('no_tokens');
-    const boughtAt = ownVwap(ownTrades, 'buy', since);
-    if (boughtAt !== null && mid < boughtAt) return no('below_last_buy');
-    flow = lastNet * (settings.sellSharePct / 100);
+    // CANDLE_SELL_BELOW_BUY: the operator lets a sell into real buying go under our recent buys.
+    if (!settings.sellBelowBuy) {
+      const boughtAt = ownVwap(ownTrades, 'buy', since);
+      if (boughtAt !== null && mid < boughtAt) return no('below_last_buy');
+    }
+    // A heavy inventory takes a bigger share of the real buying, to free quote for the next dip.
+    heavy = Number.isFinite(settings.heavyTokenPct) && settings.heavyTokenPct < 100 && tokenValueShare >= settings.heavyTokenPct / 100;
+    sellPct = heavy ? Math.max(settings.sellSharePct, settings.heavySellSharePct) : settings.sellSharePct;
+    flow = lastNet * (sellPct / 100);
   }
 
   // The largest trade, as the band strategy caps it (signal.js): the limits, then depth sizing.
@@ -121,7 +129,7 @@ function decideCandle({ candles, mid, nowSec, ownTrades = [], jitter, settings, 
   const n = action === 'buy' ? reds.length : greens.length;
   const reason = action === 'buy'
     ? `${n} red candle${n > 1 ? 's' : ''} fell ${pct(drop)} on outside selling: buying ${settings.buySharePct}% of it`
-    : `${n} green candle${n > 1 ? 's' : ''} rose ${pct(rise)} on outside buying: selling ${settings.sellSharePct}% of the last candle's`;
+    : `${n} green candle${n > 1 ? 's' : ''} rose ${pct(rise)} on outside buying: selling ${sellPct}% of the last candle's${heavy ? ' (inventory heavy)' : ''}`;
   return withCap({ action, reason, d, t, sizeQuote, state });
 }
 

@@ -156,3 +156,24 @@ test('depth sizing caps the trade on its side, and fails closed without a usable
   assert.equal(thin.depthCapQuote, 0.5);
   assert.equal(decide({ candles: RISE, mid: 102, depthCap: { buy: null, sell: 8 } }).sizeQuote, 8);
 });
+
+// CANDLE_SELL_BELOW_BUY, CANDLE_HEAVY_TOKEN_PCT, CANDLE_HEAVY_SELL_SHARE_PCT (2026-12-06): while the
+// wallet holds a lot of token, sell a bigger share of real buying, and below our recent buy price.
+test('CANDLE_SELL_BELOW_BUY: a sell into real buying no longer waits for the price to pass our recent buys', () => {
+  const bought = [{ side: 'buy', time: NOW - 600, quote: 50, price: 103 }];
+  waits(decide({ candles: RISE, mid: 102, ownTrades: bought }), 'below_last_buy');
+  const r = decide({ candles: RISE, mid: 102, ownTrades: bought, settings: { ...SETTINGS, sellBelowBuy: true } });
+  assert.deepEqual([r.action, r.sizeQuote], ['sell', 20]);
+  waits(decide({ candles: [candle(100, 101, { outBuy: 5 }), candle(101, 102)], mid: 102, settings: { ...SETTINGS, sellBelowBuy: true } }), 'no_outside_buying');
+});
+
+test('heavy inventory: at CANDLE_HEAVY_TOKEN_PCT or more in token, the sell takes the heavy share of real buying', () => {
+  const heavy = { ...SETTINGS, heavyTokenPct: 30, heavySellSharePct: 80 };
+  const r = decide({ candles: RISE, mid: 102, tokenValueShare: 0.3, settings: heavy });
+  assert.deepEqual([r.action, r.sizeQuote], ['sell', 64], '80% of the 80 bought');
+  assert.match(r.reason, /selling 80% of the last candle's \(inventory heavy\)$/);
+  assert.equal(decide({ candles: RISE, mid: 102, tokenValueShare: 0.29, settings: heavy }).sizeQuote, 20, 'under it: the usual 25%');
+  assert.equal(decide({ candles: RISE, mid: 102, tokenValueShare: 0.5, settings: { ...heavy, heavySellSharePct: 10 } }).sizeQuote, 20, 'never smaller than the usual share');
+  waits(decide({ candles: [candle(100, 101), candle(101, 102)], mid: 102, tokenValueShare: 0.9, settings: heavy }), 'no_outside_buying');
+  assert.equal(decide({ tokenValueShare: 0.5, settings: heavy }).sizeQuote, 80, 'a buy is unchanged');
+});

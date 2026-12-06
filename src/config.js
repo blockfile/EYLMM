@@ -368,6 +368,12 @@ function loadConfig(env = {}) {
       counterLookbackMin: r.num('CANDLE_COUNTER_LOOKBACK_MIN', 360, INT(1, 1440)),
       delayMaxSec: r.num('CANDLE_DELAY_MAX_SEC', 20, INT(0, 50)),
       sizeJitterPct: r.num('CANDLE_SIZE_JITTER_PCT', 25, { min: 0, max: 90 }),
+      // Sells are into real buying only. true: also below the average price of our recent buys.
+      sellBelowBuy: r.bool('CANDLE_SELL_BELOW_BUY', false),
+      // With this share of the wallet or more in token, a sell takes CANDLE_HEAVY_SELL_SHARE_PCT of
+      // the last candle's real buying (never less than CANDLE_SELL_SHARE_PCT). 100: off.
+      heavyTokenPct: r.num('CANDLE_HEAVY_TOKEN_PCT', 100, PCT),
+      heavySellSharePct: r.num('CANDLE_HEAVY_SELL_SHARE_PCT', 25, PCT),
     },
     // Quiet-period buys (src/engine/quietBuy.js), candle mode only: off unless QUIET_BUYS=true.
     quiet: {
@@ -377,6 +383,16 @@ function loadConfig(env = {}) {
       sizeMinQuote: r.num('QUIET_SIZE_MIN_QUOTE', 0.005, { gt: 0 }),
       sizeMaxQuote: r.num('QUIET_SIZE_MAX_QUOTE', 0.01, { gt: 0 }),
       dailyBudgetQuote: r.num('QUIET_DAILY_BUDGET_QUOTE', 2, { gt: 0 }),
+    },
+    // Inventory unwind (src/engine/unwind.js), candle mode only: off unless UNWIND=true.
+    unwind: {
+      enabled: r.bool('UNWIND', false),
+      afterMin: r.num('UNWIND_AFTER_MIN', 15, INT(1, 1440)),
+      stopTokenPct: r.num('UNWIND_STOP_TOKEN_PCT', 20, { min: 0, max: 100 }),
+      minSec: r.num('UNWIND_MIN_SEC', 60, INT(30, 3600)),
+      maxSec: r.num('UNWIND_MAX_SEC', 180, INT(30, 3600)),
+      sliceMinPct: r.num('UNWIND_SLICE_MIN_PCT', 2, PCT),
+      sliceMaxPct: r.num('UNWIND_SLICE_MAX_PCT', 5, PCT),
     },
     intel: {
       model: r.str('INTEL_MODEL', 'claude-opus-5-5'),
@@ -437,6 +453,9 @@ function loadConfig(env = {}) {
       receiptTimeoutMs: r.num('RECEIPT_TIMEOUT_MS', 180_000, INT(1000)),
     },
   };
+  // The agent must not buy and sell in the same pool nobody else trades: quiet buys and the unwind
+  // are both made while the pool is quiet, so at most one of them may be on.
+  if (config.quiet.enabled && config.unwind.enabled) fail('UNWIND', 'cannot be true together with QUIET_BUYS=true: switch one of them off');
   // Keys never show in JSON.stringify, Object.keys or a spread of the config.
   Object.defineProperty(config, 'keys', { value: keys, enumerable: false });
   return deepFreeze(config);
