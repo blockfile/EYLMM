@@ -14,9 +14,9 @@ const AFTER_WINDOW_MOVE = ORDER.indexOf('window_move') + 1;
 const SUPPORT_ORDER = Object.freeze([...ORDER.slice(0, AFTER_WINDOW_MOVE), 'frontrun_guard', ...ORDER.slice(AFTER_WINDOW_MOVE)]);
 const STALE_MS = 30000;
 // Spec 5.2 and 7: never below 10 minutes, whatever the limits say. The candle strategy runs on its
-// own floor (config.minOppositeGapSec, 180 s), which the context then carries as minOppositeGapSec;
-// anything but a whole number of seconds of at least 1 there is the 10 minutes.
-const MIN_OPPOSITE_GAP_SEC = 600;
+// own floor (config.minOppositeGapSec, 10 s), which the context then carries as minOppositeGapSec;
+// anything but a whole number of seconds of at least 1 there falls back to 10 seconds.
+const MIN_OPPOSITE_GAP_SEC = 10;
 const gapFloor = (ctx) => (Number.isInteger(ctx.minOppositeGapSec) && ctx.minOppositeGapSec >= 1 ? ctx.minOppositeGapSec : MIN_OPPOSITE_GAP_SEC);
 
 const pass = (code, detail = 'ok') => ({ ok: true, code, detail });

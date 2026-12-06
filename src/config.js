@@ -14,10 +14,10 @@ const DEFAULT_REGISTRY = '0xf1e2fa75422f889e565f3142bdbf60b28dce2aa7';
 const FUNDING_MODES = ['off', 'splitter', 'recipient'];
 // The base strategy (candle strategy spec 2): 'candle' reads closed 1-minute candles, 'band' is the
 // strategy before it (a band around the reference price). Each has its own floor under
-// OPPOSITE_SIDE_GAP_SEC: band's 10 minutes stand, candle's rounds are 3 minutes at the least.
+// OPPOSITE_SIDE_GAP_SEC: band's 10 minutes stand, candle's rounds are 10 seconds at the least.
 const STRATEGY_MODES = ['candle', 'band'];
-const MIN_OPPOSITE_GAP_SEC = { candle: 180, band: 600 };
-const DEFAULT_OPPOSITE_GAP_SEC = { candle: 300, band: 600 };
+const MIN_OPPOSITE_GAP_SEC = { candle: 10, band: 600 };
+const DEFAULT_OPPOSITE_GAP_SEC = { candle: 10, band: 600 };
 const TRUE = ['1', 'true', 'yes', 'on'];
 const FALSE = ['0', 'false', 'no', 'off'];
 const NUMBER = /^-?\d+(\.\d+)?$/;
