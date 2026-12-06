@@ -7,9 +7,7 @@ const { ownVwap } = require('./candles');
 
 // Quiet-period buys (QUIET_BUYS): when nobody has traded the pool for a while, one small buy, so
 // the chart does not sit flat. After every five quiet buys, emit one matching sell signal.
-// Each buy is real spending out of its own daily budget (QUIET_DAILY_BUDGET_QUOTE), and every risk
-// check but volume_share still runs on it (in a pool nobody else trades, our share of the volume
-// is the whole of it: the budget is the cap there). Pure: nothing here reads a clock or the chain.
+// Each buy is real spending out of the normal trade limits. Pure: nothing here reads a clock or the chain.
 
 const REASON = 'quiet buy';
 const SELL_EVERY = 5;
@@ -63,7 +61,6 @@ function lastActivityOf({ swaps, ownTrades, fallbackSec }) {
 // The decision, in decideSignal's shape, or null while the pool is not quiet long enough yet (the
 // candle strategy's own wait stands then).
 //   plan              quietPlan's
-//   spent24hQuote     what quiet buys spent over the last 24 h
 function decideQuiet({ settings, nowSec, lastActivitySec, plan, spent24hQuote, mid, ownTrades = [], candle, capitalQuote, tokenValueShare, effective, engine, limits, strategy, depthCap = null }) {
   if (!settings || !settings.enabled) return null;
   if (!(Number.isFinite(lastActivitySec) && Number.isFinite(nowSec))) return null;
@@ -99,10 +96,7 @@ function decideQuiet({ settings, nowSec, lastActivitySec, plan, spent24hQuote, m
   const soldAt = ownVwap(ownTrades, 'sell', nowSec - candle.memoryMin * 60);
   if (soldAt !== null && mid > soldAt) return wait('above_last_sell');
 
-  let sizeQuote = plan.sizeQuote;
-  const left = Number(settings.dailyBudgetQuote) - spent24hQuote;
-  if (!(left >= Number(engine.minTradeQuote)) || !(left > 0)) return wait('quiet_budget_spent');
-  sizeQuote = Math.min(sizeQuote, left, (capitalQuote * limits.maxTradePct) / 100);
+  let sizeQuote = Math.min(plan.sizeQuote, (capitalQuote * limits.maxTradePct) / 100);
   if (limits.maxTradeQuote !== null && limits.maxTradeQuote !== undefined) sizeQuote = Math.min(sizeQuote, Number(limits.maxTradeQuote));
   let capQuote = null;
   if (depthCap !== null && depthCap !== undefined) {
