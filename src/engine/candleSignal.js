@@ -121,7 +121,7 @@ function decideCandle({ candles, mid, nowSec, ownTrades = [], jitter, settings, 
   const n = action === 'buy' ? reds.length : greens.length;
   const reason = action === 'buy'
     ? `${n} red candle${n > 1 ? 's' : ''} fell ${pct(drop)} on outside selling: buying ${settings.buySharePct}% of it`
-    : `${n} green candles rose ${pct(rise)} on outside buying: selling ${settings.sellSharePct}% of the last candle's`;
+    : `${n} green candle${n > 1 ? 's' : ''} rose ${pct(rise)} on outside buying: selling ${settings.sellSharePct}% of the last candle's`;
   return withCap({ action, reason, d, t, sizeQuote, state });
 }
 

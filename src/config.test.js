@@ -44,7 +44,7 @@ test('the minimal env gives every default of the shared config shape', () => {
   assert.deepEqual(c.ceilings, { maxTradePct: 10, maxImpactBps: 200, maxVolumeSharePct: 40, maxNetBuyPct24h: 40, maxDailyLossPct: 10, maxDrawdownPct: 25 });
   assert.deepEqual(c.intel, {
     model: 'claude-opus-5-5', everyMin: 10, minGapSec: 120, minConfidence: 0.5, timeoutMs: 60000,
-    dailyBudgetUsd: 10, priceInPerMtok: 4, priceOutPerMtok: 20, volHigh: 0.03, thinImpactBps: 100, trendPct: 10, canHalt: true, maxPauseMin: 120,
+    dailyBudgetUsd: 10, priceInPerMtok: 4, priceOutPerMtok: 20, volHigh: 0.03, thinImpactBps: 100, trendPct: 10, canHalt: true, canShrink: true, maxPauseMin: 120,
   });
   assert.deepEqual(c.api, { port: 3200, corsOrigins: [], operatorApiKey: null, publicRatePerMin: 120, sseMaxPerIp: 5, sseMaxStreams: 200, trustProxy: 'loopback' });
   assert.deepEqual(c.send, { perMin: 9, gapMs: 6500, approvalsPerMin: 4, transfersPerMin: 9, receiptPollMs: 750, receiptTimeoutMs: 180000 });
@@ -100,7 +100,7 @@ test('each env name sets its leaf', () => {
   assert.deepEqual(c.ceilings, { maxTradePct: 8, maxImpactBps: 150, maxVolumeSharePct: 30, maxNetBuyPct24h: 30, maxDailyLossPct: 6, maxDrawdownPct: 20 });
   assert.deepEqual(c.intel, {
     model: 'claude-test', everyMin: 5, minGapSec: 60, minConfidence: 0.7, timeoutMs: 30000,
-    dailyBudgetUsd: 2.5, priceInPerMtok: 3, priceOutPerMtok: 15, volHigh: 0.05, thinImpactBps: 150, trendPct: 8, canHalt: true, maxPauseMin: 120,
+    dailyBudgetUsd: 2.5, priceInPerMtok: 3, priceOutPerMtok: 15, volHigh: 0.05, thinImpactBps: 150, trendPct: 8, canHalt: true, canShrink: true, maxPauseMin: 120,
   });
   assert.deepEqual(c.api, { port: 8080, corsOrigins: ['https://a.example', 'https://b.example'], operatorApiKey: 'op-key-0123456789abcdefghij', publicRatePerMin: 60, sseMaxPerIp: 3, sseMaxStreams: 50, trustProxy: 'loopback' });
   assert.deepEqual(c.send, { perMin: 8, gapMs: 7000, approvalsPerMin: 3, transfersPerMin: 5, receiptPollMs: 500, receiptTimeoutMs: 120000 });
@@ -422,4 +422,10 @@ test('a depth sizing setting outside its range stops the start with its name and
   throwsFor({ DEPTH_TARGET_PCT: '-5' }, /^ConfigError: DEPTH_TARGET_PCT: must be above 0 and at most 90, got -5$/);
   throwsFor({ DEPTH_TARGET_PCT: 'most' }, /^ConfigError: DEPTH_TARGET_PCT: not a number: "most"$/);
   throwsFor({ SIZE_TO_DEPTH: 'maybe' }, /^ConfigError: SIZE_TO_DEPTH: must be true or false, got "maybe"$/);
+});
+
+test('INTEL_CAN_SHRINK and INTEL_CAN_HALT read as booleans', () => {
+  const c = load({ INTEL_CAN_SHRINK: 'false', INTEL_CAN_HALT: 'false' });
+  assert.deepEqual([c.intel.canShrink, c.intel.canHalt], [false, false]);
+  throwsFor({ INTEL_CAN_SHRINK: 'maybe' }, /INTEL_CAN_SHRINK/);
 });

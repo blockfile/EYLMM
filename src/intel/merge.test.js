@@ -152,3 +152,16 @@ test('INTEL_MAX_PAUSE_MIN caps the pause Claude asks for; left out, it is the 12
   assert.equal(ask(500, IC), 120);
   assert.equal(mergeStates({ rules: rules('calm'), intel: read(claude({ state: 'manipulated' })), nowMs: NOW, intelConfig: { ...IC, maxPauseMin: 5 } }).state, 'manipulated', 'a capped pause still lets it halt by state');
 });
+
+// INTEL_CAN_SHRINK (2026-12-06): Claude's size_mult left out of the sizing.
+test('INTEL_CAN_SHRINK false: Claude\'s size_mult is 1; its state, threshold and the other switches are as before', () => {
+  const suggest = { threshold_mult: 2, size_mult: 0.4, allow_buys: false, allow_sells: true, pause_minutes: 15 };
+  const e = mergeStates({ rules: rules('calm'), intel: read(claude({ state: 'volatile', suggest })), nowMs: NOW, intelConfig: { ...IC, canShrink: false } });
+  assert.deepEqual([e.state, e.source], ['volatile', 'claude']);
+  assert.deepEqual(e.suggest, { threshold_mult: 2, size_mult: 1, allow_buys: false, allow_sells: true, pause_minutes: 15 });
+  const both = mergeStates({ rules: rules('calm'), intel: read(claude({ state: 'manipulated', suggest })), nowMs: NOW, intelConfig: { ...IC, canShrink: false, canHalt: false } });
+  assert.deepEqual([both.state, both.suggest], ['volatile', { threshold_mult: 2, size_mult: 1, allow_buys: true, allow_sells: true, pause_minutes: 0 }]);
+  for (const intelConfig of [IC, { ...IC, canShrink: true }]) {
+    assert.equal(mergeStates({ rules: rules('calm'), intel: read(claude({ state: 'calm', suggest })), nowMs: NOW, intelConfig }).suggest.size_mult, 0.4, 'left out or true: as before');
+  }
+});

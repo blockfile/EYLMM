@@ -29,20 +29,22 @@ function claudeCounts(intel, nowMs, intelConfig) {
   return Number.isFinite(at) && at <= nowMs + 60_000 && nowMs - at <= 2 * intelConfig.everyMin * 60000;
 }
 
-// What Claude's read may do (INTEL_CAN_HALT, INTEL_MAX_PAUSE_MIN). With canHalt false, Claude
-// advises only: a read of manipulated or unknown counts as volatile (it trades, at that row's
-// size), and its pause and its switching a side off are dropped. Its size_mult and threshold_mult
-// still apply, so it can still only make the engine more careful. The rules' own manipulated and
-// unknown (anomalies, missing history) are untouched: they still stop every trade. maxPauseMin caps
-// the pause it may ask for. Both left out: as before (it may halt, pause up to 120 min).
+// What Claude's read may do (INTEL_CAN_HALT, INTEL_CAN_SHRINK, INTEL_MAX_PAUSE_MIN). With canHalt
+// false, Claude advises only: a read of manipulated or unknown counts as volatile (it trades, at
+// that row's size), and its pause and its switching a side off are dropped. With canShrink false,
+// its size_mult is 1: its state still picks the table's row, but it no longer shrinks a trade on
+// top of that. threshold_mult still applies. The rules' own manipulated and unknown (anomalies,
+// missing history) are untouched: they still stop every trade. maxPauseMin caps the pause it may
+// ask for. All left out: as before (it may halt, shrink, and pause up to 120 min).
 const HALTING = Object.freeze(['manipulated', 'unknown']);
 function claudeLimited(state, suggest, intelConfig) {
   const canHalt = intelConfig.canHalt !== false;
   const maxPause = typeof intelConfig.maxPauseMin === 'number' && Number.isFinite(intelConfig.maxPauseMin) ? Math.max(0, intelConfig.maxPauseMin) : 120;
-  if (canHalt) return { state, suggest: { ...suggest, pause_minutes: Math.min(suggest.pause_minutes, maxPause) } };
+  const sized = intelConfig.canShrink === false ? { ...suggest, size_mult: 1 } : suggest;
+  if (canHalt) return { state, suggest: { ...sized, pause_minutes: Math.min(sized.pause_minutes, maxPause) } };
   return {
     state: HALTING.includes(state) ? 'volatile' : state,
-    suggest: { ...suggest, allow_buys: true, allow_sells: true, pause_minutes: 0 },
+    suggest: { ...sized, allow_buys: true, allow_sells: true, pause_minutes: 0 },
   };
 }
 

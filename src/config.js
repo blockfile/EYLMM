@@ -383,7 +383,9 @@ function loadConfig(env = {}) {
       trendPct: r.num('TREND_PCT', 10, { gt: 0 }),
       // What Claude's read may do (src/intel/merge.js): true lets it stop trading (a manipulated or
       // unknown read, a pause, a side switched off); false makes it advise only (it shrinks sizes).
+      // canShrink false: its size_mult no longer shrinks a trade either (its state still picks the row).
       canHalt: r.bool('INTEL_CAN_HALT', true),
+      canShrink: r.bool('INTEL_CAN_SHRINK', true),
       maxPauseMin: r.num('INTEL_MAX_PAUSE_MIN', 120, INT(0, 120)),
     },
     learn: learnConfig(r, env),

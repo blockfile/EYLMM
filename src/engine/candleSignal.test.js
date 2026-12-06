@@ -93,7 +93,9 @@ test('a rise on others\' buying is clipped: a quarter of their net buying in the
 
 test('a sell needs every one of the last CANDLE_UP_CANDLES candles green', () => {
   waits(decide({ candles: [candle(100, 99.9), candle(99.9, 102, { outBuy: 80 })], mid: 102 }), 'no_move');
-  assert.equal(decide({ candles: [candle(100, 99.9), candle(99.9, 102, { outBuy: 80 })], mid: 102, settings: { ...SETTINGS, upCandles: 1 } }).action, 'sell');
+  const one = decide({ candles: [candle(100, 99.9), candle(99.9, 102, { outBuy: 80 })], mid: 102, settings: { ...SETTINGS, upCandles: 1 } });
+  assert.equal(one.action, 'sell');
+  assert.match(one.reason, /^1 green candle rose 2\.10% on outside buying/);
 });
 
 test('a rise our own buy made, or one only counter-traders bought, is not sold into', () => {
