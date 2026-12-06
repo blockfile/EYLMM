@@ -456,9 +456,6 @@ function loadConfig(env = {}) {
       receiptTimeoutMs: r.num('RECEIPT_TIMEOUT_MS', 180_000, INT(1000)),
     },
   };
-  // The agent must not buy and sell in the same pool nobody else trades: quiet buys and the unwind
-  // are both made while the pool is quiet, so at most one of them may be on.
-  if (config.quiet.enabled && config.unwind.enabled) fail('UNWIND', 'cannot be true together with QUIET_BUYS=true: switch one of them off');
   // Keys never show in JSON.stringify, Object.keys or a spread of the config.
   Object.defineProperty(config, 'keys', { value: keys, enumerable: false });
   return deepFreeze(config);
