@@ -3,6 +3,7 @@ const { runChecks } = require('../risk');
 const { CHECKS } = require('../risk/checks');
 const { tradeStats } = require('../db/trades');
 const { poolVolumeSince } = require('../db/swaps');
+const { isQuietReason } = require('../engine/quietBuy');
 
 // The risk side of step 12, written once for the active version's trade (tick.js) and the
 // shadow's (shadow.js), so the shadow runs every check on the same kind of inputs (stage 2 spec
@@ -39,6 +40,7 @@ async function checkProposal({
     poolVol60mQuote: vol.poolVolQuote, ourVol60mQuote: stats.ourVol60mQuote, ourImpact60mBps: stats.ourImpact60mBps, netBuy24hQuote: stats.netBuy24hQuote,
     capitalQuote, peakCapitalQuote: portfolio.peakCapitalQuote, dayStartCapitalQuote: portfolio.dayStartCapitalQuote,
     balances, gasReserveHype: config.gas.reserveHype, quoteIsNative: poolInfo.quoteIsNative, bandInRange: false, stateTable, minOppositeGapSec: config.minOppositeGapSec,
+    quietBuy: Boolean(config.quiet && config.quiet.enabled) && isQuietReason(proposal.reason),
     ...(support ? { support, sideMove60mBps: stats.sideMove60mBps } : {}),
   });
 }

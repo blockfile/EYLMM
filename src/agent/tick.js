@@ -11,6 +11,7 @@ const { decideSignal } = require('../engine/signal');
 const { decideCandle } = require('../engine/candleSignal');
 const { ownTradesOf, counterTraders, buildCandles, jitterFor, MINUTE } = require('../engine/candles');
 const { filledTradesSince } = require('../db/trades');
+const { quietPlan, lastActivityOf, decideQuiet, REASON: QUIET_REASON } = require('../engine/quietBuy');
 const { readSupport, supportOverlay, supportTable } = require('../engine/support');
 const { depthSizingOf } = require('../engine/depthSize');
 const { buildProposal } = require('../engine/propose');
@@ -357,11 +358,33 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     const candles = buildCandles({
       points: m.tape.points, swaps: m.tape.swaps, ownTrades, nowSec, count: Math.max(c.dropCandles, c.upCandles), ourAddress: tradingAddress, counters,
     });
-    return decideCandle({
+    const signal = decideCandle({
       candles, mid: m.read.mid, nowSec, ownTrades, jitter: jitterFor(Math.floor(nowSec / MINUTE), jitterSalt, { delayMaxSec: c.delayMaxSec, sizePct: c.sizeJitterPct }),
       settings: c, capitalQuote: m.val.capitalQuote, tokenValueShare: m.val.tokenValueShare, effective: m.effective, engine: config.engine,
       limits: runtimeLimitsOf(state), strategy: strategy.view, depthCap,
     });
+    // Quiet-period buys (quietBuy.js): only when the candles show no move, and nobody has traded
+    // for this trade-free stretch's drawn wait. The 24 h spend is read only once that wait is over.
+    if (!config.quiet.enabled || signal.action !== 'wait' || signal.reason !== 'no_move') return signal;
+    const lastActivitySec = lastActivityOf({ swaps: m.tape.swaps, ownTrades, fallbackSec: m.tape.points.length ? m.tape.points[0].blockTime : nowSec });
+    const plan = quietPlan(lastActivitySec, jitterSalt, config.quiet);
+    if (!(nowSec - lastActivitySec >= plan.waitSec)) return signal;
+    const quiet = decideQuiet({
+      settings: config.quiet, nowSec, lastActivitySec, plan, spent24hQuote: await quietSpent(mode, nowMsOf(m)), mid: m.read.mid, ownTrades, candle: c,
+      capitalQuote: m.val.capitalQuote, tokenValueShare: m.val.tokenValueShare, effective: m.effective, engine: config.engine,
+      limits: runtimeLimitsOf(state), strategy: strategy.view, depthCap,
+    });
+    return quiet || signal;
+  }
+
+  // What quiet-period buys of this mode spent over the last 24 h: the decisions that carry their
+  // reason and filled, or are still on their way (a pending one counts: fail closed).
+  const nowMsOf = (m) => m.read.blockTime * 1000;
+  async function quietSpent(mode, nowMs) {
+    const rows = await db.collection('decisions').find({
+      mode, at: { $gte: new Date(nowMs - 24 * HOUR_MS) }, outcome: { $in: [`${mode}_filled`, 'live_pending'] }, 'proposal.reason': { $regex: `^${QUIET_REASON}` },
+    }, { projection: { _id: 0, 'proposal.amountInQuote': 1 } }).toArray();
+    return rows.reduce((a, d) => a + (Number(d.proposal && d.proposal.amountInQuote) || 0), 0);
   }
 
   // Step 12: propose, check, execute. With STRATEGY_MODE=candle the decision is the candle

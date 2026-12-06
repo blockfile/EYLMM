@@ -74,3 +74,28 @@ test('candle mode: a fall with no outside selling behind it is not bought', asyn
   const d = await lastDecision();
   assert.deepEqual([d.outcome, d.proposal.reason], ['wait', 'no_outside_selling']);
 });
+
+test('candle mode: QUIET_BUYS buys once the pool has been quiet, never sells, and stops at its daily budget', async () => {
+  const a = await agentFor({ env: { ...CANDLE, QUIET_BUYS: 'true', QUIET_MIN_SEC: '60', QUIET_MAX_SEC: '120', QUIET_SIZE_MIN_QUOTE: '6', QUIET_SIZE_MAX_QUOTE: '6', QUIET_DAILY_BUDGET_QUOTE: '13' } });
+  await lock(a);
+  await run(a, 900);
+  const rows = await trades();
+  assert.deepEqual(rows.length, 3, 'two buys of 6, then the 1 left of the 13');
+  const spent = (await db.collection('decisions').find({ outcome: 'paper_filled' }).toArray()).reduce((s, x) => s + x.proposal.amountInQuote, 0);
+  assert.ok(Math.abs(spent - 13) < 1e-9, `the budget, never more: ${spent}`);
+  for (const t of rows) assert.deepEqual([t.mode, t.side, t.status], ['paper', 'buy', 'filled']);
+  const first = await db.collection('decisions').findOne({ id: rows[0].decisionId });
+  assert.match(first.proposal.reason, /^quiet buy: no trade for \d+ min$/);
+  assert.equal(first.proposal.amountInQuote, 6);
+  assert.ok(first.checks.every((c) => c.ok));
+  assert.match(first.checks.find((c) => c.code === 'volume_share').detail, /quiet-period buy/);
+  const d = await lastDecision();
+  assert.deepEqual([d.outcome, d.proposal.reason], ['wait', 'quiet_budget_spent']);
+});
+
+test('candle mode: without QUIET_BUYS a quiet pool is left alone', async () => {
+  const a = await agentFor({ env: CANDLE });
+  await lock(a);
+  await run(a, 600);
+  assert.equal((await trades()).length, 0);
+});

@@ -182,6 +182,9 @@ function frontrun_guard(ctx) {
 
 function volume_share(ctx) {
   const code = 'volume_share';
+  // A quiet-period buy (src/engine/quietBuy.js) is made because nobody else trades: its own daily
+  // budget is its cap, not a share of a volume that is ours alone.
+  if (ctx.quietBuy === true && ctx.proposal.action === 'buy') return pass(code, 'a quiet-period buy: capped by its daily budget');
   const pool = num(ctx.poolVol60mQuote);
   const ours = num(ctx.ourVol60mQuote);
   const x = num(ctx.proposal.amountInQuote);

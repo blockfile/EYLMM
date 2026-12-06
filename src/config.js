@@ -369,6 +369,15 @@ function loadConfig(env = {}) {
       delayMaxSec: r.num('CANDLE_DELAY_MAX_SEC', 20, INT(0, 50)),
       sizeJitterPct: r.num('CANDLE_SIZE_JITTER_PCT', 25, { min: 0, max: 90 }),
     },
+    // Quiet-period buys (src/engine/quietBuy.js), candle mode only: off unless QUIET_BUYS=true.
+    quiet: {
+      enabled: r.bool('QUIET_BUYS', false),
+      minSec: r.num('QUIET_MIN_SEC', 60, INT(30, 3600)),
+      maxSec: r.num('QUIET_MAX_SEC', 300, INT(30, 3600)),
+      sizeMinQuote: r.num('QUIET_SIZE_MIN_QUOTE', 0.005, { gt: 0 }),
+      sizeMaxQuote: r.num('QUIET_SIZE_MAX_QUOTE', 0.01, { gt: 0 }),
+      dailyBudgetQuote: r.num('QUIET_DAILY_BUDGET_QUOTE', 2, { gt: 0 }),
+    },
     intel: {
       model: r.str('INTEL_MODEL', 'claude-opus-5-5'),
       everyMin: r.num('INTEL_EVERY_MIN', 10, { gt: 0 }),
