@@ -89,6 +89,7 @@ npm ci --omit=dev
 **Which branch:**
 - **`feat/stage-2`** until it is merged; after that, `main` (`git checkout main`).
 - **`feat/stage-3`** for paper bands. See the stage 3 note in step 6.
+- **`feat/candle-strategy`** for the 1-minute candle strategy (`feat/stage-2` plus that strategy). See "Switching a running server to the candle strategy" below.
 
 `--omit=dev` skips the test-only in-memory MongoDB, about a 100 MB download the server doesn't need.
 
@@ -421,6 +422,53 @@ curl -s https://api.inteliqmarkets.com/api/status | head -c 300
 ```
 
 The agent may take a while to stop, because it finishes its tick first. After a hard crash, it also waits for its old lease to expire before it takes the lock again (see Troubleshooting).
+
+## Switching a running server to the candle strategy
+
+`feat/candle-strategy` is `feat/stage-2` plus the candle strategy (README, "The candle strategy"). It still trades on paper; nothing here touches the live switches.
+
+1. **Check which branch the server runs.** A server on `feat/stage-3` loses its paper bands on this branch.
+
+   ```bash
+   cd /var/www/elymm
+   git branch --show-current
+   ```
+
+2. **Switch the code.** `.env` is not in git, so it stays as it is.
+
+   ```bash
+   git fetch origin
+   git checkout feat/candle-strategy
+   npm ci --omit=dev
+   ```
+
+3. **Set the strategy in `.env`.** Blank or missing, `STRATEGY_MODE` is `candle`. `OPPOSITE_SIDE_GAP_SEC` may now be as low as 180; an `.env` copied from an older `.env.example` still says 600, which is allowed but keeps 10 minutes between a buy and a sell. Every `CANDLE_*` setting has a default (see `.env.example`).
+
+   ```ini
+   STRATEGY_MODE=candle
+   OPPOSITE_SIDE_GAP_SEC=300
+   ```
+
+4. **Restart all three, and wait for the API.**
+
+   ```bash
+   pm2 restart ecosystem.config.js --update-env
+   until curl -sf http://127.0.0.1:3200/api/health >/dev/null; do sleep 1; done
+   ```
+
+5. **Lower the stored gap.** The limits are copied from `.env` only on the agent's first start, so a running database keeps its 600 until you set it:
+
+   ```bash
+   export OPERATOR_API_KEY=$(grep -E '^OPERATOR_API_KEY=' .env | cut -d= -f2-)
+   curl -s -X PUT -H "x-api-key: $OPERATOR_API_KEY" -H "content-type: application/json"      -d '{"oppositeSideGapSec":300}' http://127.0.0.1:3200/api/operator/limits
+   ```
+
+6. **Watch it.**
+   - `curl -s 'http://127.0.0.1:3200/api/decisions?limit=5'`: the waits now read `no_move`, `no_outside_selling`, `own_move`, `above_last_sell` and the like (README, "The candle strategy"); a trade's reason starts with `… red candle(s) fell` or `… green candles rose`.
+   - `pm2 logs elymm-learner --nostream --lines 5`: the learner says it is idle. It tunes the band strategy only; `pm2 stop elymm-learner` if you prefer it off.
+   - For about 3 minutes after the restart the market reads `unknown` and nothing trades, as after any start.
+
+**Going back:** set `STRATEGY_MODE=band` and restart (the agent raises the stored gap back to 600 on its own), or `git checkout feat/stage-2` and restart.
 
 ## Troubleshooting
 
