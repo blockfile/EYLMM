@@ -432,7 +432,7 @@ test('INTEL_CAN_SHRINK and INTEL_CAN_HALT read as booleans', () => {
 });
 
 test('UNWIND: off by default, its settings read, and never together with QUIET_BUYS', () => {
-  assert.deepEqual(load().unwind, { enabled: false, afterMin: 15, stopTokenPct: 20, minSec: 60, maxSec: 180, sliceMinPct: 2, sliceMaxPct: 5 });
+  assert.deepEqual(load().unwind, { enabled: false, afterMin: 5, stopTokenPct: 20, minSec: 60, maxSec: 180, sliceMinPct: 2, sliceMaxPct: 5 });
   const c = load({ UNWIND: 'true', UNWIND_AFTER_MIN: '10', UNWIND_STOP_TOKEN_PCT: '25', UNWIND_SLICE_MIN_PCT: '1', UNWIND_SLICE_MAX_PCT: '3' });
   assert.deepEqual([c.unwind.enabled, c.unwind.afterMin, c.unwind.stopTokenPct, c.unwind.sliceMinPct, c.unwind.sliceMaxPct], [true, 10, 25, 1, 3]);
   throwsFor({ UNWIND: 'true', QUIET_BUYS: 'true' }, /^ConfigError: UNWIND: cannot be true together with QUIET_BUYS=true/);
