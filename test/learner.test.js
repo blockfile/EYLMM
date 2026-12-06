@@ -298,3 +298,27 @@ test('M8: the learner\'s config has no keys, and the key variables are gone from
   for (const k of ['TRADING_PRIVATE_KEY', 'FEE_PRIVATE_KEY', 'TRADING_KEYSTORE', 'FEE_KEYSTORE', 'KEYSTORE_PASSPHRASE']) assert.equal(env[k], undefined, k);
   assert.ok(config.token && config.learn, 'the rest of the config loads');
 });
+
+// Candle mode: the learner idles until it is stopped. Idle must mean running: a process that
+// exits is restarted by pm2 every few seconds (found on the server, 2026-12-06).
+test('idleUntilStopped keeps the process running until a signal, then resolves', async () => {
+  const { spawn } = require('child_process');
+  const { EventEmitter } = require('events');
+  const root = path.join(__dirname, '..');
+  const child = spawn(process.execPath, ['-e', "require('./learner').idleUntilStopped().then(() => process.exit(0))"], { cwd: root, stdio: 'ignore' });
+  const exited = new Promise((r) => child.once('exit', r));
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.equal(child.exitCode, null, 'still running after 1.5 s');
+  child.kill();
+  await exited;
+
+  const proc = new EventEmitter();
+  let done = false;
+  const idle = require('../learner').idleUntilStopped(proc).then(() => { done = true; });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(done, false);
+  proc.emit('SIGTERM');
+  await idle;
+  assert.equal(done, true);
+  assert.equal(proc.listenerCount('SIGINT') + proc.listenerCount('SIGTERM'), 0, 'its listeners are removed');
+});

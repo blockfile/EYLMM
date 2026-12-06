@@ -200,6 +200,23 @@ function learnerConfig(env) {
   return loadConfig(env);
 }
 
+// Resolves on SIGINT or SIGTERM (pm2 stop sends SIGINT). The timer is what keeps Node running: a
+// promise waiting on signal listeners alone holds nothing open, so the process would exit at once,
+// and pm2 would restart it every few seconds.
+function idleUntilStopped(proc = process) {
+  return new Promise((resolve) => {
+    const keep = setInterval(() => {}, 60_000);
+    const done = () => {
+      clearInterval(keep);
+      proc.off('SIGINT', done);
+      proc.off('SIGTERM', done);
+      resolve();
+    };
+    proc.once('SIGINT', done);
+    proc.once('SIGTERM', done);
+  });
+}
+
 async function main() {
   require('dotenv').config();
   const Anthropic = require('@anthropic-ai/sdk');
@@ -214,7 +231,7 @@ async function main() {
   // learn from. It stays up (pm2 would restart an exit) and does nothing until it is stopped.
   if (config.strategyMode === 'candle') {
     log.warn('STRATEGY_MODE=candle: the learner tunes the band strategy only; idle until stopped (set STRATEGY_MODE=band to use it)');
-    await new Promise((resolve) => { process.on('SIGINT', resolve); process.on('SIGTERM', resolve); });
+    await idleUntilStopped();
     return;
   }
   const { client, db } = await connect(config.mongoUri, config.mongoDb);
@@ -247,4 +264,4 @@ if (require.main === module) {
   main().then(() => process.exit(0), exitOnFailure('learner')); // pm2 restarts it on a failure
 }
 
-module.exports = { createLearner, learnerConfig, LEASE_MS, LOOP_MS, RENEW_MS, TRIALS_MS, LOCK_ID };
+module.exports = { createLearner, learnerConfig, idleUntilStopped, LEASE_MS, LOOP_MS, RENEW_MS, TRIALS_MS, LOCK_ID };
