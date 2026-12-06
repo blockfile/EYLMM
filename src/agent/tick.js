@@ -364,26 +364,32 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       settings: c, capitalQuote: m.val.capitalQuote, tokenValueShare: m.val.tokenValueShare, effective: m.effective, engine: config.engine,
       limits: runtimeLimitsOf(state), strategy: strategy.view, depthCap,
     });
-    // Quiet-period buys (quietBuy.js) and the inventory unwind (unwind.js), at most one of them on:
-    // only when the candles show no move, and nobody has traded for the drawn wait.
+    // Quiet-period buys (quietBuy.js) and the inventory unwind (unwind.js) share the no-move path.
+    // When both are enabled, an actionable unwind sell wins; if there is no unwind to do, quiet
+    // buys can still run. Never return one feature's wait before giving the other a chance.
     if (signal.action !== 'wait' || signal.reason !== 'no_move') return signal;
     if (!config.quiet.enabled && !(config.unwind && config.unwind.enabled)) return signal;
     const lastActivitySec = lastActivityOf({ swaps: m.tape.swaps, ownTrades, fallbackSec: m.tape.points.length ? m.tape.points[0].blockTime : nowSec });
+    let unwind = null;
     if (config.unwind && config.unwind.enabled) {
-      const unwind = decideUnwind({
+      unwind = decideUnwind({
         settings: config.unwind, nowSec, lastActivitySec, lastBuySec: lastBuyOf(ownTrades), plan: unwindPlan(lastActivitySec, jitterSalt, config.unwind), mid: m.read.mid,
         capitalQuote: m.val.capitalQuote, tokenValueShare: m.val.tokenValueShare, effective: m.effective, engine: config.engine, limits: runtimeLimitsOf(state), depthCap,
       });
-      return unwind || signal;
+      if (unwind && unwind.action !== 'wait') return unwind;
     }
-    const plan = quietPlan(lastActivitySec, jitterSalt, config.quiet);
-    if (!(nowSec - lastActivitySec >= plan.waitSec)) return signal;
-    const quiet = decideQuiet({
-      settings: config.quiet, nowSec, lastActivitySec, plan, spent24hQuote: await quietSpent(mode, nowMsOf(m)), mid: m.read.mid, ownTrades, candle: c,
-      capitalQuote: m.val.capitalQuote, tokenValueShare: m.val.tokenValueShare, effective: m.effective, engine: config.engine,
-      limits: runtimeLimitsOf(state), strategy: strategy.view, depthCap,
-    });
-    return quiet || signal;
+    if (config.quiet.enabled) {
+      const plan = quietPlan(lastActivitySec, jitterSalt, config.quiet);
+      if (nowSec - lastActivitySec >= plan.waitSec) {
+        const quiet = decideQuiet({
+          settings: config.quiet, nowSec, lastActivitySec, plan, spent24hQuote: await quietSpent(mode, nowMsOf(m)), mid: m.read.mid, ownTrades, candle: c,
+          capitalQuote: m.val.capitalQuote, tokenValueShare: m.val.tokenValueShare, effective: m.effective, engine: config.engine,
+          limits: runtimeLimitsOf(state), strategy: strategy.view, depthCap,
+        });
+        if (quiet && quiet.action !== 'wait') return quiet;
+      }
+    }
+    return signal;
   }
 
   // What quiet-period buys of this mode spent over the last 24 h: the decisions that carry their

@@ -9,8 +9,8 @@ const { clampSuggest } = require('../intel/merge');
 // for UNWIND_AFTER_MIN (tokens are interchangeable: first in, first out means "the newest buy is that
 // old"), sells a random UNWIND_SLICE_MIN_PCT to UNWIND_SLICE_MAX_PCT of the token held, one slice
 // after a random UNWIND_MIN_SEC to UNWIND_MAX_SEC with no trade by anyone, and stops once the token
-// is under UNWIND_STOP_TOKEN_PCT of the wallet. Never together with QUIET_BUYS (config.js refuses
-// it): the agent must not buy and sell in the same pool nobody else trades. A dip the unwind made is
+// is under UNWIND_STOP_TOKEN_PCT of the wallet. It can run alongside QUIET_BUYS; when both are
+// enabled, the tick gives an actionable unwind sell priority over a quiet buy. A dip the unwind made is
 // not bought back: the candle strategy ignores a fall our own sale made (own_move).
 // Pure: nothing here reads a clock or the chain.
 
