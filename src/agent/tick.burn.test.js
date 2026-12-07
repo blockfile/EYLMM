@@ -13,6 +13,7 @@ const { RpcError } = require('../rpc/client');
 const { createAgent } = require('./tick');
 const { W, liveConfig, quietLog } = require('../../test/helpers/liveWorld');
 const { trading, E18, OWNER, traderA, traderB, agentFor, dipAndTick, lock, startOnce, setupDb } = require('../../test/helpers/agentHarness');
+const { dbFailing } = require('../../test/helpers/dbProxy');
 
 // The live burn (src/burn/step.js) on the fake chain: after a filled live trade, a later tick sends
 // token.burn(amount) from the trading wallet for exactly what is owed (1% of the tokens traded),
@@ -461,6 +462,9 @@ test('the owed is the wallet\'s that traded: a start with another trading wallet
   await lock(keyless);
   await assert.rejects(tickAfter(keyless, 15_000), /trading wallet \(none\) is not/);
   assert.equal((await getState(db, a.config)).info.tradingAddress, trading.address);
+  // Review 2026-12-08 (F1): the refusal says what burns the owed. A start with that wallet on paper
+  // (live swaps off, or the swaps switch off) never burns it, so restarting alone never clears it.
+  await assert.rejects(tickAfter(keyless, 15_000), (err) => /start with 0x[0-9a-fA-F]{40} again, live: LIVE_SWAPS_ALLOWED=true and LIVE_BURNS_ALLOWED=true, the swaps switch on, and no pause or kill \(only then does a live burn go\), until its live trades are booked and GET \/api\/burns\?mode=live shows nothing owed, or use a new MONGODB_DB$/.test(err.message));
 
   // Back on the wallet that traded, with live burns on: its owed is burned from it.
   const back = restart(a, BURN_ENV);
@@ -553,4 +557,69 @@ test('with live burns off (BURN_PCT=0, or LIVE_BURNS_ALLOWED=false) the agent\'s
   await lock(on);
   await on.agent.tick();
   assert.equal(on.ctx.allowlist.allows(trading.address, burnTx(1n)), true);
+});
+
+// Review 2026-12-08 (merge-orphan-wallet-change): a live swap whose trade was never written (the
+// process died between them, or the write failed) is no trade yet, so GET /api/burns shows nothing
+// owed for it; but the next live tick adopts it (adoptOrphans), and it owes at its booking. A start
+// with another trading wallet is refused while such a decision is left, before that wallet adopts it:
+// it would book the old wallet's swap and burn its owed from the new wallet's tokens.
+test('with BURN_PCT above 0, a start with another trading wallet is refused while a live swap of the last one has no trade yet', async () => {
+  const a = await agentFor({ env: BURN_ENV, switches: LIVE, agentDb: dbFailing(db, 'trades', 'insertOne', 1, 'trades write failed') });
+  a.world.setHype(trading.address, 1000n * E18);
+  await dipAndTick(a);
+  await assert.rejects(a.agent.tick(), /trades write failed/);
+  const orphan = await db.collection('decisions').findOne({ outcome: 'live_pending' });
+  assert.equal(orphan.tradeId, null);
+  assert.equal(await db.collection('trades').countDocuments(), 0, 'the swap landed; its trade was not written');
+  assert.deepEqual(await burnTotals(db, 'live'), { owedRaw: 0n, burnedRaw: 0n, inFlightRaw: 0n, confirmed: 0, owing: 0 }, 'nothing owed shows yet');
+
+  const b = restart(a, BURN_ENV, other);
+  b.world.setHype(other.address, 1000n * E18);
+  b.world.setBalance(W.token, other.address, 10n ** 24n);
+  await lock(b);
+  const refusal = new RegExp(`trading wallet ${other.address} is not ${trading.address}, the wallet the live burns are owed for: a live trade of it is not booked yet`);
+  await assert.rejects(tickAfter(b, 15_000), refusal);
+  assert.equal(b.sends.length, 0, 'nothing sent');
+  assert.equal(b.world.balanceOf(W.token, other.address), 10n ** 24n, 'not one of its tokens burned');
+  assert.equal(await db.collection('trades').countDocuments(), 0, 'and the swap is not adopted by the other wallet');
+  assert.equal((await getState(db, a.config)).info.tradingAddress, trading.address);
+
+  // Back on the wallet that swapped: its swap is adopted and booked, and the owed is burned from it.
+  const back = restart(a, BURN_ENV);
+  await lock(back);
+  await tickAfter(back, 15_000);
+  const [t] = await liveTrades();
+  assert.deepEqual([t.decisionId, t.status, t.booked], [orphan.id, 'filled', true]);
+  const owed = BigInt(t.burnOwedRaw);
+  assert.ok(owed > 0n);
+  for (let i = 0; i < 3 && !burnSends(back.sends).length; i += 1) await tickAfter(back, 15_000);
+  assert.deepEqual(burnSends(back.sends).map((x) => [x.wallet.address, burnAmountOf(x)]), [[trading.address, owed]]);
+  // Nothing owed and nothing to book: the other wallet starts.
+  const next = restart(a, BURN_ENV, other);
+  await lock(next);
+  await tickAfter(next, 15_000);
+  assert.equal((await getState(db, a.config)).info.tradingAddress, other.address);
+  assert.equal(next.world.balanceOf(W.token, other.address), 10n ** 24n);
+});
+
+test('with BURN_PCT above 0, a live swap with no trade whose bytes are still on their way refuses another trading wallet too, which could never settle it', async () => {
+  const a = await agentFor({ env: BURN_ENV, switches: LIVE, agentDb: dbFailing(db, 'trades', 'insertOne', 1, 'trades write failed') });
+  a.world.setHype(trading.address, 1000n * E18);
+  await dipAndTick(a);
+  a.world.state.next = { hold: true };
+  await assert.rejects(a.agent.tick(), /trades write failed/);
+  const orphan = await db.collection('decisions').findOne({ outcome: 'live_pending' });
+  assert.equal((await createSendsRepo(db).findSend({ cycleId: `trade:${orphan.id}`, leg: 'swap', step: 'swap' })).status, 'sent');
+  const b = restart(a, BURN_ENV, other);
+  await lock(b);
+  await assert.rejects(tickAfter(b, 15_000), /a live trade of it is not booked yet/);
+  assert.equal(await db.collection('trades').countDocuments(), 0, 'not adopted by a wallet that could never settle its swap');
+  // Its own wallet still can: the swap lands, and the start with it books the trade.
+  a.world.land(a.world.sent[a.world.sent.length - 1].hash);
+  const back = restart(a, BURN_ENV);
+  await lock(back);
+  await tickAfter(back, 15_000);
+  const [t] = await liveTrades();
+  assert.deepEqual([t.decisionId, t.status, t.booked], [orphan.id, 'filled', true]);
 });

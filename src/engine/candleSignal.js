@@ -12,12 +12,17 @@ const { ownVwap, MINUTE } = require('./candles');
 // A buy supports the chart: the last closed candles fell, others sold more than they bought, and
 // the fall was not our own sale. A sell is a clip: the last closed candles rose on others' buying,
 // the rise was not our own buy, and it takes only a share of what others bought in the last candle,
-// so there is inventory left for the next round. Against traders who trade the other way round us:
-// their volume counts for nothing (candles.js marks them), we never buy above what we lately sold
-// at nor sell under what we lately bought at, and each minute's delay and size are jittered.
+// so there is inventory left for the next round. Never the other side of the owner's own trading:
+// a fall his wallets sold into is not bought, nor a rise they bought into sold (owner_move).
+// Against traders who trade the other way round us: their volume counts for nothing (candles.js
+// marks them), we never buy above what we lately sold at nor sell under what we lately bought at,
+// and each minute's delay and size are jittered.
 //
 //   candles      buildCandles' closed candles, oldest first (a gap is null)
 //   ownTrades    ownTradesOf's rows
+//   ownerTrades  excludedTradesOf's rows: the owner's wallets' trades; null while they cannot all be
+//                known (the stored swaps stop short of the read), and then no trade (swaps_behind).
+//                Anything else throws
 //   jitter       jitterFor's { delaySec, size } for the minute nowSec is in
 //   settings     config.candle
 //   strategy     the active version's view: targetTokenPct is not used here, sizeScale and table are
@@ -39,7 +44,9 @@ function trailingRun(candles, red, max) {
   return run;
 }
 
-function decideCandle({ candles, mid, nowSec, ownTrades = [], jitter, settings, capitalQuote, tokenValueShare, effective, engine, limits, strategy, depthCap = null }) {
+function decideCandle({ candles, mid, nowSec, ownTrades = [], ownerTrades, jitter, settings, capitalQuote, tokenValueShare, effective, engine, limits, strategy, depthCap = null }) {
+  // Without the owner's trades it cannot tell whether a move was his: no decision (fail closed).
+  if (ownerTrades !== null && !Array.isArray(ownerTrades)) throw new Error('decideCandle: ownerTrades must be a list');
   const state = effective && effective.state ? effective.state : 'unknown';
   const wait = (reason, d = 0, t = 0) => ({ action: 'wait', reason, d, t, sizeQuote: 0, state });
   if (!(Number.isFinite(mid) && mid > 0)) return wait('no_price');
@@ -78,6 +85,15 @@ function decideCandle({ candles, mid, nowSec, ownTrades = [], jitter, settings, 
   // CANDLE_MIN_FLOW_QUOTE: the least outside net flow a trade answers, the flow itself and not our
   // share of it. A setting that is not a number of at least 0 never trades (fail closed).
   const minFlow = Number.isFinite(settings.minFlowQuote) && settings.minFlowQuote >= 0 ? settings.minFlowQuote : Infinity;
+  // Review 2026-12-08 (F4): ELYMM never trades against the owner's wallets. A trade of theirs on the
+  // other side from ours, from the run's first candle to now (the open minute too), however small and
+  // whatever others traded beside it, stops the trade: the move, or its timing, may be the owner's.
+  // A side or time that cannot be read counts against, and so do trades not all known (null).
+  const ownerWait = (run) => {
+    if (ownerTrades === null) return 'swaps_behind';
+    const from = run[0].minute * MINUTE;
+    return ownerTrades.some((o) => !o || (o.side !== action && !(o.time < from))) ? 'owner_move' : null;
+  };
   let flow; // others' net flow that sizes the trade, in quote
   let heavy = false;
   let sellPct = settings.sellSharePct;
@@ -89,6 +105,8 @@ function decideCandle({ candles, mid, nowSec, ownTrades = [], jitter, settings, 
     if (sum(run, (c) => c.ourSell) >= outSell && sum(run, (c) => c.ourSell) > 0) return no('own_move');
     if (!(outNet > 0)) return no(sum(run, (c) => c.counterSell) > 0 ? 'counter_traders_only' : 'no_outside_selling');
     if (!(outNet >= minFlow)) return no('flow_too_small');
+    const owner = ownerWait(run);
+    if (owner) return no(owner);
     if (mid > run[0].open) return no('recovered');
     if (!(tokenValueShare < settings.maxTokenPct / 100)) return no('inventory_full');
     // CANDLE_BUY_ABOVE_SELL: the operator lets a buy into real selling go above our recent sells.
@@ -104,6 +122,8 @@ function decideCandle({ candles, mid, nowSec, ownTrades = [], jitter, settings, 
     const lastNet = last.outBuy - last.outSell;
     if (!(lastNet > 0)) return no(last.counterBuy > 0 ? 'counter_traders_only' : 'no_outside_buying');
     if (!(lastNet >= minFlow)) return no('flow_too_small');
+    const owner = ownerWait(run);
+    if (owner) return no(owner);
     if (mid < last.open) return no('reversing');
     if (!(tokenValueShare > 0)) return no('no_tokens');
     // CANDLE_SELL_BELOW_BUY: the operator lets a sell into real buying go under our recent buys.

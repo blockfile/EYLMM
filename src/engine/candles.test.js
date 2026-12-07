@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { ownTradesOf, counterTraders, buildCandles, ownVwap, jitterFor } = require('./candles');
+const { ownTradesOf, excludedTradesOf, counterTraders, buildCandles, ownVwap, jitterFor } = require('./candles');
 
 const US = '0x00000000000000000000000000000000000000aa';
 const BOB = '0x0000000000000000000000000000000000000b0b';
@@ -139,4 +139,21 @@ test('counterTraders never marks an excluded wallet, however often it takes the 
   assert.deepEqual([...counterTraders(args)].sort(), [EVE, OWNER].sort(), 'not excluded: both are marked');
   assert.deepEqual([...counterTraders({ ...args, excluded: [OWNER_MIXED] })], [EVE]);
   assert.throws(() => counterTraders({ ...args, excluded: 7 }), /excluded/);
+});
+
+// Review 2026-12-08 (F4): the owner's own trades, for decideCandle's owner_move.
+test('excludedTradesOf: every swap of an excluded wallet, whatever its case or size, as { side, time }; nobody else\'s', () => {
+  const swaps = [
+    swap(T0 + 10, OWNER, 'buy', 0.001, 103), // however small
+    swap(T0 + 20, BOB, 'buy', 4, 103.1),
+    swap(T0 + 30, OWNER_MIXED, 'sell', 50, 102),
+    { ...swap(T0 + 40, US, 'sell', 7), ours: true },
+    { ...swap(T0 + 50, OWNER, 'sell', 0), quote: null }, // a quote it cannot read: still theirs
+  ];
+  assert.deepEqual(excludedTradesOf({ swaps, excluded: [OWNER] }), [
+    { side: 'buy', time: T0 + 10 }, { side: 'sell', time: T0 + 30 }, { side: 'sell', time: T0 + 50 },
+  ]);
+  assert.deepEqual(excludedTradesOf({ swaps, excluded: [] }), []);
+  assert.deepEqual(excludedTradesOf({ swaps: null, excluded: [OWNER] }), []);
+  assert.throws(() => excludedTradesOf({ swaps, excluded: OWNER }), /excluded/, 'a list that is not one fails closed');
 });

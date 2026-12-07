@@ -33,6 +33,16 @@ function ownTradesOf(rows, { quoteOf, sinceSec = -Infinity } = {}) {
   return out.sort((a, b) => a.time - b.time);
 }
 
+// The owner's own trades (the `excluded` wallets': EXCLUDED_WALLETS, OWNER_ADDRESS, the fee wallet)
+// as decideCandle reads them: [{ side, time (s) }], in the swaps' order. Every swap of theirs, however
+// small, and as stored: a side or time that cannot be read is left for decideCandle to count against.
+function excludedTradesOf({ swaps, excluded }) {
+  const ex = excludedSet(excluded, 'excludedTradesOf');
+  const out = [];
+  for (const s of swaps || []) if (s && ex.has(lower(s.trader))) out.push({ side: s.side, time: s.blockTime });
+  return out;
+}
+
 // Traders who trade against us: at least `minHits` times in the last `lookbackSec`, they took the
 // other side (we bought, they sold; we sold, they bought) within `reactSec` after a trade of ours.
 // One hit per trade of ours per trader. → a Set of lowercased addresses. Our own address is never
@@ -97,7 +107,7 @@ function buildCandles({ points, swaps, ownTrades = [], nowSec, count, ourAddress
     const m = Math.floor(s.blockTime / MINUTE);
     if (m < first || m >= currentMinute || !(s.quote > 0)) continue;
     if (s.ours === true || (us && lower(s.trader) === us)) continue; // ours come from ownTrades
-    if (ex.has(lower(s.trader))) continue; // the owner's: its price counts above, its volume never
+    if (ex.has(lower(s.trader))) continue; // the owner's: its price counts above, its volume never (owner_move reads its trades)
     const v = volOf(m);
     const key = counters.has(lower(s.trader)) ? 'counter' : 'out';
     v[`${key}${s.side === 'buy' ? 'Buy' : 'Sell'}`] += s.quote;
@@ -148,4 +158,4 @@ function jitterFor(minute, salt, { delayMaxSec, sizePct }) {
   return { delaySec: Math.floor(a * (Math.max(0, Number(delayMaxSec) || 0) + 1)), size: 1 - spread * b };
 }
 
-module.exports = { ownTradesOf, counterTraders, buildCandles, ownVwap, jitterFor, MINUTE };
+module.exports = { ownTradesOf, excludedTradesOf, counterTraders, buildCandles, ownVwap, jitterFor, MINUTE };

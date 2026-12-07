@@ -14,7 +14,11 @@ const ABANDONED = 'interrupted before it finished; abandoned once its sends were
 //    (receipt, or the two-phase drop rule), with the context of the wallet that signed it. Held
 //    bytes are re-broadcast only when `mayResend(row)` says so (the agent passes: the row's own
 //    switch is fully on and the agent is not killed). Otherwise the row is only observed: its
-//    receipt, or a confirmed drop, settles it, and nothing is ever re-sent;
+//    receipt, or a confirmed drop, settles it, and nothing is ever re-sent. A row of a wallet
+//    whose key this process does not hold (live funding off in the environment leaves the fee
+//    key unloaded) is only observed too, through `read` (the read RPC): reads need no key, and
+//    left unsettled it would block every live trade and burn until the key came back (review
+//    2026-12-08, keyless-fee-row-blocks). Without `read` such a row is left as it is;
 // 2. a funding cycle still 'running' whose sends are all settled is marked failed (abandoned). First,
 //    each of its steps that landed after the cycle stopped (held, then mined) is booked on the live
 //    row, once (bookLandedFunding): that needs the pool (`poolInfo`); without it nothing is booked,
@@ -28,25 +32,30 @@ const ABANDONED = 'interrupted before it finished; abandoned once its sends were
 //    nothing settles it without its receipt; a read RPC that returns receipts does.
 // Pause and kill are left as stored. Returns { settled, unsettled, abandoned }: the tick trades
 // only when `unsettled` is 0.
-async function recover({ db, ctxs = {}, log, mayResend = () => false, poolInfo = null, now = Date.now, config = null }) {
+async function recover({ db, ctxs = {}, log, mayResend = () => false, poolInfo = null, now = Date.now, config = null, read = null }) {
   const repo = createSendsRepo(db);
   const byAddress = new Map();
   for (const c of [ctxs.trading, ctxs.fee]) if (c && c.wallet) byAddress.set(c.wallet.address.toLowerCase(), c);
+  // What observeSend reads with, for a wallet whose key is not here: no sender, never a re-send.
+  const watcherOf = (address) => ({ read, repo, wallet: { address }, now, dryRun: true });
   let settled = 0;
   for (const row of await repo.getUnsettledSends()) {
     const where = `${row.cycle_id} ${row.leg}/${row.step} (${row.hash})`;
-    const ctx = byAddress.get(String(row.from || '').toLowerCase());
+    const keyed = byAddress.get(String(row.from || '').toLowerCase());
+    const ctx = keyed || (read && row.from ? watcherOf(row.from) : null);
     if (!ctx) {
       log.warn(`unsettled send ${where} from ${row.from}: no key for that wallet in this process`);
       continue;
     }
-    const resend = !ctx.dryRun && mayResend(row) === true;
+    const resend = Boolean(keyed) && !ctx.dryRun && mayResend(row) === true;
     try {
       const out = resend ? await settleSend(ctx, row) : await observeSend(ctx, row);
       if (!out) {
-        const why = ctx.dryRun
-          ? 'live sending is off in the environment, so it cannot be settled now'
-          : 'its switch is off or the agent is killed, so it is only watched';
+        const why = !keyed
+          ? `there is no key for that wallet (${row.from}) in this process, so it is only watched`
+          : ctx.dryRun
+            ? 'live sending is off in the environment, so it cannot be settled now'
+            : 'its switch is off or the agent is killed, so it is only watched';
         log.warn(`send ${where} is still unsettled: ${why}; it is never re-sent from here`);
         continue;
       }

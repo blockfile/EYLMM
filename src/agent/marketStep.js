@@ -148,11 +148,15 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     let newSwaps = [];
     let cursor = state.ingestCursor;
     const fromBlock = cursor === null || cursor === undefined ? read.blockNumber : cursor + 1;
+    // Whether every swap up to the read's block is stored: not when the ingest stops short of it
+    // (a trader not looked up) or fails. The candle strategy reads the owner's trades from these.
+    let complete = fromBlock > read.blockNumber;
     if (fromBlock <= read.blockNumber) {
       try {
         const ing = await ingestSwaps({ rpc: readRpc, db, poolInfo, ourAddress: tradingAddress, fromBlock, toBlock: read.blockNumber });
         const keyOf = (s) => `${s.txHash}:${s.logIndex}`;
         newSwaps = ing.swaps.filter((s) => !reread.has(keyOf(s)));
+        complete = ing.cursor >= read.blockNumber;
         cursor = Math.min(ing.cursor, read.blockNumber - 1);
         reread = new Set(ing.swaps.filter((s) => s.blockNumber > cursor).map(keyOf));
         // Short of fromBlock: block fromBlock has swaps whose trader the node did not return.
@@ -310,10 +314,11 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     await patchState(db, { ref, ingestCursor: cursor, lastGoodReadAt: new Date(readAt) });
     // `probe`: the depth the rules read this tick, the amount it was taken at and whether it is
     // stale, for depth sizing's cap (tick.js, depth sizing spec 5.3).
-    // `tape`: the day's price points and swaps, for the candle strategy's candles (tick.js).
+    // `tape`: the day's price points and swaps, for the candle strategy's candles (tick.js), and
+    // whether the swaps are all stored up to the read's block (`complete`).
     return {
       read, readAt, balances, portfolio, val, effective, ref, snapshot, probe: { depth, probeQuote: depthProbeQuote, stale: depthStale },
-      tape: { points: points.slice(), swaps },
+      tape: { points: points.slice(), swaps, complete },
     };
   }
 

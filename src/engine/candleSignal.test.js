@@ -20,7 +20,7 @@ const FALL = [candle(100, 100), candle(100, 99, { outSell: 120, outBuy: 40 }), c
 // Two green candles, 100 → 101 → 102, the last on 80 of outside buying.
 const RISE = [candle(100, 100), candle(100, 101, { outBuy: 60 }), candle(101, 102, { outBuy: 80 })];
 const decide = (over = {}) => decideCandle({
-  candles: FALL, mid: 98, nowSec: NOW, ownTrades: [], jitter: { delaySec: 0, size: 1 }, settings: SETTINGS,
+  candles: FALL, mid: 98, nowSec: NOW, ownTrades: [], ownerTrades: [], jitter: { delaySec: 0, size: 1 }, settings: SETTINGS,
   capitalQuote: 10_000, tokenValueShare: 0.5, effective: { state: 'calm' }, engine: ENGINE, limits: LIMITS,
   strategy: { sizeScale: 1, table: STATE_TABLE }, ...over,
 });
@@ -238,4 +238,49 @@ test('CANDLE_MIN_FLOW_QUOTE: 0 is off, and a setting that is not a number of at 
     waits(decide({ settings: { ...SETTINGS, minFlowQuote: bad } }), 'flow_too_small');
     waits(decide({ candles: RISE, mid: 102, settings: { ...SETTINGS, minFlowQuote: bad } }), 'flow_too_small');
   }
+});
+
+// The owner's own trading (review 2026-12-08, F4): ELYMM is never the other side of it. A fall the
+// owner's wallets (EXCLUDED_WALLETS, OWNER_ADDRESS, the fee wallet) sold into is never bought, nor a
+// rise they bought into sold, however much others traded beside them: from the first candle of the
+// run to now, the minute still open included.
+const minutesFrom = (list, first) => list.map((c, i) => ({ ...c, minute: first + i }));
+// FALL and RISE as minutes 97 to 99: each run is minutes 98 and 99 (from 5880 s), and NOW is in minute 100.
+const FALL_AT = minutesFrom(FALL, 97);
+const RISE_AT = minutesFrom(RISE, 97);
+const owner = (side, time) => ({ side, time });
+
+test('owner_move: a fall the owner\'s wallets sold into is never bought, from the run\'s first candle to now', () => {
+  assert.equal(decide({ candles: FALL_AT }).action, 'buy', 'others alone: the buy goes');
+  for (const time of [5880, 5950, 5999, 6010]) waits(decide({ candles: FALL_AT, ownerTrades: [owner('sell', time)] }), 'owner_move');
+  const dumped = minutesFrom([candle(100, 100), candle(100, 99, { outSell: 5000 }), candle(99, 98, { outSell: 5000 })], 97);
+  waits(decide({ candles: dumped, ownerTrades: [owner('sell', 5900)] }), 'owner_move'); // however much others sold beside them
+  waits(decide({ candles: FALL_AT, ownerTrades: [owner(undefined, 5900)] }), 'owner_move'); // a side that cannot be read counts against
+  waits(decide({ candles: FALL_AT, ownerTrades: [owner('sell', NaN)] }), 'owner_move'); // and so does a time
+  // A sale before the run is not the fall it answers; their buy is on our own side.
+  assert.equal(decide({ candles: FALL_AT, ownerTrades: [owner('sell', 5879), owner('buy', 5900), owner('buy', 6010)] }).action, 'buy');
+});
+
+test('owner_move: a rise the owner\'s wallets bought into is never sold into, from the run\'s first candle to now', () => {
+  const sell = (ownerTrades) => decide({ candles: RISE_AT, mid: 102, ownerTrades });
+  assert.equal(sell([]).action, 'sell');
+  for (const time of [5880, 5950, 6010]) waits(sell([owner('buy', time)]), 'owner_move');
+  assert.equal(sell([owner('buy', 5879), owner('sell', 5900), owner('sell', 6010)]).action, 'sell');
+});
+
+test('owner_move: only after the flow checks, so a run nobody else traded still says so', () => {
+  waits(decide({ candles: minutesFrom([candle(100, 100), candle(100, 98)], 98), ownerTrades: [owner('sell', 5950)] }), 'no_outside_selling');
+  waits(decide({ candles: minutesFrom([candle(100, 101), candle(101, 102)], 98), mid: 102, ownerTrades: [owner('buy', 5900)] }), 'no_outside_buying');
+});
+
+test('owner_move: the owner\'s trades must be a list (fail closed)', () => {
+  for (const bad of [undefined, 'x', {}]) assert.throws(() => decide({ ownerTrades: bad }), /ownerTrades/);
+});
+
+test('swaps_behind: while the owner\'s trades cannot all be known (null: the stored swaps are behind), no trade goes', () => {
+  waits(decide({ candles: FALL_AT, ownerTrades: null }), 'swaps_behind');
+  waits(decide({ candles: RISE_AT, mid: 102, ownerTrades: null }), 'swaps_behind');
+  // Where no trade would go anyway, the wait says why.
+  waits(decide({ candles: [candle(100, 99.7, { outSell: 50 })], mid: 99.7, ownerTrades: null }), 'no_move');
+  waits(decide({ candles: minutesFrom([candle(100, 100), candle(100, 98)], 98), ownerTrades: null }), 'no_outside_selling');
 });

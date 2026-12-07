@@ -14,6 +14,7 @@ const { insertDecision } = require('../db/decisions');
 const { insertTrade } = require('../db/trades');
 const { getPortfolio, savePortfolio } = require('../db/portfolio');
 const { insertCommand, listCommands } = require('../db/commands');
+const { insertFunding } = require('../db/funding');
 const { liveSwap, STUCK_AFTER } = require('../exec/live');
 const { newPortfolio } = require('../exec/portfolio');
 const { clearDatabase } = require('../../test/helpers/mongo');
@@ -712,4 +713,36 @@ test('a live decision left live_pending whose swap never went out (no ledger row
   const done = await db.collection('decisions').findOne({ id: decision.id });
   assert.deepEqual([done.outcome, done.tradeId, done.error], ['live_reverted', t.id, 'no ledger row for the swap: it never went out']);
   assert.equal(await db.collection('trades').countDocuments({ status: 'pending' }), 0, 'nothing left pending to block trading');
+});
+
+// Review 2026-12-08 (keyless-fee-row-blocks): at this launch the fee wallet is the owner's own, which
+// he also uses by hand. A claim of ELYMM's that the node refused as maybe-sent stays held, and the
+// owner's own transaction then takes its nonce. Restarted with live funding off in the environment,
+// the agent loads no fee key: the held claim is still settled from the chain (dropped once that is
+// confirmed), its cycle abandoned, and live trading goes on, rather than waiting for the key for good.
+test('a held fee-wallet send with no fee key loaded (live funding off in the environment) is settled from the chain, and live trading goes on', async () => {
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true' }, switches: { swaps: true, funding: false } });
+  assert.equal(a.feeCtx, null, 'no fee key in this process');
+  a.world.setHype(trading.address, 1000n * E18);
+  a.world.setHype(fee.address, 10n * E18);
+  await insertFunding(db, { id: 1, mode: 'recipient' });
+  const tx = (value) => ({ type: 2, chainId: 99901, nonce: 0, to: W.owner, value, data: '0x', gasLimit: 21000n, maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 0n });
+  const raw = await fee.signTransaction(tx(1n));
+  const repo = createSendsRepo(db);
+  await repo.recordSend({ cycleId: 'funding:1', leg: 'funding', step: 'claim', status: 'signed', raw, hash: keccak256(raw), nonce: 0, dryRun: false, from: fee.address });
+  await a.world.rpc.call('eth_sendRawTransaction', [await fee.signTransaction(tx(2n))]); // the owner's own, by hand
+  const attempts = a.world.attempts.length;
+
+  await dipAndTick(a);
+  for (let i = 0; i < 20 && !(await db.collection('trades').countDocuments({ mode: 'live' })); i += 1) {
+    await a.agent.tick();
+    a.clock.advance(5000);
+  }
+  const claim = await repo.findSend({ cycleId: 'funding:1', leg: 'funding', step: 'claim' });
+  assert.equal(claim.status, 'dropped');
+  assert.equal((await db.collection('funding').findOne({ id: 1 })).status, 'failed');
+  const [t] = await db.collection('trades').find({ mode: 'live' }).toArray();
+  assert.ok(t, `live trading went on: ${JSON.stringify(a.log.lines.filter((l) => l.level !== 'debug').slice(-3))}`);
+  assert.equal(t.status, 'filled');
+  assert.ok(a.world.attempts.slice(attempts).every((x) => x.from === trading.address), 'nothing signed or sent from the fee wallet');
 });

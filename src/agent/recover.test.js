@@ -227,3 +227,54 @@ test('N1: the send_stuck error names the RPC the receipts are read through', asy
   assert.match(split, /point READ_RPC_URL \(where the receipts are read\) at a node that returns its receipt/);
   assert.doesNotMatch(split, /MONTRA_RPC_URL/);
 });
+
+// Review 2026-12-08 (keyless-fee-row-blocks): a held send of a wallet whose key this process does not
+// load (live funding turned off in the environment leaves the fee key unloaded) is watched through the
+// read RPC alone: its receipt settles it, and a confirmed drop releases it, as with the key. Nothing is
+// ever signed or sent for it. Left unsettled it would block every live trade and burn for as long as
+// the key stays away. Without a read RPC to look through, it is left alone as before.
+test('a held send from a wallet with no key here is settled from its receipt through the read RPC, never re-sent', async () => {
+  const s = setup();
+  await insertFunding(db, { id: 15, mode: 'recipient' });
+  const hash = await heldSend(s, fee, 'funding:15');
+  s.world.land(hash);
+  const log = quietLog();
+  const r = await recover({ db, ctxs: { trading: s.ctx(trading) }, log, mayResend: () => true, read: s.world.rpc, now: s.clock.now });
+  assert.deepEqual(r, { settled: 1, unsettled: 0, abandoned: [15] });
+  assert.equal((await createSendsRepo(db).findSend({ cycleId: 'funding:15', leg: 'funding', step: 'to-owner' })).status, 'mined');
+  assert.equal(s.world.attempts.length, 1, 'only the original broadcast');
+  assert.equal((await db.collection('funding').findOne({ id: 15 })).status, 'failed');
+});
+
+test('a held send from a wallet with no key here, whose nonce the wallet\'s own later transaction used, is dropped once that holds a minute on', async () => {
+  const s = setup();
+  await insertFunding(db, { id: 16, mode: 'recipient' });
+  // Bytes signed at nonce 0 and recorded, never broadcast (a refusal that may have been a send).
+  const raw = await fee.signTransaction({ type: 2, chainId: 99901, nonce: 0, to: W.owner, value: 1n, data: '0x', gasLimit: 21000n, maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 0n });
+  const repo = createSendsRepo(db);
+  await repo.recordSend({ cycleId: 'funding:16', leg: 'funding', step: 'claim', status: 'signed', raw, hash: keccak256(raw), nonce: 0, dryRun: false, from: fee.address });
+  // The owner, by hand, sends from the same wallet at that nonce: it lands, and the held bytes never can.
+  const mine = await fee.signTransaction({ type: 2, chainId: 99901, nonce: 0, to: W.owner, value: 2n, data: '0x', gasLimit: 21000n, maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 0n });
+  await s.world.rpc.call('eth_sendRawTransaction', [mine]);
+  const attempts = s.world.attempts.length;
+  const log = quietLog();
+  const keyless = () => recover({ db, ctxs: { trading: s.ctx(trading) }, log, mayResend: () => true, read: s.world.rpc, now: s.clock.now });
+  let r = await keyless();
+  assert.deepEqual([r.unsettled, r.abandoned], [1, []], 'suspected first, never dropped on one look');
+  assert.ok(log.lines.some((l) => /funding:16/.test(l.message) && /no key for that wallet/.test(l.message) && /only watched/.test(l.message)));
+  s.clock.advance(30_000);
+  r = await keyless();
+  assert.equal(r.unsettled, 1);
+  s.clock.advance(31_000);
+  r = await keyless();
+  assert.deepEqual(r, { settled: 1, unsettled: 0, abandoned: [16] });
+  const row = await repo.findSend({ cycleId: 'funding:16', leg: 'funding', step: 'claim' });
+  assert.equal(row.status, 'dropped');
+  assert.equal(s.world.attempts.length, attempts, 'nothing signed or sent for it');
+  // Without the read RPC, nothing is looked at: as before.
+  await clearDatabase(db);
+  await insertFunding(db, { id: 17, mode: 'recipient' });
+  await repo.recordSend({ cycleId: 'funding:17', leg: 'funding', step: 'claim', status: 'signed', raw, hash: keccak256(raw), nonce: 0, dryRun: false, from: fee.address });
+  r = await recover({ db, ctxs: { trading: s.ctx(trading) }, log, now: s.clock.now });
+  assert.equal(r.unsettled, 1);
+});

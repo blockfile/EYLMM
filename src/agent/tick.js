@@ -10,7 +10,7 @@ const { resolvePool } = require('../market/pool');
 const { codeKind } = require('../market/outside');
 const { decideSignal } = require('../engine/signal');
 const { decideCandle } = require('../engine/candleSignal');
-const { ownTradesOf, counterTraders, buildCandles, jitterFor, MINUTE } = require('../engine/candles');
+const { ownTradesOf, excludedTradesOf, counterTraders, buildCandles, jitterFor, MINUTE } = require('../engine/candles');
 const { filledTradesSince } = require('../db/trades');
 const { quietPlan, lastActivityOf, decideQuiet, REASON: QUIET_REASON } = require('../engine/quietBuy');
 const { unwindPlan, lastBuyOf, decideUnwind } = require('../engine/unwind');
@@ -392,7 +392,10 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // The candle strategy's decision on this tick (candle strategy spec 3): our own filled trades of
   // this mode (a paper trade is not on the chain), the traders who trade against them, the closed
   // 1-minute candles of the tape, this minute's jitter, then decideCandle. The owner's wallets and
-  // the fee wallet (excludedWallets) are never outside flow nor counter-traders. → { signal:
+  // the fee wallet (excludedWallets) are never outside flow nor counter-traders, and their own trades
+  // in the tape go to decideCandle, which never trades against them (owner_move); while the tape's
+  // swaps stop short of the read's block, one of theirs may be missing: null, and no trade
+  // (swaps_behind). → { signal:
   // decideSignal's shape, counters }: the counter-traders go on to the checks, whose
   // OUTSIDE_TRADES_BETWEEN leaves them out too.
   async function candleSignal({ state, mode, m, strategy, depthCap }) {
@@ -409,7 +412,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       points: m.tape.points, swaps: m.tape.swaps, ownTrades, nowSec, count: Math.max(c.dropCandles, c.upCandles), ourAddress: tradingAddress, counters, excluded,
     });
     const signal = decideCandle({
-      candles, mid: m.read.mid, nowSec, ownTrades, jitter: jitterFor(Math.floor(nowSec / MINUTE), jitterSalt, { delayMaxSec: c.delayMaxSec, sizePct: c.sizeJitterPct }),
+      candles, mid: m.read.mid, nowSec, ownTrades, ownerTrades: m.tape.complete === true ? excludedTradesOf({ swaps: m.tape.swaps, excluded }) : null,
+      jitter: jitterFor(Math.floor(nowSec / MINUTE), jitterSalt, { delayMaxSec: c.delayMaxSec, sizePct: c.sizeJitterPct }),
       settings: c, capitalQuote: m.val.capitalQuote, tokenValueShare: m.val.tokenValueShare, effective: m.effective, engine: config.engine,
       limits: runtimeLimitsOf(state), strategy: strategy.view, depthCap,
     });
@@ -586,7 +590,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     let sendsBlocked = false;
     let settleFailed = false;
     if (mode === 'live' || fundingLive({ config, state })) {
-      const r = await recover({ db, ctxs, log, mayResend: recipientKnown ? mayResendFor(state) : () => false, poolInfo, now, config });
+      const r = await recover({ db, ctxs, log, mayResend: recipientKnown ? mayResendFor(state) : () => false, poolInfo, now, config, read: readRpc });
       sendsBlocked = r.unsettled > 0;
       if (ctxs.trading) {
         try {
@@ -740,7 +744,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       if (stopping) return stopped();
       const state = await getState(db, config);
       if (stopping) return stopped();
-      await recover({ db, ctxs, log, mayResend: mayResendFor(state), poolInfo, now, config });
+      await recover({ db, ctxs, log, mayResend: mayResendFor(state), poolInfo, now, config, read: readRpc });
       if (stopping) return stopped();
       await patchState(db, { startedAt: new Date(now()) });
       await emitStatus(db, config, { reason: 'started' });
