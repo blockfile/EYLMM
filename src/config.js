@@ -392,7 +392,7 @@ function loadConfig(env = {}) {
     // Inventory unwind (src/engine/unwind.js), candle mode only: off unless UNWIND=true.
     unwind: {
       enabled: r.bool('UNWIND', false),
-      afterMin: r.num('UNWIND_AFTER_MIN', 5, INT(1, 1440)),
+      afterMin: r.num('UNWIND_AFTER_MIN', 15, INT(1, 1440)),
       stopTokenPct: r.num('UNWIND_STOP_TOKEN_PCT', 20, { min: 0, max: 100 }),
       minSec: r.num('UNWIND_MIN_SEC', 60, INT(30, 3600)),
       maxSec: r.num('UNWIND_MAX_SEC', 180, INT(30, 3600)),
