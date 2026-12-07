@@ -1,0 +1,2 @@
+# Everything a run writes: the fork's pid and log, throwaway wallet keys, launch and swap logs, the sim env.
+out/

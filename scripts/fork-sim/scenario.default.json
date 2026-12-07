@@ -1,0 +1,83 @@
+{
+  "name": "default",
+  "description": "Snipers inside the anti-snipe window, early buyers, a dump, a pause, recovery buys, a quiet period, the owner's own trades (ELYMM must ignore them: EXCLUDED_WALLETS), dust under 0.015 HYPE (below OUTSIDE_SWAP_MIN_QUOTE), and a short tail. Wallets: owner, fee, bot, trader1..traderN (accounts.js). A buy names the HYPE it spends; a sell names a share of the wallet's tokens (pct) or the HYPE it should bring (hype). gapSec is the pause before each trade of a phase, waitSec a phase of no trades; --time-scale multiplies both. waitFor 'window-end' waits on the chain clock for the anti-snipe window to end.",
+  "phases": [
+    {
+      "name": "snipe",
+      "note": "snipers buy in the first seconds, inside the anti-snipe window",
+      "gapSec": 1,
+      "trades": [
+        { "wallet": "trader1", "side": "buy", "hype": 0.6 },
+        { "wallet": "trader2", "side": "buy", "hype": 0.4 },
+        { "wallet": "trader3", "side": "buy", "hype": 0.3 },
+        { "wallet": "trader1", "side": "buy", "hype": 0.2 }
+      ]
+    },
+    { "name": "window-end", "note": "the anti-snipe fee falls to the pool fee", "waitFor": "window-end" },
+    {
+      "name": "early",
+      "note": "normal buyers once the window is over",
+      "gapSec": 4,
+      "trades": [
+        { "wallet": "trader4", "side": "buy", "hype": 0.5 },
+        { "wallet": "trader5", "side": "buy", "hype": 0.35 },
+        { "wallet": "trader6", "side": "buy", "hype": 0.25 }
+      ]
+    },
+    {
+      "name": "dump",
+      "note": "several sells close together",
+      "gapSec": 2,
+      "trades": [
+        { "wallet": "trader1", "side": "sell", "pct": 100 },
+        { "wallet": "trader2", "side": "sell", "pct": 100 },
+        { "wallet": "trader4", "side": "sell", "pct": 60 },
+        { "wallet": "trader3", "side": "sell", "pct": 100 }
+      ]
+    },
+    { "name": "pause", "note": "nobody trades", "waitSec": 120 },
+    {
+      "name": "recovery",
+      "note": "buyers come back",
+      "gapSec": 8,
+      "trades": [
+        { "wallet": "trader5", "side": "buy", "hype": 0.3 },
+        { "wallet": "trader6", "side": "buy", "hype": 0.4 },
+        { "wallet": "trader2", "side": "buy", "hype": 0.25 },
+        { "wallet": "trader4", "side": "buy", "hype": 0.15 }
+      ]
+    },
+    { "name": "quiet", "note": "a quiet pool: ELYMM must not trade into it", "waitSec": 240 },
+    {
+      "name": "owner",
+      "note": "the owner's own wallet trades: they move the price but are never outside flow",
+      "gapSec": 6,
+      "trades": [
+        { "wallet": "owner", "side": "buy", "hype": 0.3 },
+        { "wallet": "owner", "side": "sell", "pct": 50 },
+        { "wallet": "owner", "side": "buy", "hype": 0.1 }
+      ]
+    },
+    {
+      "name": "dust",
+      "note": "trades under 0.015 HYPE: they do not count as outside trades",
+      "gapSec": 4,
+      "trades": [
+        { "wallet": "trader3", "side": "buy", "hype": 0.005 },
+        { "wallet": "trader5", "side": "buy", "hype": 0.01 },
+        { "wallet": "trader6", "side": "sell", "hype": 0.008 },
+        { "wallet": "trader1", "side": "buy", "hype": 0.002 }
+      ]
+    },
+    {
+      "name": "tail",
+      "note": "a few ordinary trades to end on",
+      "gapSec": 10,
+      "trades": [
+        { "wallet": "trader4", "side": "sell", "pct": 30 },
+        { "wallet": "trader5", "side": "buy", "hype": 0.2 },
+        { "wallet": "trader6", "side": "sell", "pct": 25 }
+      ]
+    }
+  ]
+}
