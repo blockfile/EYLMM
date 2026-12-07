@@ -366,6 +366,8 @@ What you should see:
      - `no_move`: the candles did not fall or rise 0.5%.
      - `no_outside_selling`, `no_outside_buying`: other traders did not net sell or buy. The owner wallet never counts.
      - `flow_too_small`: their net flow was under 0.5 HYPE.
+     - `owner_move`: the owner wallet traded the other way during the candles the bot would answer (it sold into the fall, or bought into the rise). The bot never trades against the owner. It waits until a new run of candles starts without his trade.
+     - `swaps_behind`: the stored swaps stop short of the block just read, so an owner trade may be missing. The bot waits a tick. It clears on its own; if it shows for minutes, the read RPC is failing (see the log).
      - `counter_traders_only`, `own_move`, `recovered`, `reversing`, `inventory_full`, `no_tokens`, `above_last_sell`, `below_last_buy`, `traded_this_candle`, `jitter_delay`, `below_min_trade`, `state_<state>`.
    - **Blocks** (outcome `blocked`), with the check and its detail. For example:
      - `opposite_side_gap: 0 outside trades since the last buy, 1 needed`;
@@ -373,7 +375,7 @@ What you should see:
 
      The other checks are `paused`, `stale_data`, `min_trade_gap`, `trades_per_hour`, `trade_size`, `price_impact`, `window_move`, `volume_share`, `net_buy`, `balance`, `daily_loss`, `drawdown` and `state`.
    - **Trades** (outcome `paper_filled`). For example `2 red candles fell 0.84% on outside selling: buying 25% of it`, or `2 green candles rose 0.61% on outside buying: selling 25% of the last candle's`.
-7. **The owner wallet.** A buy or sale from the owner wallet moves the candles, but never counts as outside trading. A rise made only by the owner's buying waits with `no_outside_buying`.
+7. **The owner wallet.** A buy or sale from the owner wallet moves the candles, but never counts as outside trading. A rise made only by the owner's buying waits with `no_outside_buying`. When others trade too, an owner trade on the other side still stops the bot (`owner_move`).
 8. **The burn on paper.** Each paper trade burns 1% of its tokens at once, with no transaction. `/api/burns?mode=paper` counts them.
 
 **Changing a limit later.** The limits in `.env` are copied into the database at the agent's first start only. After that, change one through the operator API, for example:
@@ -389,7 +391,15 @@ curl -s -X PUT -H "x-api-key: $OP_KEY" -H "content-type: application/json" -d '{
 
 9. **Live swaps and live burns, together.** Before you start:
    - the bot wallet holds its HYPE (step 5);
-   - step 7 printed `ok` twice.
+   - step 7 printed `ok` twice;
+   - `curl -s "$API/api/status"` shows `"paused":false` and `"killed":false`. A pause or a kill holds across the switch to live. A paper loss can leave one: a `daily_loss` pause, or the agent's own kill for drawdown. If `paused` is true, `pauses` says why. Tell the owner, and clear it only on his OK:
+
+     ```bash
+     curl -s -X POST -H "x-api-key: $OP_KEY" -H "content-type: application/json" -d '{}' "$API/api/operator/resume"
+     curl -s -H "x-api-key: $OP_KEY" "$API/api/operator/commands?limit=1"
+     ```
+
+     After a kill, the body must be `{"confirm":"resume-after-kill"}`. The command must read `applied`, and `/api/status` must then show both `false`. A resume resets the loss limits' start to the capital at the next valuation.
 
    Live swaps and live burns go on in one edit. Each live trade's burn then goes soon after it, at most one burn a minute, so no backlog builds up. A backlog burned at once would count in full against that day's loss limits.
 
