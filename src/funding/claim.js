@@ -217,7 +217,10 @@ async function recipientCycle({ ctxTrading, ctxFee, poolInfo, config, step, reco
     const sent = await step(ctxFee, 'to-trading', 'transfer', TRANSFER_CAP, async () => payment(poolInfo, trading, toTrading));
     if (sent) await book('to-trading', toTrading);
   }
-  if (toOwner > 0n) await step(ctxFee, 'to-owner', 'transfer', TRANSFER_CAP, async () => payment(poolInfo, config.ownerAddress, toOwner));
+  // OWNER_ADDRESS may be the fee wallet itself (the creator's own wallet takes the fees and keeps the
+  // rest): the owner's share is already there, and a transfer to itself would only spend gas.
+  const ownerIsFee = sameAddress(config.ownerAddress, fee);
+  if (toOwner > 0n && !ownerIsFee) await step(ctxFee, 'to-owner', 'transfer', TRANSFER_CAP, async () => payment(poolInfo, config.ownerAddress, toOwner));
   return { claimedRaw: claimed, toTradingRaw: toTrading, toOwnerRaw: toOwner };
 }
 

@@ -164,6 +164,21 @@ test('recipient mode: the trading wallet gets only the room under AI_MAX_CAPITAL
   assert.equal(doc.toOwnerRaw, String(6n * E18));
 });
 
+// The launch setup (2026-12-08): the creator's own wallet takes the fees and is OWNER_ADDRESS too.
+// Config lowercases OWNER_ADDRESS; the wallet's address is checksummed.
+test('recipient mode: when OWNER_ADDRESS is the fee wallet itself, its share stays there: no transfer to itself', async () => {
+  const s = setup({ quote: 'erc20', env: { ...RECIPIENT_ENV, FUNDING_AI_PCT: '80', OWNER_ADDRESS: fee.address }, world: { recipient: fee.address, claimable: 10n * E18 } });
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, ctxFee: s.ctxFee, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+  assert.deepEqual(sentNames(s.world), ['hook.claim', 'quote.transfer'], 'the claim and the trading wallet\'s 80%, nothing else');
+  assert.deepEqual(doc.steps.map((x) => x.name), ['claim', 'to-trading']);
+  assert.equal(doc.status, 'done');
+  assert.equal(doc.claimedRaw, String(10n * E18));
+  assert.equal(doc.toTradingRaw, String(8n * E18));
+  assert.equal(doc.toOwnerRaw, String(2n * E18), 'the owner\'s share: it stays in the owner\'s (the fee) wallet');
+  assert.equal(s.world.balanceOf(W.quote, trading.address), 8n * E18);
+  assert.equal(s.world.balanceOf(W.quote, fee.address), 2n * E18);
+});
+
 test('Montra\'s bar on the claim fails the cycle and throws BarredError', async () => {
   const s = setup({ quote: 'erc20', env: RECIPIENT_ENV, world: { recipient: fee.address, claimable: 10n * E18 } });
   s.world.state.next = { refuse: new RpcError({ code: -32005, message: 'barred', data: { montra: 'barred' } }) };
