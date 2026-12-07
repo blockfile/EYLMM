@@ -7,12 +7,14 @@ const { decisionsPage } = require('../db/decisions');
 const { tradesPage } = require('../db/trades');
 const { getPortfolio, dailyPage } = require('../db/portfolio');
 const { fundingPage } = require('../db/funding');
+const { burnTotals, blockingBurn, burnsPage } = require('../db/burns');
 const { rateLimit } = require('./ratelimit');
 const { sseHandler } = require('./sse');
 const { mountLearning } = require('./learning');
 const { modeOf } = require('../agent/commands');
 const {
   statusView, marketView, historyPoint, swapView, anomalyView, decisionView, tradeView, pnlView, dailyView, fundingView, limitsView, intelJson, reasonsView, ALIVE_MS,
+  burnView, burnsView,
 } = require('./serialize');
 
 // The public read routes (spec 8). The server only reads here; `state` is read directly, never
@@ -196,6 +198,18 @@ function publicRouter({ db, config, now = Date.now, log = null }) {
 
   get('/limits', wrap(async (req, res) => {
     res.json(limitsView({ config, state: await readState(db) }));
+  }));
+
+  // The burn (src/burn): what one mode owes and has burned, and its burns, newest first. Paper or
+  // live only (the shadow trial burns nothing); without ?mode= the current mode.
+  get('/burns', wrap(async (req, res) => {
+    const { limit, before } = pageArgs(req.query);
+    const { state, pool } = await context();
+    const mode = modeArg(req.query, currentMode(state), PORTFOLIO_MODES);
+    const [totals, waiting, rows] = await Promise.all([
+      burnTotals(db, mode), mode === 'live' ? blockingBurn(db) : null, burnsPage(db, { mode, limit, before }),
+    ]);
+    res.json({ ...burnsView({ mode, config, totals, waiting, pool }), ...page(rows.map((b) => burnView(b, pool)), limit, (b) => b.id) });
   }));
 
   // Stage 2: /strategy, /strategy/versions, /learning, /performance, /intel/track-record (src/api/learning.js).

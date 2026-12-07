@@ -194,6 +194,37 @@ On a pool that is small next to the capital, the trade the capital asks for (`MA
 
    Known limits: after a sudden large loss of liquidity the cap can be too high for 2 or 3 probes, during which `price_impact` refuses the proposals; one probe amount serves both sides, so a side the pool refuses holds the other side down; a pool that refuses even the minimum probe keeps the agent waiting until it stops refusing.
 
+### The burn
+
+`BURN_PCT` of the tokens of every filled trade goes to the token's `burn()` (README, "The burn"). It is off by default.
+
+1. **Turn it on, on paper first.** In `.env`:
+
+   ```ini
+   BURN_PCT=1                     # % of the tokens of each filled trade: 0 to 5, in steps of 0.01
+   LIVE_BURNS_ALLOWED=false       # true: live burns, while the agent trades live
+   BURN_EVERY_SEC=60              # at most one live burn this often, in seconds (10 or more)
+   ```
+
+   Restart all three (`pm2 restart ecosystem.config.js --update-env`). On paper each burn comes off the paper row at its fill. `GET /api/burns` shows it:
+
+   ```bash
+   curl -s 'http://127.0.0.1:3200/api/burns?mode=paper'
+   ```
+
+2. **Trade from a wallet that is not the dev wallet.** The agent never burns from the token's `creator()`, the dev wallet that launched it, so it never trades from it either: with `BURN_PCT` above 0 and `LIVE_SWAPS_ALLOWED=true`, a start whose trading wallet is the `creator()` is refused (`ELYMM never trades from the dev wallet with BURN_PCT above 0`), and so is one while `creator()` cannot be read. Burns go from the trading wallet only; the fee wallet never burns.
+3. **Go live** with `LIVE_BURNS_ALLOWED=true` and a restart. Live burns go only while the agent trades live (`POST /api/operator/live {"swaps": true}`), and the first one burns everything owed while they were off. Turn them on before live swaps: a backlog burned at once is a loss of its whole value on that day, and one worth `MAX_DAILY_LOSS_PCT` of the capital pauses trading until 00:00 UTC by itself. Each burn pays its own gas: keep the trading wallet's HYPE above `GAS_RESERVE_HYPE`, or the burns wait.
+4. **Watch it.** `GET /api/burns?mode=live`: `outstanding` is what the next burn takes, and `waitingOn` names a burn that holds the next one back. The log says `burn #<id>: burned <amount> raw token (<tx hash>)` for each.
+5. **A failed burn stops every later one until you review it.** `GET /api/burns` shows it `failed` with its `error`, `waitingOn` names it, and the log has an error. Look its `txHash` up on the explorer and read what the trading wallet really burned: its `Transfer` to the zero address, or nothing for a revert. Record that amount, in the token's smallest unit, and mark the burn reviewed. Here burn 7, which burned nothing:
+
+   ```bash
+   cd /var/www/elymm
+   node -e 'require("dotenv").config();const{MongoClient}=require("mongodb");const[id,burned]=process.argv.slice(1);if(!/^\d+$/.test(burned))throw new Error("burnedRaw: a whole number of the smallest unit");const c=new MongoClient(process.env.MONGODB_URI);c.connect().then(()=>c.db(process.env.MONGODB_DB).collection("burns").updateOne({id:Number(id),mode:"live",status:"failed",reviewedAt:null},{$set:{burnedRaw:burned,reviewedAt:new Date()}})).then((r)=>{console.log(r.modifiedCount===1?"reviewed":"no unreviewed failed burn with that id");return c.close()})' 7 0
+   ```
+
+   This sets the burn's `burnedRaw` and `reviewedAt`; its `status` stays `failed`, as it was judged. The next tick books what it burned on the live P&L, and the next burn takes what is still owed. A burn `refused` or `dropped` burned nothing and needs no review.
+6. **Change the trading wallet only with nothing owed.** The owed is the wallet's whose trades owe it: a start with another trading wallet than the last one (or with none) is refused while `GET /api/burns?mode=live` shows more owed than burned (a burn on its way counts as not burned yet), and, with `BURN_PCT` above 0, while a live trade is still to be booked. The log names both wallets. Start with the old wallet and live burns on until nothing is owed, then switch; or, if the old wallet cannot burn, start the new one on a new `MONGODB_DB`.
+
 ### Check before starting
 
 The first command is read-only:

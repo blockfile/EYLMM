@@ -1,6 +1,6 @@
 'use strict';
 const { isIP } = require('node:net');
-const { isAddress, parseUnits, ZeroAddress } = require('ethers');
+const { getAddress, isAddress, parseUnits, ZeroAddress } = require('ethers');
 const { PARAMS } = require('./strategy/params');
 const { DEFAULT_AGENT_NAME, AGENT_NAME_RE } = require('./agentName');
 
@@ -14,10 +14,10 @@ const DEFAULT_REGISTRY = '0xf1e2fa75422f889e565f3142bdbf60b28dce2aa7';
 const FUNDING_MODES = ['off', 'splitter', 'recipient'];
 // The base strategy (candle strategy spec 2): 'candle' reads closed 1-minute candles, 'band' is the
 // strategy before it (a band around the reference price). Each has its own floor under
-// OPPOSITE_SIDE_GAP_SEC: band's 10 minutes stand, candle's rounds are 10 seconds at the least.
+// OPPOSITE_SIDE_GAP_SEC: band's 10 minutes stand, candle's rounds are 3 minutes at the least.
 const STRATEGY_MODES = ['candle', 'band'];
-const MIN_OPPOSITE_GAP_SEC = { candle: 10, band: 600 };
-const DEFAULT_OPPOSITE_GAP_SEC = { candle: 10, band: 600 };
+const MIN_OPPOSITE_GAP_SEC = { candle: 180, band: 600 };
+const DEFAULT_OPPOSITE_GAP_SEC = { candle: 300, band: 600 };
 const TRUE = ['1', 'true', 'yes', 'on'];
 const FALSE = ['0', 'false', 'no', 'off'];
 const NUMBER = /^-?\d+(\.\d+)?$/;
@@ -79,12 +79,16 @@ function reader(env) {
       if (FALSE.includes(s)) return false;
       return fail(name, `must be true or false, got "${v}"`);
     },
+    // An address, lowercased with its 0x. ethers also takes one without the 0x, or in ICAP form:
+    // each is read as the 0x address it is, as the chain's own (a transaction's `from`) are stored,
+    // so it is never kept in a form nothing matches.
     address(name, d = null) {
       const v = raw(name) ?? d;
       if (v === null) return null;
       if (!isAddress(v)) fail(name, `not an address: "${v}"`);
-      if (v.toLowerCase() === ZeroAddress) fail(name, 'must not be the zero address');
-      return v.toLowerCase();
+      const a = getAddress(v).toLowerCase();
+      if (a === ZeroAddress) fail(name, 'must not be the zero address');
+      return a;
     },
     // A quote- or token-unit amount kept as its decimal string (it is turned into raw units later).
     decimal(name, d) {
@@ -137,6 +141,18 @@ function reader(env) {
       return entries;
     },
     list: (name) => (raw(name) ?? '').split(',').map((s) => s.trim()).filter(Boolean),
+    // A comma list of addresses, each read as a single address is (lowercased with its 0x),
+    // deduplicated; blank is none. A malformed or zero one stops the start.
+    addresses(name) {
+      const out = [];
+      for (const a of r.list(name)) {
+        if (!isAddress(a)) fail(name, `not an address: "${a}"`);
+        const v = getAddress(a).toLowerCase();
+        if (v === ZeroAddress) fail(name, 'must not be the zero address');
+        if (!out.includes(v)) out.push(v);
+      }
+      return out;
+    },
   };
   return r;
 }
@@ -230,6 +246,24 @@ function learnConfig(r, env) {
     notebookCycles: r.num('LEARN_NOTEBOOK_CYCLES', 10, INT(1)),
     autoAllowed: r.bool('LEARN_AUTO_ALLOWED', false),
     ranges: learnRanges(env),
+  };
+}
+
+// The burn: BURN_PCT is a percent of every filled trade's tokens, from 0 (off) to 5, kept as whole
+// basis points (1 → 100 bps). A value finer than 0.01 % would be rounded, so it stops the start.
+const MAX_BURN_BPS = 500n;
+function burnConfig(r) {
+  const pct = r.decimal('BURN_PCT', '0');
+  const [whole, frac = ''] = pct.split('.');
+  if (/[1-9]/.test(frac.slice(2))) fail('BURN_PCT', `must be whole basis points (at most 2 decimals), got ${pct}`);
+  const bps = BigInt(whole) * 100n + BigInt(frac.padEnd(2, '0').slice(0, 2));
+  if (bps > MAX_BURN_BPS) fail('BURN_PCT', `must be between 0 and 5, got ${pct}`);
+  return {
+    bps: Number(bps),
+    // The deployment key for live burns: without it the owed is only counted, and caught up once it is set.
+    liveAllowed: r.bool('LIVE_BURNS_ALLOWED', false),
+    // At most one burn transaction per this many seconds.
+    everySec: r.num('BURN_EVERY_SEC', 60, INT(10)),
   };
 }
 
@@ -353,6 +387,16 @@ function loadConfig(env = {}) {
     // runtime limit both read it from here).
     strategyMode,
     minOppositeGapSec,
+    // The agent answers outside trading only. EXCLUDED_WALLETS are the owner's own wallets (dev,
+    // cold, team): their swaps still move the price, but never count as outside flow, a
+    // counter-trader, pool volume or an outside trade. OWNER_ADDRESS is always one of them, listed
+    // or not, so the two settings drifting apart never makes the owner outside flow. Before a buy,
+    // OUTSIDE_TRADES_BETWEEN outside trades (transactions: one that swaps twice is one) with swaps of
+    // OUTSIDE_SWAP_MIN_QUOTE or more must have landed since our last sell (before a sell, since our
+    // last buy): at least 1, so the agent never trades both sides with nobody in between.
+    excludedWallets: [...new Set([...r.addresses('EXCLUDED_WALLETS'), ...(ownerAddress ? [ownerAddress] : [])])],
+    outsideTradesBetween: r.num('OUTSIDE_TRADES_BETWEEN', 1, INT(1)),
+    outsideSwapMinQuote: r.num('OUTSIDE_SWAP_MIN_QUOTE', 0.015, { min: 0 }),
     // The candle strategy's settings (candle strategy spec 4). Read only with STRATEGY_MODE=candle.
     candle: {
       dropBps: r.num('CANDLE_DROP_BPS', 50, { gt: 0, max: 5000 }),
@@ -379,6 +423,9 @@ function loadConfig(env = {}) {
       buyFullSize: r.bool('CANDLE_BUY_FULL_SIZE', false),
       // Buys go only into real selling. true: also above the average price of our recent sells.
       buyAboveSell: r.bool('CANDLE_BUY_ABOVE_SELL', false),
+      // A buy needs others to have net sold at least this much quote in the fall, a sell others to
+      // have net bought this much in the last candle: their flow itself, not our share of it. 0: off.
+      minFlowQuote: r.num('CANDLE_MIN_FLOW_QUOTE', 0, { min: 0 }),
     },
     // Quiet-period buys (src/engine/quietBuy.js), candle mode only: off unless QUIET_BUYS=true.
     quiet: {
@@ -438,6 +485,8 @@ function loadConfig(env = {}) {
       on: r.bool('SIZE_TO_DEPTH', false),
       targetPct: r.num('DEPTH_TARGET_PCT', 70, { gt: 0, max: 90 }),
     },
+    // The burn (src/burn): a share of every filled trade's tokens owed to token.burn().
+    burn: burnConfig(r),
     api: {
       port: r.num('PORT', 3200, INT(1, 65_535)),
       corsOrigins: r.list('CORS_ORIGINS'),
@@ -458,6 +507,9 @@ function loadConfig(env = {}) {
       receiptTimeoutMs: r.num('RECEIPT_TIMEOUT_MS', 180_000, INT(1000)),
     },
   };
+  // The agent must not buy and sell in the same pool nobody else trades: quiet buys and the unwind
+  // are both made while the pool is quiet, so at most one of them may be on.
+  if (config.quiet.enabled && config.unwind.enabled) fail('UNWIND', 'cannot be true together with QUIET_BUYS=true: switch one of them off');
   // Keys never show in JSON.stringify, Object.keys or a spread of the config.
   Object.defineProperty(config, 'keys', { value: keys, enumerable: false });
   return deepFreeze(config);

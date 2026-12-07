@@ -1,5 +1,6 @@
 'use strict';
 const crypto = require('crypto');
+const { addressSet } = require('../market/outside');
 
 // The candle strategy's reading of the tape (docs/superpowers/specs/2026-12-06-elymm-candle-strategy-design.md).
 // Pure: closed 1-minute candles from the price points and the pool's swaps, which traders trade
@@ -8,6 +9,13 @@ const crypto = require('crypto');
 const MINUTE = 60;
 const lower = (a) => String(a || '').toLowerCase();
 const finite = (x) => typeof x === 'number' && Number.isFinite(x);
+// The owner's wallets (EXCLUDED_WALLETS, config.excludedWallets) as a Set. A list that is not one
+// throws, and the tick then makes no trade on it.
+function excludedSet(excluded, fn) {
+  const set = addressSet(excluded);
+  if (!set) throw new Error(`${fn}: excluded must be a list of addresses`);
+  return set;
+}
 
 // Our own trades as the candle strategy reads them: [{ side, time (s), quote, price }], oldest
 // first. From the agent's `trades` rows of the mode it trades in (a paper trade is not on the
@@ -27,12 +35,14 @@ function ownTradesOf(rows, { quoteOf, sinceSec = -Infinity } = {}) {
 
 // Traders who trade against us: at least `minHits` times in the last `lookbackSec`, they took the
 // other side (we bought, they sold; we sold, they bought) within `reactSec` after a trade of ours.
-// One hit per trade of ours per trader. → a Set of lowercased addresses. Our own address is never in it.
-function counterTraders({ swaps, ownTrades, nowSec, reactSec, minHits, lookbackSec, ourAddress = null }) {
+// One hit per trade of ours per trader. → a Set of lowercased addresses. Our own address is never
+// in it, nor an `excluded` one: the owner's wallets are left out of the counts, not marked.
+function counterTraders({ swaps, ownTrades, nowSec, reactSec, minHits, lookbackSec, ourAddress = null, excluded = [] }) {
   const us = lower(ourAddress);
+  const ex = excludedSet(excluded, 'counterTraders');
   const since = nowSec - lookbackSec;
   const hits = new Map();
-  const recent = (swaps || []).filter((s) => s.blockTime >= since && s.ours !== true && s.trader && lower(s.trader) !== us);
+  const recent = (swaps || []).filter((s) => s.blockTime >= since && s.ours !== true && s.trader && lower(s.trader) !== us && !ex.has(lower(s.trader)));
   for (const mine of ownTrades || []) {
     if (mine.time < since) continue;
     const against = mine.side === 'buy' ? 'sell' : 'buy';
@@ -55,12 +65,14 @@ function counterTraders({ swaps, ownTrades, nowSec, reactSec, minHits, lookbackS
 // Prices come from `points` ({ blockTime, mid }) and each swap's priceAfter. A candle opens at the
 // last price before its minute (the previous close), or at its own first price when there is none.
 // A minute with no price at all is a gap: null in the list, and the strategy waits on it.
-// Volumes are in quote units: `out*` is everyone but us and the counter-traders, `counter*` is
-// theirs, `our*` is our own trades (ownTrades, so a paper trade counts too).
-function buildCandles({ points, swaps, ownTrades = [], nowSec, count, ourAddress = null, counters = new Set() }) {
+// Volumes are in quote units: `out*` is everyone but us, the counter-traders and the `excluded`
+// wallets (the owner's), `counter*` is the counter-traders', `our*` is our own trades (ownTrades,
+// so a paper trade counts too). An excluded wallet's swap moves the price and is no flow at all.
+function buildCandles({ points, swaps, ownTrades = [], nowSec, count, ourAddress = null, counters = new Set(), excluded = [] }) {
   const currentMinute = Math.floor(nowSec / MINUTE);
   const first = currentMinute - count;
   const us = lower(ourAddress);
+  const ex = excludedSet(excluded, 'buildCandles');
   const prices = [];
   for (const p of points || []) if (finite(p.mid) && p.mid > 0 && finite(p.blockTime)) prices.push({ t: p.blockTime, v: p.mid });
   for (const s of swaps || []) if (finite(s.priceAfter) && s.priceAfter > 0 && finite(s.blockTime)) prices.push({ t: s.blockTime, v: s.priceAfter });
@@ -85,6 +97,7 @@ function buildCandles({ points, swaps, ownTrades = [], nowSec, count, ourAddress
     const m = Math.floor(s.blockTime / MINUTE);
     if (m < first || m >= currentMinute || !(s.quote > 0)) continue;
     if (s.ours === true || (us && lower(s.trader) === us)) continue; // ours come from ownTrades
+    if (ex.has(lower(s.trader))) continue; // the owner's: its price counts above, its volume never
     const v = volOf(m);
     const key = counters.has(lower(s.trader)) ? 'counter' : 'out';
     v[`${key}${s.side === 'buy' ? 'Buy' : 'Sell'}`] += s.quote;

@@ -47,3 +47,14 @@ test('eventsAfter clamps the limit to 1..1000, and a non-integer to 100', async 
   assert.equal((await eventsAfter(db, 0, 7)).length, 7);
   await db.collection('events').deleteMany({});
 });
+
+test('the burn has three event types: a burn sent, confirmed from its receipt, or failed', async () => {
+  const { db } = mongo;
+  for (const type of ['burn_sent', 'burn_confirmed', 'burn_failed']) {
+    assert.ok(EVENT_TYPES.includes(type), type);
+    const seq = await emitEvent(db, type, { id: 1 });
+    const [e] = await eventsAfter(db, seq - 1);
+    assert.deepEqual([e.type, e.data], [type, { id: 1 }]);
+  }
+  await assert.rejects(emitEvent(db, 'burn', {}), /unknown event type "burn"/);
+});

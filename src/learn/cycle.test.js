@@ -563,6 +563,22 @@ test('loadReplayMarkets: whole days after the anti-snipe window, a day it cannot
   assert.equal(reads, 6);
 });
 
+// EXCLUDED_WALLETS (2026-12-08): the replay leaves the owner's wallets out as the agent does, so
+// every market a cycle prepares is prepared with the config's, and the replay takes it.
+test('loadReplayMarkets prepares every market with the config\'s EXCLUDED_WALLETS: the replays, stressed or not, run on it', async () => {
+  const config = { ...testConfig(), excludedWallets: ['trader-1'] };
+  const D = Date.UTC(2026, 10, 20) / 1000;
+  const own = poolInfoFixture();
+  await db.collection('swaps').insertMany([...daySwaps(D), ...daySwaps(D + DAY_SEC)]);
+  const nowSec = D + 2 * DAY_SEC + 21_600;
+  const window = { nowSec, fromSec: nowSec - 30 * DAY_SEC, antiSnipe: { [own.poolId]: 0 } };
+  const m = await loadReplayMarkets({ db, config, poolInfo: own, window, limits: config.limits, startTokenPct: baselineParams(config).targetTokenPct });
+  const [seg] = m.segmentsByToken[own.poolId];
+  const base = strategyOf(baselineParams(config));
+  assert.ok(Number.isFinite((await m.runSegment(seg, base, null)).score));
+  assert.ok(Number.isFinite((await m.runSegment(seg, base, 'abnormal')).score), 'a stress scenario too');
+});
+
 // Final-review item 3: every version a cycle replays starts from the same split, the cycle's
 // baseline's (the active version's) targetTokenPct, not each version's own.
 test('every version a cycle replays starts from the active version\'s split: loadMarkets is given its targetTokenPct', async () => {

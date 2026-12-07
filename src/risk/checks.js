@@ -5,14 +5,20 @@ const { priceMoveBps } = require('../market/price');
 
 // Spec 5.2. One pure function per check. Each fails closed: a missing or malformed input blocks.
 const ORDER = Object.freeze([
-  'paused', 'stale_data', 'anti_snipe', 'min_trade_gap', 'trades_per_hour',
-  'trade_size', 'price_impact', 'window_move', 'balance',
+  'paused', 'stale_data', 'anti_snipe', 'opposite_side_gap', 'min_trade_gap', 'trades_per_hour',
+  'trade_size', 'price_impact', 'window_move', 'volume_share', 'net_buy', 'balance',
   'daily_loss', 'drawdown', 'state', 'band_in_range',
 ]);
 // Support mode (support spec 4.3): frontrun_guard runs too, right after price_impact and window_move.
 const AFTER_WINDOW_MOVE = ORDER.indexOf('window_move') + 1;
 const SUPPORT_ORDER = Object.freeze([...ORDER.slice(0, AFTER_WINDOW_MOVE), 'frontrun_guard', ...ORDER.slice(AFTER_WINDOW_MOVE)]);
 const STALE_MS = 30000;
+// Spec 5.2 and 7: never below 10 minutes, whatever the limits say. The candle strategy runs on its
+// own floor (config.minOppositeGapSec, 180 s), which the context then carries as minOppositeGapSec;
+// anything but a whole number of seconds of at least 1 there is the 10 minutes.
+const MIN_OPPOSITE_GAP_SEC = 600;
+const gapFloor = (ctx) => (Number.isInteger(ctx.minOppositeGapSec) && ctx.minOppositeGapSec >= 1 ? ctx.minOppositeGapSec : MIN_OPPOSITE_GAP_SEC);
+
 const pass = (code, detail = 'ok') => ({ ok: true, code, detail });
 const fail = (code, detail, effect) => (effect ? { ok: false, code, detail, effect } : { ok: false, code, detail });
 const DECIMAL = /^-?\d+(\.\d+)?$/;
@@ -98,7 +104,28 @@ function gapCheck(code, ctx, last, minSec, what) {
   return pass(code, `${what} ${Math.floor(gapSec)} s ago`);
 }
 
-function opposite_side_gap(ctx) { return pass('opposite_side_gap', 'opposite-side wait disabled'); }
+// Past the time gap, OUTSIDE_TRADES_BETWEEN: before a buy, that many outside trades (transactions
+// whose swaps are not ours, not the owner's, not a counter-trader's, not dust: src/market/outside.js)
+// must have landed since our last sell, before a sell since our last buy. So the agent never trades both sides with nobody
+// else in between. ctx.outsideTradesBetween is the setting (a whole number of at least 1) and
+// ctx.outsideSwapsSinceOpposite the count; either unknown blocks. No opposite trade yet: time only.
+function opposite_side_gap(ctx) {
+  const code = 'opposite_side_gap';
+  const limit = num(ctx.limits.oppositeSideGapSec);
+  const minSec = Math.max(gapFloor(ctx), Number.isFinite(limit) ? limit : 0);
+  const isBuy = ctx.proposal.action === 'buy';
+  const last = isBuy ? ctx.lastSellAt : ctx.lastBuyAt;
+  const what = isBuy ? 'last sell' : 'last buy';
+  const gap = gapCheck(code, ctx, last, minSec, what);
+  if (!gap.ok || last === null) return gap;
+  const need = ctx.outsideTradesBetween;
+  const seen = ctx.outsideSwapsSinceOpposite;
+  if (!(Number.isInteger(need) && need >= 1)) return fail(code, 'OUTSIDE_TRADES_BETWEEN unknown');
+  if (!(Number.isInteger(seen) && seen >= 0)) return fail(code, `outside trades since the ${what} unknown`);
+  const trades = `${seen} outside trade${seen === 1 ? '' : 's'}`;
+  if (seen < need) return fail(code, `${trades} since the ${what}, ${need} needed`);
+  return pass(code, `${gap.detail}, ${trades} since`);
+}
 
 function min_trade_gap(ctx) {
   return gapCheck('min_trade_gap', ctx, ctx.lastTradeAt, num(ctx.limits.minTradeGapSec), 'last trade');
@@ -170,11 +197,36 @@ function frontrun_guard(ctx) {
 }
 
 function volume_share(ctx) {
-  return pass('volume_share', 'pool-volume share cap disabled');
+  const code = 'volume_share';
+  // A quiet-period buy (src/engine/quietBuy.js) is made because nobody else trades: its own daily
+  // budget is its cap, not a share of a volume that is ours alone.
+  if (ctx.quietBuy === true && ctx.proposal.action === 'buy') return pass(code, 'a quiet-period buy: capped by its daily budget');
+  // An inventory unwind sale (src/engine/unwind.js) is made because nobody else trades too: its
+  // slices and its floor are its cap. Only a sale: config refuses UNWIND beside QUIET_BUYS, so
+  // nothing buys back what it sells into a quiet pool.
+  if (ctx.unwindSell === true && ctx.proposal.action === 'sell') return pass(code, 'an inventory unwind sale: capped by its slices and its floor');
+  const pool = num(ctx.poolVol60mQuote);
+  const ours = num(ctx.ourVol60mQuote);
+  const x = num(ctx.proposal.amountInQuote);
+  const pct = num(ctx.limits.maxVolumeSharePct);
+  if (!finite(pool, ours, x, pct) || pool < 0 || ours < 0 || x < 0) return fail(code, 'volume unknown');
+  if ((ours + x) * 100 > pct * (pool + x)) {
+    const share = pool + x > 0 ? (100 * (ours + x)) / (pool + x) : 100;
+    return fail(code, `our share of 60 min volume would be ${share.toFixed(2)}% > ${pct}%`);
+  }
+  return pass(code, `share within ${pct}%`);
 }
 
 function net_buy(ctx) {
-  return pass('net_buy', '24-hour net-buy cap disabled');
+  const code = 'net_buy';
+  if (ctx.proposal.action !== 'buy') return pass(code, 'a sale reduces net buying');
+  const capital = num(ctx.capitalQuote);
+  const amount = num(ctx.proposal.amountInQuote);
+  const net = num(ctx.netBuy24hQuote) + amount;
+  const pct = num(ctx.limits.maxNetBuyPct24h);
+  if (!finite(capital, net, pct) || !(capital > 0) || !(amount >= 0)) return fail(code, 'net buying or capital unknown');
+  if (net * 100 > capital * pct) return fail(code, `net buying over 24 h would be ${net} > ${pct}% of capital ${capital}`);
+  return pass(code, `net ${net} of ${(capital * pct) / 100}`);
 }
 
 function balance(ctx) {

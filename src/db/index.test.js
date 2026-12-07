@@ -70,6 +70,15 @@ test('ensureIndexes creates the indexes the hot queries need (final review item 
   assert.deepEqual(byDecision.partialFilterExpression, { decisionId: { $type: 'number' } });
 });
 
+test('ensureIndexes creates the indexes of review 2026-12-08 (integrity-2): the trading wallet\'s own last swap of a side, and the live decisions still live_pending', async () => {
+  const { db } = mongo;
+  await ensureIndexes(db);
+  assert.ok(find(await indexes(db, 'swaps'), { trader: 1, side: 1, blockTime: -1 }), 'lastSwapTimeOf: swaps {trader:1,side:1,blockTime:-1}');
+  const pending = find(await indexes(db, 'decisions'), { outcome: 1, id: 1 });
+  assert.ok(pending, 'adoptOrphans: decisions {outcome:1,id:1}');
+  assert.deepEqual(pending.partialFilterExpression, { outcome: 'live_pending' });
+});
+
 test('ensureIndexes creates stage 2 spec 12\'s indexes for the shadow and the learner: trades {mode, markouts} and decisions {mode, versionId, at}', async () => {
   const { db } = mongo;
   await ensureIndexes(db);
@@ -147,4 +156,24 @@ test('ensureIndexes drops the old trades {mode, status} index that an earlier ve
   assert.equal(find(await indexes(db, 'trades'), { mode: 1, status: 1 }), undefined);
   await ensureIndexes(db);
   assert.ok(find(await indexes(db, 'trades'), { mode: 1, status: 1, blockTime: -1, id: -1 }));
+});
+
+test('ensureIndexes creates the burn indexes: a unique id, one paper burn per trade, and the owed trades', async () => {
+  const { db } = mongo;
+  await ensureIndexes(db);
+  const list = await indexes(db, 'burns');
+  assert.equal(find(list, { id: 1 }).unique, true);
+  const perTrade = find(list, { mode: 1, tradeId: 1 });
+  assert.equal(perTrade.unique, true);
+  assert.deepEqual(perTrade.partialFilterExpression, { tradeId: { $type: 'number' } });
+  assert.ok(find(list, { mode: 1, status: 1 }), 'burnTotals, blockingBurn: burns {mode:1,status:1}');
+  assert.ok(find(list, { mode: 1, id: -1 }), 'lastBurn, burnsPage: burns {mode:1,id:-1}');
+  const owed = find(await indexes(db, 'trades'), { mode: 1, burnOwedRaw: 1 });
+  assert.ok(owed, 'burnTotals: trades {mode:1,burnOwedRaw:1}');
+  assert.deepEqual(owed.partialFilterExpression, { burnOwedRaw: { $exists: true } });
+  const b = db.collection('burns');
+  await b.insertOne({ id: 1, mode: 'paper', tradeId: 5 });
+  await assert.rejects(b.insertOne({ id: 2, mode: 'paper', tradeId: 5 }), (e) => e.code === 11000);
+  await b.insertOne({ id: 3, mode: 'live', tradeId: null });
+  await b.insertOne({ id: 4, mode: 'live', tradeId: null });
 });

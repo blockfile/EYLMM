@@ -75,6 +75,9 @@ function decideCandle({ candles, mid, nowSec, ownTrades = [], jitter, settings, 
   if (action === 'sell' && !(row.allowSells && suggest.allow_sells)) return no('sells_off');
 
   const since = nowSec - settings.memoryMin * 60;
+  // CANDLE_MIN_FLOW_QUOTE: the least outside net flow a trade answers, the flow itself and not our
+  // share of it. A setting that is not a number of at least 0 never trades (fail closed).
+  const minFlow = Number.isFinite(settings.minFlowQuote) && settings.minFlowQuote >= 0 ? settings.minFlowQuote : Infinity;
   let flow; // others' net flow that sizes the trade, in quote
   let heavy = false;
   let sellPct = settings.sellSharePct;
@@ -85,6 +88,7 @@ function decideCandle({ candles, mid, nowSec, ownTrades = [], jitter, settings, 
     // A fall our own sale made is not one to buy back; nor is one only counter-traders made.
     if (sum(run, (c) => c.ourSell) >= outSell && sum(run, (c) => c.ourSell) > 0) return no('own_move');
     if (!(outNet > 0)) return no(sum(run, (c) => c.counterSell) > 0 ? 'counter_traders_only' : 'no_outside_selling');
+    if (!(outNet >= minFlow)) return no('flow_too_small');
     if (mid > run[0].open) return no('recovered');
     if (!(tokenValueShare < settings.maxTokenPct / 100)) return no('inventory_full');
     // CANDLE_BUY_ABOVE_SELL: the operator lets a buy into real selling go above our recent sells.
@@ -99,6 +103,7 @@ function decideCandle({ candles, mid, nowSec, ownTrades = [], jitter, settings, 
     if (sum(run, (c) => c.ourBuy) >= outBuy && sum(run, (c) => c.ourBuy) > 0) return no('own_move');
     const lastNet = last.outBuy - last.outSell;
     if (!(lastNet > 0)) return no(last.counterBuy > 0 ? 'counter_traders_only' : 'no_outside_buying');
+    if (!(lastNet >= minFlow)) return no('flow_too_small');
     if (mid < last.open) return no('reversing');
     if (!(tokenValueShare > 0)) return no('no_tokens');
     // CANDLE_SELL_BELOW_BUY: the operator lets a sell into real buying go under our recent buys.

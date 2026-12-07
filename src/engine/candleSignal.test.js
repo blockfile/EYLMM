@@ -6,7 +6,7 @@ const { STATE_TABLE } = require('./states');
 
 const SETTINGS = {
   dropBps: 50, riseBps: 50, dropCandles: 3, upCandles: 2, buySharePct: 50, sellSharePct: 25, maxTokenPct: 80, memoryMin: 60,
-  counterReactSec: 120, counterMinHits: 3, counterLookbackMin: 360, delayMaxSec: 20, sizeJitterPct: 25,
+  counterReactSec: 120, counterMinHits: 3, counterLookbackMin: 360, delayMaxSec: 20, sizeJitterPct: 25, minFlowQuote: 0,
 };
 const LIMITS = { maxTradePct: 5, maxTradeQuote: null };
 const ENGINE = { minTradeQuote: '1' };
@@ -210,4 +210,32 @@ test('CANDLE_BUY_FULL_SIZE: a sell still takes the row, and manipulated and unkn
   assert.equal(decide({ candles: RISE, mid: 102, effective: { state: 'volatile' }, settings: full }).sizeQuote, 10, 'half of the 20');
   waits(decide({ effective: { state: 'manipulated' }, settings: full }), 'state_manipulated');
   waits(decide({ effective: { state: 'unknown' }, settings: full }), 'state_unknown');
+});
+
+// CANDLE_MIN_FLOW_QUOTE (2026-12-08): a trade answers outside flow of at least this much quote.
+test('CANDLE_MIN_FLOW_QUOTE: a buy needs the run\'s outside net selling to reach it, not our share of it', () => {
+  // FALL: 200 sold less 40 bought is 160 of outside net selling; the buy is half of it, 80.
+  const at = (minFlowQuote) => decide({ settings: { ...SETTINGS, minFlowQuote } });
+  assert.deepEqual([at(160).action, at(160).sizeQuote], ['buy', 80], 'exactly the minimum is enough');
+  waits(at(160.01), 'flow_too_small');
+  assert.equal(at(100).action, 'buy', 'compared with the 160 others sold, not the 80 we would buy');
+});
+
+test('CANDLE_MIN_FLOW_QUOTE: a sell needs the last candle\'s outside net buying to reach it', () => {
+  // RISE: the last candle has 80 of outside buying; the sell is a quarter of it, 20.
+  const at = (minFlowQuote) => decide({ candles: RISE, mid: 102, settings: { ...SETTINGS, minFlowQuote } });
+  assert.deepEqual([at(80).action, at(80).sizeQuote], ['sell', 20]);
+  waits(at(80.01), 'flow_too_small');
+  assert.equal(at(30).action, 'sell', 'compared with the 80 others bought, not the 20 we would sell');
+  const runBig = [candle(100, 101, { outBuy: 500 }), candle(101, 102, { outBuy: 50, outSell: 10 })];
+  waits(decide({ candles: runBig, mid: 102, settings: { ...SETTINGS, minFlowQuote: 41 } }), 'flow_too_small');
+  assert.equal(decide({ candles: runBig, mid: 102, settings: { ...SETTINGS, minFlowQuote: 40 } }).action, 'sell', 'the last candle\'s net 40, not the run\'s');
+});
+
+test('CANDLE_MIN_FLOW_QUOTE: 0 is off, and a setting that is not a number of at least 0 fails closed', () => {
+  assert.equal(decide({ settings: { ...SETTINGS, minFlowQuote: 0 } }).action, 'buy');
+  for (const bad of [undefined, null, NaN, -1, '0']) {
+    waits(decide({ settings: { ...SETTINGS, minFlowQuote: bad } }), 'flow_too_small');
+    waits(decide({ candles: RISE, mid: 102, settings: { ...SETTINGS, minFlowQuote: bad } }), 'flow_too_small');
+  }
 });

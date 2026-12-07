@@ -211,12 +211,14 @@ async function loadReplayMarkets({ db, config, poolInfo, window, limits, startTo
   const capitalQuote = L.replayCapitalQuote ?? config.paper.startQuote;
   let base = null; // { id, steps, scoredFrom, prepared }
   let stressed = null; // { id, kind, steps, prepared }
+  // Each market is prepared with the config's EXCLUDED_WALLETS, the owner's, left out of the volume
+  // as the agent leaves them out; replayVersion refuses a market prepared without them.
   async function marketFor(t, segment, kind) {
     if (!base || base.id !== segment.id) {
       base = null;
       stressed = null;
       const built = (await stepsOf(t, segment))();
-      base = { id: segment.id, steps: built.steps, scoredFrom: built.scoredFrom, prepared: prepareMarket({ steps: built.steps }) };
+      base = { id: segment.id, steps: built.steps, scoredFrom: built.scoredFrom, prepared: prepareMarket({ steps: built.steps, excludedWallets: config.excludedWallets }) };
     }
     if (!kind) return base;
     if (!stressed || stressed.id !== segment.id || stressed.kind !== kind) {
@@ -226,7 +228,7 @@ async function loadReplayMarkets({ db, config, poolInfo, window, limits, startTo
       // inside the steps' times.
       const from = steps.length ? Math.min(Math.max(segment.fromSec, steps[0].t), steps[steps.length - 1].t) : segment.fromSec;
       const out = applyStress(kind, steps, segment.id, { fromSec: from, poolMeta: t.replayMeta });
-      stressed = { id: segment.id, kind, steps: out, prepared: prepareMarket({ steps: out }) };
+      stressed = { id: segment.id, kind, steps: out, prepared: prepareMarket({ steps: out, excludedWallets: config.excludedWallets }) };
     }
     return stressed;
   }

@@ -48,6 +48,14 @@ test('.env.example lists the depth sizing settings, off, with a comment on each'
   for (const name of ['SIZE_TO_DEPTH', 'DEPTH_TARGET_PCT']) assert.match(text, new RegExp(`^# .*\\n${name}=`, 'm'), `${name} has a comment line above it`);
 });
 
+test('.env.example lists the burn settings, off, with a comment on each', () => {
+  assert.equal(example.BURN_PCT, '0');
+  assert.equal(example.LIVE_BURNS_ALLOWED, 'false');
+  assert.equal(example.BURN_EVERY_SEC, '60');
+  const text = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
+  for (const name of ['BURN_PCT', 'LIVE_BURNS_ALLOWED', 'BURN_EVERY_SEC']) assert.match(text, new RegExp(`^# .*\\n${name}=`, 'm'), `${name} has a comment line above it`);
+});
+
 test('the LEARN_RANGE_ example in .env.example, when switched on, is a valid narrowed range', () => {
   const text = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
   const m = text.match(/^# (LEARN_RANGE_EDGE_BPS=\d+,\d+)\r?$/m);

@@ -424,3 +424,68 @@ test('the gas route refusals start with UniversalRouter.execute', () => {
   refused(a, trading.address, bad, /^not on the send allowlist: UniversalRouter\.execute: /);
   refused(noRoute, trading.address, bad, /./);
 });
+
+// ---- the burn (src/burn): one rule, the trading wallet's token.burn(amount) ----
+
+test('the burn rule is there only with live burns on (`burn`: BURN_PCT above 0 and LIVE_BURNS_ALLOWED): without it token.burn is refused as before', () => {
+  const before = /^not on the send allowlist: token: only approve\(LaunchRouter\) and distribute\(\) \(got token\.burn\)$/;
+  for (const pool of [hype, erc]) {
+    for (const off of [list(pool), list(pool, { burn: false })]) {
+      refused(off, trading.address, call(W.token, TOKEN, 'burn', [1n]), before);
+      refused(off, trading.address, call(W.token, TOKEN, 'burn', [MaxUint256]), before);
+      assert.equal(off.allows(trading.address, call(W.token, TOKEN, 'burn', [1n])), false);
+      // The token's other rules are as they were.
+      off.check(trading.address, call(W.token, TOKEN, 'distribute', []));
+      off.check(trading.address, buildApprove({ token: W.token, spender: W.router, amount: 5n }));
+      refused(off, trading.address, call(W.token, TOKEN, 'transfer', [W.owner, 1n]), /^not on the send allowlist: token: only approve\(LaunchRouter\) and distribute\(\) \(got token\.transfer\)$/);
+    }
+    assert.equal(list(pool, { burn: true }).allows(trading.address, call(W.token, TOKEN, 'burn', [1n])), true);
+  }
+});
+
+test('the burn: the trading wallet may call burn(amount) on this pool\'s token, any amount above 0, with no HYPE', () => {
+  for (const pool of [hype, erc]) {
+    const a = list(pool, { burn: true });
+    a.check(trading.address, call(W.token, TOKEN, 'burn', [1n]));
+    a.check(trading.address, call(W.token, TOKEN, 'burn', [10n ** 24n]));
+    a.check(trading.address, call(W.token.toLowerCase(), TOKEN, 'burn', [MaxUint256]));
+  }
+});
+
+test('the burn: refused from the fee wallet (the dev wallet) and any other wallet, at 0, with HYPE, or on any other contract', () => {
+  const a = list(erc, { burn: true });
+  refused(a, fee.address, call(W.token, TOKEN, 'burn', [1n]), /^not on the send allowlist: the fee wallet may not call 0x[0-9a-fA-F]{40} \(token\.burn\)$/);
+  refused(a, W.stranger, call(W.token, TOKEN, 'burn', [1n]), /neither the trading wallet nor the fee wallet/);
+  refused(a, W.owner, call(W.token, TOKEN, 'burn', [1n]), /neither the trading wallet nor the fee wallet/);
+  refused(a, trading.address, call(W.token, TOKEN, 'burn', [0n]), /^not on the send allowlist: token\.burn: only an amount above 0$/);
+  refused(a, trading.address, call(W.token, TOKEN, 'burn', [1n], 1n), /HYPE sent/);
+  refused(a, trading.address, call(W.quote, TOKEN, 'burn', [1n]), /^not on the send allowlist: quote: only approve and transfer \(got token\.burn\)$/);
+  refused(a, trading.address, call(W.splitter, TOKEN, 'burn', [1n]), /^not on the send allowlist: FeeSplitter: /);
+  refused(a, trading.address, call(W.router, TOKEN, 'burn', [1n]), /^not on the send allowlist: LaunchRouter: only swapExactIn/);
+  refused(a, trading.address, call(W.hook, TOKEN, 'burn', [1n]), /may not call/);
+  refused(a, trading.address, call(W.stranger, TOKEN, 'burn', [1n]), /may not call/);
+  // A wallet that is the fee wallet only (no trading wallet in this process) may not burn either.
+  refused(list(erc, { tradingAddress: null, burn: true }), fee.address, call(W.token, TOKEN, 'burn', [1n]), /fee wallet may not call/);
+});
+
+test('the burn: undecodable or non-canonical burn calldata is refused', () => {
+  const a = list(hype, { burn: true });
+  const good = call(W.token, TOKEN, 'burn', [5n]);
+  a.check(trading.address, good);
+  refused(a, trading.address, { ...good, data: `${good.data}00` }, /^not on the send allowlist: token\.burn: undecodable or not canonical$/);
+  refused(a, trading.address, { ...good, data: `${good.data}${'ab'.repeat(32)}` }, UNDEC);
+  refused(a, trading.address, { ...good, data: good.data.slice(0, 10) }, UNDEC);
+  refused(a, trading.address, { ...good, data: good.data.slice(0, -2) }, UNDEC);
+});
+
+test('the burn opens no other token call: transfer, transferFrom, claimRewards, pushRewards and initialize stay refused', () => {
+  const a = list(erc, { burn: true });
+  const only = /^not on the send allowlist: token: only approve\(LaunchRouter\), distribute\(\) and burn\(amount\) \(got token\.(\w+)\)$/;
+  refused(a, trading.address, call(W.token, TOKEN, 'transfer', [ZeroAddress, 1n]), only);
+  refused(a, trading.address, call(W.token, TOKEN, 'transfer', [W.owner, 1n]), only);
+  refused(a, trading.address, call(W.token, TOKEN, 'transferFrom', [trading.address, ZeroAddress, 1n]), only);
+  refused(a, trading.address, call(W.token, TOKEN, 'claimRewards()', []), only);
+  refused(a, trading.address, call(W.token, TOKEN, 'pushRewards', [[trading.address]]), only);
+  refused(a, trading.address, call(W.token, TOKEN, 'initializePool', ['0x' + '11'.repeat(32), [1, 1, 1n]]), only);
+  refused(a, trading.address, { to: W.token, data: '0xdeadbeef', value: 0n }, /^not on the send allowlist: token: only approve\(LaunchRouter\), distribute\(\) and burn\(amount\) \(got selector 0xdeadbeef\)$/);
+});

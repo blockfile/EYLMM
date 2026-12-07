@@ -2,8 +2,10 @@
 const { runChecks } = require('../risk');
 const { CHECKS } = require('../risk/checks');
 const { tradeStats } = require('../db/trades');
-const { poolVolumeSince } = require('../db/swaps');
+const { poolVolumeSince, swapsBetween, lastSwapTimeOf } = require('../db/swaps');
+const { outsideSwapsSince } = require('../market/outside');
 const { isQuietReason } = require('../engine/quietBuy');
+const { isUnwindReason } = require('../engine/unwind');
 
 // The risk side of step 12, written once for the active version's trade (tick.js) and the
 // shadow's (shadow.js), so the shadow runs every check on the same kind of inputs (stage 2 spec
@@ -21,26 +23,68 @@ function paperBalances(row, { poolInfo, config }) {
   return { quoteRaw, tokenRaw: BigInt(row.tokenRaw), hypeRaw: poolInfo.quoteIsNative ? quoteRaw : config.gas.reserveHype };
 }
 
+// opposite_side_gap's OUTSIDE_TRADES_BETWEEN: the outside trades since our last trade of the other
+// side (`opposite`, lastOfSide's Date), counted by outsideSwapsSince on the stored swaps up to the
+// read, as the replay counts its recorded ones. null with no such trade (the time alone decides);
+// NaN when its time is unknown, which blocks.
+async function outsideSinceOpposite({ db, config, read, opposite, ourAddress, counters, excluded }) {
+  if (opposite === null) return null;
+  const sinceSec = opposite instanceof Date ? opposite.getTime() / 1000 : NaN;
+  if (!Number.isFinite(sinceSec)) return NaN;
+  const swaps = await swapsBetween(db, sinceSec, read.blockTime);
+  return outsideSwapsSince({ swaps, sinceSec, minQuote: config.outsideSwapMinQuote, ourAddress, excluded, counters });
+}
+
+// Our last trade of `side`: tradeStats' (`last`, a Date, or null with none). Live it is also the
+// trading wallet's own newest stored swap of that side, by its address: a swap whose trade was
+// never written (a crash or a failed write after it went out, until step 2 adopts it), or one made
+// with the key outside the agent, still holds the other side back. → the later of the two. An
+// unknown time stays unknown, and live with no trading address known the time is unknown: both
+// block. On paper the wallet's swaps are not the paper trades: `last` as it is.
+async function lastOfSide({ db, mode, side, last, ourAddress }) {
+  if (mode !== 'live') return last;
+  if (typeof ourAddress !== 'string' || !ourAddress) return new Date(NaN);
+  if (last !== null && !(last instanceof Date && Number.isFinite(last.getTime()))) return last;
+  const sec = await lastSwapTimeOf(db, { trader: ourAddress, side });
+  if (sec === null) return last;
+  if (!(Number.isFinite(sec) && sec > 0)) return new Date(NaN);
+  const own = new Date(sec * 1000);
+  return last === null || own > last ? own : last;
+}
+
 // Every check on one proposal (spec 5.2). The history is the trades of `mode`, of `versionId`
 // only when one is given (the shadow's; paper and live count every version's). `state` holds the
 // pauses and kill the `paused` check reads, `portfolio` the peak and day start, and `stateTable`
 // is the table of the version that made the proposal. stale_data measures from the successful pool
 // read (readAt) to now(), read here at check time (final review item 14). `support` is support
 // mode's overlay (null while it is off): with it, frontrun_guard runs too, on this mode's
-// price move on the proposal's side over the last hour (support spec 4.3). → runChecks' result.
+// price move on the proposal's side over the last hour (support spec 4.3). Only outside trading
+// counts: `ourAddress` is the trading wallet, `counters` the traders the candle strategy marked as
+// trading against us (null where none are known), and `excluded` (config.excludedWallets, the
+// owner's, plus any other wallet the agent knows is its own: the fee wallet) are left out of the
+// pool volume and of the outside swaps opposite_side_gap needs. Live, opposite_side_gap counts
+// from the trading wallet's own last swap of the other side too (lastOfSide). → runChecks' result.
 async function checkProposal({
   db, config, poolInfo, mode, versionId = null, read, readAt, now, proposal, limits, state, effective, capitalQuote, portfolio, balances, stateTable, support = null,
+  ourAddress = null, counters = null, excluded = config.excludedWallets,
 }) {
   const side = support ? { impactSide: proposal.action } : {};
   const stats = await tradeStats(db, { mode, versionId, blockTimeNow: read.blockTime, quoteDecimals: poolInfo.quoteDecimals, ...side });
-  const vol = await poolVolumeSince(db, read.blockTime - 3600);
+  const vol = await poolVolumeSince(db, read.blockTime - 3600, { excluded });
+  const isBuy = proposal.action === 'buy';
+  const opposite = await lastOfSide({ db, mode, side: isBuy ? 'sell' : 'buy', last: isBuy ? stats.lastSellAt : stats.lastBuyAt, ourAddress });
+  const outsideSince = await outsideSinceOpposite({ db, config, read, opposite, ourAddress, counters, excluded });
+  // Every read is done before now(): a slow one counts in the snapshot's age (stale_data).
   return runChecks({
     now: now(), poolRead: read, snapshotAt: new Date(readAt), proposal, limits, state, effective,
-    lastBuyAt: stats.lastBuyAt, lastSellAt: stats.lastSellAt, lastTradeAt: stats.lastTradeAt, tradesLastHour: stats.tradesLastHour,
+    lastBuyAt: isBuy ? stats.lastBuyAt : opposite, lastSellAt: isBuy ? opposite : stats.lastSellAt, lastTradeAt: stats.lastTradeAt, tradesLastHour: stats.tradesLastHour,
+    outsideTradesBetween: config.outsideTradesBetween,
+    outsideSwapsSinceOpposite: outsideSince,
     poolVol60mQuote: vol.poolVolQuote, ourVol60mQuote: stats.ourVol60mQuote, ourImpact60mBps: stats.ourImpact60mBps, netBuy24hQuote: stats.netBuy24hQuote,
     capitalQuote, peakCapitalQuote: portfolio.peakCapitalQuote, dayStartCapitalQuote: portfolio.dayStartCapitalQuote,
     balances, gasReserveHype: config.gas.reserveHype, quoteIsNative: poolInfo.quoteIsNative, bandInRange: false, stateTable, minOppositeGapSec: config.minOppositeGapSec,
     quietBuy: Boolean(config.quiet && config.quiet.enabled) && isQuietReason(proposal.reason),
+    unwindSell: Boolean(config.unwind && config.unwind.enabled) && isUnwindReason(proposal.reason),
     ...(support ? { support, sideMove60mBps: stats.sideMove60mBps } : {}),
   });
 }

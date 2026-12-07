@@ -22,6 +22,9 @@ function riskCtx(over = {}) {
     lastBuyAt: null,
     lastSellAt: null,
     lastTradeAt: null,
+    // OUTSIDE_TRADES_BETWEEN, and the outside swaps since our last trade of the other side.
+    outsideTradesBetween: 1,
+    outsideSwapsSinceOpposite: 1,
     tradesLastHour: 0,
     poolVol60mQuote: 1000,
     ourVol60mQuote: 0,

@@ -747,7 +747,7 @@ One mode's portfolio, valued at the latest tick. `mode` (`paper` or `live`) defa
 
 - `quote` and `token`: the balances.
 - `avgCost`: the average cost of the tokens held, in quote per token.
-- `realizedQuote`: realized P&L.
+- `realizedQuote`: realized P&L. A burn's tokens count here as a sale for nothing, at `avgCost` (see [`GET /api/burns`](#get-apiburnsmodelimitbefore)).
 - `unrealizedQuote`: what selling every token now would bring, less its cost.
 - `capitalQuote`: the quote balance plus that liquidation value.
 - `tokenValueShare`: the tokens' share of capital.
@@ -897,6 +897,81 @@ The runtime risk limits and how far an operator may move each one. They are publ
 | `maxTradesPerHour` | this many trades have happened in the last hour |
 | `maxDailyLossPct` | today's loss reaches this % of capital. It also pauses trading until 00:00 UTC. |
 | `maxDrawdownPct` | capital falls this % below its peak. It also sets the kill. |
+
+### `GET /api/burns?mode=&limit=&before=`
+
+The burn: `BURN_PCT` of the tokens of every filled trade goes to the token's `burn()`. One mode's totals, `paper` or `live` (`?mode=`; without it the mode active now, as `GET /api/status` → `mode`), with that mode's burns newest first, paged by `id`. It is off by default: with `BURN_PCT` unset, `bps` is 0 and nothing is owed or burned.
+
+```json
+{
+  "mode": "live",
+  "bps": 100,
+  "pct": 1,
+  "liveAllowed": true,
+  "everySec": 60,
+  "owed": "15.0",
+  "owedRaw": "15000000000000000000",
+  "burned": "10.0",
+  "burnedRaw": "10000000000000000000",
+  "inFlight": "3.0",
+  "inFlightRaw": "3000000000000000000",
+  "outstanding": "2.0",
+  "outstandingRaw": "2000000000000000000",
+  "count": 1,
+  "trades": 2,
+  "waitingOn": {"id": 2, "status": "sent"},
+  "items": [
+    {
+      "id": 2,
+      "mode": "live",
+      "status": "sent",
+      "at": "2026-12-01T11:58:20.000Z",
+      "settledAt": null,
+      "amount": "3.0",
+      "amountRaw": "3000000000000000000",
+      "burned": null,
+      "burnedRaw": null,
+      "tradeId": null,
+      "txHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa22",
+      "error": null,
+      "reviewedAt": null
+    },
+    {
+      "id": 1,
+      "mode": "live",
+      "status": "confirmed",
+      "at": "2026-12-01T11:51:40.000Z",
+      "settledAt": "2026-12-01T11:51:41.000Z",
+      "amount": "10.0",
+      "amountRaw": "10000000000000000000",
+      "burned": "10.0",
+      "burnedRaw": "10000000000000000000",
+      "tradeId": null,
+      "txHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa21",
+      "error": null,
+      "reviewedAt": null
+    }
+  ],
+  "next": null
+}
+```
+
+- `bps`: `BURN_PCT` in basis points (100 is 1%); `pct` is the same in percent.
+- **What a trade owes.** `floor(tokens traded × bps / 10000)`: on a buy, the tokens it received; on a sell, the tokens it sold (burned from what the wallet still holds). It is written on the trade once, when the trade is booked, at the `BURN_PCT` of that moment. A trade that did not fill owes nothing. `trades` counts the trades that owe.
+- `owed`, `burned` and `inFlight` are the mode's totals. `burned` is what the receipts show (the token's `Transfer` from the trading wallet to the zero address), a failed burn's included. `inFlight` is what burns still on their way were sent for.
+- `outstanding`: `owed − burned − inFlight`, what the next burn takes (never more than the wallet holds; the rest waits for the burn after). It is `null` when the counts do not add up (more burned and in flight than owed): then no live burn is sent until someone has looked.
+- `count`: the confirmed burns.
+- `liveAllowed` (`LIVE_BURNS_ALLOWED`) and `everySec` (`BURN_EVERY_SEC`). A live burn needs `liveAllowed` and live mode (the swaps switch: `GET /api/status` → `mode`), and goes at most once every `everySec` seconds, on a tick that neither traded nor moved money, with nothing unsettled, no pause or kill, and the trading wallet's HYPE above `GAS_RESERVE_HYPE`. Until then the owed adds up, and the next burn takes all of it.
+- `waitingOn`: the live burn that stops the next one, `"sent"` (it may still land) or `"failed"` and not yet reviewed (`reviewedAt` is `null`); else `null`, as it always is on paper.
+- **A paper burn** comes off the paper row's tokens at its fill, in the same write as the fill: `status` `"confirmed"`, `tradeId` its trade, `txHash` `null`.
+- **Its cost.** What a burn burned leaves its row at the row's `avgCost`: `realizedQuote` (and `today.realizedQuote`) in [`GET /api/pnl`](#get-apipnlmode) falls by `burned × avgCost`, once per burn: a paper burn at its fill, a live one once it is confirmed (a failed one once it is reviewed).
+- **A live burn** is one `burn(amount)` call on the token, from the trading wallet only, never from the dev wallet (the token's `creator()`), with no value. `status` is one of:
+  - `"sent"`: on its way; its outcome is not known yet;
+  - `"confirmed"`: mined, and its receipt burned exactly `amount`;
+  - `"failed"`: mined and reverted (`burned` `"0.0"`), or its receipt has no `Transfer` to the zero address, or one of another amount (`burned` is what it shows). No live burn is sent after it until an operator has reviewed it (`reviewedAt`; DEPLOY.md, "The burn");
+  - `"refused"`: refused before it ran (by the node, the send allowlist or a bar), or never signed: nothing burned. A refused burn whose signed bytes the send ledger still holds stays `"sent"` until the ledger settles them;
+  - `"dropped"`: it can never land: nothing burned.
+- `error` says why a burn failed, was refused or dropped. It is cleaned as the other free text is (see [Conventions](#conventions)).
 
 ### `GET /api/strategy`
 
@@ -1504,6 +1579,9 @@ es.addEventListener('learning', () => reloadStrategy()); // then GET /api/strate
 | `status` | at agent start, on each operator command, when the agent pauses, kills or is barred by itself, when a resume re-baselines a limit, when the stored limits are re-clamped at start or one is found corrupt, when a pending live trade becomes stuck, and when a held send stays in a block with no receipt (`send_stuck`) | a `GET /api/status` object plus `command` and `reason` |
 | `support` | support mode's start is fixed, or it turns off (by an operator, by itself, or with a kill) | a `GET /api/status` → `support` object |
 | `learning` | a learning cycle finishes, a shadow trial starts, a version is proposed, activated, rejected or rolled back, or a probation passes | `{ reason, versionId, cycleId, detail }` (below) |
+| `burn_sent` | a live burn is sent | one `GET /api/burns` item |
+| `burn_confirmed` | a live burn is confirmed from its receipt, or a paper burn is taken at its fill | one `GET /api/burns` item |
+| `burn_failed` | a live burn fails, is refused or is dropped (`status` says which) | one `GET /api/burns` item |
 
 In a `tick` event, `depth` is that tick's probe, or `null` on a tick that did not probe. `GET /api/market` always shows the latest probe.
 
@@ -1832,6 +1910,28 @@ Examples of `data`, one per type:
 ```json
 {"reason": "activated", "versionId": "v1.2", "cycleId": null, "detail": {"previousId": "v1.1", "probationUntil": "2026-12-03T06:00:00.000Z", "by": "operator"}}
 ```
+
+`burn_confirmed`
+
+```json
+{
+  "id": 1,
+  "mode": "live",
+  "status": "confirmed",
+  "at": "2026-12-01T11:51:40.000Z",
+  "settledAt": "2026-12-01T11:51:41.000Z",
+  "amount": "10.0",
+  "amountRaw": "10000000000000000000",
+  "burned": "10.0",
+  "burnedRaw": "10000000000000000000",
+  "tradeId": null,
+  "txHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa21",
+  "error": null,
+  "reviewedAt": null
+}
+```
+
+`burn_sent` and `burn_failed` have the same shape: a sent burn has `burned` `null`, a failed one its `error`.
 
 ---
 

@@ -144,6 +144,15 @@ test('volume_share: a negative or unknown volume cannot shrink the share', () =>
   blocked(C.volume_share(riskCtx({ poolVol60mQuote: 400, ourVol60mQuote: -1000, proposal: { amountInQuote: 100 } })), 'volume_share');
   blocked(C.volume_share(riskCtx({ poolVol60mQuote: NaN })), 'volume_share');
 });
+test('volume_share: an inventory unwind sale is capped by its slices and floor, not by a quiet pool; only a sale, only on a true flag', () => {
+  const quiet = { poolVol60mQuote: 0, ourVol60mQuote: 0 };
+  const r = C.volume_share(riskCtx({ ...quiet, unwindSell: true, proposal: sell({ amountInQuote: 0.01 }) }));
+  ok(r, 'volume_share');
+  assert.match(r.detail, /inventory unwind/);
+  blocked(C.volume_share(riskCtx({ ...quiet, unwindSell: true, proposal: { action: 'buy', amountInQuote: 0.01 } })), 'volume_share');
+  blocked(C.volume_share(riskCtx({ ...quiet, unwindSell: 'true', proposal: sell({ amountInQuote: 0.01 }) })), 'volume_share');
+  blocked(C.volume_share(riskCtx({ ...quiet, proposal: sell({ amountInQuote: 0.01 }) })), 'volume_share');
+});
 
 // net_buy
 test('net_buy: a buy landing exactly on 20% of capital passes; 0.001 more blocks', () => {
@@ -377,5 +386,46 @@ test('opposite_side_gap: the context\'s floor replaces the 600 s one, and a limi
 test('opposite_side_gap: a floor that is not a whole number of seconds of at least 1 is the 600 s', () => {
   for (const bad of [0, -5, 1.5, NaN, '180', null, undefined]) {
     blocked(C.opposite_side_gap(riskCtx({ lastSellAt: ago(599), minOppositeGapSec: bad, limits: { oppositeSideGapSec: 1 } })), 'opposite_side_gap');
+  }
+});
+
+// OUTSIDE_TRADES_BETWEEN (2026-12-08): past the gap, someone else must also have traded since our
+// last trade of the other side, so the agent never trades both sides with nobody in between.
+test('opposite_side_gap: past the gap, a buy needs OUTSIDE_TRADES_BETWEEN outside swaps since our last sell, a sell since our last buy', () => {
+  const r = C.opposite_side_gap(riskCtx({ lastSellAt: ago(600), outsideTradesBetween: 1, outsideSwapsSinceOpposite: 1 }));
+  ok(r, 'opposite_side_gap');
+  assert.equal(r.detail, 'last sell 600 s ago, 1 outside trade since');
+  const none = C.opposite_side_gap(riskCtx({ lastSellAt: ago(600), outsideSwapsSinceOpposite: 0 }));
+  blocked(none, 'opposite_side_gap');
+  assert.equal(none.detail, '0 outside trades since the last sell, 1 needed');
+  const sold = C.opposite_side_gap(riskCtx({ proposal: sell(), lastBuyAt: ago(5000), outsideSwapsSinceOpposite: 0 }));
+  blocked(sold, 'opposite_side_gap');
+  assert.equal(sold.detail, '0 outside trades since the last buy, 1 needed');
+  ok(C.opposite_side_gap(riskCtx({ proposal: sell(), lastBuyAt: ago(600), outsideSwapsSinceOpposite: 1 })), 'opposite_side_gap');
+  blocked(C.opposite_side_gap(riskCtx({ lastSellAt: ago(600), outsideTradesBetween: 3, outsideSwapsSinceOpposite: 2 })), 'opposite_side_gap');
+  const three = C.opposite_side_gap(riskCtx({ lastSellAt: ago(600), outsideTradesBetween: 3, outsideSwapsSinceOpposite: 4 }));
+  ok(three, 'opposite_side_gap');
+  assert.equal(three.detail, 'last sell 600 s ago, 4 outside trades since');
+});
+
+test('opposite_side_gap: with no opposite trade yet the outside-trade rule passes; the time gap decides first, as before', () => {
+  ok(C.opposite_side_gap(riskCtx({ lastSellAt: null, outsideSwapsSinceOpposite: null })), 'opposite_side_gap');
+  ok(C.opposite_side_gap(riskCtx({ lastBuyAt: ago(1), outsideSwapsSinceOpposite: 0 })), 'opposite_side_gap', 'a same-side trade is not its concern');
+  const early = C.opposite_side_gap(riskCtx({ lastSellAt: ago(599), outsideSwapsSinceOpposite: 5 }));
+  blocked(early, 'opposite_side_gap');
+  assert.equal(early.detail, 'last sell 599 s ago < 600 s');
+  blocked(C.opposite_side_gap(riskCtx({ lastSellAt: ago(0), outsideSwapsSinceOpposite: 5 })), 'opposite_side_gap', 'a pending opposite trade still blocks');
+});
+
+test('opposite_side_gap: an unknown or malformed outside count, or OUTSIDE_TRADES_BETWEEN, fails closed', () => {
+  for (const v of [undefined, null, NaN, -1, 1.5, '1', true, [1]]) {
+    const r = C.opposite_side_gap(riskCtx({ lastSellAt: ago(600), outsideSwapsSinceOpposite: v }));
+    blocked(r, 'opposite_side_gap');
+    assert.equal(r.detail, 'outside trades since the last sell unknown', String(v));
+  }
+  for (const v of [undefined, null, 0, -1, 1.5, NaN, '1']) {
+    const r = C.opposite_side_gap(riskCtx({ lastSellAt: ago(600), outsideTradesBetween: v, outsideSwapsSinceOpposite: 5 }));
+    blocked(r, 'opposite_side_gap');
+    assert.equal(r.detail, 'OUTSIDE_TRADES_BETWEEN unknown', String(v));
   }
 });

@@ -43,6 +43,7 @@ const W = {
   splitter: at('0x5911000000000000000000000000000000005911'),
   owner: at('0x0e0e000000000000000000000000000000000e0e'),
   stranger: at('0x5e5e000000000000000000000000000000005e5e'),
+  creator: at('0xde70000000000000000000000000000000000de7'), // the token's creator(): the dev wallet
 };
 
 // A Montra launch pool: dynamic-fee flag, tick spacing 200, Montra's hook. The pool id is v4's,
@@ -77,7 +78,10 @@ const logOf = (address, iface, name, args) => ({ address, ...iface.encodeEventLo
 //         quoteDecimals, recipient (the hook's fee recipient), claimable, baseFee,
 //         split: { recipients: [address], shares: [bps] }, routeOut(amountIn) (HYPE out of the gas route),
 //         onSend(rec, state) (may throw a refusal or return { receipt: false }),
-//         estimateGas(params) (eth_estimateGas: a hex string, or throw; left out, fakeChain answers 60000) }
+//         estimateGas(params) (eth_estimateGas: a hex string, or throw; left out, fakeChain answers 60000),
+//         code ({ [checksummed address]: bytecode } for eth_getCode; any other address has none),
+//         creator (the token's creator(), the dev wallet: W.creator unless given; null makes the read revert),
+//         burnLogs(amount, from) (the logs token.burn writes: left out, its Transfer(from, 0x0, amount)) }
 function liveWorld(opts = {}) {
   const now = opts.now || (() => 1_800_000_000_000);
   const native = (opts.quote || 'native') === 'native';
@@ -109,6 +113,8 @@ function liveWorld(opts = {}) {
     external: new Map(), // tx hash -> the transaction of another trader's swap
     sends: new Map(), // our tx hash -> { blockNumber, logs, reverted, pending }
     next: null, // one-shot: { revert: true } | { hold: true } | { refuse: RpcError }
+    creator: opts.creator === undefined ? W.creator : opts.creator && at(opts.creator),
+    burnLogs: opts.burnLogs || null, // (amount, from) -> the logs a burn writes, for a receipt that does not add up
     extCount: 0,
     logIndex: new Map(), // block -> next log index
   };
@@ -284,6 +290,12 @@ function liveWorld(opts = {}) {
       if (slot) s.owed.set(slot, 0n);
       return [logOf(W.token, TOKEN, 'RewardsDistributed', [received, received, BigInt(Math.floor(now() / 1000) + 3600)])];
     }
+    // ERC20Burnable's burn: the sender's own tokens, out of the supply, with Transfer(from, 0x0).
+    if (p.name === 'burn' && token === W.token) {
+      const amount = BigInt(p.args[0]);
+      debit(token, from, amount);
+      return s.burnLogs ? s.burnLogs(amount, from) : [logOf(token, TRANSFER, 'Transfer', [from, ZeroAddress, amount])];
+    }
     throw scope();
   }
 
@@ -352,6 +364,10 @@ function liveWorld(opts = {}) {
     [W.token]: { iface: TOKEN, fns: {
       ...erc20Fakes(W.token, 'TKN', dt, pool.poolId),
       distribute: () => [[HOLDERS, W.token].map(at).reduce((t, a) => t + (s.owed.get(a) || 0n), 0n)],
+      creator: () => {
+        if (!s.creator) throw new RpcError({ code: 3, message: 'execution reverted', data: '0x' });
+        return [s.creator];
+      },
     } },
     [W.hook]: { iface: HOOK, fns: {
       recipientOf: () => [s.recipient || ZeroAddress],
@@ -403,6 +419,7 @@ function liveWorld(opts = {}) {
         return n > head() ? null : blockOf(n);
       },
       eth_getBalance: ([a]) => toQuantity(hypeOf(a)),
+      eth_getCode: ([a]) => (opts.code && opts.code[at(a)]) || '0x',
       eth_getTransactionReceipt: ([h]) => {
         const r = chain.receipts.get(h);
         if (!r) return null;

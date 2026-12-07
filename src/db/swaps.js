@@ -1,4 +1,5 @@
 'use strict';
+const { addressSet } = require('../market/outside');
 
 // The pool's swaps, one document per PoolManager Swap log, unique on { txHash, logIndex }.
 const NO_ID = { projection: { _id: 0 } };
@@ -73,13 +74,41 @@ async function swapsPage(db, { limit = 50, before = null } = {}) {
   return db.collection('swaps').find(filter, NO_ID).sort({ blockNumber: -1, logIndex: -1 }).limit(clampLimit(limit)).toArray();
 }
 
-// The pool's quote volume, and ours, since a block time (unix seconds).
-async function poolVolumeSince(db, sinceBlockTime) {
+// The swaps after one block time and up to another (unix seconds; one at `afterSec` is not after
+// it), oldest first, with only what counting outside trades reads (src/market/outside.js): its
+// transaction too, as one transaction is one trade however many swaps it made.
+async function swapsBetween(db, afterSec, untilSec) {
+  return db.collection('swaps').find(
+    { blockTime: { $gt: afterSec, $lte: untilSec } },
+    { projection: { _id: 0, txHash: 1, blockNumber: 1, logIndex: 1, blockTime: 1, trader: 1, side: 1, quote: 1, ours: 1 } },
+  ).sort({ blockNumber: 1, logIndex: 1 }).toArray();
+}
+
+// The block time (unix seconds) of the newest stored swap of `side` whose trader is `trader` (as
+// ingest stores it: tx.from, lowercased), or null when there is none: the trading wallet's own last
+// buy or sell on the chain, whether or not a trade of it was ever written.
+async function lastSwapTimeOf(db, { trader, side }) {
+  const row = await db.collection('swaps').findOne(
+    { trader: String(trader).toLowerCase(), side },
+    { projection: { _id: 0, blockTime: 1 }, sort: { blockTime: -1 } },
+  );
+  return row ? row.blockTime : null;
+}
+
+// The pool's quote volume, and ours, since a block time (unix seconds). The `excluded` wallets (the
+// owner's, EXCLUDED_WALLETS) are left out, whatever the case of the address, so the owner's own
+// trading never raises the share of the pool the agent may trade (volume_share). A list that is not
+// one gives NaN: an unknown volume, which blocks.
+async function poolVolumeSince(db, sinceBlockTime, { excluded = [] } = {}) {
+  const ex = addressSet(excluded);
+  if (!ex) return { poolVolQuote: NaN, ourVolQuote: NaN };
+  const match = { blockTime: { $gte: sinceBlockTime } };
+  if (ex.size) match.$expr = { $not: [{ $in: [{ $toLower: '$trader' }, [...ex]] }] };
   const [row] = await db.collection('swaps').aggregate([
-    { $match: { blockTime: { $gte: sinceBlockTime } } },
+    { $match: match },
     { $group: { _id: null, pool: { $sum: '$quote' }, ours: { $sum: { $cond: ['$ours', '$quote', 0] } } } },
   ]).toArray();
   return { poolVolQuote: row ? row.pool : 0, ourVolQuote: row ? row.ours : 0 };
 }
 
-module.exports = { insertSwaps, fillSwapLiquidity, swapsSince, swapsPage, poolVolumeSince };
+module.exports = { insertSwaps, fillSwapLiquidity, swapsSince, swapsBetween, swapsPage, lastSwapTimeOf, poolVolumeSince };

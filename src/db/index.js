@@ -30,6 +30,7 @@ async function ensureIndexes(db) {
     c('swaps').createIndex({ txHash: 1, logIndex: 1 }, { unique: true }),
     c('swaps').createIndex({ blockTime: 1 }),
     c('swaps').createIndex({ blockNumber: -1, logIndex: -1 }),
+    c('swaps').createIndex({ trader: 1, side: 1, blockTime: -1 }), // lastSwapTimeOf: the trading wallet's own last buy or sell (opposite_side_gap, live)
     c('snapshots').createIndex({ at: 1 }, { expireAfterSeconds: 7 * DAY_SEC }),
     c('snapshots').createIndex({ at: -1, _id: -1 }), // latestSnapshot's sort
     c('anomalies').createIndex({ key: 1 }, { unique: true }),
@@ -39,6 +40,8 @@ async function ensureIndexes(db) {
     c('decisions').createIndex({ id: 1 }, { unique: true }),
     c('decisions').createIndex({ mode: 1, versionId: 1, at: -1 }), // stage 2 spec 12: one version's decisions (shadow trials)
     c('decisions').createIndex({ mode: 1, at: -1 }), // decisionCounts (the public performance count) matches { mode, at range }, which the index above cannot serve
+    // adoptOrphans, every live tick: only the decisions still live_pending, a handful at most.
+    c('decisions').createIndex({ outcome: 1, id: 1 }, { partialFilterExpression: { outcome: 'live_pending' } }),
     c('trades').createIndex({ id: 1 }, { unique: true }),
     c('trades').createIndex({ mode: 1, blockTime: -1 }), // tradeStats' windows and last trade
     // tradeStats' last-side lookups (lastOf), in their own sort: lastBuyAt and lastSellAt by side,
@@ -52,6 +55,13 @@ async function ensureIndexes(db) {
     // One trade per decision (insertTradeOnce). Partial: a trade without a decision id (null or
     // absent) is not constrained; `$type: 'number'` because `$exists` would also match a null.
     c('trades').createIndex({ decisionId: 1 }, { unique: true, partialFilterExpression: { decisionId: { $type: 'number' } } }),
+    // The burn (src/db/burns.js): the trades that owe (burnTotals), one paper burn per trade, and the
+    // burns by mode and status (burnTotals, blockingBurn) and newest first (lastBurn, burnsPage).
+    c('trades').createIndex({ mode: 1, burnOwedRaw: 1 }, { partialFilterExpression: { burnOwedRaw: { $exists: true } } }),
+    c('burns').createIndex({ id: 1 }, { unique: true }),
+    c('burns').createIndex({ mode: 1, tradeId: 1 }, { unique: true, partialFilterExpression: { tradeId: { $type: 'number' } } }),
+    c('burns').createIndex({ mode: 1, status: 1 }),
+    c('burns').createIndex({ mode: 1, id: -1 }),
     c('pnl_daily').createIndex({ mode: 1, day: 1 }, { unique: true }),
     c('funding').createIndex({ id: 1 }, { unique: true }),
     c('sends').createIndex({ cycle_id: 1, leg: 1, step: 1 }, { unique: true }),

@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { traderA, traderB, agentFor, lock, setupDb } = require('../../test/helpers/agentHarness');
+const { traderA, traderB, fee, agentFor, lock, setupDb } = require('../../test/helpers/agentHarness');
 
 // The candle strategy end to end on the fake chain, on paper (candle strategy spec 8).
 let db;
@@ -110,6 +110,7 @@ test('candle mode: UNWIND sells a pile bit by bit in a quiet pool, never buys, a
   for (const t of rows) assert.deepEqual([t.mode, t.side, t.status], ['paper', 'sell', 'filled']);
   const sold = await db.collection('decisions').find({ outcome: 'paper_filled' }).sort({ id: 1 }).toArray();
   for (const d of sold) assert.match(d.proposal.reason, /^inventory unwind: 10\.0% of the token held, no recent buy$/);
+  for (const d of sold) assert.match(d.checks.find((c) => c.code === 'volume_share').detail, /inventory unwind/);
   assert.ok(sold[0].proposal.amountInQuote > sold[1].proposal.amountInQuote, 'each slice is a share of what is left');
   const row = await db.collection('portfolio').findOne({ _id: 'paper' });
   const tokenValue = (Number(BigInt(row.tokenRaw) / 10n ** 12n) / 1e6) * 0.001;
@@ -118,4 +119,115 @@ test('candle mode: UNWIND sells a pile bit by bit in a quiet pool, never buys, a
   const last = await lastDecision();
   assert.deepEqual([last.outcome, last.proposal.reason], ['wait', 'no_move'], 'done: quiet, not a wait for a trade too small');
   assert.equal(a.sends.length, 0);
+});
+
+// The integrity guards (2026-12-08): only outside trading is answered. The owner's own buying
+// (EXCLUDED_WALLETS) is no outside buying, and a sell waits for OUTSIDE_TRADES_BETWEEN trades by
+// others after our buy.
+const OWNER_WALLET = '0x0000000000000000000000000000000000000c0c';
+const traderC = '0xc0ffee0000000000000000000000000000c0ffee';
+// Minute 0: others sell 400 and the price falls 1%; the dip is bought at the start of minute 1.
+async function dipBought(a) {
+  await lock(a);
+  await run(a, 10);
+  a.world.externalSwap({ trader: traderA, side: 'sell', quote: 300 });
+  a.world.externalSwap({ trader: traderB, side: 'sell', quote: 100 });
+  a.world.setMid(0.00099);
+  await run(a, 60); // to 1 min 10 s
+  assert.deepEqual((await trades()).map((t) => [t.side, t.status]), [['buy', 'filled']]);
+}
+
+test('candle mode: a rise only an EXCLUDED_WALLETS wallet bought is not sold into; an outside buy after ours lets the sell go', async () => {
+  const a = await agentFor({ env: { ...CANDLE, EXCLUDED_WALLETS: OWNER_WALLET } });
+  await dipBought(a);
+  // Minutes 5 and 6: only the owner buys, and the price rises well above what we paid.
+  await run(a, 235); // to 5 min 05 s
+  a.world.externalSwap({ trader: OWNER_WALLET, side: 'buy', quote: 120 });
+  a.world.setMid(0.00101);
+  await run(a, 60);
+  a.world.externalSwap({ trader: OWNER_WALLET, side: 'buy', quote: 160 });
+  a.world.setMid(0.00103);
+  await run(a, 70); // to 7 min 15 s: both green candles have closed
+  assert.equal((await trades()).length, 1, 'the owner\'s buying is not outside buying: no sell');
+  assert.equal(await db.collection('decisions').countDocuments({ 'proposal.action': 'sell' }), 0, 'not even proposed');
+  const d = await lastDecision();
+  assert.deepEqual([d.outcome, d.proposal.reason], ['wait', 'no_outside_buying']);
+
+  // Minute 7: someone else buys, after our buy and long past the gap: the sell goes, sized on that buying alone.
+  a.world.externalSwap({ trader: traderB, side: 'buy', quote: 160 });
+  a.world.setMid(0.00104);
+  await run(a, 60); // to 8 min 15 s
+  const rows = await trades();
+  assert.deepEqual(rows.map((t) => [t.side, t.status]), [['buy', 'filled'], ['sell', 'filled']], JSON.stringify(await lastDecision()));
+  const sold = await db.collection('decisions').findOne({ id: rows[1].decisionId });
+  assert.match(sold.proposal.reason, /^2 green candles rose .*% on outside buying: selling 25% of the last candle's$/);
+  assert.ok(Math.abs(sold.proposal.amountInQuote - 40) < 0.5, `a quarter of the 160 bought outside, got ${sold.proposal.amountInQuote}`);
+  assert.match(sold.checks.find((c) => c.code === 'opposite_side_gap').detail, /^last buy \d+ s ago, 1 outside trade since$/);
+  assert.equal(a.sends.length, 0, 'paper: nothing was sent');
+});
+
+// Review 2026-12-08 (integrity-1, failclosed-3): the wallets the agent already knows are the owner's
+// (OWNER_ADDRESS) or its own (the fee wallet) are left out without being listed in EXCLUDED_WALLETS.
+test('candle mode: a rise only OWNER_ADDRESS bought is not sold into, with EXCLUDED_WALLETS blank', async () => {
+  const a = await agentFor({ env: { ...CANDLE, OWNER_ADDRESS: OWNER_WALLET } });
+  await dipBought(a);
+  await run(a, 235); // to 5 min 05 s
+  a.world.externalSwap({ trader: OWNER_WALLET, side: 'buy', quote: 120 });
+  a.world.setMid(0.00101);
+  await run(a, 60);
+  a.world.externalSwap({ trader: OWNER_WALLET, side: 'buy', quote: 160 });
+  a.world.setMid(0.00103);
+  await run(a, 70); // to 7 min 15 s: both green candles have closed
+  assert.equal((await trades()).length, 1, 'the owner\'s buying is not outside buying: no sell');
+  assert.equal(await db.collection('decisions').countDocuments({ 'proposal.action': 'sell' }), 0, 'not even proposed');
+  const d = await lastDecision();
+  assert.deepEqual([d.outcome, d.proposal.reason], ['wait', 'no_outside_buying']);
+});
+
+test('candle mode: the fee wallet\'s swaps are no outside flow, and never an outside trade for OUTSIDE_TRADES_BETWEEN', async () => {
+  const a = await agentFor({ env: { ...CANDLE, OUTSIDE_TRADES_BETWEEN: '3' }, withFee: true });
+  await dipBought(a);
+  await run(a, 235); // to 5 min 05 s
+  a.world.externalSwap({ trader: traderA, side: 'buy', quote: 120 });
+  a.world.externalSwap({ trader: fee.address, side: 'buy', quote: 50 });
+  a.world.setMid(0.00101);
+  await run(a, 60);
+  a.world.externalSwap({ trader: traderB, side: 'buy', quote: 160 });
+  a.world.externalSwap({ trader: fee.address, side: 'buy', quote: 50 });
+  a.world.setMid(0.00103);
+  await run(a, 70); // to 7 min 15 s
+  assert.equal((await trades()).length, 1, 'two outside trades of the three needed: no sell');
+  const blocked = await db.collection('decisions').findOne({ outcome: 'blocked', 'proposal.action': 'sell' });
+  assert.ok(blocked, JSON.stringify(await lastDecision()));
+  assert.deepEqual(blocked.checks.filter((c) => !c.ok).map((c) => [c.code, c.detail]), [['opposite_side_gap', '2 outside trades since the last buy, 3 needed']]);
+  assert.ok(Math.abs(blocked.proposal.amountInQuote - 40) < 0.5, `a quarter of the 160 bought outside, not of the fee wallet's 50 too: got ${blocked.proposal.amountInQuote}`);
+});
+
+test('candle mode: a counter-trader\'s trades after our buy are not outside trades for OUTSIDE_TRADES_BETWEEN', async () => {
+  // One hit makes a counter-trader; a sell needs 3 outside trades since our buy.
+  const a = await agentFor({ env: { ...CANDLE, CANDLE_COUNTER_MIN_HITS: '1', OUTSIDE_TRADES_BETWEEN: '3' } });
+  await dipBought(a);
+  // traderC sells right after our buy: it trades against us.
+  a.world.externalSwap({ trader: traderC, side: 'sell', quote: 5 });
+  // Minutes 5 and 6: two others buy, and the price rises.
+  await run(a, 235); // to 5 min 05 s
+  a.world.externalSwap({ trader: traderA, side: 'buy', quote: 120 });
+  a.world.setMid(0.00101);
+  await run(a, 60);
+  a.world.externalSwap({ trader: traderB, side: 'buy', quote: 160 });
+  a.world.setMid(0.00103);
+  await run(a, 70); // to 7 min 15 s
+  assert.equal((await trades()).length, 1, 'two outside trades of the three needed: no sell');
+  const blocked = await db.collection('decisions').findOne({ outcome: 'blocked', 'proposal.action': 'sell' });
+  assert.ok(blocked, JSON.stringify(await lastDecision()));
+  assert.deepEqual(blocked.checks.filter((c) => !c.ok).map((c) => [c.code, c.detail]), [['opposite_side_gap', '2 outside trades since the last buy, 3 needed']]);
+
+  // Minute 7: a third outside trade, and the sell goes.
+  a.world.externalSwap({ trader: traderA, side: 'buy', quote: 80 });
+  a.world.setMid(0.00104);
+  await run(a, 60); // to 8 min 15 s
+  const rows = await trades();
+  assert.deepEqual(rows.map((t) => [t.side, t.status]), [['buy', 'filled'], ['sell', 'filled']], JSON.stringify(await lastDecision()));
+  const sold = await db.collection('decisions').findOne({ id: rows[1].decisionId });
+  assert.match(sold.checks.find((c) => c.code === 'opposite_side_gap').detail, /^last buy \d+ s ago, 3 outside trades since$/);
 });

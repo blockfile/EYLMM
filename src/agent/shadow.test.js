@@ -272,3 +272,27 @@ test('an unbooked shadow trade of an earlier trial is never booked onto a new tr
   assert.deepEqual([row.tokenRaw, row.today.trades, row.bookedTradeIds], ['0', 0, undefined]);
   assert.deepEqual((await db.collection('trades').find({}, { projection: { _id: 0, id: 1, booked: 1 } }).sort({ id: 1 }).toArray()), [{ id: 1, booked: false }, { id: 2, booked: false }]);
 });
+
+// OUTSIDE_TRADES_BETWEEN (2026-12-08): the shadow checks as the agent does, with the trading wallet
+// (`from`) as ours. A swap of that wallet stored as not ours (ingested while another wallet traded)
+// is still never the outside trade a buy after the shadow's sell waits for.
+test('the shadow never counts a swap of the trading wallet as an outside trade, whatever its stored flag', async () => {
+  const { insertTrade } = require('../db/trades');
+  const { insertSwaps } = require('../db/swaps');
+  const US = '0x00000000000000000000000000000000000000aa';
+  const h = harness();
+  const strategy = strategyWith(h.config, { refHalflifeMin: 5 });
+  const first = await h.step(strategy, { from: US });
+  const t = first.read.blockTime;
+  await insertTrade(db, {
+    mode: SHADOW, versionId: 'v1.1', trialStartedAt: new Date(START), booked: true, decisionId: null, side: 'sell', status: 'filled', blockNumber: 1, blockTime: t - 600,
+    amountInRaw: '0', amountOutRaw: String(10n * E18), quoteRaw: String(10n * E18), tokenRaw: '0', price: 0.001, expectedOutRaw: '0', minOutRaw: '0', slippageBps: 0, impactBps: 0, feeRaw: '0', gasWei: '0', txHash: null, at: new Date(START - 600_000),
+  });
+  await insertSwaps(db, [{ txHash: `0x${'ab'.repeat(32)}`, logIndex: 0, blockNumber: 2, blockTime: t - 300, trader: US, side: 'buy', quote: 2000, ours: false }]);
+  h.clock.advance(60_000);
+  h.world.setMid(0.000985);
+  const { decision } = await h.step(strategy, { from: US });
+  assert.equal(decision.proposal.action, 'buy');
+  assert.deepEqual(failing(decision), ['opposite_side_gap'], JSON.stringify(decision.checks));
+  assert.equal(decision.checks.find((c) => c.code === 'opposite_side_gap').detail, '0 outside trades since the last sell, 1 needed');
+});

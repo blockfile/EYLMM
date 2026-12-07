@@ -8,6 +8,7 @@ const { limitBounds, clampLimits } = require('../risk/limits');
 const { intelView } = require('../db/intel');
 const { strategyStateOf, BASELINE_ID } = require('../strategy/versions');
 const { readSupport, floorQuote, budgetLeftQuote } = require('../engine/support');
+const { outstandingRaw, BurnInvariantError } = require('../burn/math');
 
 // What the API shows (spec 8): amounts as decimal strings in token units plus `*Raw` integer
 // strings, times as ISO 8601 UTC, traders as short hashes, never a key, signed bytes or a full
@@ -389,6 +390,62 @@ function fundingView(f, pool) {
   };
 }
 
+// One burn (src/burn): a live one is token.burn(amount) from the trading wallet, a paper one is
+// taken off the paper row at its fill (no transaction, `tradeId` its trade). `amount` is what was
+// sent; `burned` is what the receipt's Transfer to the zero address shows, null while it is on its
+// way. `reviewedAt`: when an operator reviewed a failed one (no live burn is sent until then).
+function burnView(b, pool) {
+  const td = dec(pool, 'tokenDecimals');
+  return {
+    id: b.id,
+    mode: b.mode,
+    status: b.status,
+    at: iso(b.at),
+    settledAt: iso(b.settledAt),
+    amount: human(b.amountRaw, td),
+    amountRaw: str(b.amountRaw),
+    burned: human(b.burnedRaw, td),
+    burnedRaw: str(b.burnedRaw),
+    tradeId: b.tradeId ?? null,
+    txHash: b.txHash ?? null,
+    error: safeError(b.error ?? null),
+    reviewedAt: iso(b.reviewedAt),
+  };
+}
+
+// What one mode owes and has burned (burnTotals), and the settings. `outstanding` is owed − burned −
+// in flight; null when the counts do not add up (more burned and in flight than owed), and then no
+// live burn is sent until someone has looked. `waitingOn` is the live burn that stops the next one
+// (still on its way, or failed and not reviewed), else null.
+function burnsView({ mode, config, totals, waiting = null, pool }) {
+  const td = dec(pool, 'tokenDecimals');
+  const burn = config.burn || { bps: 0, liveAllowed: false, everySec: null };
+  let left = null;
+  try {
+    left = outstandingRaw(totals);
+  } catch (err) {
+    if (!(err instanceof BurnInvariantError)) throw err;
+  }
+  return {
+    mode,
+    bps: burn.bps,
+    pct: burn.bps / 100,
+    liveAllowed: burn.liveAllowed,
+    everySec: burn.everySec,
+    owed: human(totals.owedRaw, td),
+    owedRaw: str(totals.owedRaw),
+    burned: human(totals.burnedRaw, td),
+    burnedRaw: str(totals.burnedRaw),
+    inFlight: human(totals.inFlightRaw, td),
+    inFlightRaw: str(totals.inFlightRaw),
+    outstanding: human(left, td),
+    outstandingRaw: str(left),
+    count: totals.confirmed,
+    trades: totals.owing,
+    waitingOn: waiting ? { id: waiting.id, status: waiting.status } : null,
+  };
+}
+
 function commandView(c) {
   return {
     id: c.id, type: c.type, body: safeDeep(toJson(c.body ?? {})), by: c.by ?? null, at: iso(c.at),
@@ -617,6 +674,9 @@ function eventView(ev, { config, pool, nowMs }) {
     case 'intel': data = publicIntel(d); break; // the agent emits intelView(doc) already
     case 'learning': data = learningEventView(d); break;
     case 'support': data = supportView(d.support); break;
+    case 'burn_sent':
+    case 'burn_confirmed':
+    case 'burn_failed': data = burnView(d, pool); break;
     case 'status':
       data = { ...statusView({ config, state: d.state, effectiveState: d.effectiveState ?? null, nowMs }), command: safeDeep(toJson(d.command ?? null)), reason: safeError(d.reason ?? null) };
       break;
@@ -629,5 +689,5 @@ function eventView(ev, { config, pool, nowMs }) {
 module.exports = {
   toJson, scrub, safeError, safeDeep, reasonsView, statusView, marketView, historyPoint, swapView, anomalyView, decisionView, tradeView, pnlView, dailyView,
   fundingView, commandView, limitsView, eventView, intelJson, versionView, strategyView, cycleView, performanceView, trackRecordView, learningEventView,
-  supportView, PAPER_BIAS, ALIVE_MS,
+  supportView, burnView, burnsView, PAPER_BIAS, ALIVE_MS,
 };

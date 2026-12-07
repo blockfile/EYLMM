@@ -70,7 +70,9 @@ function scheduled(clock) {
   };
 }
 
-test('the agent\'s tick and replayVersion over the same recorded market make the same decisions (spec 13)', async () => {
+// The recorded market run through the agent's tick, then through replayVersion, with `env` on top of
+// the settings below; asserts that both made the same decisions and fills. → what the agent wrote.
+async function bothOver(env = {}) {
   const clock = fakeClock(START_MS);
   const market = scheduled(clock);
   // An ERC-20 quote (paper gas never touches it); a pool so deep that neither the fake chain's
@@ -84,7 +86,7 @@ test('the agent\'s tick and replayVersion over the same recorded market make the
   world.state.activeLiquidity = liquidityForDepth({ sqrtPriceX96: sqrtOf(0.001, pool), depthQuote: DEPTH_QUOTE, quoteDecimals: pool.quoteDecimals, quoteIsCurrency0: pool.quoteIsCurrency0 });
   const config = liveConfig({
     PAPER_START_QUOTE: '500', PAPER_START_TOKEN: '500000', PAPER_LATENCY_SEC: String(STEP_SEC),
-    MAX_TRADE_QUOTE: '10', THIN_IMPACT_BPS: '20',
+    MAX_TRADE_QUOTE: '10', THIN_IMPACT_BPS: '20', ...env,
   });
   for (const p of PATH) {
     market.at(START_MS + p.tick * STEP_SEC * 1000, () => {
@@ -151,6 +153,11 @@ test('the agent\'s tick and replayVersion over the same recorded market make the
     side: e.fill.side, status: e.outcome === 'paper_filled' ? 'filled' : 'reverted', blockTime: e.fill.blockTime, amountInRaw: e.fill.amountInRaw,
   }));
   assert.deepEqual(replayFills, agentFills);
+  return { decisions, snapshots, agentFills, replayFills };
+}
+
+test('the agent\'s tick and replayVersion over the same recorded market make the same decisions (spec 13)', async () => {
+  const { decisions, snapshots, agentFills, replayFills } = await bothOver();
 
   // The market did what it is for: buys in the dip, a revert, sells in the rise and the swings,
   // both gaps blocking, and two states.
@@ -169,4 +176,16 @@ test('the agent\'s tick and replayVersion over the same recorded market make the
   assert.ok(after(SANDWICH_TICK + 1).every((s) => s.effectiveState === 'manipulated'), 'manipulated from the tick after the sandwich on');
   assert.ok(!agentFills.some((f) => f.blockTime >= sandwichSec), 'no trade once the sandwich is in force');
   assert.ok(!replayFills.some((f) => f.blockTime >= sandwichSec));
+});
+
+// The integrity guards (2026-12-08) in both: with traderC the owner's (EXCLUDED_WALLETS) and two
+// outside trades needed between our opposite trades, the agent and the replay still decide alike,
+// check for check. Once the 10 min since the dip's last buy have passed, the rise's sell waits:
+// traderA's buy is the one outside trade since, traderC's is the owner's. The market has no second.
+test('with EXCLUDED_WALLETS and OUTSIDE_TRADES_BETWEEN the agent\'s tick and replayVersion still make the same decisions', async () => {
+  const { decisions, agentFills } = await bothOver({ EXCLUDED_WALLETS: traderC, OUTSIDE_TRADES_BETWEEN: '2' });
+  const gaps = decisions.flatMap((d) => d.checks || []).filter((c) => c.code === 'opposite_side_gap' && !c.ok).map((c) => c.detail);
+  assert.ok(gaps.includes('1 outside trade since the last buy, 2 needed'), gaps.join('; '));
+  assert.equal(agentFills.filter((f) => f.side === 'sell').length, 0, 'no sell without two outside trades since our buy');
+  assert.ok(agentFills.some((f) => f.side === 'buy' && f.status === 'filled'), 'the buys still go');
 });

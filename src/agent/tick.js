@@ -7,6 +7,7 @@ const { sameAddress } = require('../montra/address');
 const { SendError } = require('../send/sender');
 const { buildAllowlist, guardAllowlist } = require('../send/allowlist');
 const { resolvePool } = require('../market/pool');
+const { codeKind } = require('../market/outside');
 const { decideSignal } = require('../engine/signal');
 const { decideCandle } = require('../engine/candleSignal');
 const { ownTradesOf, counterTraders, buildCandles, jitterFor, MINUTE } = require('../engine/candles');
@@ -38,6 +39,9 @@ const { createPendingTrades } = require('./pendingTrades');
 const { createMarketStep } = require('./marketStep');
 const { createSupportStep } = require('./supportStep');
 const { supportOffPatch, emitSupport } = require('./supportCommands');
+const { createBurnStep } = require('../burn/step');
+const { bpsOf } = require('../burn/book');
+const { checkBurnStart } = require('../burn/guard');
 const { validateParams } = require('../strategy/params');
 const { ensureBaseline, baselineRanges, learnRangesOf, strategyStateOf } = require('../strategy/versions');
 const { version: VERSION } = require('../../package.json');
@@ -73,6 +77,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   const ctxs = { trading: sendCtxs.trading || null, fee: sendCtxs.fee || null };
   const tradingAddress = wallets.trading ? wallets.trading.address : null;
   const feeAddress = wallets.fee ? wallets.fee.address : null;
+  // The wallets that are never outside flow: the owner's (config.excludedWallets, OWNER_ADDRESS
+  // among them) and the fee wallet, whose key this agent holds, so its swaps are never the market's.
+  const excludedWallets = Object.freeze([...new Set([...config.excludedWallets, ...(feeAddress ? [feeAddress.toLowerCase()] : [])])]);
   let poolInfo = null;
   let ticks = 0;
   let rebateShare = 0; // our share of the creator part of the fees our own trades pay
@@ -99,12 +106,17 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // the self-rebate share, for booking).
   const { setBaseline, reconcileVersions, loadStrategy, strategyView, loadShadow, rollbackIfDue } = createStrategyRuntime({ db, config, log, now });
   const { clampStoredLimits, applyEffects, lossLimits, rebaseline } = createLimitEffects({ db, config, log, now });
-  const { setPool: setBookingPool, finishPendingTrades, finishUnbooked, recordStep12, settleHook } = createPendingTrades({ db, config, log, now, ctxs });
+  const { setPool: setBookingPool, adoptOrphans, finishPendingTrades, finishUnbooked, recordStep12, settleHook } = createPendingTrades({ db, config, log, now, ctxs });
   const { setPool: setMarketPool, seedHistory, market } = createMarketStep({
     config, db, readRpc, anthropicClient, now, log, tradingAddress, rebaseline, lossLimits,
   });
   // Support mode (supportStep.js): its start and its end, on each tick's valuation.
   const supportStep = createSupportStep({ db, config, log });
+  // The live burn (src/burn/step.js, step 12b): what live fills owe, burned from the trading wallet.
+  const burnStep = createBurnStep({ db, config, log, readRpc, ctx: ctxs.trading, tradingAddress });
+  // Live burns are on: LIVE_BURNS_ALLOWED with a BURN_PCT above 0 (held burn bytes need it to be
+  // re-sent, and the send allowlist has its burn rule only then).
+  const burnsOn = Boolean(config.burn && config.burn.liveAllowed) && bpsOf(config) > 0;
 
   // Once, before the first tick (and retried by the next tick if it failed): the pool, the startup
   // checks of spec 6.1, the send allowlist on both senders, and what the server may show.
@@ -117,6 +129,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     if (storedToken && String(storedToken).toLowerCase() !== String(config.token).toLowerCase()) {
       throw new Error(`TOKEN ${config.token} is not the token this database was used for (${storedToken}): use a new MONGODB_DB per token (this one is "${config.mongoDb}")`);
     }
+    const codeWarnings = await excludedWalletCode();
     const info = await resolvePool(readRpc, { registry: config.registry, token: config.token });
     // With a quote that is not HYPE, live gas comes only from top-ups (spec 6.2). Left blank, one
     // top-up may spend 1% of the wallet's quote, which a small wallet's 1% may not cover: the
@@ -131,6 +144,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       }
       lastRecipientCheck = now();
     }
+    // The burn's start checks (src/burn/guard.js): never the dev wallet with BURN_PCT above 0, and
+    // never another trading wallet while the live burns owe for the last one's trades.
+    await checkBurnStart({ db, readRpc, config, poolInfo: info, tradingAddress, storedInfo: state.info });
     // Spec 6.1's startup checks: with live funding allowed, a bad setup refuses to start. They also
     // give the self-rebate share: FUNDING_AI_PCT in recipient mode, our splitter slot in splitter
     // mode, none with funding off or a setup that does not check out.
@@ -147,7 +163,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     const gasRoute = tradingAddress ? await gasRouteFor({ rpc: readRpc, poolInfo: info, config }) : null;
     const allowlist = buildAllowlist({
       poolInfo: info, tradingAddress, feeAddress, ownerAddress: config.ownerAddress,
-      splitter: config.funding.mode === 'splitter' ? config.funding.splitter : null, gasRoute,
+      splitter: config.funding.mode === 'splitter' ? config.funding.splitter : null, gasRoute, burn: burnsOn,
     });
     // Stage 2 spec 3.1, 3.2: the baseline v1.0 exists from the first start, and a stage 1 state
     // document gains its strategy pointers (v1.0 active, no shadow, no probation). v1.0 must exist
@@ -171,14 +187,41 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     await seedHistory();
     // Last, after everything that can fail (a failed init is retried, and must not wrap twice nor
     // warn twice).
-    for (const w of baselineWarnings(config, v1.params)) log.warn(w);
+    for (const w of [...codeWarnings, ...baselineWarnings(config, v1.params)]) log.warn(w);
     setBaseline(v1Ranges, v1);
     installAllowlist(allowlist);
     // Each module keeps its own copy of poolInfo (and the booking module the rebate share): set here
     // once, in one synchronous run, and never reassigned. Keep it that way, or the copies drift.
     setBookingPool(info, rebateShare);
     setMarketPool(info);
+    burnStep.setPool(info);
     poolInfo = info;
+  }
+
+  // init()'s look at each excluded wallet's code (review 2026-12-08, failclosed-4). Ingest names a
+  // swap's trader by its transaction's sender, which a contract (a Safe, a smart account) never is:
+  // a contract in EXCLUDED_WALLETS would never match its own swaps, and its trading would count as
+  // outside flow. The start is refused for one, and for code that cannot be read; an EIP-7702
+  // delegated account still sends its own transactions. OWNER_ADDRESS is excluded whether listed or
+  // not, and was never refused for being a contract: it only warns. → the warnings, for init to log.
+  async function excludedWalletCode() {
+    const warnings = [];
+    for (const address of config.excludedWallets) {
+      const code = await readRpc.call('eth_getCode', [address, 'latest']);
+      const kind = codeKind(code);
+      if (kind === 'account' || kind === 'delegated') continue;
+      const owner = address === config.ownerAddress;
+      if (kind === null) {
+        const why = `the code at ${address} could not be read (${JSON.stringify(code)}): whether its own swaps are left out is unknown`;
+        if (owner) warnings.push(`OWNER_ADDRESS: ${why}`);
+        else throw new Error(`EXCLUDED_WALLETS: ${why}`);
+        continue;
+      }
+      const why = `${address} holds contract code: a swap's trader is its transaction's sender, never a contract, so its own swaps are never matched`;
+      if (owner) warnings.push(`OWNER_ADDRESS ${why}; list the accounts that send its transactions in EXCLUDED_WALLETS`);
+      else throw new Error(`EXCLUDED_WALLETS: ${why}; list the accounts that send its transactions instead`);
+    }
+    return warnings;
   }
 
   // The send allowlist on both senders (spec 6.3). A context built with a deferred allowlist (as
@@ -258,8 +301,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   }
 
   // Held bytes may be re-broadcast only when their own switch is fully on and the agent is not
-  // killed: trade and gas rows need mode 'live', funding rows need live funding. Any other row is
-  // only observed (receipt, or a confirmed drop), never re-sent; recover() then leaves it unsettled.
+  // killed: trade and gas rows need mode 'live', funding rows need live funding, burn rows mode
+  // 'live' with live burns on. Any other row is only observed (receipt, or a confirmed drop), never
+  // re-sent; recover() then leaves it unsettled.
   function mayResendFor(state) {
     const killed = Boolean(state.kill);
     const swaps = modeOf({ config, state, tradingAddress }) === 'live';
@@ -269,6 +313,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       const kind = String(row.cycle_id || '').split(':')[0];
       if (kind === 'trade' || kind === 'gas') return swaps;
       if (kind === 'funding') return fund;
+      if (kind === 'burn') return swaps && burnsOn;
       return false;
     };
   }
@@ -346,18 +391,22 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
 
   // The candle strategy's decision on this tick (candle strategy spec 3): our own filled trades of
   // this mode (a paper trade is not on the chain), the traders who trade against them, the closed
-  // 1-minute candles of the tape, this minute's jitter, then decideCandle. → decideSignal's shape.
+  // 1-minute candles of the tape, this minute's jitter, then decideCandle. The owner's wallets and
+  // the fee wallet (excludedWallets) are never outside flow nor counter-traders. → { signal:
+  // decideSignal's shape, counters }: the counter-traders go on to the checks, whose
+  // OUTSIDE_TRADES_BETWEEN leaves them out too.
   async function candleSignal({ state, mode, m, strategy, depthCap }) {
     const c = config.candle;
     const nowSec = m.read.blockTime;
     const memorySec = Math.max(c.memoryMin, c.counterLookbackMin) * 60;
     const rows = await filledTradesSince(db, { mode, sinceSec: nowSec - memorySec, quoteDecimals: poolInfo.quoteDecimals });
     const ownTrades = ownTradesOf(rows, { quoteOf: (t) => t.quote, sinceSec: nowSec - memorySec });
+    const excluded = excludedWallets;
     const counters = counterTraders({
-      swaps: m.tape.swaps, ownTrades, nowSec, reactSec: c.counterReactSec, minHits: c.counterMinHits, lookbackSec: c.counterLookbackMin * 60, ourAddress: tradingAddress,
+      swaps: m.tape.swaps, ownTrades, nowSec, reactSec: c.counterReactSec, minHits: c.counterMinHits, lookbackSec: c.counterLookbackMin * 60, ourAddress: tradingAddress, excluded,
     });
     const candles = buildCandles({
-      points: m.tape.points, swaps: m.tape.swaps, ownTrades, nowSec, count: Math.max(c.dropCandles, c.upCandles), ourAddress: tradingAddress, counters,
+      points: m.tape.points, swaps: m.tape.swaps, ownTrades, nowSec, count: Math.max(c.dropCandles, c.upCandles), ourAddress: tradingAddress, counters, excluded,
     });
     const signal = decideCandle({
       candles, mid: m.read.mid, nowSec, ownTrades, jitter: jitterFor(Math.floor(nowSec / MINUTE), jitterSalt, { delayMaxSec: c.delayMaxSec, sizePct: c.sizeJitterPct }),
@@ -366,24 +415,25 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     });
     // Quiet-period buys (quietBuy.js) and the inventory unwind (unwind.js), at most one of them on:
     // only when the candles show no move, and nobody has traded for the drawn wait.
-    if (signal.action !== 'wait' || signal.reason !== 'no_move') return signal;
-    if (!config.quiet.enabled && !(config.unwind && config.unwind.enabled)) return signal;
+    const out = (s) => ({ signal: s, counters });
+    if (signal.action !== 'wait' || signal.reason !== 'no_move') return out(signal);
+    if (!config.quiet.enabled && !(config.unwind && config.unwind.enabled)) return out(signal);
     const lastActivitySec = lastActivityOf({ swaps: m.tape.swaps, ownTrades, fallbackSec: m.tape.points.length ? m.tape.points[0].blockTime : nowSec });
     if (config.unwind && config.unwind.enabled) {
       const unwind = decideUnwind({
         settings: config.unwind, nowSec, lastActivitySec, lastBuySec: lastBuyOf(ownTrades), plan: unwindPlan(lastActivitySec, jitterSalt, config.unwind), mid: m.read.mid,
         capitalQuote: m.val.capitalQuote, tokenValueShare: m.val.tokenValueShare, effective: m.effective, engine: config.engine, limits: runtimeLimitsOf(state), depthCap,
       });
-      return unwind || signal;
+      return out(unwind || signal);
     }
     const plan = quietPlan(lastActivitySec, jitterSalt, config.quiet);
-    if (!(nowSec - lastActivitySec >= plan.waitSec)) return signal;
+    if (!(nowSec - lastActivitySec >= plan.waitSec)) return out(signal);
     const quiet = decideQuiet({
       settings: config.quiet, nowSec, lastActivitySec, plan, spent24hQuote: await quietSpent(mode, nowMsOf(m)), mid: m.read.mid, ownTrades, candle: c,
       capitalQuote: m.val.capitalQuote, tokenValueShare: m.val.tokenValueShare, effective: m.effective, engine: config.engine,
       limits: runtimeLimitsOf(state), strategy: strategy.view, depthCap,
     });
-    return quiet || signal;
+    return out(quiet || signal);
   }
 
   // What quiet-period buys of this mode spent over the last 24 h: the decisions that carry their
@@ -402,6 +452,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // Every decision and trade it writes carries the strategy version it ran (stage 2 spec 3.2).
   // `depthCap` is depth sizing's cap for this tick (null while SIZE_TO_DEPTH is off). A decision
   // that applied one records it as depthCapQuote (depth sizing spec 6).
+  // → true once it executed (a swap or a paper fill was tried, whatever came of it).
   async function trade({ state, mode, nowMs, m, strategy, depthCap = null }) {
     const { read, balances, val, effective, ref, portfolio } = m;
     let base = { mode, versionId: strategy.id, blockNumber: read.blockNumber, mid: read.mid, ref: ref ? ref.value : null, effective };
@@ -410,8 +461,11 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     const support = candleMode ? null : supportOverlay(readSupport(state.support), config);
     const stateTable = support || candleMode ? supportTable(strategy.view.table) : strategy.view.table;
     let proposal;
+    let counters = null; // the candle strategy's counter-traders; none are known to the band one
     try {
-      const signal = candleMode ? await candleSignal({ state, mode, m, strategy, depthCap }) : decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits: runtimeLimitsOf(state), strategy: strategy.view, support, depthCap });
+      let signal;
+      if (candleMode) ({ signal, counters } = await candleSignal({ state, mode, m, strategy, depthCap }));
+      else signal = decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits: runtimeLimitsOf(state), strategy: strategy.view, support, depthCap });
       if (signal.depthCapQuote !== undefined) base = { ...base, depthCapQuote: signal.depthCapQuote };
       proposal = await buildProposal({ rpc: readRpc, poolInfo, poolRead: read, signal, balances, engine: config.engine });
     } catch (err) {
@@ -423,10 +477,11 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       return;
     }
     // Every check (spec 5.2) on this mode's whole history (every version's trades), the agent's
-    // pauses, this row, and the active version's state table.
+    // pauses, this row, and the active version's state table. Our own swaps, the excluded wallets'
+    // and the counter-traders' are not the outside trades opposite_side_gap waits for.
     const checks = await checkProposal({
       db, config, poolInfo, mode, read, readAt: m.readAt, now, proposal, limits: runtimeLimitsOf(state), state, effective,
-      capitalQuote: val.capitalQuote, portfolio, balances, stateTable, support,
+      capitalQuote: val.capitalQuote, portfolio, balances, stateTable, support, ourAddress: tradingAddress, counters, excluded: excludedWallets,
     });
     await applyEffects(checks.effects || [], { mode, nowMs });
     if (!checks.ok) {
@@ -456,6 +511,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     lastWritten = { sig: null, at: nowMs };
     await recordStep12({ mode, decision, fill, outcome, error, versionId: strategy.id });
     log.info(`decision #${decision.id}: ${proposal.action} ${outcome}`);
+    return true; // it executed: no burn this tick (step 12b)
   }
 
   // Stage 2 spec 4.2: the shadow's decision on this tick's market read and effective state, on
@@ -479,10 +535,23 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
         // A new trial starts from the balances of the row the agent trades on (paper, or live when
         // it trades live): the row it will be compared against (final review item 3).
         seedBalances: { quoteRaw: m.portfolio.quoteRaw, tokenRaw: m.portfolio.tokenRaw }, nowMs, now, readRpc, waitForBlock, from: tradingAddress, depthCap,
+        excluded: excludedWallets,
       });
     } catch (err) {
       log.warn(`shadow ${shadowId}: ${err.message}`);
       return null;
+    }
+  }
+
+  // Step 12b: the live burn (src/burn/step.js). A failure is logged and never stops the tick; a lost
+  // lock does, and a bar pauses the agent as any send's does. The lock is renewed just before the send.
+  async function burn({ mode, nowMs, ready }) {
+    try {
+      await burnStep.run({ mode, nowMs, ready, beforeSend: async () => { await lockOrStop(); return !stopping; } });
+    } catch (err) {
+      if (err instanceof LockLostError) throw err;
+      if (isBarred(err)) await setBarred(err, nowMs);
+      else log.warn(`burn step failed: ${err.message}`);
     }
   }
 
@@ -512,14 +581,17 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // A failure while booking settled trades never stops the tick (the market is still read and
     // the snapshot written), but this tick does not trade. While the recipient a resume asked to
     // read is not known (M-2), held bytes are only observed, and nothing new is sent either.
+    // A live decision a crash or a failed write left with no trade gets its pending trade first
+    // (adoptOrphans), even behind an unsettled send: until then no check sees its swap.
     let sendsBlocked = false;
     let settleFailed = false;
     if (mode === 'live' || fundingLive({ config, state })) {
       const r = await recover({ db, ctxs, log, mayResend: recipientKnown ? mayResendFor(state) : () => false, poolInfo, now, config });
       sendsBlocked = r.unsettled > 0;
-      if (!sendsBlocked && ctxs.trading) {
+      if (ctxs.trading) {
         try {
-          await finishPendingTrades();
+          await adoptOrphans();
+          if (!sendsBlocked) await finishPendingTrades();
         } catch (err) {
           settleFailed = true;
           log.error(`settling pending live trades failed: ${err.message}; no trade this tick`);
@@ -566,13 +638,17 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // limit, and must not trade again (once its daily-loss pause ends, say) before it is rolled back.
     const paused = activePauses(state, nowMs).length > 0 || (m && m.effective.suggest.pause_minutes > 0);
     const canTrade = m && !sendsBlocked && !settleFailed && !paused && !rollbackDueOf(state) && !stopping && !(moved && mode === 'live') && (mode === 'paper' || ctxs.trading);
-    if (canTrade) await trade({ state, mode, nowMs, m, strategy, depthCap });
+    const traded = canTrade ? await trade({ state, mode, nowMs, m, strategy, depthCap }) : false;
 
     // A loss limit that step 12's checks set rolls back as well, before the shadow decides; then the
     // shadow (stage 2 spec 4.2), on paper, on this tick's read and effective state.
     if (canTrade) state = await rollbackIfDue({ nowMs });
     // The shadow replays the band strategy: it does not run beside the candle strategy.
     if (m && !stopping && !candleMode) await shadowStep({ state, mode, nowMs, m, depthCap });
+
+    // 12b. The live burn, only on a tick that neither traded nor moved money, with nothing unsettled,
+    // no pause, kill or rollback due, and not stopping (the step checks the rest itself).
+    await burn({ mode, nowMs, ready: Boolean(m) && !sendsBlocked && !settleFailed && !paused && !rollbackDueOf(state) && !stopping && !moved && !traded });
 
     // 13. With SIZE_TO_DEPTH on, what this tick's cap came from, for the status (depth sizing spec 6);
     // with it off the state gets nothing new.

@@ -108,3 +108,35 @@ test('jitterFor: the same for a minute, different between minutes and salts, wit
   assert.notDeepEqual(jitterFor(500, salt, opts), jitterFor(500, Buffer.alloc(32, 8), opts));
   assert.deepEqual(jitterFor(500, salt, { delayMaxSec: 0, sizePct: 0 }), { delaySec: 0, size: 1 });
 });
+
+// EXCLUDED_WALLETS (2026-12-08): the owner's own wallets (dev, cold, team) are never market flow.
+const OWNER = '0x0000000000000000000000000000000000000c0c';
+const OWNER_MIXED = '0x0000000000000000000000000000000000000C0C';
+
+test('buildCandles: an excluded wallet\'s swaps move the price but are neither outside nor counter-trader flow', () => {
+  const points = [point(T0 - 30, 100)];
+  const swaps = [
+    swap(T0 + 10, OWNER, 'buy', 500, 103), // the owner's buy alone makes the candle green
+    swap(T0 + 20, BOB, 'buy', 4, 103.1),
+    swap(T0 + 30, OWNER_MIXED, 'sell', 50, 102), // whatever its case
+    swap(T0 + 40, EVE, 'sell', 7, 102.5),
+  ];
+  const args = { points, swaps, nowSec: T0 + 65, count: 1, ourAddress: US, counters: new Set([EVE, OWNER]) };
+  const [c] = buildCandles({ ...args, excluded: [OWNER] });
+  assert.deepEqual(c, { minute: 100, open: 100, close: 102.5, high: 103.1, low: 100, outBuy: 4, outSell: 0, counterBuy: 0, counterSell: 7, ourBuy: 0, ourSell: 0 });
+  const [plain] = buildCandles({ ...args, counters: new Set([EVE]) });
+  assert.deepEqual([plain.outBuy, plain.outSell], [504, 50], 'not excluded, the same swaps are outside flow');
+  assert.throws(() => buildCandles({ ...args, excluded: OWNER }), /excluded/, 'a list that is not one fails closed');
+});
+
+test('counterTraders never marks an excluded wallet, however often it takes the other side', () => {
+  const ownTrades = [{ side: 'buy', time: 1000 }, { side: 'buy', time: 2000 }, { side: 'sell', time: 3000 }];
+  const swaps = [
+    swap(1010, OWNER, 'sell', 5), swap(2010, OWNER, 'sell', 5), swap(3010, OWNER, 'buy', 5),
+    swap(1020, EVE, 'sell', 5), swap(2020, EVE, 'sell', 5), swap(3020, EVE, 'buy', 5),
+  ];
+  const args = { swaps, ownTrades, nowSec: 4000, reactSec: 120, minHits: 3, lookbackSec: 3600, ourAddress: US };
+  assert.deepEqual([...counterTraders(args)].sort(), [EVE, OWNER].sort(), 'not excluded: both are marked');
+  assert.deepEqual([...counterTraders({ ...args, excluded: [OWNER_MIXED] })], [EVE]);
+  assert.throws(() => counterTraders({ ...args, excluded: 7 }), /excluded/);
+});

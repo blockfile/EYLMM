@@ -12,6 +12,7 @@ const { runChecks } = require('../../risk');
 const { paperBalances, lossEffects, lossTrips } = require('../../agent/checkContext');
 const { newPortfolio, applyFill, valuation, rollDay, utcDay } = require('../../exec/portfolio');
 const { paperLegs, paperReverts } = require('../../exec/paper');
+const { addressSet, outsideSwapsSince } = require('../../market/outside');
 const { quoteOut, MIN_SQRT_PRICE, MAX_SQRT_PRICE } = require('./impact');
 
 // Spec 7.3 and 7.4: one strategy version over one recorded segment, through the agent's own pure
@@ -21,11 +22,21 @@ const DAY = 86400;
 const PIPS = 1_000_000n;
 const NONE = Object.freeze([]);
 const NO_PAUSES = Object.freeze({ pauses: Object.freeze({ operator: null, daily_loss: null, barred: null, claude: null }), kill: null });
-// Each prepareMarket output and the steps array it was built from, so a replay never runs one
-// segment's (or stress variant's) market under another's steps.
+// Each prepareMarket output, the steps array it was built from and the wallets it left out of the
+// pool's volume, so a replay never runs one segment's (or stress variant's) market under another's
+// steps, nor under other EXCLUDED_WALLETS than its config's.
 const PREPARED_FROM = new WeakMap();
 
 const present = (x) => x !== null && x !== undefined;
+const lower = (a) => String(a || '').toLowerCase();
+// The owner's wallets (EXCLUDED_WALLETS) as a Set, and as a key that does not depend on their order
+// or case. A list that is not one throws.
+function excludedSet(list, fn) {
+  const set = addressSet(list);
+  if (!set) throw new Error(`${fn}: excludedWallets must be a list of addresses`);
+  return set;
+}
+const excludedKey = (set) => [...set].sort().join(',');
 const isPips = (x) => Number.isInteger(x) && x >= 0 && x < 1e6;
 const approx = (raw, decimals) => Number(raw) / 10 ** decimals; // the score's marks only, never a booked amount
 // The pool's whole fee, as poolView's totalFee reads it: the hook's fee plus the LP fee (Task 10). A
@@ -48,10 +59,14 @@ function usable(s) {
 // recent, one point per earlier step, the previous step as the previous snapshot. A stored anomaly
 // lives until it expires, and a key seen before is a no-op, as insertAnomalies. Only the last hour
 // is fed: the rules read w15m.volatility and w1h.priceChangePct, and each window's points and gapSec (M5), which it covers exactly (the last price before the hour is kept, so a gap in the steps counts as the agent's would). A replay
-// has no stale read (lastGoodReadAt null).
+// has no stale read (lastGoodReadAt null). The pool's volume leaves out `excludedWallets` (the
+// owner's, config.excludedWallets), as the agent's poolVolumeSince does, and the swaps flagged
+// ours: the live agent's own trades, which are not the replayed version's (statsOf holds those), so
+// they never make room in volume_share for its trades (review 2026-12-08, integrity-4).
 // → [{ t, usable, mid, sqrtPriceX96, liquidity, feePips, lpFeePips, metrics, anomalies, poolVol60mQuote }]
-function prepareMarket({ steps }) {
+function prepareMarket({ steps, excludedWallets = [] }) {
   if (!Array.isArray(steps)) throw new Error('prepareMarket: steps must be an array');
+  const excluded = excludedSet(excludedWallets, 'prepareMarket');
   const out = [];
   let recent = [];
   let fresh = [];
@@ -102,15 +117,40 @@ function prepareMarket({ steps }) {
         w1h: { priceChangePct: metrics.w1h.priceChangePct, points: metrics.w1h.points, gapSec: metrics.w1h.gapSec },
       },
       anomalies: live.length ? live.slice() : NONE,
-      poolVol60mQuote: recent.reduce((sum, s) => sum + (Number(s.quote) || 0), 0),
+      poolVol60mQuote: recent.reduce((sum, s) => sum + (s.ours === true || excluded.has(lower(s.trader)) ? 0 : Number(s.quote) || 0), 0),
     });
     fresh = [];
     prev = snapshot;
     points = keepSince(points, t - HOUR);
     points.push({ blockTime: t, mid: step.mid });
   }
-  PREPARED_FROM.set(out, steps);
+  PREPARED_FROM.set(out, { steps, excluded: excludedKey(excluded) });
   return out;
+}
+
+// opposite_side_gap's OUTSIDE_TRADES_BETWEEN, counted as the agent's check context counts it
+// (src/agent/checkContext.js): outsideSwapsSince on the recorded swaps of steps up to `i` since our
+// last trade of the other side (`opposite`, statsOf's Date). A step holds swaps at or before its
+// own time, so the steps counted are those after that trade. → (i, opposite) => the count, null
+// with no such trade. The replay goes forward, so each step is counted once per trade of the other
+// side and added to the steps before it: a long segment proposing on every step stays linear.
+// The replay has no trading address (a recorded swap's `ours` says ours) and no counter-traders.
+function outsideCounter(steps, config) {
+  let sinceSec = null;
+  let upTo = -1; // the last step counted
+  let n = 0;
+  const countOf = (swaps) => outsideSwapsSince({ swaps, sinceSec, minQuote: config.outsideSwapMinQuote, excluded: config.excludedWallets });
+  return (i, opposite) => {
+    if (opposite === null) return null;
+    const since = opposite.getTime() / 1000;
+    if (since !== sinceSec || i < upTo) {
+      sinceSec = since;
+      n = countOf(NONE); // 0, or NaN for an unknown time or setting: it blocks, as the agent's does
+      for (upTo = i; upTo >= 0 && steps[upTo].t > sinceSec; upTo -= 1);
+    }
+    for (; upTo < i; upTo += 1) n += countOf(Array.isArray(steps[upTo + 1].swaps) ? steps[upTo + 1].swaps : NONE);
+    return n;
+  };
 }
 
 // Spec 7.4.
@@ -176,10 +216,14 @@ function statsOf(trades, nowSec) {
 //     blocked, paper_filled, paper_reverted, unfilled (decided too near the end to land) and error
 //     (a quote v4 would refuse).
 function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, config, capitalQuote, startTokenPct, prepared = null, trace = false }) {
-  if (prepared !== null && PREPARED_FROM.get(prepared) !== steps) {
+  const from = prepared !== null ? PREPARED_FROM.get(prepared) : null;
+  if (prepared !== null && (!from || from.steps !== steps)) {
     throw new Error('replayVersion: the prepared market was not built from these steps (pass prepareMarket({ steps }) with the same steps array)');
   }
-  const market = prepared || prepareMarket({ steps });
+  if (prepared !== null && from.excluded !== excludedKey(excludedSet(config.excludedWallets, 'replayVersion'))) {
+    throw new Error('replayVersion: the prepared market was not built with config.excludedWallets (pass prepareMarket({ steps, excludedWallets: config.excludedWallets }))');
+  }
+  const market = prepared || prepareMarket({ steps, excludedWallets: config.excludedWallets });
   if (!Number.isInteger(scoredFrom) || scoredFrom < 0 || scoredFrom > market.length) {
     throw new Error(`replayVersion: scoredFrom must be a step index from 0 to ${market.length}, got ${scoredFrom}`);
   }
@@ -200,6 +244,7 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
   if (!(Number.isInteger(depthEvery) && depthEvery >= 1)) throw new Error(`replayVersion: config.depthEveryTicks must be a whole number >= 1, got ${depthEvery}`);
 
   const ours = []; // our trades, as statsOf reads them, plus each fill's own model impact
+  const outsideSince = outsideCounter(steps, config);
   const outcomes = {};
   const count = (o) => { outcomes[o] = (outcomes[o] || 0) + 1; };
   const traced = trace ? [] : null;
@@ -427,6 +472,7 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
       if (entry) entry.outcome = 'wait';
       continue;
     }
+    const stats = statsOf(ours, t);
     const checks = runChecks({
       now: nowMs,
       poolRead,
@@ -435,7 +481,9 @@ function replayVersion({ steps = null, scoredFrom, poolMeta, strategy, limits, c
       limits,
       state: NO_PAUSES,
       effective,
-      ...statsOf(ours, t),
+      ...stats,
+      outsideTradesBetween: config.outsideTradesBetween,
+      outsideSwapsSinceOpposite: outsideSince(i, proposal.action === 'buy' ? stats.lastSellAt : stats.lastBuyAt),
       poolVol60mQuote: step.poolVol60mQuote,
       capitalQuote: val.capitalQuote,
       peakCapitalQuote: portfolio.peakCapitalQuote,

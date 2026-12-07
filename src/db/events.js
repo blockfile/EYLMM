@@ -3,7 +3,9 @@ const { nextSeq } = require('./counters');
 
 // `learning` (stage 2 spec 11): a version or a cycle moved on; its data is emitLearning's.
 // `support` (support spec 9): support mode's start was fixed, or it turned off; its data is emitSupport's.
-const EVENT_TYPES = ['tick', 'decision', 'trade', 'intel', 'anomaly', 'funding', 'status', 'learning', 'support'];
+// `burn_sent`, `burn_confirmed`, `burn_failed` (src/burn): a burn went out, was confirmed from its
+// receipt (a paper burn at once), or failed; the data is the burns row.
+const EVENT_TYPES = ['tick', 'decision', 'trade', 'intel', 'anomaly', 'funding', 'status', 'learning', 'support', 'burn_sent', 'burn_confirmed', 'burn_failed'];
 
 // The SSE feed (spec 8): each event gets the next `seq`; the server tails by seq. `data` is the
 // JSON the matching REST route returns for one item (already serialized: no bigint).

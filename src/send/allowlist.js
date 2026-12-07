@@ -12,7 +12,8 @@ const { sameAddress: same } = require('../montra/address');
 // trading wallet: LaunchRouter.swapExactIn on this pool, to itself; quote/token approve(LaunchRouter);
 //   with a gas route, quote approve(Permit2), Permit2.approve(quote, Universal Router) and
 //   Universal Router execute of exactly that route; FeeSplitter distribute() and
-//   collect(tradingWallet, …); token distribute(); quote transfer and plain HYPE to OWNER_ADDRESS.
+//   collect(tradingWallet, …); token distribute(), and burn(amount > 0) with live burns on
+//   (`burn`: BURN_PCT above 0 and LIVE_BURNS_ALLOWED); quote transfer and plain HYPE to OWNER_ADDRESS.
 // fee wallet: LaunchHook.claim(poolId, feeWallet); quote transfer and plain HYPE to the trading
 //   wallet or OWNER_ADDRESS.
 // Never: updateRecipient, lowerTotalFee, lockFee, lowerProtocolFee, rotate, any other selector,
@@ -34,6 +35,7 @@ const SEL = {
   approve: sel(ERC20, 'approve'),
   transfer: sel(ERC20, 'transfer'),
   distribute: sel(TOKEN, 'distribute'), // the same selector on the token and the splitter
+  burn: sel(TOKEN, 'burn'),
   collect: sel(SPLITTER, 'collect'),
   claim: sel(HOOK, 'claim'),
   permit2Approve: sel(PERMIT2, 'approve'),
@@ -82,7 +84,7 @@ function samePath(path, route) {
     && Number(h[2]) === Number(route[i].tickSpacing) && same(h[3], route[i].hooks) && String(h[4]).toLowerCase() === '0x');
 }
 
-function buildAllowlist({ poolInfo, tradingAddress = null, feeAddress = null, ownerAddress = null, splitter = null, gasRoute = null }) {
+function buildAllowlist({ poolInfo, tradingAddress = null, feeAddress = null, ownerAddress = null, splitter = null, gasRoute = null, burn = false }) {
   const trading = addr(tradingAddress);
   const fee = addr(feeAddress);
   const owner = addr(ownerAddress);
@@ -139,7 +141,16 @@ function buildAllowlist({ poolInfo, tradingAddress = null, feeAddress = null, ow
         if (!a) return undec('token.approve');
         return a && same(a[0], router) ? null : 'token.approve: only to LaunchRouter';
       }
-      return `token: only approve(LaunchRouter) and distribute() (got ${nameOf(s)})`;
+      // The burn (src/burn) burns the trading wallet's own tokens, so only this wallet may send it,
+      // and only while live burns are on: with them off the rule is not there at all.
+      if (burn && s === SEL.burn) {
+        const a = decode(TOKEN, 'burn', data);
+        if (!a) return undec('token.burn');
+        return BigInt(a[0]) > 0n ? null : 'token.burn: only an amount above 0';
+      }
+      return burn
+        ? `token: only approve(LaunchRouter), distribute() and burn(amount) (got ${nameOf(s)})`
+        : `token: only approve(LaunchRouter) and distribute() (got ${nameOf(s)})`;
     }
     if (quote && to === quote) {
       if (s === SEL.approve) {

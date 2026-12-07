@@ -441,4 +441,4 @@ async function settleStuckTrade({ ctx, db, poolInfo, tradeId, amountOutRaw, reas
   return { trade: { ...rest, ...fields }, outcome: 'live_filled', note };
 }
 
-module.exports = { liveSwap, resolvePendingTrades, settleStuckTrade, swapLogged, parseFill, BarredError, STUCK_AFTER };
+module.exports = { liveSwap, resolvePendingTrades, settleStuckTrade, swapLogged, parseFill, pendingFields, BarredError, STUCK_AFTER };

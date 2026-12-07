@@ -628,3 +628,88 @@ test('M2: a swap mined in a block whose receipt never reads is handed to the stu
   assert.deepEqual([settled.status, settled.settledBy, settled.booked], ['filled', 'operator', true]);
   assert.equal((await getPortfolio(db, 'live')).today.trades, 1);
 });
+
+// Review 2026-12-08 (integrity-2, failclosed-2): a live swap that landed but whose trade was never
+// written (its write failed, or the process died between the swap and its record) left its decision
+// live_pending with no trade, which every check missed: the next opposite trade went with nobody in
+// between. The next tick's step 2 gives such a decision the pending trade liveSwap would have
+// returned, and books it from the swap's receipt, before any new trade.
+test('a live fill whose trade write failed is adopted by the next tick: booked once, its decision finished, and a sell then waits for an outside trade after it', async () => {
+  const a = await agentFor({
+    env: { LIVE_SWAPS_ALLOWED: 'true' }, switches: { swaps: true, funding: false },
+    agentDb: dbFailing(db, 'trades', 'insertOne', 1, 'trades write failed'),
+  });
+  a.world.setHype(trading.address, 1000n * E18);
+  await dipAndTick(a);
+  await assert.rejects(a.agent.tick(), /trades write failed/);
+  const decision = await db.collection('decisions').findOne({ outcome: 'live_pending' });
+  assert.ok(decision, 'the decision was written before the swap');
+  assert.equal(decision.tradeId, null);
+  assert.equal(await db.collection('trades').countDocuments(), 0, 'the swap landed; its trade was not written');
+  assert.equal((await swapRow(`trade:${decision.id}`)).status, 'mined');
+
+  a.clock.advance(5000);
+  await a.agent.tick();
+  const t = await db.collection('trades').findOne({ decisionId: decision.id });
+  assert.deepEqual([t.mode, t.side, t.status, t.booked, t.txHash], ['live', 'buy', 'filled', true, a.world.sent[0].hash]);
+  const done = await db.collection('decisions').findOne({ id: decision.id });
+  assert.deepEqual([done.outcome, done.tradeId], ['live_filled', t.id]);
+  const live = await getPortfolio(db, 'live');
+  assert.deepEqual([live.today.trades, live.bookedTradeIds], [1, [t.id]]);
+  assert.equal(a.world.sent.length, 1, 'nothing more was sent');
+
+  // The price rises well past the band (the reference catches up slowly); nobody else trades. Past
+  // the 10 min gap the sell still waits for an outside trade after the adopted buy.
+  a.world.setMid(0.00103);
+  for (let s = 0; s < 640; s += 5) {
+    a.clock.advance(5000);
+    await a.agent.tick();
+  }
+  assert.equal(await db.collection('trades').countDocuments({ side: 'sell' }), 0, 'no sell with nobody in between');
+  const gaps = (await db.collection('decisions').find({ 'proposal.action': 'sell' }).toArray())
+    .map((d) => d.checks.find((c) => c.code === 'opposite_side_gap')).filter((c) => c && !c.ok).map((c) => c.detail);
+  assert.ok(gaps.includes('0 outside trades since the last buy, 1 needed'), gaps.join('; '));
+});
+
+test('start(): a live swap sent just before a crash, with no trade written, is settled, adopted and booked before the first tick trades', async () => {
+  let agent;
+  const a = await agentFor({
+    env: { LIVE_SWAPS_ALLOWED: 'true' }, switches: { swaps: true, funding: false },
+    sleep: async () => { agent.stop(); },
+  });
+  agent = a.agent;
+  a.world.setHype(trading.address, 1000n * E18);
+  // A previous run: its decision, then its swap sent, then the process died before the trade was written.
+  const amountIn = 10n * E18;
+  const expectedOutRaw = a.world.outFor('buy', amountIn);
+  const proposal = { action: 'buy', reason: 'a previous run', amountInRaw: amountIn, expectedOutRaw, minOutRaw: (expectedOutRaw * 99n) / 100n, impactBps: 1 };
+  const decision = await insertDecision(db, { at: new Date(a.clock.now()), mode: 'live', outcome: 'live_pending', proposal, checks: [], tradeId: null, error: null });
+  a.world.state.next = { hold: true };
+  const sent = await liveSwap({ ctx: earlierContext(a), db, poolInfo: a.world.poolInfo(), proposal, decisionId: decision.id, config: a.config });
+  assert.equal(sent.status, 'pending');
+  a.world.land(sent.txHash);
+
+  await agent.start();
+  const t = await db.collection('trades').findOne({ decisionId: decision.id });
+  assert.ok(t, 'its trade was written');
+  assert.deepEqual([t.mode, t.side, t.status, t.txHash, t.booked], ['live', 'buy', 'filled', sent.txHash, true]);
+  assert.equal(t.amountOutRaw, String(expectedOutRaw), 'read from its receipt');
+  const done = await db.collection('decisions').findOne({ id: decision.id });
+  assert.deepEqual([done.outcome, done.tradeId], ['live_filled', t.id]);
+  assert.equal((await getPortfolio(db, 'live')).today.trades, 1);
+  assert.equal(a.world.sent.length, 1, 'nothing new was signed');
+});
+
+test('a live decision left live_pending whose swap never went out (no ledger row) is closed as never sent, and blocks nothing after', async () => {
+  const a = await agentFor({ env: { LIVE_SWAPS_ALLOWED: 'true' }, switches: { swaps: true, funding: false } });
+  a.world.setHype(trading.address, 1000n * E18);
+  const proposal = { action: 'buy', reason: 'a previous run', amountInRaw: E18, expectedOutRaw: 1000n * E18, minOutRaw: 990n * E18, impactBps: 1 };
+  const decision = await insertDecision(db, { at: new Date(a.clock.now()), mode: 'live', outcome: 'live_pending', proposal, checks: [], tradeId: null, error: null });
+  await lock(a);
+  await a.agent.tick();
+  const t = await db.collection('trades').findOne({ decisionId: decision.id });
+  assert.deepEqual([t.status, t.amountOutRaw, t.gasWei, t.bookNote], ['reverted', '0', '0', 'no ledger row for the swap: it never went out']);
+  const done = await db.collection('decisions').findOne({ id: decision.id });
+  assert.deepEqual([done.outcome, done.tradeId, done.error], ['live_reverted', t.id, 'no ledger row for the swap: it never went out']);
+  assert.equal(await db.collection('trades').countDocuments({ status: 'pending' }), 0, 'nothing left pending to block trading');
+});

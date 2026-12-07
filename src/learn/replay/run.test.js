@@ -347,3 +347,56 @@ test('malformed inputs are refused: scoredFrom must be a step index, a prepared 
   for (const startTokenPct of [undefined, null, -1, 101, '50']) assert.throws(() => run({ startTokenPct }), /startTokenPct/, String(startTokenPct));
   assert.equal(run({ scoredFrom: 10 }).scoredSteps, 0, 'scoredFrom = steps.length: all warm-up, nothing scored');
 });
+
+// The integrity guards (2026-12-08), replayed as the agent's check context runs them
+// (src/agent/checkContext.js): the owner's wallets (EXCLUDED_WALLETS) are no pool volume and no
+// outside trade, and an outside trade must land between our opposite trades (OUTSIDE_TRADES_BETWEEN).
+// Five owner wallets take turns, as the helper's traders do, so no anomaly reads their swaps.
+const OWNERS = Object.freeze(['0x00000000000000000000000000000000000000c1', '0x00000000000000000000000000000000000000c2', '0x00000000000000000000000000000000000000c3', '0x00000000000000000000000000000000000000c4', '0x00000000000000000000000000000000000000c5']);
+const ownedFrom = (steps, from) => steps.map((s, i) => (i < from ? s : { ...s, swaps: s.swaps.map((w) => ({ ...w, trader: OWNERS[i % OWNERS.length] })) }));
+const guarded = { ...config, excludedWallets: OWNERS };
+
+test('the replay needs an outside trade between our opposite trades, as the agent does: the owner\'s swaps are none', () => {
+  // A dip (buys), a rally (sells), as above; from the dip on, only the owner's wallets trade.
+  const steps = ownedFrom(stepsFrom(midsOf(120, (i) => (i < 20 ? 0.001 : i < 30 ? 0.00097 : 0.00104))), 20);
+  const open = replay(steps);
+  const firstSell = fillsOf(open).find((f) => f.side === 'sell');
+  assert.ok(firstSell, 'not excluded: the owner\'s swaps count as outside, and the rally is sold into');
+  const r = replay(steps, { cfg: guarded });
+  assert.ok(fillsOf(r).length > 0 && fillsOf(r).every((f) => f.side === 'buy'), 'the dip is still bought, and nothing is sold');
+  assert.deepEqual(fillsOf(r).filter((f) => f.side === 'buy'), fillsOf(open).filter((f) => f.side === 'buy'), 'the same buys');
+  const at = r.trace.find((e) => e.t === firstSell.t);
+  assert.deepEqual([at.action, at.outcome, at.failing], ['sell', 'blocked', ['opposite_side_gap']], 'past the time gap: only the missing outside trade blocks the sell');
+  // One outside swap after the buys, and the sell goes.
+  const back = steps.map((s, i) => (i === 60 ? { ...s, swaps: s.swaps.map((w) => ({ ...w, trader: 'trader-a' })) } : s));
+  assert.ok(fillsOf(replay(back, { cfg: guarded })).some((f) => f.side === 'sell' && f.t > steps[60].t));
+});
+
+test('the replay leaves the owner\'s wallets out of the pool volume volume_share compares ours with, as the agent does', () => {
+  const steps = ownedFrom(stepsFrom(stepMids(40, 20, 0.97)), 0); // every swap is the owner's
+  assert.ok(replay(steps).fills > 0, 'not excluded: the owner\'s volume makes room for our buys');
+  const r = replay(steps, { cfg: guarded });
+  assert.equal(r.fills, 0);
+  const blocked = r.trace.filter((e) => e.outcome === 'blocked');
+  assert.ok(blocked.length > 0 && blocked.every((e) => e.failing.includes('volume_share')));
+});
+
+test('a prepared market must be built with the config\'s excluded wallets, or it is refused', () => {
+  const steps = ownedFrom(stepsFrom(stepMids(40, 20, 0.97)), 0);
+  assert.throws(() => replay(steps, { cfg: guarded, prepared: prepareMarket({ steps }) }), /excludedWallets/);
+  assert.throws(() => replay(steps, { prepared: prepareMarket({ steps, excludedWallets: OWNERS }) }), /excludedWallets/);
+  assert.deepEqual(replay(steps, { cfg: guarded, prepared: prepareMarket({ steps, excludedWallets: [...OWNERS].reverse() }) }), replay(steps, { cfg: guarded }));
+  assert.throws(() => prepareMarket({ steps, excludedWallets: OWNERS[0] }), /excludedWallets must be a list of addresses/);
+});
+
+// Review 2026-12-08 (integrity-4): a recorded swap flagged ours is the live agent's own trade, not
+// the replayed version's (statsOf holds those), so it is no pool volume either: it never makes room
+// in volume_share for the version's trades.
+test('prepareMarket leaves our own recorded swaps (ours: true) out of the pool volume', () => {
+  const steps = stepsFrom(midsOf(20, () => 0.001));
+  const [w] = steps[10].swaps;
+  steps[10] = { ...steps[10], swaps: [{ ...w, trader: 'trader-us', quote: 50, ours: true }, { ...w, trader: 'trader-z', quote: 1, logIndex: 1 }] };
+  const m = prepareMarket({ steps });
+  assert.equal(m[10].poolVol60mQuote, 100 * 10 + 1, 'the ten outside swaps before it and the outside 1, not our 50');
+  assert.equal(m[11].poolVol60mQuote, 100 * 11 + 1);
+});

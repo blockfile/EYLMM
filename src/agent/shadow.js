@@ -151,7 +151,7 @@ async function writeOnce(db, row, fields, nowMs) {
 // is the main decision's depth sizing cap (null while SIZE_TO_DEPTH is off); a decision it applied
 // to keeps the cap as `depthCapQuote`, as the agent's own decision does.
 // → { row, decision }.
-async function decide({ db, config, poolInfo, read, readAt, effective, strategy, versionId, limits, row, val, ref, nowMs, now, readRpc, waitForBlock, from, depthCap = null }) {
+async function decide({ db, config, poolInfo, read, readAt, effective, strategy, versionId, limits, row, val, ref, nowMs, now, readRpc, waitForBlock, from, depthCap = null, excluded = config.excludedWallets }) {
   let base = { mode: SHADOW, versionId, blockNumber: read.blockNumber, mid: read.mid, ref: ref ? ref.value : null, effective };
   const balances = paperBalances(row, { poolInfo, config });
   let proposal;
@@ -167,9 +167,11 @@ async function decide({ db, config, poolInfo, read, readAt, effective, strategy,
   // Every check (spec 4.2), as the agent's step 12 runs them: on the shadow's own history (this
   // version's shadow trades), its own row and pause, the operator's limits, the pool's recorded
   // volume and the shadow version's state table. What its loss checks trip is kept on its row.
+  // The trading wallet (`from`) is ours, as it is the agent's: its swaps are never outside trades;
+  // nor are the `excluded` wallets' (the agent's: the owner's and its fee wallet).
   const checks = await checkProposal({
     db, config, poolInfo, mode: SHADOW, versionId, read, readAt, now, proposal, limits, state: shadowStateOf(row), effective,
-    capitalQuote: val.capitalQuote, portfolio: row, balances, stateTable: strategy.table,
+    capitalQuote: val.capitalQuote, portfolio: row, balances, stateTable: strategy.table, ourAddress: from, excluded,
   });
   const checked = keepEffects(row, checks.effects || [], nowMs);
   if (!checks.ok) return writeOnce(db, checked, { ...base, proposal, checks: checks.results, outcome: 'blocked' }, nowMs);
@@ -199,10 +201,12 @@ async function decide({ db, config, poolInfo, read, readAt, effective, strategy,
 // killed (step 12 does not run then, and neither does the shadow's decision). `seedBalances`
 // ({ quoteRaw, tokenRaw }) are the balances of the row the agent trades on (paper, or live when it
 // trades live), used only when a trial starts. `depthCap` is the main decision's depth sizing cap
-// (depth sizing spec 5.1), null while SIZE_TO_DEPTH is off. → the decision written, or null.
+// (depth sizing spec 5.1), null while SIZE_TO_DEPTH is off. `excluded` are the wallets the agent
+// leaves out of outside trading (config.excludedWallets and its fee wallet), for the checks.
+// → the decision written, or null.
 async function runShadow({
   db, config, poolInfo, read, readAt, effective, shadowStrategy, versionId, startedAt = null, limits, paused = false,
-  seedBalances = null, nowMs, now = () => nowMs, readRpc, waitForBlock, from = null, depthCap = null,
+  seedBalances = null, nowMs, now = () => nowMs, readRpc, waitForBlock, from = null, depthCap = null, excluded = config.excludedWallets,
 }) {
   if (!versionId || !shadowStrategy) return null;
   // The row of this trial, seeded on its first tick: a trial is its version and its start.
@@ -239,7 +243,7 @@ async function runShadow({
   let decision = null;
   if (!paused && !activePauses(shadowStateOf(row), nowMs).length) {
     ({ row, decision } = await decide({
-      db, config, poolInfo, read, readAt, effective, strategy: shadowStrategy, versionId, limits, row, val, ref, nowMs, now, readRpc, waitForBlock, from, depthCap,
+      db, config, poolInfo, read, readAt, effective, strategy: shadowStrategy, versionId, limits, row, val, ref, nowMs, now, readRpc, waitForBlock, from, depthCap, excluded,
     }));
   }
   await savePortfolio(db, SHADOW, row);

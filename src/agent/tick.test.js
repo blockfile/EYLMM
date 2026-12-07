@@ -1,6 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { getAddress } = require('ethers');
 const { LENS } = require('../montra/abi');
 const { shortHash } = require('../market/price');
 const { acquireLock } = require('../db/lock');
@@ -401,4 +402,29 @@ test('N3: a fresh database with 3 prices in under 2 minutes reads unknown, not c
   }
   latest = await db.collection('snapshots').find().sort({ at: -1 }).limit(1).next();
   assert.equal(latest.rulesState, 'calm', latest.effective.reasons.join('; '));
+});
+
+// Review 2026-12-08 (failclosed-4): ingest names a swap's trader by its transaction's sender, so a
+// contract wallet (a Safe, a smart account) listed in EXCLUDED_WALLETS would never match its own
+// swaps: its trading would count as outside flow while the operator believes it left out.
+const SAFE = '0x00000000000000000000000000000000000005af';
+const DELEGATED = '0x0000000000000000000000000000000000000d71';
+const WALLET_CODE = Object.freeze({ [getAddress(SAFE)]: '0x6080604052', [getAddress(DELEGATED)]: `0xef0100${'ab'.repeat(20)}` });
+
+test('init refuses an EXCLUDED_WALLETS wallet that holds contract code, before anything is read or written for the pool', async () => {
+  const a = await agentFor({ env: { EXCLUDED_WALLETS: `${DELEGATED},${SAFE}` }, world: { code: WALLET_CODE }, history: false });
+  await lock(a);
+  await assert.rejects(a.agent.tick(), /^Error: EXCLUDED_WALLETS: 0x0{37}5af holds contract code: a swap's trader is its transaction's sender/);
+  assert.equal(await db.collection('snapshots').countDocuments(), 0, 'nothing ran');
+  assert.ok(a.world.rpc.calls.some((c) => c.method === 'eth_getCode'));
+});
+
+test('init: an EIP-7702 delegated account in EXCLUDED_WALLETS is an account, and a contract OWNER_ADDRESS (left out whether listed or not) only warns', async () => {
+  const a = await agentFor({ env: { EXCLUDED_WALLETS: DELEGATED, OWNER_ADDRESS: SAFE }, world: { code: WALLET_CODE } });
+  await lock(a);
+  await a.agent.tick();
+  assert.ok(await db.collection('snapshots').countDocuments(NOT_SEEDED) >= 1, 'the agent runs');
+  const warned = a.log.lines.filter((l) => l.level === 'warn' && /OWNER_ADDRESS 0x0{37}5af holds contract code/.test(l.message));
+  assert.equal(warned.length, 1, a.log.lines.map((l) => l.message).join('\n'));
+  assert.match(warned[0].message, /list the accounts that send its transactions in EXCLUDED_WALLETS/);
 });

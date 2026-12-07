@@ -40,8 +40,12 @@ test('the minimal env gives every default of the shared config shape', () => {
   assert.deepEqual(c.candle, {
     dropBps: 50, riseBps: 50, dropCandles: 3, upCandles: 2, buySharePct: 50, sellSharePct: 25, maxTokenPct: 80, memoryMin: 60,
     counterReactSec: 120, counterMinHits: 3, counterLookbackMin: 360, delayMaxSec: 20, sizeJitterPct: 25,
-    sellBelowBuy: false, heavyTokenPct: 100, heavySellSharePct: 25, buyFullSize: false, buyAboveSell: false,
+    sellBelowBuy: false, heavyTokenPct: 100, heavySellSharePct: 25, buyFullSize: false, buyAboveSell: false, minFlowQuote: 0,
   });
+  // Only outside flow counts: no wallet excluded, one outside swap of 0.015 or more between opposite trades.
+  assert.deepEqual(c.excludedWallets, []);
+  assert.equal(c.outsideTradesBetween, 1);
+  assert.equal(c.outsideSwapMinQuote, 0.015);
   assert.deepEqual(c.ceilings, { maxTradePct: 10, maxImpactBps: 200, maxVolumeSharePct: 40, maxNetBuyPct24h: 40, maxDailyLossPct: 10, maxDrawdownPct: 25 });
   assert.deepEqual(c.intel, {
     model: 'claude-opus-5-5', everyMin: 10, minGapSec: 120, minConfidence: 0.5, timeoutMs: 60000,
@@ -437,4 +441,120 @@ test('UNWIND: off by default, its settings read, and never together with QUIET_B
   assert.deepEqual([c.unwind.enabled, c.unwind.afterMin, c.unwind.stopTokenPct, c.unwind.sliceMinPct, c.unwind.sliceMaxPct], [true, 10, 25, 1, 3]);
   throwsFor({ UNWIND: 'true', QUIET_BUYS: 'true' }, /^ConfigError: UNWIND: cannot be true together with QUIET_BUYS=true/);
   assert.equal(load({ UNWIND: 'false', QUIET_BUYS: 'true' }).quiet.enabled, true);
+});
+
+// The integrity guards (2026-12-08): the agent answers outside trading only, never its own or the
+// owner's, and never trades both sides with nobody else in between.
+test('EXCLUDED_WALLETS: none by default; the owner\'s addresses are lowercased, trimmed and deduplicated', () => {
+  assert.deepEqual(load().excludedWallets, []);
+  assert.deepEqual(load({ EXCLUDED_WALLETS: ' , ' }).excludedWallets, [], 'empty entries are none');
+  assert.deepEqual(load({ EXCLUDED_WALLETS: ` ${OWNER}, ${SPLITTER},${OWNER.toLowerCase()} ` }).excludedWallets, [OWNER.toLowerCase(), SPLITTER]);
+  assert.ok(Object.isFrozen(load({ EXCLUDED_WALLETS: OWNER }).excludedWallets));
+});
+
+test('EXCLUDED_WALLETS: a malformed or zero address stops the start, naming the key', () => {
+  const cases = [
+    ['nope', 'not an address: "nope"'],
+    [`${OWNER},0x123`, 'not an address: "0x123"'],
+    ['0x7A11000000000000000000000000000000007a11', 'not an address: "0x7A11000000000000000000000000000000007a11"'], // bad checksum
+    ['0x0000000000000000000000000000000000000000', 'must not be the zero address'],
+  ];
+  for (const [value, why] of cases) {
+    assert.throws(() => load({ EXCLUDED_WALLETS: value }), (e) => e.name === 'ConfigError' && e.message === `EXCLUDED_WALLETS: ${why}`, value);
+  }
+});
+
+// Review 2026-12-08 (failclosed-1, behavior-1): ethers takes an address without its 0x, or in ICAP
+// form, as an address. Stored as given it would never match a stored trader (the transaction's
+// `from`, lowercased, with its 0x), so the owner's swaps would count as outside flow. Each is read
+// as the 0x address it is, and the zero address is refused in every form.
+test('an address without its 0x, or in ICAP form, is read as its 0x address: EXCLUDED_WALLETS and OWNER_ADDRESS then match the stored traders', () => {
+  const { outsideSwapsSince } = require('./market/outside');
+  const bare = '0000000000000000000000000000000000000c0c';
+  const full = `0x${bare}`;
+  assert.deepEqual(load({ EXCLUDED_WALLETS: bare }).excludedWallets, [full]);
+  assert.deepEqual(load({ EXCLUDED_WALLETS: `${bare},${full}` }).excludedWallets, [full], 'one wallet, however written');
+  assert.deepEqual(load({ EXCLUDED_WALLETS: 'XE65GB6LDNXYOFTX0NSV3FUWKOWIXAMJK36' }).excludedWallets, ['0x8ba1f109551bd432803012645ac136ddd64dba72']);
+  assert.equal(load({ OWNER_ADDRESS: bare }).ownerAddress, full);
+  assert.deepEqual(load({ OWNER_ADDRESS: bare }).excludedWallets, [full]);
+  throwsFor({ EXCLUDED_WALLETS: '0'.repeat(40) }, /^ConfigError: EXCLUDED_WALLETS: must not be the zero address$/);
+  throwsFor({ OWNER_ADDRESS: '0'.repeat(40) }, /^ConfigError: OWNER_ADDRESS: must not be the zero address$/);
+  // End to end: the owner's swap, stored with its 0x, is no outside trade.
+  const swaps = [{ blockTime: 1001, trader: full, side: 'buy', quote: 5, ours: false, txHash: '0x01' }];
+  assert.equal(outsideSwapsSince({ swaps, sinceSec: 1000, minQuote: 0.015, excluded: load({ EXCLUDED_WALLETS: bare }).excludedWallets }), 0);
+});
+
+// Review 2026-12-08 (integrity-1): the owner's wallet the config already knows is excluded whether
+// or not EXCLUDED_WALLETS repeats it, so the two settings drifting apart never makes it outside flow.
+test('OWNER_ADDRESS is always an excluded wallet, after the listed ones and only once', () => {
+  assert.deepEqual(load({ OWNER_ADDRESS: OWNER }).excludedWallets, [OWNER.toLowerCase()], 'EXCLUDED_WALLETS blank');
+  assert.deepEqual(load({ OWNER_ADDRESS: OWNER, EXCLUDED_WALLETS: SPLITTER }).excludedWallets, [SPLITTER, OWNER.toLowerCase()]);
+  assert.deepEqual(load({ OWNER_ADDRESS: OWNER, EXCLUDED_WALLETS: `${SPLITTER},${OWNER}` }).excludedWallets, [SPLITTER, OWNER.toLowerCase()], 'listed too: once');
+  assert.ok(Object.isFrozen(load({ OWNER_ADDRESS: OWNER }).excludedWallets));
+});
+
+test('OUTSIDE_TRADES_BETWEEN: 1 by default, a whole number of at least 1; 0 or less stops the start', () => {
+  assert.equal(load().outsideTradesBetween, 1);
+  assert.equal(load({ OUTSIDE_TRADES_BETWEEN: '3' }).outsideTradesBetween, 3);
+  throwsFor({ OUTSIDE_TRADES_BETWEEN: '0' }, /^ConfigError: OUTSIDE_TRADES_BETWEEN: must be at least 1, got 0$/);
+  throwsFor({ OUTSIDE_TRADES_BETWEEN: '-1' }, /^ConfigError: OUTSIDE_TRADES_BETWEEN: must be at least 1, got -1$/);
+  throwsFor({ OUTSIDE_TRADES_BETWEEN: '1.5' }, /^ConfigError: OUTSIDE_TRADES_BETWEEN: must be a whole number, got 1\.5$/);
+  throwsFor({ OUTSIDE_TRADES_BETWEEN: 'one' }, /^ConfigError: OUTSIDE_TRADES_BETWEEN: not a number: "one"$/);
+});
+
+test('OUTSIDE_SWAP_MIN_QUOTE: 0.015 by default, any amount of at least 0', () => {
+  assert.equal(load().outsideSwapMinQuote, 0.015);
+  assert.equal(load({ OUTSIDE_SWAP_MIN_QUOTE: '0' }).outsideSwapMinQuote, 0);
+  assert.equal(load({ OUTSIDE_SWAP_MIN_QUOTE: '2.5' }).outsideSwapMinQuote, 2.5);
+  throwsFor({ OUTSIDE_SWAP_MIN_QUOTE: '-0.01' }, /^ConfigError: OUTSIDE_SWAP_MIN_QUOTE: must be at least 0, got -0\.01$/);
+  throwsFor({ OUTSIDE_SWAP_MIN_QUOTE: 'dust' }, /^ConfigError: OUTSIDE_SWAP_MIN_QUOTE: not a number: "dust"$/);
+});
+
+test('CANDLE_MIN_FLOW_QUOTE: 0 (off) by default, any amount of at least 0, read into config.candle', () => {
+  assert.equal(load().candle.minFlowQuote, 0);
+  assert.equal(load({ CANDLE_MIN_FLOW_QUOTE: '0.5' }).candle.minFlowQuote, 0.5);
+  throwsFor({ CANDLE_MIN_FLOW_QUOTE: '-1' }, /^ConfigError: CANDLE_MIN_FLOW_QUOTE: must be at least 0, got -1$/);
+  throwsFor({ CANDLE_MIN_FLOW_QUOTE: 'half' }, /^ConfigError: CANDLE_MIN_FLOW_QUOTE: not a number: "half"$/);
+});
+
+// ---- The burn ----
+
+test('burn: off by default (0 bps), live burns not allowed, at most one burn a minute', () => {
+  const c = load();
+  assert.deepEqual({ ...c.burn }, { bps: 0, liveAllowed: false, everySec: 60 });
+  assert.ok(Object.isFrozen(c.burn));
+});
+
+test('BURN_PCT is a percent from 0 to 5 kept in whole basis points: 1 is 100 bps', () => {
+  for (const [v, bps] of [['0', 0], ['0.00', 0], ['1', 100], ['0.01', 1], ['0.010', 1], ['1.5', 150], ['1.50', 150], ['4.99', 499], ['5', 500], ['5.00', 500], [' 2 ', 200]]) {
+    assert.equal(load({ BURN_PCT: v }).burn.bps, bps, v);
+  }
+});
+
+test('a BURN_PCT that is not whole basis points, above 5 or not a plain decimal stops the start', () => {
+  throwsFor({ BURN_PCT: '0.015' }, /^ConfigError: BURN_PCT: must be whole basis points \(at most 2 decimals\), got 0.015$/);
+  throwsFor({ BURN_PCT: '1.001' }, /^ConfigError: BURN_PCT: must be whole basis points \(at most 2 decimals\), got 1.001$/);
+  throwsFor({ BURN_PCT: '5.01' }, /^ConfigError: BURN_PCT: must be between 0 and 5, got 5.01$/);
+  throwsFor({ BURN_PCT: '6' }, /^ConfigError: BURN_PCT: must be between 0 and 5, got 6$/);
+  throwsFor({ BURN_PCT: '100000000000000000000' }, /^ConfigError: BURN_PCT: must be between 0 and 5, got 100000000000000000000$/);
+  for (const bad of ['-1', 'abc', '1e2', '0.5%', '1.', '.5', '0x1']) {
+    throwsFor({ BURN_PCT: bad }, new RegExp(`^ConfigError: BURN_PCT: not a decimal amount: "${bad.replace(/[.]/g, '\.')}"$`));
+  }
+});
+
+test('LIVE_BURNS_ALLOWED and BURN_EVERY_SEC are read; a bad value stops the start', () => {
+  assert.deepEqual({ ...load({ BURN_PCT: '1', LIVE_BURNS_ALLOWED: 'true', BURN_EVERY_SEC: '10' }).burn }, { bps: 100, liveAllowed: true, everySec: 10 });
+  assert.equal(load({ LIVE_BURNS_ALLOWED: 'false' }).burn.liveAllowed, false);
+  assert.equal(load({ BURN_EVERY_SEC: '3600' }).burn.everySec, 3600);
+  throwsFor({ LIVE_BURNS_ALLOWED: 'maybe' }, /^ConfigError: LIVE_BURNS_ALLOWED: must be true or false, got "maybe"$/);
+  throwsFor({ BURN_EVERY_SEC: '9' }, /^ConfigError: BURN_EVERY_SEC: must be at least 10, got 9$/);
+  throwsFor({ BURN_EVERY_SEC: '0' }, /^ConfigError: BURN_EVERY_SEC: must be at least 10, got 0$/);
+  throwsFor({ BURN_EVERY_SEC: '10.5' }, /^ConfigError: BURN_EVERY_SEC: must be a whole number, got 10.5$/);
+  throwsFor({ BURN_EVERY_SEC: 'often' }, /^ConfigError: BURN_EVERY_SEC: not a number: "often"$/);
+});
+
+test('the burn changes no other setting: the live switches, the limits and the engine are as without it', () => {
+  const off = load();
+  const on = load({ BURN_PCT: '1', LIVE_BURNS_ALLOWED: 'true', BURN_EVERY_SEC: '30' });
+  for (const k of ['live', 'engine', 'limits', 'ceilings', 'gas', 'send']) assert.deepEqual(on[k], off[k], k);
 });

@@ -13,12 +13,12 @@ const envName = (key) => key.replace(/([a-z])([A-Z0-9])/g, '$1_$2').toUpperCase(
 // Lower is more careful for every limit but the two gaps. The bound is the HARD_ ceiling when the
 // environment has one, else the environment's own value (spec 7). A gap's bound is a floor: its
 // env value, and never under the base strategy's floor for oppositeSideGapSec (config.minOppositeGapSec:
-// 600 s for the band strategy, 10 s for the candle strategy).
+// 600 s for the band strategy, 180 s for the candle strategy).
 function limitBounds(config) {
   const out = {};
   for (const key of Object.keys(config.limits)) {
     if (GAPS.includes(key)) {
-      out[key] = { moreCareful: 'higher', floor: Math.max(config.limits[key], key === 'oppositeSideGapSec' ? (config.minOppositeGapSec ?? 10) : 0), env: envName(key), whole: true };
+      out[key] = { moreCareful: 'higher', floor: Math.max(config.limits[key], key === 'oppositeSideGapSec' ? (config.minOppositeGapSec ?? 600) : 0), env: envName(key), whole: true };
     } else if (Object.hasOwn(config.ceilings, key)) {
       out[key] = { moreCareful: 'lower', ceiling: config.ceilings[key], env: `HARD_${envName(key)}`, whole: false };
     } else {
