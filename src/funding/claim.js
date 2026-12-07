@@ -211,15 +211,16 @@ async function recipientCycle({ ctxTrading, ctxFee, poolInfo, config, step, reco
   let toTrading = (claimed * BigInt(Math.round(config.funding.aiPct * 100))) / 10000n;
   if (toTrading > room) toTrading = room > 0n ? room : 0n;
   const toOwner = claimed - toTrading;
-  // The split is written before any transfer, so the record says what was meant even if one fails.
-  await record({ claimedRaw: String(claimed), toTradingRaw: String(toTrading), toOwnerRaw: String(toOwner) });
+  // OWNER_ADDRESS may be the fee wallet itself (the creator's own wallet takes the fees and keeps the
+  // rest): the owner's share is already there, and a transfer to itself would only spend gas.
+  const ownerIsFee = sameAddress(config.ownerAddress, fee);
+  // The split is written before any transfer, so the record says what was meant even if one fails;
+  // and whether the owner's share is his once claimed (landedPatch reads it: review 2026-12-08, KW-2).
+  await record({ claimedRaw: String(claimed), toTradingRaw: String(toTrading), toOwnerRaw: String(toOwner), ownerIsFee });
   if (toTrading > 0n) {
     const sent = await step(ctxFee, 'to-trading', 'transfer', TRANSFER_CAP, async () => payment(poolInfo, trading, toTrading));
     if (sent) await book('to-trading', toTrading);
   }
-  // OWNER_ADDRESS may be the fee wallet itself (the creator's own wallet takes the fees and keeps the
-  // rest): the owner's share is already there, and a transfer to itself would only spend gas.
-  const ownerIsFee = sameAddress(config.ownerAddress, fee);
   if (toOwner > 0n && !ownerIsFee) await step(ctxFee, 'to-owner', 'transfer', TRANSFER_CAP, async () => payment(poolInfo, config.ownerAddress, toOwner));
   return { claimedRaw: claimed, toTradingRaw: toTrading, toOwnerRaw: toOwner };
 }
@@ -310,8 +311,10 @@ async function bookLandedFunding({ db, poolInfo, doc, repo, nowMs }) {
 // `failed`, one still signed or sent `held`), with the steps the record missed (a crash before it
 // was written) added; and toTradingRaw/toOwnerRaw as what the transfers that landed moved, '0' for
 // one that did not. In splitter mode the collect is the claim and the toTrading: one that landed
-// after its cycle stopped counts as collectRaw, what recovery booked. So `claimedRaw − toTradingRaw
-// − toOwnerRaw` of a recipient cycle is what stayed in the fee wallet. → the patch for its record.
+// after its cycle stopped counts as collectRaw, what recovery booked. With OWNER_ADDRESS the fee
+// wallet itself, toOwnerRaw is the owner's share once the claim landed: it never moves. So
+// `claimedRaw − toTradingRaw − toOwnerRaw` of a recipient cycle is what stayed in the fee wallet
+// that was meant to move. → the patch for its record.
 const STEP_STATUS = { mined: 'mined', reverted: 'reverted', dropped: 'dropped', refused: 'failed', signed: 'held', sent: 'held' };
 function landedPatch(doc, rows) {
   const steps = (doc.steps || []).map((x) => ({ ...x }));
@@ -326,7 +329,12 @@ function landedPatch(doc, rows) {
   }
   const landed = (name) => steps.some((x) => x.name === name && x.status === 'mined');
   const amount = (name, raw) => (landed(name) ? String(raw ?? '0') : '0');
-  if (doc.mode !== 'splitter') return { steps, toTradingRaw: amount('to-trading', doc.toTradingRaw), toOwnerRaw: amount('to-owner', doc.toOwnerRaw) };
+  if (doc.mode !== 'splitter') {
+    // With OWNER_ADDRESS the fee wallet, the owner's share has nowhere to go: his once the claim
+    // landed, as a done cycle records it (review 2026-12-08, KW-2).
+    const toOwnerRaw = amount(doc.ownerIsFee === true ? 'claim' : 'to-owner', doc.toOwnerRaw);
+    return { steps, toTradingRaw: amount('to-trading', doc.toTradingRaw), toOwnerRaw };
+  }
   const collected = amount('collect', doc.toTradingRaw ?? doc.collectRaw);
   const claimed = landed('collect') && (doc.claimedRaw === null || doc.claimedRaw === undefined) ? { claimedRaw: collected } : {};
   return { steps, ...claimed, toTradingRaw: collected, toOwnerRaw: amount('to-owner', doc.toOwnerRaw) };

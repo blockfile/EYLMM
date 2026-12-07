@@ -278,3 +278,24 @@ test('a held send from a wallet with no key here, whose nonce the wallet\'s own 
   r = await recover({ db, ctxs: { trading: s.ctx(trading) }, log, now: s.clock.now });
   assert.equal(r.unsettled, 1);
 });
+
+// Review 2026-12-08 (KW-1): bytes that never reached the chain leave their nonce unused. Watched with
+// no key, such a send never settles by itself, and nothing trades or burns meanwhile: the log names
+// the wallet and the nonce, and what settles it.
+test('a held send from a wallet with no key here, whose nonce is still unused, is logged with what settles it', async () => {
+  const s = setup();
+  await insertFunding(db, { id: 18, mode: 'recipient' });
+  // Bytes signed at nonce 0 and recorded, never broadcast (a refusal that may have been a send).
+  const raw = await fee.signTransaction({ type: 2, chainId: 99901, nonce: 0, to: W.owner, value: 1n, data: '0x', gasLimit: 21000n, maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 0n });
+  await createSendsRepo(db).recordSend({ cycleId: 'funding:18', leg: 'funding', step: 'to-trading', status: 'signed', raw, hash: keccak256(raw), nonce: 0, dryRun: false, from: fee.address });
+  const log = quietLog();
+  const r = await recover({ db, ctxs: { trading: s.ctx(trading) }, log, mayResend: () => true, read: s.world.rpc, now: s.clock.now });
+  assert.equal(r.unsettled, 1);
+  const line = log.lines.find((l) => l.level === 'warn' && /funding:18/.test(l.message));
+  assert.ok(line, JSON.stringify(log.lines));
+  assert.match(line.message, /no key for that wallet .*only watched/);
+  assert.match(line.message, /No live trade or burn goes until it settles/);
+  assert.match(line.message, new RegExp(`another transaction from ${fee.address} at its nonce 0`, 'i'));
+  assert.match(line.message, /a start with that wallet's key and its switch on sends it again/);
+  assert.equal(s.world.attempts.length, 0, 'nothing signed or sent for it');
+});

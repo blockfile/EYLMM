@@ -514,6 +514,34 @@ test('L35: recovery writes the steps of the cycle it abandons as they settled: a
   assert.equal((await getPortfolio(db, 'live')).fundingQuote, 7);
 });
 
+// Review 2026-12-08 (KW-2): with OWNER_ADDRESS the fee wallet itself, the owner's share never moves:
+// it is his once claimed. A cycle recovery abandons records it as a done cycle does, so claimed −
+// toTrading − toOwner stays what was left in the fee wallet that should have moved.
+test('KW-2: with OWNER_ADDRESS the fee wallet, a cycle abandoned after its to-trading landed records the owner\'s share as a done one does', async () => {
+  const s = setup({ quote: 'erc20', env: { ...RECIPIENT_ENV, FUNDING_AI_PCT: '80', OWNER_ADDRESS: fee.address }, world: { recipient: fee.address, claimable: 10n * E18, onSend: holdSend(2) } });
+  const fundingId = (nextId += 1);
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, ctxFee: s.ctxFee, db, poolInfo: s.poolInfo, config: s.config, fundingId });
+  assert.deepEqual(doc.steps.map((x) => [x.name, x.status]), [['claim', 'mined'], ['to-trading', 'held']]);
+  s.world.land(s.world.sent[1].hash);
+  await recover({ db, ctxs: { trading: s.ctxTrading, fee: s.ctxFee }, log: quietLog(), poolInfo: s.poolInfo, now: s.clock.now });
+  const f = await db.collection('funding').findOne({ id: fundingId });
+  assert.equal(f.status, 'failed');
+  assert.deepEqual([f.claimedRaw, f.toTradingRaw, f.toOwnerRaw], [String(10n * E18), String(8n * E18), String(2n * E18)], 'nothing to move by hand: the bot\'s 8 landed, and the owner\'s 2 are his already');
+  assert.equal(s.world.balanceOf(W.quote, fee.address), 2n * E18);
+  assert.equal((await getPortfolio(db, 'live')).fundingQuote, 8);
+});
+
+test('KW-2: landedPatch: with OWNER_ADDRESS the fee wallet, the owner\'s share is his once the claim landed, whatever became of the to-trading', () => {
+  const row = (step, status, hash) => ({ step, status, hash, at: new Date(0) });
+  const own = { mode: 'recipient', ownerIsFee: true, claimedRaw: '10', toTradingRaw: '7', toOwnerRaw: '3', steps: [{ name: 'claim', hash: '0xc', status: 'mined' }, { name: 'to-trading', hash: '0xt', status: 'held' }] };
+  // The to-trading never landed: the bot's 7 stayed in the fee wallet, to move by hand; the 3 are the owner's.
+  assert.deepEqual(landedPatch(own, [row('claim', 'mined', '0xc'), row('to-trading', 'dropped', '0xt')]), {
+    steps: [{ name: 'claim', hash: '0xc', status: 'mined' }, { name: 'to-trading', hash: '0xt', status: 'dropped' }], toTradingRaw: '0', toOwnerRaw: '3',
+  });
+  // A claim that never landed brought nobody a share.
+  assert.equal(landedPatch({ ...own, steps: [{ name: 'claim', hash: '0xc', status: 'held' }] }, [row('claim', 'dropped', '0xc')]).toOwnerRaw, '0');
+});
+
 test('L35: landedPatch: each step as its ledger row settled it, steps the record missed added, and the amounts of the transfers that landed', () => {
   const row = (step, status, hash = `0x${step.length}`) => ({ step, status, hash, at: new Date(0) });
   const recipient = { mode: 'recipient', claimedRaw: '10', toTradingRaw: '7', toOwnerRaw: '3', steps: [{ name: 'claim', hash: '0xc', status: 'mined' }, { name: 'to-trading', hash: '0xt', status: 'held' }] };

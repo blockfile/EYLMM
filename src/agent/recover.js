@@ -18,7 +18,9 @@ const ABANDONED = 'interrupted before it finished; abandoned once its sends were
 //    whose key this process does not hold (live funding off in the environment leaves the fee
 //    key unloaded) is only observed too, through `read` (the read RPC): reads need no key, and
 //    left unsettled it would block every live trade and burn until the key came back (review
-//    2026-12-08, keyless-fee-row-blocks). Without `read` such a row is left as it is;
+//    2026-12-08, keyless-fee-row-blocks). Bytes that never reached the chain leave their nonce
+//    unused, and are then settled only by a start with the key, or by another transaction at that
+//    nonce: the warning for such a row says so. Without `read` such a row is left as it is;
 // 2. a funding cycle still 'running' whose sends are all settled is marked failed (abandoned). First,
 //    each of its steps that landed after the cycle stopped (held, then mined) is booked on the live
 //    row, once (bookLandedFunding): that needs the pool (`poolInfo`); without it nothing is booked,
@@ -51,16 +53,18 @@ async function recover({ db, ctxs = {}, log, mayResend = () => false, poolInfo =
     try {
       const out = resend ? await settleSend(ctx, row) : await observeSend(ctx, row);
       if (!out) {
+        // Bytes that never reached the chain leave their nonce unused, and then nothing here settles
+        // them: the line says what does (review 2026-12-08, KW-1).
         const why = !keyed
-          ? `there is no key for that wallet (${row.from}) in this process, so it is only watched`
+          ? `there is no key for that wallet (${row.from}) in this process, so it is only watched, never re-sent from here; a start with that wallet's key and its switch on sends it again`
           : ctx.dryRun
-            ? 'live sending is off in the environment, so it cannot be settled now'
-            : 'its switch is off or the agent is killed, so it is only watched';
-        log.warn(`send ${where} is still unsettled: ${why}; it is never re-sent from here`);
+            ? 'live sending is off in the environment, so it cannot be settled now, and is never re-sent from here; it is sent again once live sending and its switch are on'
+            : 'its switch is off or the agent is killed, so it is only watched, never re-sent while that lasts; it is sent again once its switch is on and the agent is not killed';
+        log.warn(`send ${where} is still unsettled: ${why}. No live trade or burn goes until it settles: its receipt settles it, and so does another transaction from ${row.from} at its nonce ${row.nonce}, a minute after it lands (the send is then dropped: it never ran)`);
         continue;
       }
       settled += 1;
-      log.info(out.dropped ? `send ${where} was dropped: it never ran` : `send ${where} settled${resend ? '' : ' from its receipt'}`);
+      log.info(out.dropped ? `send ${where} ${out.expired ? 'expired unsent' : 'was dropped'}: it never ran` : `send ${where} settled${resend ? '' : ' from its receipt'}`);
     } catch (err) {
       log.warn(`send ${where} is still unsettled: ${err.message}`);
     }

@@ -16,7 +16,7 @@ const { depthSizingOf, fittedProbeQuote } = require('../engine/depthSize');
 const { patchState } = require('../db/state');
 const { emitEvent } = require('../db/events');
 const { insertSnapshot, latestSnapshot, latestProbe, snapshotsSince, insertAnomalies, liveAnomalies } = require('../db/market');
-const { swapsSince } = require('../db/swaps');
+const { swapsSince, lastSwapUpTo } = require('../db/swaps');
 const { latestIntel } = require('../db/intel');
 const { latestTrackRecord } = require('../learn/trackRecord');
 const { hasPendingTrade, hasUnbookedTrade } = require('../db/trades');
@@ -44,6 +44,8 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
   const intel = createIntel({ client: anthropicClient, db, config, now, log });
   let poolInfo = null;
   let reread = new Set(); // the swaps (txHash:logIndex) of the block the cursor stopped short of (M12)
+  let newestRead = -1; // the newest block a pool read of this run gave
+  let bareMid = null; // with no swap stored yet: the price of this run's first read, which a read must still show for the cursor to move
   let depth = null; // the latest depth probe
   let depthAt = null; // when it was made (ms): one too old reads as unknown (final review M5)
   let depthProbeQuote = null; // the 1x amount it was taken at (depth sizing spec 5.2)
@@ -147,24 +149,68 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     // again (`reread`), and a swap stored twice is stored once (insertSwaps).
     let newSwaps = [];
     let cursor = state.ingestCursor;
-    const fromBlock = cursor === null || cursor === undefined ? read.blockNumber : cursor + 1;
-    // Whether every swap up to the read's block is stored: not when the ingest stops short of it
-    // (a trader not looked up) or fails. The candle strategy reads the owner's trades from these.
-    let complete = fromBlock > read.blockNumber;
-    if (fromBlock <= read.blockNumber) {
+    // A fresh start's cursor is stored before its first ingest (review 2026-12-08, F2): should that
+    // ingest fail, or the tick end early, the next tick still reads from here, and skips no block.
+    if (cursor === null || cursor === undefined) {
+      cursor = read.blockNumber - 1;
+      await patchState(db, { ingestCursor: cursor });
+    }
+    const fromBlock = cursor + 1;
+    // Whether every swap up to the read's block is stored (`complete`): the candle strategy reads the
+    // owner's trades from these. Not when the read is older than a block already read (a node behind:
+    // what came since is not confirmed), nor when the ingest stops short of the read's block or
+    // fails, nor when the read's price is not the one the stored swaps left (below). `short` says why
+    // for the log, unless a warning below already does.
+    const seen = Math.max(newestRead, fromBlock);
+    newestRead = Math.max(newestRead, read.blockNumber);
+    let complete = read.blockNumber >= seen;
+    let short = complete ? null : `the read is older than block ${seen}, already read: a node behind`;
+    // Nor is such a read ingested to: it has no price check (below), so a log node behind it would
+    // let the cursor pass the blocks it left out (review 2026-12-08, F1).
+    if (complete) {
       try {
         const ing = await ingestSwaps({ rpc: readRpc, db, poolInfo, ourAddress: tradingAddress, fromBlock, toBlock: read.blockNumber });
         const keyOf = (s) => `${s.txHash}:${s.logIndex}`;
         newSwaps = ing.swaps.filter((s) => !reread.has(keyOf(s)));
-        complete = ing.cursor >= read.blockNumber;
         cursor = Math.min(ing.cursor, read.blockNumber - 1);
         reread = new Set(ing.swaps.filter((s) => s.blockNumber > cursor).map(keyOf));
         // Short of fromBlock: block fromBlock has swaps whose trader the node did not return.
         if (ing.cursor < fromBlock) log.warn(`swap ingest: the cursor is stuck at block ${ing.cursor}: block ${fromBlock} has swaps whose trader could not be looked up: ${ing.stuck ? ing.stuck.reason : 'unknown'}`);
+        else if (ing.cursor < read.blockNumber) {
+          short = ing.stuck
+            ? `block ${ing.stuck.block} has swaps whose trader could not be looked up: ${ing.stuck.reason}`
+            : `the trader lookups ran out at block ${ing.cursor + 1}; the rest are read next tick`;
+        }
+        if (ing.cursor < read.blockNumber) complete = false;
       } catch (err) {
         log.warn(`swap ingest failed: ${err.message}`);
+        complete = false;
       }
     }
+    // Only a swap moves a v4 pool's price, and its Swap log carries the price after it. A read whose
+    // price is not the one the newest stored swap up to its block left shows swaps the log node did
+    // not return: it answered from a head behind the read's, with no error (M12; two or more blocks
+    // behind is N4). They may be the owner's (review 2026-12-08, F1): not complete, and the ingest
+    // reads again from that swap's block on. With no swap stored yet (a fresh database) there is no
+    // outside flow for a trade, and no swap's price to check: the price of this run's first such
+    // read stands in for it. A read whose price moved from it shows the pool's first swaps left out,
+    // and the cursor stays; so it does on that first read, which has nothing to compare.
+    if (complete) {
+      const last = await lastSwapUpTo(db, read.blockNumber);
+      if (!last) {
+        complete = false;
+        if (bareMid !== String(read.sqrtPriceX96)) {
+          cursor = Math.min(cursor, fromBlock - 1);
+          if (bareMid === null) bareMid = String(read.sqrtPriceX96);
+          else short = `its price moved, and no swap that moved it is stored yet: the swaps from block ${fromBlock} on are read again`;
+        }
+      } else if (last.sqrtPriceX96 !== String(read.sqrtPriceX96)) {
+        complete = false;
+        cursor = Math.min(cursor, last.blockNumber);
+        short = `its price is not the one the newest stored swap (block ${last.blockNumber}) left: the swaps after it are read again`;
+      }
+    }
+    if (short) log.warn(`swaps behind the pool read at block ${read.blockNumber}: ${short}`);
 
     // 5. Depth every DEPTH_EVERY_TICKS, probed at the largest trade the limits allow. With
     // SIZE_TO_DEPTH on, at the size the last probe says the pool takes at the target, within that

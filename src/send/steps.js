@@ -1,5 +1,7 @@
 'use strict';
-const { getAddress, toQuantity } = require('ethers');
+const { Transaction, getAddress, toQuantity } = require('ethers');
+const { ROUTER } = require('../montra/abi');
+const { latestBlock } = require('../montra/call');
 const { decodeRevert } = require('../montra/errors');
 const { SendError } = require('./sender');
 const { NotAllowedError } = require('./allowlist');
@@ -54,6 +56,37 @@ function unfinished(err) {
 const MOVED_NOTHING = new Set(['refused', 'dropped']);
 const movedNothing = (row) => MOVED_NOTHING.has(row.status);
 
+// The swap's own deadline, from its signed bytes in the send ledger: LaunchRouter refuses the swap
+// after it, so it was mined no later. null when the bytes are missing or do not decode as a swap.
+function signedDeadline(row) {
+  try {
+    if (!row || typeof row.raw !== 'string') return null;
+    const [p] = ROUTER.decodeFunctionData('swapExactIn', Transaction.from(row.raw).data);
+    const d = Number(p.deadline);
+    return Number.isSafeInteger(d) && d > 0 ? d : null;
+  } catch {
+    return null;
+  }
+}
+
+// What a confirmed expiry starts its row's note with (resolvePendingTrades books its trade by it).
+const EXPIRED_UNSENT = 'expired unsent';
+const expiredUnsent = (row) => Boolean(row) && row.status === 'dropped' && String(row.note || '').startsWith(`${EXPIRED_UNSENT}:`);
+
+// Whether the latest block is past a trade's swap's signed deadline (the row's ledger key a trade's
+// swap, and its bytes LaunchRouter.swapExactIn). LaunchRouter reverts a swap mined after its deadline
+// (Expired, docs 1841), and block times never go back, so such bytes can never fill whatever becomes
+// of them: at worst they are mined as a reverted no-op. A node behind can only show an earlier
+// block, never a later one. → { deadline, blockTime }, or null: not yet past it, or any other row
+// (no guess is made for it). A block read that fails throws: no verdict.
+async function pastDeadline(ctx, row) {
+  if (!(String(row.cycle_id).startsWith('trade:') && row.leg === 'swap' && row.step === 'swap')) return null;
+  const deadline = signedDeadline(row);
+  if (deadline === null) return null;
+  const { timestamp } = await latestBlock(ctx.read);
+  return timestamp > deadline ? { deadline, blockTime: timestamp } : null;
+}
+
 // Held bytes can never land once another transaction has taken their nonce. But Montra's RPC
 // serves each read from one of several nodes, which can be a block apart (docs 2026-12-03 2505), so the count
 // and the receipt may come from different nodes. A drop is therefore decided in two phases:
@@ -62,16 +95,23 @@ const movedNothing = (row) => MOVED_NOTHING.has(row.status);
 //                 and stays held;
 //   confirmation  on a resume at least DROP_CONFIRM_MS later, the same three reads say the same:
 //                 only then is it dropped and the step rebuilt.
+// A trade's swap past its signed deadline (pastDeadline) goes the same two phases with its nonce
+// still unused: its bytes may never have reached the chain, and re-sent now they are only refused
+// Expired, which would hold the row (and every live trade, funding and burn with it) for good.
+// Confirmed, it is dropped as expired unsent (suspect.expired); its leg is not rebuilt (runStep).
+// A suspicion counts only for the rule that made it.
 // A receipt or a known transaction at any point clears the suspicion and the bytes are settled
 // or re-sent as they are. Any read that fails is no verdict: the step stays held.
 const DROP_CONFIRM_MS = 60_000;
 
 async function dropVerdict(ctx, key, row) {
   if (row.nonce === null || row.nonce === undefined) return { act: 'resend' };
-  const suspect = row.drop_suspect && row.drop_suspect.hash === row.hash ? row.drop_suspect : null;
   const clear = async () => { if (row.drop_suspect) await ctx.repo.markDropSuspect(key, null); };
   const count = Number(BigInt(await ctx.read.call('eth_getTransactionCount', [ctx.wallet.address, 'latest'])));
-  if (count <= Number(row.nonce)) { await clear(); return { act: 'resend' }; }
+  const expired = count <= Number(row.nonce) ? await pastDeadline(ctx, row) : null;
+  if (count <= Number(row.nonce) && !expired) { await clear(); return { act: 'resend' }; }
+  const prior = row.drop_suspect;
+  const suspect = prior && prior.hash === row.hash && Boolean(prior.expired) === Boolean(expired) ? prior : null;
   if (await ctx.read.call('eth_getTransactionReceipt', [row.hash])) { await clear(); return { act: 'resend' }; }
   const tx = await ctx.read.call('eth_getTransactionByHash', [row.hash]);
   if (tx && tx.blockNumber !== null && tx.blockNumber !== undefined) {
@@ -86,7 +126,7 @@ async function dropVerdict(ctx, key, row) {
   }
   if (tx) { await clear(); return { act: 'resend' }; }
   if (!suspect) {
-    const fresh = { at: new Date(ctx.now()).toISOString(), count, hash: row.hash };
+    const fresh = { at: new Date(ctx.now()).toISOString(), count, hash: row.hash, ...(expired ? { expired } : {}) };
     await ctx.repo.markDropSuspect(key, fresh);
     return { act: 'wait', suspect: fresh };
   }
@@ -94,9 +134,18 @@ async function dropVerdict(ctx, key, row) {
   return { act: 'drop', suspect, count };
 }
 
+// The note a confirmed drop records on its row, and what settleHeld and observeSend return for it.
+function dropNote(row, v) {
+  const confirmed = `suspected at ${v.suspect.at} and confirmed with the account's mined count at ${v.count}, no receipt and no such transaction`;
+  if (v.suspect.expired) return `${EXPIRED_UNSENT}: the swap ${row.hash} at nonce ${row.nonce} is past its deadline ${v.suspect.expired.deadline} with its nonce unused, so it can never fill (at worst its bytes are mined as a reverted no-op); ${confirmed}`;
+  return `dropped: the bytes ${row.hash} at nonce ${row.nonce} can never land; ${confirmed}`;
+}
+const dropOut = (v) => (v.suspect.expired ? { dropped: true, expired: true } : { dropped: true });
+
 // Settles a live signed/sent row that carries its bytes, exactly as a resume does, and never
 // builds anything: { hash, receipt } once settled, { dropped: true } once a drop is confirmed (the
-// row is then recorded 'dropped'), else it throws marked maybeSent (the send may still land).
+// row is then recorded 'dropped'; expired: true too for a swap that expired unsent), else it
+// throws marked maybeSent (the send may still land).
 async function settleHeld(ctx, key, row, { kind = 'trade', persist }) {
   let v;
   try { v = await dropVerdict(ctx, key, row); } catch (err) { throw unfinished(err); }
@@ -110,17 +159,19 @@ async function settleHeld(ctx, key, row, { kind = 'trade', persist }) {
     throw unfinished(err);
   }
   if (v.act === 'wait') {
-    const err = new LegError(`${key.leg}/${key.step}: ${row.hash} at nonce ${row.nonce} looks dropped (its nonce is used, and the node has no receipt and no such transaction since ${v.suspect.at}); it is rebuilt only if that still holds ${DROP_CONFIRM_MS / 1000} s on`);
+    const late = v.suspect.expired;
+    const err = new LegError(late
+      ? `${key.leg}/${key.step}: ${row.hash} at nonce ${row.nonce} looks expired unsent (the latest block is past its deadline ${late.deadline}, its nonce is unused, and the node has no receipt and no such transaction since ${v.suspect.at}); it is recorded dropped only if that still holds ${DROP_CONFIRM_MS / 1000} s on`
+      : `${key.leg}/${key.step}: ${row.hash} at nonce ${row.nonce} looks dropped (its nonce is used, and the node has no receipt and no such transaction since ${v.suspect.at}); it is rebuilt only if that still holds ${DROP_CONFIRM_MS / 1000} s on`);
     err.hash = row.hash;
     throw unfinished(err);
   }
   if (v.act === 'drop') {
-    const note = `dropped: the bytes ${row.hash} at nonce ${row.nonce} can never land; suspected at ${v.suspect.at} and confirmed with the account's mined count at ${v.count}, no receipt and no such transaction`;
     try {
-      await ctx.repo.recordSend({ ...key, status: 'dropped', hash: row.hash, nonce: row.nonce, dryRun: false, from: ctx.wallet.address, note });
+      await ctx.repo.recordSend({ ...key, status: 'dropped', hash: row.hash, nonce: row.nonce, dryRun: false, from: ctx.wallet.address, note: dropNote(row, v) });
       await ctx.repo.markDropSuspect(key, null);
     } catch (err) { throw unfinished(err); }
-    return { dropped: true };
+    return dropOut(v);
   }
   try {
     const r = await ctx.sender.resend({ address: ctx.wallet.address, raw: row.raw, hash: row.hash, nonce: row.nonce, kind, persist });
@@ -158,6 +209,10 @@ async function runStep(ctx, { cycleId, leg, step, kind = 'trade', cap, build }) 
     }
     const out = await settleHeld(ctx, key, prior, { kind, persist });
     if (!out.dropped) return { hash: out.hash, receipt: out.receipt, dryRun: false, resumed: true };
+    // A swap that expired unsent moved nothing, but its amount and minimum are a decision's of a
+    // minute or more ago, and building it again would trade on them with no fresh decision or check:
+    // the leg fails instead, and the next tick decides afresh.
+    if (out.expired) throw new LegError(`${leg}/${step} ${EXPIRED_UNSENT}: it moved nothing, and is never built again from its stale decision; the next tick decides afresh`);
     // A confirmed drop moved nothing: the step is built afresh below, at a new nonce.
   }
   const body = await build();
@@ -206,17 +261,17 @@ async function receiptSettles(ctx, key, row) {
 // The same row settled by looking only, for when it may not be re-sent (its switch is off, or the
 // agent is killed): its receipt marks it mined or reverted, and the two-phase drop rule (reads
 // only) can mark it dropped. It never broadcasts and never builds. → { hash, receipt } once
-// settled, { dropped: true } once a drop is confirmed, else null: still unsettled.
+// settled, { dropped: true } once a drop is confirmed (expired: true too for a swap that expired
+// unsent), else null: still unsettled.
 async function observeSend(ctx, row) {
   const key = { cycleId: row.cycle_id, leg: row.leg, step: row.step };
   const seen = await receiptSettles(ctx, key, row);
   if (seen) return seen;
   const v = await dropVerdict(ctx, key, row);
   if (v.act !== 'drop') return null;
-  const note = `dropped: the bytes ${row.hash} at nonce ${row.nonce} can never land; suspected at ${v.suspect.at} and confirmed with the account's mined count at ${v.count}, no receipt and no such transaction`;
-  await ctx.repo.recordSend({ ...key, status: 'dropped', hash: row.hash, nonce: row.nonce, dryRun: false, from: row.from, note });
+  await ctx.repo.recordSend({ ...key, status: 'dropped', hash: row.hash, nonce: row.nonce, dryRun: false, from: row.from, note: dropNote(row, v) });
   await ctx.repo.markDropSuspect(key, null);
-  return { dropped: true };
+  return dropOut(v);
 }
 
 // A live send for this step that is signed or sent, so may still be on its way. A leg settles such
@@ -226,4 +281,4 @@ async function heldRow(ctx, key) {
   return row && !row.dry_run && (row.status === 'signed' || row.status === 'sent') ? row : null;
 }
 
-module.exports = { runStep, settleSend, observeSend, heldRow, ledgerSignature, findLogs, gasLimitFor, LegError, movedNothing, refuseZeroQuote, ZERO_QUOTE, DROP_CONFIRM_MS };
+module.exports = { runStep, settleSend, observeSend, heldRow, ledgerSignature, findLogs, gasLimitFor, LegError, movedNothing, refuseZeroQuote, ZERO_QUOTE, DROP_CONFIRM_MS, signedDeadline, expiredUnsent };

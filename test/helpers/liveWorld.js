@@ -66,6 +66,7 @@ function fill(p) {
   return 0n;
 }
 
+const SWAP_TOPIC = POOL_MANAGER.getEvent('Swap').topicHash;
 const revert = (name, args = []) => new RpcError({ code: 3, message: 'execution reverted', data: ALL_ERRORS.encodeErrorResult(name, args) });
 const scope = () => new RpcError({ code: -32003, message: 'not a Montra transaction', data: { montra: 'scope' } });
 const k = (...xs) => xs.map((x) => at(x)).join(':');
@@ -461,7 +462,16 @@ function liveWorld(opts = {}) {
     quoteAddr,
     head,
     timeOf: (n) => t0 + (n - BASE),
-    setMid: (m) => { s.mid = m; },
+    // v4 moves a pool's price only by a swap, and its Swap log carries the price after it (the agent
+    // checks each pool read against the newest stored one): a price set in a block that has swaps is
+    // where the block's last swap took it. One set with no swap in its block moves the pool alone.
+    setMid: (m) => {
+      s.mid = m;
+      const last = s.logs.filter((l) => Number(BigInt(l.blockNumber)) === head() && l.topics[0] === SWAP_TOPIC).pop();
+      if (!last) return;
+      const { args } = POOL_MANAGER.parseLog(last);
+      Object.assign(last, POOL_MANAGER.encodeEventLog('Swap', [args[0], args[1], args[2], args[3], sqrtOf(pool), args[5], args[6], args[7]]));
+    },
     setHype: (owner, v) => s.hype.set(at(owner), v),
     setBalance: (token, owner, v) => s.balances.set(k(token, owner), v),
     setQuote: (owner, v) => (native ? s.hype.set(at(owner), v) : s.balances.set(k(W.quote, owner), v)),

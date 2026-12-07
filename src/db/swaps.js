@@ -57,6 +57,11 @@ async function swapsSince(db, sinceBlockTime) {
   return db.collection('swaps').find({ blockTime: { $gte: sinceBlockTime } }, NO_ID).sort({ blockNumber: 1, logIndex: 1 }).toArray();
 }
 
+// The newest stored swap at or before a block (by block, then log index), or null.
+async function lastSwapUpTo(db, blockNumber) {
+  return db.collection('swaps').find({ blockNumber: { $lte: blockNumber } }, NO_ID).sort({ blockNumber: -1, logIndex: -1 }).limit(1).next();
+}
+
 // `before` is '<blockNumber>:<logIndex>' of the last swap already shown.
 function parseBefore(before) {
   const m = /^(\d+):(\d+)$/.exec(String(before));
@@ -111,4 +116,4 @@ async function poolVolumeSince(db, sinceBlockTime, { excluded = [] } = {}) {
   return { poolVolQuote: row ? row.pool : 0, ourVolQuote: row ? row.ours : 0 };
 }
 
-module.exports = { insertSwaps, fillSwapLiquidity, swapsSince, swapsBetween, swapsPage, lastSwapTimeOf, poolVolumeSince };
+module.exports = { insertSwaps, fillSwapLiquidity, swapsSince, lastSwapUpTo, swapsBetween, swapsPage, lastSwapTimeOf, poolVolumeSince };

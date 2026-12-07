@@ -226,6 +226,34 @@ test('a pending trade whose swap was dropped is finished as reverted at no cost'
   assert.equal(world.sent.length, 0);
 });
 
+// Review 2026-12-08 (expired-unsent stall): a swap whose first send got no answer, and whose re-send
+// after the sender's confirm wait was refused Expired, is pending. Resumed by its own leg past its
+// deadline it is suspected, then recorded dropped (expired unsent) a minute on, and the leg fails as
+// moved nothing: it is never built again from the proposal of a decision minutes old.
+test('a swap that expired unsent is never rebuilt by its own leg: liveSwap throws, nothing is sent, and the next decision is the tick\'s', async () => {
+  const { world, config, poolInfo, ctx, clock } = setup();
+  world.setHype(trading.address, 10n * E18);
+  const decisionId = (nextDecision += 1);
+  const p = proposal(world, 'buy', E18);
+  const send = world.handlers.eth_sendRawTransaction;
+  let first = true;
+  world.handlers.eth_sendRawTransaction = (params) => {
+    if (!first) return send(params);
+    first = false;
+    clock.advance(15_000); // the send RPC's timeout: no answer, and the chain never saw the bytes
+    throw new Error('The operation was aborted due to timeout');
+  };
+  const swap = () => liveSwap({ ctx, db, poolInfo, proposal: p, decisionId, config });
+  assert.equal((await swap()).status, 'pending');
+  assert.equal((await ctx.repo.findSend(swapKey(decisionId))).status, 'signed');
+  clock.advance(5_000);
+  assert.equal((await swap()).status, 'pending', 'suspected first');
+  clock.advance(60_000);
+  await assert.rejects(swap(), (e) => e instanceof LegError && !e.maybeSent && /expired unsent/.test(e.message));
+  assert.equal((await ctx.repo.findSend(swapKey(decisionId))).status, 'dropped');
+  assert.equal(world.sent.length, 0, 'nothing ever went out');
+});
+
 test('Montra\'s bar throws BarredError, and the swap is recorded refused', async () => {
   const { world, config, poolInfo, ctx } = setup();
   world.setHype(trading.address, 10n * E18);

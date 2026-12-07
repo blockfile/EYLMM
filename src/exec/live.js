@@ -1,9 +1,9 @@
 'use strict';
-const { MaxUint256, Transaction, toQuantity } = require('ethers');
-const { ERC20, HOOK, POOL_MANAGER, ROUTER } = require('../montra/abi');
+const { MaxUint256, toQuantity } = require('ethers');
+const { ERC20, HOOK, POOL_MANAGER } = require('../montra/abi');
 const { GAS, buildApprove, buildBuy, buildSell } = require('../montra/trade');
 const { callView, latestBlock } = require('../montra/call');
-const { runStep, findLogs, refuseZeroQuote, LegError } = require('../send/steps');
+const { runStep, findLogs, refuseZeroQuote, signedDeadline, expiredUnsent, LegError } = require('../send/steps');
 const { SendError } = require('../send/sender');
 const { tradeSendKey } = require('../db/sends');
 const { toNum } = require('../market/price');
@@ -246,7 +246,8 @@ async function resolvePendingTrades({ ctx, db, poolInfo, onError = null }) {
       let note = null;
       if (!row || row.status === 'refused' || row.status === 'dropped') {
         fields = await revertedFields(ctx, { ...facts, hash: (row && row.hash) || t.txHash, receipt: null });
-        note = row ? `the swap was ${row.status}: it never ran and cost nothing` : 'no ledger row for the swap: it never went out';
+        if (!row) note = 'no ledger row for the swap: it never went out';
+        else note = expiredUnsent(row) ? 'the swap expired unsent: it never ran and cost nothing' : `the swap was ${row.status}: it never ran and cost nothing`;
       } else if (row.status === 'mined' || row.status === 'reverted') {
         const receipt = await ctx.read.call('eth_getTransactionReceipt', [row.hash]);
         if (receipt) {
@@ -342,19 +343,6 @@ async function receiptFacts(ctx, hash) {
     blockTime = null;
   }
   return { blockNumber, blockTime, gasWei };
-}
-
-// The swap's own deadline, from its signed bytes in the send ledger: LaunchRouter refuses the swap
-// after it, so it was mined no later. null when the bytes are missing or do not decode as a swap.
-function signedDeadline(row) {
-  try {
-    if (!row || typeof row.raw !== 'string') return null;
-    const [p] = ROUTER.decodeFunctionData('swapExactIn', Transaction.from(row.raw).data);
-    const d = Number(p.deadline);
-    return Number.isSafeInteger(d) && d > 0 ? d : null;
-  } catch {
-    return null;
-  }
 }
 
 // The time a settle books its trade at when the swap's block time cannot be read (final review

@@ -1,8 +1,11 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { toQuantity } = require('ethers');
 const { traderA, traderB, fee, agentFor, lock, setupDb } = require('../../test/helpers/agentHarness');
 const { dbWithMethods } = require('../../test/helpers/dbProxy');
+const { overlayRpc } = require('../../test/helpers/fakeRpc');
+const { RpcError } = require('../rpc/client');
 
 // The candle strategy end to end on the fake chain, on paper (candle strategy spec 8).
 let db;
@@ -275,6 +278,8 @@ async function fallToMinute2(a) {
   a.world.setMid(0.00099);
   await run(a, 60); // to 2 min 00 s
 }
+// Whether a.log holds the warning a tick that waits with swaps_behind writes, with a cause matching `re`.
+const behindWarned = (a, re) => a.log.lines.some((l) => l.level === 'warn' && /^swaps behind the pool read at block \d+: /.test(l.message) && re.test(l.message));
 // fallToMinute2, then `who` sells 5 and the node does not return that transaction yet. → its hash
 // and the transaction.
 async function fallThenUnreadSale(a, who) {
@@ -311,6 +316,31 @@ test('candle mode: once the swaps are whole again, a stranger\'s sale that was m
   assert.deepEqual((await trades()).map((t) => [t.side, t.status]), [['buy', 'filled']]);
 });
 
+// Review 2026-12-08 (F3): each tick that waits with swaps_behind says why in the log, from its first.
+test('candle mode: a swap whose transaction the node has not returned yet holds the trade, and the log says why at once', async () => {
+  const a = await agentFor({ env: { ...CANDLE, OWNER_ADDRESS: OWNER_WALLET } });
+  const { hash } = await fallThenUnreadSale(a, traderC);
+  await run(a, 5); // 2:00
+  assert.equal((await lastDecision()).proposal.reason, 'swaps_behind');
+  assert.ok(behindWarned(a, new RegExp(`block \\d+ has swaps whose trader could not be looked up: the node returned no transaction for ${hash}$`)), JSON.stringify(a.log.lines));
+});
+
+test('candle mode: while the trader lookups run out, the trade waits a tick, and the log says why', async () => {
+  const a = await agentFor({ env: { ...CANDLE, OWNER_ADDRESS: OWNER_WALLET } });
+  await fallToMinute2(a);
+  // 2:00 and 2:01: 30 small buys a second, each its own transaction: 60, over the 50 a tick looks up.
+  for (let i = 0; i < 30; i += 1) a.world.externalSwap({ trader: traderC, side: 'buy', quote: 1 });
+  a.clock.advance(1000);
+  for (let i = 0; i < 30; i += 1) a.world.externalSwap({ trader: traderC, side: 'buy', quote: 1 });
+  a.clock.advance(4000);
+  await run(a, 5); // 2:05
+  assert.equal((await trades()).length, 0);
+  assert.equal((await lastDecision()).proposal.reason, 'swaps_behind');
+  assert.ok(behindWarned(a, /the trader lookups ran out at block \d+; the rest are read next tick$/), JSON.stringify(a.log.lines));
+  await run(a, 5); // 2:10: the rest are looked up
+  assert.notEqual((await lastDecision()).proposal.reason, 'swaps_behind');
+});
+
 test('candle mode: an ingest that fails holds the trade too: the swap it could not store may be the owner\'s', async () => {
   let failing = false;
   const agentDb = dbWithMethods(db, 'swaps', (prop) => (prop === 'bulkWrite' && failing ? async () => { throw new Error('swaps write failed'); } : null));
@@ -325,6 +355,201 @@ test('candle mode: an ingest that fails holds the trade too: the swap it could n
   await run(a, 10);
   assert.equal((await trades()).length, 0);
   assert.equal((await lastDecision()).proposal.reason, 'owner_move');
+});
+
+// Review 2026-12-08 (F1): a log node behind the pool read's answers a range up to its own head with
+// no error (M12). The read's price then shows swaps the stored ones do not: they may be the owner's.
+// `node.lag`: how many blocks behind the head the log node answers.
+function laggingLogs() {
+  const node = { lag: 0, world: null };
+  node.readRpc = (rpc) => overlayRpc(rpc, { eth_getLogs: async (p, next) => (await next()).filter((l) => Number(BigInt(l.blockNumber)) <= node.world.head() - node.lag) });
+  return node;
+}
+
+test('candle mode: an owner\'s sale in the read\'s block that the log node does not have yet stops the trade', async () => {
+  const node = laggingLogs();
+  const a = await agentFor({ env: { ...CANDLE, OWNER_ADDRESS: OWNER_WALLET }, readRpc: node.readRpc });
+  node.world = a.world;
+  await fallToMinute2(a);
+  // 2:00: the owner sells by hand and the price falls; the log node is a block behind.
+  a.world.externalSwap({ trader: OWNER_WALLET, side: 'sell', quote: 5 });
+  a.world.setMid(0.000985);
+  node.lag = 1;
+  await run(a, 5);
+  assert.equal((await trades()).length, 0, 'never right after the owner\'s own sale');
+  let d = await lastDecision();
+  assert.deepEqual([d.outcome, d.proposal.reason], ['wait', 'swaps_behind']);
+  assert.ok(behindWarned(a, /its price is not the one the newest stored swap \(block \d+\) left: the swaps after it are read again$/), JSON.stringify(a.log.lines));
+  // The node has the block now: his sale is stored, and the fall he sold into is not bought.
+  node.lag = 0;
+  await run(a, 10);
+  assert.equal((await trades()).length, 0);
+  d = await lastDecision();
+  assert.deepEqual([d.outcome, d.proposal.reason], ['wait', 'owner_move']);
+});
+
+test('candle mode: an owner\'s sale blocks before the read, left out by a log node further behind, is read again and stops the trade', async () => {
+  const node = laggingLogs();
+  const a = await agentFor({ env: { ...CANDLE, OWNER_ADDRESS: OWNER_WALLET }, readRpc: node.readRpc });
+  node.world = a.world;
+  await fallToMinute2(a);
+  // 2:00: the owner sells by hand and the price falls. At 2:02 the log node is 3 blocks behind.
+  a.world.externalSwap({ trader: OWNER_WALLET, side: 'sell', quote: 5 });
+  a.world.setMid(0.000985);
+  a.clock.advance(2000);
+  node.lag = 3;
+  await a.agent.tick();
+  assert.equal((await trades()).length, 0, 'never right after the owner\'s own sale');
+  assert.equal((await lastDecision()).proposal.reason, 'swaps_behind');
+  // 2:05: a stranger sells too, and the node is whole again: the blocks it left out are read again.
+  a.clock.advance(3000);
+  a.world.externalSwap({ trader: traderC, side: 'sell', quote: 2 });
+  a.world.setMid(0.00098);
+  node.lag = 0;
+  await run(a, 10);
+  assert.equal(await db.collection('swaps').countDocuments({ trader: OWNER_WALLET }), 1, 'the owner\'s sale is stored');
+  assert.equal((await trades()).length, 0);
+  const d = await lastDecision();
+  assert.deepEqual([d.outcome, d.proposal.reason], ['wait', 'owner_move']);
+});
+
+// The read node can be behind too: a read older than a block an earlier tick read cannot confirm
+// what came after it, however well its own price fits the stored swaps.
+test('candle mode: a pool read older than one already made waits too: a sale after it may be the owner\'s', async () => {
+  const node = laggingLogs();
+  let stale = null; // the block a read node behind answers 'latest' with
+  const a = await agentFor({
+    env: { ...CANDLE, OWNER_ADDRESS: OWNER_WALLET },
+    readRpc: (rpc) => overlayRpc(node.readRpc(rpc), { eth_getBlockByNumber: ([tag, full], next) => (stale !== null && tag === 'latest' ? rpc.call('eth_getBlockByNumber', [toQuantity(stale), full]) : next()) }),
+  });
+  node.world = a.world;
+  await fallToMinute2(a);
+  const t0 = a.world.head(); // 2:00
+  // 2:00: a stranger sells 1, and the log node is a block behind: the tick waits.
+  a.world.externalSwap({ trader: traderC, side: 'sell', quote: 1 });
+  a.world.setMid(0.000989);
+  node.lag = 1;
+  await a.agent.tick();
+  // 2:02: the owner sells by hand. At 2:04 the log node is 3 blocks behind and leaves his sale out.
+  a.clock.advance(2000);
+  a.world.externalSwap({ trader: OWNER_WALLET, side: 'sell', quote: 5 });
+  a.world.setMid(0.000985);
+  a.clock.advance(2000);
+  node.lag = 3;
+  await a.agent.tick();
+  // 2:06: the log node is whole, but the read node answers with 2:01's block and its price, from
+  // before his sale. The swaps fit that price; the read is still older than 2:04's.
+  a.clock.advance(2000);
+  node.lag = 0;
+  stale = t0 + 1;
+  a.world.setMid(0.000989);
+  await a.agent.tick();
+  assert.equal((await trades()).length, 0, 'never right after the owner\'s own sale');
+  assert.equal((await lastDecision()).proposal.reason, 'swaps_behind');
+  assert.ok(behindWarned(a, new RegExp(`the read is older than block ${t0 + 4}, already read: a node behind$`)), JSON.stringify(a.log.lines));
+  // 2:08: the read node is back: his sale is stored, and the fall he sold into is not bought.
+  a.clock.advance(2000);
+  stale = null;
+  a.world.setMid(0.000985);
+  await a.agent.tick();
+  assert.equal((await trades()).length, 0);
+  const d = await lastDecision();
+  assert.deepEqual([d.outcome, d.proposal.reason], ['wait', 'owner_move']);
+});
+
+// A read older than one already made has no price check, so it must not move the cursor either: a
+// log node behind it would let the cursor pass the blocks it left out.
+test('candle mode: a pool read older than one already made does not move the cursor past an owner\'s sale a log node left out', async () => {
+  const node = laggingLogs();
+  let stale = null; // the block a read node behind answers 'latest' with
+  const a = await agentFor({
+    env: { ...CANDLE, OWNER_ADDRESS: OWNER_WALLET },
+    readRpc: (rpc) => overlayRpc(node.readRpc(rpc), { eth_getBlockByNumber: ([tag, full], next) => (stale !== null && tag === 'latest' ? rpc.call('eth_getBlockByNumber', [toQuantity(stale), full]) : next()) }),
+  });
+  node.world = a.world;
+  await fallToMinute2(a);
+  const t0 = a.world.head(); // 2:00
+  // 2:00: the owner sells by hand and the price falls. At 2:02 the log node is 3 blocks behind.
+  a.world.externalSwap({ trader: OWNER_WALLET, side: 'sell', quote: 5 });
+  a.world.setMid(0.000985);
+  a.clock.advance(2000);
+  node.lag = 3;
+  await a.agent.tick();
+  assert.equal((await lastDecision()).proposal.reason, 'swaps_behind');
+  // 2:05: the read node answers with 2:01's block, and the log node is further behind still.
+  a.clock.advance(3000);
+  stale = t0 + 1;
+  node.lag = 6;
+  await a.agent.tick();
+  assert.equal((await lastDecision()).proposal.reason, 'swaps_behind');
+  // 2:07: a stranger sells; at 2:10 both nodes are whole again.
+  stale = null;
+  node.lag = 0;
+  a.clock.advance(2000);
+  a.world.externalSwap({ trader: traderC, side: 'sell', quote: 2 });
+  a.world.setMid(0.00098);
+  a.clock.advance(3000);
+  await run(a, 10);
+  assert.equal(await db.collection('swaps').countDocuments({ trader: OWNER_WALLET }), 1, 'the owner\'s sale is stored');
+  assert.equal((await trades()).length, 0, 'never right after the owner\'s own sale');
+  const d = await lastDecision();
+  assert.deepEqual([d.outcome, d.proposal.reason], ['wait', 'owner_move']);
+});
+
+// Review 2026-12-08 (F2): a fresh database starts at its first read's block. When that first
+// ingest fails, the next tick must still read from there: an owner's sale in the blocks between is
+// stored, and stops the trade.
+test('candle mode: a fresh database\'s first ingest that fails skips no block: the owner\'s sale after it still stops the trade', async () => {
+  let failing = true;
+  const busy = () => Promise.reject(new RpcError({ code: -32005, message: 'this RPC is busy; try again in a second' }));
+  const a = await agentFor({ env: { ...CANDLE, OWNER_ADDRESS: OWNER_WALLET }, readRpc: (rpc) => overlayRpc(rpc, { eth_getLogs: (p, next) => (failing ? busy() : next()) }) });
+  await lock(a);
+  await a.agent.tick(); // 0:00, the first tick: its ingest fails
+  failing = false;
+  // 0:02, between two ticks: the owner sells by hand, and the price falls.
+  a.clock.advance(2000);
+  a.world.externalSwap({ trader: OWNER_WALLET, side: 'sell', quote: 5 });
+  a.world.setMid(0.000995);
+  a.clock.advance(3000);
+  await run(a, 5); // the 0:05 tick
+  // 0:10: others sell 400, and the price is down 1% in all.
+  a.world.externalSwap({ trader: traderA, side: 'sell', quote: 300 });
+  a.world.externalSwap({ trader: traderB, side: 'sell', quote: 100 });
+  a.world.setMid(0.00099);
+  await run(a, 60); // to 1 min 10 s: minute 0 has closed red
+  assert.equal(await db.collection('swaps').countDocuments({ trader: OWNER_WALLET }), 1, 'the owner\'s sale is stored');
+  assert.equal((await trades()).length, 0, 'never the other side of the owner\'s own sale');
+  const d = await lastDecision();
+  assert.deepEqual([d.outcome, d.proposal.reason], ['wait', 'owner_move']);
+});
+
+// With no swap stored yet there is no swap's price to check a read against: the pool's first swaps
+// after a fresh start, left out by a log node behind, may be the owner's.
+test('candle mode: on a fresh database, an owner\'s sale a log node behind leaves out before any swap is stored is read again and stops the trade', async () => {
+  const node = laggingLogs();
+  const a = await agentFor({ env: { ...CANDLE, OWNER_ADDRESS: OWNER_WALLET }, readRpc: node.readRpc });
+  node.world = a.world;
+  await lock(a);
+  await a.agent.tick(); // 0:00, the first tick
+  // 0:01: the owner sells by hand, and the price falls. At 0:05 the log node is 5 blocks behind.
+  a.clock.advance(1000);
+  a.world.externalSwap({ trader: OWNER_WALLET, side: 'sell', quote: 5 });
+  a.world.setMid(0.000995);
+  a.clock.advance(4000);
+  node.lag = 5;
+  await a.agent.tick();
+  assert.ok(behindWarned(a, /its price moved, and no swap that moved it is stored yet: the swaps from block \d+ on are read again$/), JSON.stringify(a.log.lines));
+  // 0:10: the log node is whole; others sell 400, and the price is down 1% in all.
+  node.lag = 0;
+  a.clock.advance(5000);
+  a.world.externalSwap({ trader: traderA, side: 'sell', quote: 300 });
+  a.world.externalSwap({ trader: traderB, side: 'sell', quote: 100 });
+  a.world.setMid(0.00099);
+  await run(a, 60); // to 1 min 10 s: minute 0 has closed red
+  assert.equal(await db.collection('swaps').countDocuments({ trader: OWNER_WALLET }), 1, 'the owner\'s sale is stored');
+  assert.equal((await trades()).length, 0, 'never the other side of the owner\'s own sale');
+  const d = await lastDecision();
+  assert.deepEqual([d.outcome, d.proposal.reason], ['wait', 'owner_move']);
 });
 
 test('candle mode: a rise the fee wallet bought into is never sold into, even with a stranger\'s buy beside it', async () => {

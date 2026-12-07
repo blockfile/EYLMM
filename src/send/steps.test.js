@@ -4,14 +4,15 @@
 // ELYMM's strings (`trade:<id>`, `funding:<id>`).
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Wallet, Transaction } = require('ethers');
+const { Wallet, Transaction, toQuantity } = require('ethers');
 const { A, TEST_KEY, montraWorld, testContext, memorySends } = require('../../test/helpers/montra');
+const { liveWorld, W } = require('../../test/helpers/liveWorld');
 const { overlayRpc } = require('../../test/helpers/fakeRpc');
 const { fakeClock } = require('../../test/helpers/clock');
 const { HOOK, TOKEN, ALL_ERRORS } = require('../montra/abi');
-const { buildTransfer } = require('../montra/trade');
+const { buildTransfer, buildBuy, buildApprove, buildHypeTransfer } = require('../montra/trade');
 const { RpcError } = require('../rpc/client');
-const { runStep, settleSend, heldRow, ledgerSignature, findLogs, refuseZeroQuote, LegError, ZERO_QUOTE } = require('./steps');
+const { runStep, settleSend, observeSend, heldRow, ledgerSignature, findLogs, refuseZeroQuote, LegError, ZERO_QUOTE } = require('./steps');
 
 const wallet = new Wallet(TEST_KEY);
 function setup(opts = {}, { dryRun = false } = {}) {
@@ -397,6 +398,207 @@ test('a held row the allowlist refuses, with no receipt and no drop verdict, sta
   await assert.rejects(settleSend(ctx, await row(repo, 'trade:51')), (e) => e.maybeSent === true && /only swapExactIn/.test(e.message));
   assert.equal((await row(repo, 'trade:51')).status, 'sent');
   assert.equal(world.attempts.length, 0);
+});
+
+// ---- a trade's swap past its signed deadline: expired unsent (review 2026-12-08) ----
+// A swap whose bytes never reached the chain was re-sent only past its deadline (after the sender's
+// 60 s confirm wait, or by a process that took the lock after the 60 s lease), LaunchRouter refused
+// it Expired, and the row stayed held for good: every live trade, funding cycle and burn with it.
+// Past its deadline a swap can never fill, whatever its bytes do (at worst they are mined as a
+// reverted no-op). So a trade's swap past its signed deadline, with its nonce unused and no node
+// knowing it, goes the drop's two phases and is then recorded dropped, expired unsent. Nothing else.
+
+const E18 = 10n ** 18n;
+// One Montra pool on a fake Elysium whose blocks follow the clock, and a funded trading wallet.
+function swapSetup() {
+  const clock = fakeClock(1_800_000_000_000);
+  const world = liveWorld({ now: clock.now });
+  world.setHype(wallet.address, 1000n * E18);
+  const repo = memorySends();
+  return { clock, world, repo, ctx: testContext({ world, wallet, repo, clock }) };
+}
+const SWAP = (id) => ({ cycleId: `trade:${id}`, leg: 'swap', step: 'swap' });
+// Bytes signed at `nonce`, recorded signed under `key` and never broadcast: unless `body` is given, a
+// buy of 1 HYPE with a deadline 60 s after the latest block, as liveSwap builds a trade's swap.
+async function heldBytes(s, key, { nonce = 0, body = null } = {}) {
+  const pool = s.world.poolInfo();
+  const deadline = s.world.timeOf(s.world.head()) + 60;
+  const tx = body || buildBuy({ router: W.router, key: pool.key, quoteIsCurrency0: pool.quoteIsCurrency0, quote: pool.quote, amountIn: E18, minOut: 1n, recipient: wallet.address, deadline: BigInt(deadline) });
+  const raw = await wallet.signTransaction({ type: 2, chainId: 99901, nonce, to: tx.to, data: tx.data, value: tx.value, gasLimit: 350000n, maxPriorityFeePerGas: 0n, maxFeePerGas: 10n ** 9n });
+  const hash = Transaction.from(raw).hash;
+  await s.repo.recordSend({ ...key, status: 'signed', raw, hash, nonce, dryRun: false, from: wallet.address });
+  return { raw, hash, deadline };
+}
+const settleRow = async (s, key, ctx = s.ctx) => settleSend(ctx, await s.repo.findSend(key));
+const observeRow = async (s, key) => observeSend(s.ctx, await s.repo.findSend(key));
+const EXPIRED_WAIT = /looks expired unsent/;
+
+test('a held swap past its deadline, its nonce unused and no node knowing it, is suspected, then recorded dropped as expired unsent a minute on, and never re-sent', async () => {
+  const s = swapSetup();
+  const { hash, deadline } = await heldBytes(s, SWAP(70));
+  s.clock.advance(75_000); // a 15 s send timeout and the sender's 60 s confirm wait: past the 60 s deadline
+  await assert.rejects(settleRow(s, SWAP(70)), (e) => e.maybeSent === true && e.hash === hash && EXPIRED_WAIT.test(e.message));
+  let row = await s.repo.findSend(SWAP(70));
+  assert.equal(row.status, 'signed');
+  assert.deepEqual([row.drop_suspect.hash, row.drop_suspect.at, row.drop_suspect.expired.deadline], [hash, new Date(s.clock.now()).toISOString(), deadline]);
+  s.clock.advance(59_000);
+  await assert.rejects(settleRow(s, SWAP(70)), (e) => e.maybeSent === true && EXPIRED_WAIT.test(e.message));
+  assert.equal((await s.repo.findSend(SWAP(70))).status, 'signed', 'never on a suspicion under a minute old');
+  s.clock.advance(1_000);
+  assert.deepEqual(await settleRow(s, SWAP(70)), { dropped: true, expired: true });
+  row = await s.repo.findSend(SWAP(70));
+  assert.equal(row.status, 'dropped');
+  assert.match(row.note, /^expired unsent: /);
+  assert.match(row.note, new RegExp(hash));
+  assert.equal(row.drop_suspect, undefined, 'the suspicion goes with the verdict');
+  assert.equal(s.world.attempts.length, 0, 'never re-sent past its deadline');
+});
+
+test('observed only (its switch off, or the agent killed), an expired swap is recorded dropped the same way, by reads alone', async () => {
+  const s = swapSetup();
+  await heldBytes(s, SWAP(71));
+  s.clock.advance(75_000);
+  assert.equal(await observeRow(s, SWAP(71)), null, 'suspected first');
+  s.clock.advance(60_000);
+  assert.deepEqual(await observeRow(s, SWAP(71)), { dropped: true, expired: true });
+  assert.equal((await s.repo.findSend(SWAP(71))).status, 'dropped');
+  assert.equal(s.world.attempts.length, 0);
+});
+
+test('a leg resuming a swap that expired unsent fails as moved nothing: it is never built again from its stale decision', async () => {
+  const s = swapSetup();
+  await heldBytes(s, SWAP(72));
+  s.clock.advance(75_000);
+  const resume = () => runStep(s.ctx, { ...SWAP(72), kind: 'trade', cap: 350000n, build: async () => { throw new Error('must not build'); } });
+  await assert.rejects(resume(), (e) => e.maybeSent === true && EXPIRED_WAIT.test(e.message));
+  s.clock.advance(60_000);
+  await assert.rejects(resume(), (e) => e instanceof LegError && !e.maybeSent && /expired unsent/.test(e.message) && /never built again/.test(e.message));
+  assert.equal((await s.repo.findSend(SWAP(72))).status, 'dropped');
+  assert.equal(s.world.attempts.length, 0, 'nothing sent: neither the dead bytes nor new ones');
+});
+
+// The read node a block behind: the account's count, the receipt and the transaction as `lag` says.
+function behind(s, hash, lag) {
+  const rpc = overlayRpc(s.world.rpc, {
+    eth_getTransactionCount: async (p, next) => (lag.count && p[1] === 'latest' ? '0x0' : next()),
+    eth_getTransactionReceipt: async (p, next) => (lag.receipt && p[0] === hash ? null : next()),
+    eth_getTransactionByHash: async (p, next) => (lag.receipt && p[0] === hash ? null : next()),
+  });
+  return testContext({ world: { ...s.world, rpc }, wallet, repo: s.repo, clock: s.clock });
+}
+
+test('a swap that landed in time is never recorded expired, though a node a block behind first shows its nonce unused and no receipt', async () => {
+  const s = swapSetup();
+  const { raw, hash } = await heldBytes(s, SWAP(73));
+  await s.world.rpc.call('eth_sendRawTransaction', [raw]); // it landed, before its deadline
+  s.clock.advance(75_000);
+  const lag = { count: true, receipt: true };
+  const ctx = behind(s, hash, lag);
+  await assert.rejects(settleRow(s, SWAP(73), ctx), (e) => e.maybeSent === true && EXPIRED_WAIT.test(e.message));
+  s.clock.advance(61_000);
+  lag.count = false;
+  lag.receipt = false; // caught up by the confirming look
+  assert.equal((await settleRow(s, SWAP(73), ctx)).hash, hash);
+  const row = await s.repo.findSend(SWAP(73));
+  assert.deepEqual([row.status, row.drop_suspect], ['mined', undefined]);
+  assert.equal(s.world.sent.length, 1, 'filled once');
+});
+
+test('a swap that landed, whose receipt shows up while the count still lags, is settled mined, never recorded expired', async () => {
+  const s = swapSetup();
+  const { raw, hash } = await heldBytes(s, SWAP(74));
+  await s.world.rpc.call('eth_sendRawTransaction', [raw]);
+  s.clock.advance(75_000);
+  const lag = { count: true, receipt: true };
+  const ctx = behind(s, hash, lag);
+  await assert.rejects(settleRow(s, SWAP(74), ctx), (e) => e.maybeSent === true && EXPIRED_WAIT.test(e.message));
+  lag.receipt = false; // the receipt shows up; the count is still a block behind
+  assert.equal((await settleRow(s, SWAP(74), ctx)).hash, hash);
+  const row = await s.repo.findSend(SWAP(74));
+  assert.deepEqual([row.status, row.drop_suspect], ['mined', undefined]);
+});
+
+test('a suspicion counts only for the rule that made it: a swap that landed, whose count catches up while its receipt still lags, is suspected afresh and never dropped on the expiry\'s suspicion', async () => {
+  const s = swapSetup();
+  const { raw, hash } = await heldBytes(s, SWAP(81));
+  await s.world.rpc.call('eth_sendRawTransaction', [raw]);
+  s.clock.advance(75_000);
+  const lag = { count: true, receipt: true };
+  const ctx = behind(s, hash, lag);
+  await assert.rejects(settleRow(s, SWAP(81), ctx), (e) => e.maybeSent === true && EXPIRED_WAIT.test(e.message));
+  s.clock.advance(61_000);
+  lag.count = false; // the count has caught up; the receipt and the transaction still lag
+  await assert.rejects(settleRow(s, SWAP(81), ctx), (e) => e.maybeSent === true && /looks dropped/.test(e.message));
+  let row = await s.repo.findSend(SWAP(81));
+  assert.equal(row.status, 'signed');
+  assert.equal(row.drop_suspect.expired, undefined, 'a drop\'s own suspicion, from now');
+  lag.receipt = false;
+  assert.equal((await settleRow(s, SWAP(81), ctx)).hash, hash);
+  row = await s.repo.findSend(SWAP(81));
+  assert.deepEqual([row.status, row.drop_suspect], ['mined', undefined]);
+});
+
+test('a swap that landed, its nonce used and its receipt read, is settled at once: never suspected, never expired', async () => {
+  const s = swapSetup();
+  const { raw, hash } = await heldBytes(s, SWAP(75));
+  await s.world.rpc.call('eth_sendRawTransaction', [raw]);
+  s.clock.advance(3_600_000);
+  assert.equal((await settleRow(s, SWAP(75))).hash, hash);
+  const row = await s.repo.findSend(SWAP(75));
+  assert.deepEqual([row.status, row.drop_suspect], ['mined', undefined]);
+  assert.equal(s.world.sent.length, 1);
+});
+
+test('only a trade\'s swap is ever recorded expired: an approval, a transfer, a claim, a burn, other bytes under a swap\'s key, and a swap under another key are re-sent as before', async () => {
+  const poolId = liveWorld().pool.poolId;
+  const cases = [
+    ['an approval', { cycleId: 'trade:76', leg: 'swap', step: 'approve' }, buildApprove({ token: W.token, spender: W.router, amount: E18 })],
+    ['a transfer', { cycleId: 'funding:76', leg: 'funding', step: 'to-trading' }, buildHypeTransfer({ to: W.owner, amount: 1n })],
+    ['a claim', { cycleId: 'funding:77', leg: 'funding', step: 'claim' }, { to: W.hook, data: HOOK.encodeFunctionData('claim', [poolId, wallet.address]), value: 0n }],
+    ['a burn', { cycleId: 'burn:76', leg: 'burn', step: 'burn' }, { to: W.token, data: TOKEN.encodeFunctionData('burn', [1n]), value: 0n }],
+    ['a transfer under a swap\'s key', SWAP(76), buildHypeTransfer({ to: W.owner, amount: 1n })],
+    ['a swap under a funding key', { cycleId: 'funding:78', leg: 'funding', step: 'swap' }, null],
+  ];
+  for (const [what, key, body] of cases) {
+    const s = swapSetup();
+    const { raw } = await heldBytes(s, key, { body });
+    s.clock.advance(3_600_000);
+    await settleRow(s, key).catch(() => null); // refused or not, as the chain says
+    const row = await s.repo.findSend(key);
+    assert.ok(s.world.attempts.some((x) => x.raw === raw), `${what}: re-sent as before`);
+    assert.notEqual(row.status, 'dropped', what);
+    assert.equal(row.drop_suspect, undefined, what);
+  }
+});
+
+test('a latest-block read that fails is no verdict: the held swap is neither suspected nor re-sent', async () => {
+  const s = swapSetup();
+  await heldBytes(s, SWAP(79));
+  s.clock.advance(75_000);
+  const rpc = overlayRpc(s.world.rpc, { eth_getBlockByNumber: async () => { throw new Error('block read failed'); } });
+  const ctx = testContext({ world: { ...s.world, rpc }, wallet, repo: s.repo, clock: s.clock });
+  await assert.rejects(settleRow(s, SWAP(79), ctx), (e) => e.maybeSent === true && /block read failed/.test(e.message));
+  const row = await s.repo.findSend(SWAP(79));
+  assert.deepEqual([row.status, row.drop_suspect], ['signed', undefined]);
+  assert.equal(s.world.attempts.length, 0);
+});
+
+test('a re-send refused Expired is no verdict by itself: while the read node\'s latest block is not past the deadline, the row stays held as before', async () => {
+  const s = swapSetup();
+  const { raw } = await heldBytes(s, SWAP(80));
+  s.clock.advance(61_000); // the sequencer's block is 1 s past the deadline
+  const lag = { on: true }; // the read node's latest block is one behind: at the deadline, not past it
+  const rpc = overlayRpc(s.world.rpc, { eth_getBlockByNumber: async (p, next) => {
+    const b = await next();
+    return lag.on && b ? { ...b, number: toQuantity(BigInt(b.number) - 1n), timestamp: toQuantity(BigInt(b.timestamp) - 1n) } : b;
+  } });
+  const ctx = testContext({ world: { ...s.world, rpc }, wallet, repo: s.repo, clock: s.clock });
+  await assert.rejects(settleRow(s, SWAP(80), ctx), (e) => e.maybeSent === true && e.revert && e.revert.name === 'Expired');
+  const row = await s.repo.findSend(SWAP(80));
+  assert.deepEqual([row.status, row.drop_suspect], ['signed', undefined]);
+  lag.on = false;
+  await assert.rejects(settleRow(s, SWAP(80), ctx), (e) => e.maybeSent === true && EXPIRED_WAIT.test(e.message));
+  assert.equal(s.world.attempts.filter((x) => x.raw === raw).length, 1, 'not re-sent once its deadline reads as past');
 });
 
 // ---- the helpers beside runStep ----
