@@ -534,6 +534,27 @@ test('the SIM_LADDER_MAX_BUYS-th buy ends the episode \'max_buys\' at once, on t
   );
   // Once the episode is over, the active bot's first round trip starts at once.
   assert.deepEqual([end.action.label, end.action.step, end.action.trigger.activationId], ['quiet_round_trip', 'quiet_buy', 'A1']);
+  // End precedence: the stop, and the cap over the budget, are named before max_buys.
+  const reach = (settings, n) => {
+    const o = openAt(1.8, settings);
+    let s2 = ladderFill(o.r, o.swaps, 302, 1.8);
+    let u = 302;
+    for (let k = 2; k <= n; k += 1) {
+      u += 300;
+      const d = L.decide(s2, ctx(u, 1.8, o.swaps, settings));
+      u += 1;
+      s2 = ladderFill(d, o.swaps, u, 1.8);
+    }
+    return { s2, u, swaps: o.swaps };
+  };
+  const SP = L.readSettings({ SIM_LADDER_STOP_BELOW_PCT: '50' });
+  const stopped = reach(SP, 10);
+  assert.equal(stopped.s2.episode.buys, 10);
+  stopped.swaps.push(sw(stopped.u + 10, 1.4, { side: 'sell', hype: 2 }));
+  assert.equal(L.decide(stopped.s2, ctx(stopped.u + 11, 1.4, stopped.swaps, SP)).events.find((e) => e.event === 'episode_end').reason, 'stop_below', 'the 10th buy, then a fall past the stop: stop_below, not max_buys');
+  const SB = L.readSettings({ SIM_LADDER_MAX_BUYS: '2', SIM_LADDER_MAX_HYPE: '0.25' });
+  const capped = reach(SB, 2);
+  assert.equal(L.decide(capped.s2, ctx(capped.u, 1.8, capped.swaps, SB)).events[0].reason, 'max_buys', 'the cap and the budget both reached: max_buys');
 });
 
 test('the ladder never spends past SIM_LADDER_MAX_HYPE: right after the buy that leaves too little for the next full one, it ends \'budget\', with no cut-down buy', () => {
@@ -593,29 +614,58 @@ test('the high is the highest close within SIM_DUMP_WINDOW_H: a close that left 
   assert.ok(Math.abs(hour.drawdownPct - 37.5) < 1e-9);
 });
 
-test('a dump during a round trip\'s hold stops the bot and opens an episode; the sell, due during the episode, waits for its end, then goes at once, saying why it waited', () => {
-  const swaps = [sw(60, 1), sw(120, 3, { hype: 10 })];
-  const quiet = L.decide(L.newState({ startAt: 0, bots: [BOT] }), ctx(720, 3, swaps));
-  const buy = quiet.action;
-  assert.deepEqual([quiet.events[0].reason, buy.step], ['quiet', 'quiet_buy']);
-  let st = L.recordFill(quiet.state, buy, fill(721, { hypeRaw: buy.hypeWei, tokensRaw: 99n }));
-  swaps.push(sw(721, 3.01, { trader: BOT, hype: 0.1 }), sw(780, 1.8, { side: 'sell', hype: 10 }));
-  const open = L.decide(st, ctx(781, 1.8, swaps));
-  // The dump is an outside swap: the switch's stop comes first, during RT1's hold, then E1 opens.
-  assert.deepEqual(open.events.map((e) => [e.event, e.id]), [['quiet_stop', 'A1'], ['episode_open', 'E1']]);
-  assert.equal(open.events[0].holding, 'RT1');
-  assert.equal(open.action.step, 'ladder_buy_1');
-  st = ladderFill(open, swaps, 782, 1.806);
-  const held = L.decide(st, ctx(Math.max(721 + buy.holdSec, 783), 1.806, swaps));
-  assert.deepEqual([held.action, held.state.roundTrip.deferredBy], [null, 'E1']);
-  assert.equal(L.nextEventAt(held.state, { swaps, settings: S }), 782 + 300);
-  swaps.push(sw(1000, 1.85, { hype: 0.5 }));
-  const ended = L.decide(held.state, ctx(1001, 1.85, swaps));
-  assert.equal(ended.events[0].reason, 'followed');
-  assert.deepEqual(
-    { step: ended.action.step, id: ended.action.id, tokensRaw: ended.action.tokensRaw, deferredBy: ended.action.trigger.deferredBy, afterStop: ended.action.trigger.afterStop },
-    { step: 'quiet_sell', id: 'RT1', tokensRaw: 99n, deferredBy: 'E1', afterStop: true },
-  );
+test('a dump during a round trip\'s hold stops the bot and opens an episode; the sell, due during the episode, waits for its end, then goes at once, saying why it waited, however the episode ends', () => {
+  // Driven on the runner's schedule: decide after each fill, at nextEventAt, and after each scenario step.
+  const setup = (settings = S) => {
+    const swaps = [sw(60, 1), sw(120, 3, { hype: 10 })];
+    const quiet = L.decide(L.newState({ startAt: 0, bots: [BOT] }), ctx(720, 3, swaps, settings));
+    const buy = quiet.action;
+    assert.deepEqual([quiet.events[0].reason, buy.step], ['quiet', 'quiet_buy']);
+    let st = L.recordFill(quiet.state, buy, fill(721, { hypeRaw: buy.hypeWei, tokensRaw: 99n }));
+    swaps.push(sw(721, 3.01, { trader: BOT, hype: 0.1 }), sw(780, 1.8, { side: 'sell', hype: 10 }));
+    const open = L.decide(st, ctx(781, 1.8, swaps, settings));
+    // The dump is an outside swap: the switch's stop comes first, during RT1's hold, then E1 opens.
+    assert.deepEqual(open.events.map((e) => [e.event, e.id]), [['quiet_stop', 'A1'], ['episode_open', 'E1']]);
+    assert.equal(open.events[0].holding, 'RT1');
+    assert.equal(open.action.step, 'ladder_buy_1');
+    st = ladderFill(open, swaps, 782, 1.806);
+    const dueAt = 721 + buy.holdSec;
+    assert.ok(dueAt > 782 && dueAt < 1000, 'the sell falls due inside the first ladder gap');
+    const after = L.decide(st, ctx(782, 1.806, swaps, settings));
+    assert.equal(after.action, null);
+    return { swaps, st: after.state };
+  };
+  const sellOf = (r) => ({ step: r.action.step, id: r.action.id, tokensRaw: r.action.tokensRaw, deferredBy: r.action.trigger.deferredBy, afterStop: r.action.trigger.afterStop });
+  const SOLD = { step: 'quiet_sell', id: 'RT1', tokensRaw: 99n, deferredBy: 'E1', afterStop: true };
+  // A follower lands in the first ladder gap: no decision falls between the sell's due time and the end.
+  {
+    const { swaps, st } = setup();
+    assert.equal(L.nextEventAt(st, { swaps, settings: S }), 782 + 300);
+    swaps.push(sw(1000, 1.85, { hype: 0.5 }));
+    const ended = L.decide(st, ctx(1001, 1.85, swaps));
+    assert.equal(ended.events[0].reason, 'followed');
+    assert.deepEqual(sellOf(ended), SOLD);
+  }
+  // SIM_LADDER_MAX_BUYS 2: the second buy is a ladder action, taken while the sell is due; the next decision ends the episode.
+  {
+    const S2 = L.readSettings({ SIM_LADDER_MAX_BUYS: '2' });
+    const { swaps, st } = setup(S2);
+    const second = L.decide(st, ctx(782 + 300, 1.806, swaps, S2));
+    assert.equal(second.action.step, 'ladder_buy_2');
+    assert.equal(second.state.roundTrip.deferredBy, 'E1');
+    const st2 = ladderFill(second, swaps, 1083, 1.806);
+    const ended = L.decide(st2, ctx(1083, 1.806, swaps, S2));
+    assert.equal(ended.events[0].reason, 'max_buys');
+    assert.deepEqual(sellOf(ended), SOLD);
+  }
+  // The run ends during the episode, after the sell fell due.
+  {
+    const { swaps, st } = setup();
+    const c = L.closeRun(st, ctx(1000, 1.806, swaps));
+    assert.equal(c.events[0].reason, 'run_end');
+    assert.equal(c.state.roundTrip.deferredBy, 'E1');
+    assert.deepEqual(sellOf(L.decide(c.state, ctx(1000, 1.806, swaps))), SOLD);
+  }
 });
 
 test('the run\'s end closes an open episode \'run_end\', and nothing opens after it', () => {
@@ -624,8 +674,13 @@ test('the run\'s end closes an open episode \'run_end\', and nothing opens after
   const c = L.closeRun(st, ctx(400, 1.8, swaps));
   assert.deepEqual({ event: c.events[0].event, reason: c.events[0].reason, buys: c.events[0].buys }, { event: 'episode_end', reason: 'run_end', buys: 1 });
   assert.equal(c.state.episode, null);
-  swaps.push(sw(500, 2.5, { hype: 5 }), sw(600, 1.5, { side: 'sell', hype: 8 }));
-  assert.deepEqual(Object.values(L.decide(c.state, ctx(601, 1.5, swaps))).slice(1), [[], null]);
+  // The price climbs back over the level (re-arming the ladder, which ignores closing), then falls under it
+  // again: only the closing run keeps the ladder from opening.
+  swaps.push(sw(500, 2.5, { hype: 5 }));
+  const up = L.decide(c.state, ctx(501, 2.5, swaps));
+  assert.deepEqual([up.state.armed, up.state.closing, up.events, up.action], [true, true, [], null]);
+  swaps.push(sw(600, 1.5, { side: 'sell', hype: 8 }));
+  assert.deepEqual(outcome(L.decide(up.state, ctx(601, 1.5, swaps))), [[], null]);
   assert.equal(L.nextEventAt(c.state, { swaps, settings: S }), null);
   assert.throws(() => L.recordFill(c.state, r.action, fill(700)), /^Error: recordFill: ladder episode E1 is not open$/);
 });

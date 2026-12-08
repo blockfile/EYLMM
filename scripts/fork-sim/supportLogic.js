@@ -299,7 +299,18 @@ const ladderNextWei = (ep, settings) => toWei(ep.buys === 0 ? settings.ladderFir
 // The deepest-drop stop: on (above 0), and the price that far below H24 or further.
 const pastStop = (view, settings) => settings.ladderStopBelowPct > 0 && view.drawdownPct >= settings.ladderStopBelowPct;
 
-function endEpisode(s, view, reason, follower = null) {
+// A round trip's sell that is due while an episode is open waits for it: mark the episode that held it
+// back. Spec point 7: the mark must not depend on when the runner decides, so it is set wherever the
+// episode acts (a ladder action, an end), not only where the sell is turned away. A sell due before the
+// episode opened never gets here (nextEventAt sells it first).
+function markDeferred(s, view) {
+  const rt = s.roundTrip;
+  if (!s.episode || !rt || rt.deferredBy || view.now < rt.sellDueAt) return s;
+  return { ...s, roundTrip: { ...rt, deferredBy: s.episode.id } };
+}
+
+function endEpisode(s0, view, reason, follower = null) {
+  const s = markDeferred(s0, view);
   const ep = s.episode;
   const event = { event: 'episode_end', label: LABELS.ladder, id: ep.id, reason, ...view, openedAt: ep.openedAt, buys: ep.buys, spentWei: ep.spentWei, followerTx: follower ? follower.tx : null };
   return { state: { ...s, episode: null, armed: view.triggerLevel !== null && view.price > view.triggerLevel }, event };
@@ -343,7 +354,7 @@ function ladderStep(state, view, { swaps, settings }) {
   }
   if (s.episode && view.now >= ladderDueAt(s.episode, settings)) {
     const ep = s.episode;
-    return { state: s, events, action: {
+    return { state: markDeferred(s, view), events, action: {
       label: LABELS.ladder, id: ep.id, step: `ladder_buy_${ep.buys + 1}`, side: 'buy', hypeWei: ladderNextWei(ep, settings),
       trigger: {
         ...view, h24AtOpen: ep.h24, buyN: ep.buys + 1, spentHypeBefore: formatEther(ep.spentWei), followWaitMin: settings.followWaitMin,
