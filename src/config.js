@@ -446,6 +446,35 @@ function loadConfig(env = {}) {
       sliceMinPct: r.num('UNWIND_SLICE_MIN_PCT', 2, PCT),
       sliceMaxPct: r.num('UNWIND_SLICE_MAX_PCT', 5, PCT),
     },
+    // Module B's modes (Module B plan; V2.0 8.2, 7.4, 7.5, 15), candle mode only: off unless
+    // B_MODES=true. Each mode only takes away or shrinks a trade the candle strategy would make.
+    // B_LOW_SHARE_SCALE_PCT and B_HIGH_SELLS are the owner's choice: 0 and false (no LOW buys, no
+    // HIGH trades, design V1.0) by default; 50 and true are design V2.0.
+    moduleB: {
+      on: r.bool('B_MODES', false),
+      warmupAgeH: r.num('B_WARMUP_AGE_H', 6, { min: 6 }),
+      warmupScalePct: r.num('B_WARMUP_SCALE_PCT', 50, { min: 0, max: 100 }),
+      holdMin: r.num('B_MODE_HOLD_MIN', 5, INT(1, 30)),
+      selloffNetSellX: r.num('B_SELLOFF_NET_SELL_X', 3, { gt: 1 }),
+      selloffMinSellers: r.num('B_SELLOFF_MIN_SELLERS', 4, INT(2)),
+      selloffMinRedRuns: r.num('B_SELLOFF_MIN_RED_RUNS', 3, INT(1)),
+      selloffDropPct: r.num('B_SELLOFF_DROP_PCT', 20, PCT),
+      selloffImbalance: r.num('B_SELLOFF_IMBALANCE', -0.5, { min: -1, max: 0 }),
+      selloffExitMin: r.num('B_SELLOFF_EXIT_MIN', 30, INT(5)),
+      highVolumeX: r.num('B_HIGH_VOLUME_X', 2, { gt: 1 }),
+      highMaxImbalance: r.num('B_HIGH_MAX_IMBALANCE', 0.2, { min: 0, max: 1 }),
+      highSells: r.bool('B_HIGH_SELLS', false),
+      lowVolumeX: r.num('B_LOW_VOLUME_X', 0.8, { min: 0, max: 1 }),
+      lowHoldMin: r.num('B_LOW_HOLD_MIN', 30, INT(5)),
+      lowMinSwaps: r.num('B_LOW_MIN_SWAPS', 3, INT(1)),
+      lowShareScalePct: r.num('B_LOW_SHARE_SCALE_PCT', 0, { min: 0, max: 100 }),
+      metricMinSwaps: r.num('METRIC_MIN_SWAPS', 3, INT(1)),
+      baselineLookbackH: r.num('BASELINE_LOOKBACK_H', 72, INT(24, 168)),
+      baselineSkipH: r.num('BASELINE_SKIP_H', 6, { min: 0 }),
+      baselineMinSamples: r.num('BASELINE_MIN_SAMPLES', 24, INT(12)),
+      baselineFloorQuote: r.num('BASELINE_FLOOR_QUOTE', 1, { gt: 0 }),
+      staleRiskSec: r.num('STALE_RISK_SEC', 300, INT(60, 300)),
+    },
     intel: {
       model: r.str('INTEL_MODEL', 'claude-opus-5-5'),
       everyMin: r.num('INTEL_EVERY_MIN', 10, { gt: 0 }),
@@ -510,6 +539,22 @@ function loadConfig(env = {}) {
   // The agent must not buy and sell in the same pool nobody else trades: quiet buys and the unwind
   // are both made while the pool is quiet, so at most one of them may be on.
   if (config.quiet.enabled && config.unwind.enabled) fail('UNWIND', 'cannot be true together with QUIET_BUYS=true: switch one of them off');
+  // Module B acts on the candle strategy's trades only, never beside a trade made in a quiet pool
+  // or the support overlay it replaces (V2.0 8.1), and every trade answers organic flow of at
+  // least CANDLE_MIN_FLOW_QUOTE (V2.0's B_MIN_FLOW_HYPE, above 0). Its baseline must be able to get
+  // ready inside its lookback, and LOW's 30 minutes of history must be covered by the time WARMUP ends.
+  const mb = config.moduleB;
+  if (mb.on && config.strategyMode !== 'candle') fail('B_MODES', 'needs STRATEGY_MODE=candle: the modes act on the candle strategy\'s trades');
+  if (mb.on && config.quiet.enabled) fail('B_MODES', 'cannot be true together with QUIET_BUYS=true: no trade in a quiet pool');
+  if (mb.on && config.unwind.enabled) fail('B_MODES', 'cannot be true together with UNWIND=true: no trade in a quiet pool');
+  if (mb.on && config.support.allowed) fail('B_MODES', 'cannot be true together with SUPPORT_MODE_ALLOWED=true: Module B replaces the support overlay');
+  if (mb.on && !(config.candle.minFlowQuote > 0)) fail('B_MODES', 'needs CANDLE_MIN_FLOW_QUOTE above 0 (design B_MIN_FLOW_HYPE, 0.5): no trade in a quiet pool');
+  if (mb.baselineMinSamples > 2 * mb.baselineLookbackH) {
+    fail('BASELINE_MIN_SAMPLES', `must be at most 2 x BASELINE_LOOKBACK_H (${2 * mb.baselineLookbackH}): a lookback holds 2 samples an hour, got ${mb.baselineMinSamples}`);
+  }
+  if (mb.lowHoldMin > mb.warmupAgeH * 60 - 30) {
+    fail('B_LOW_HOLD_MIN', `must be at most B_WARMUP_AGE_H x 60 - 30 (${mb.warmupAgeH * 60 - 30}): LOW's history must be covered when WARMUP ends, got ${mb.lowHoldMin}`);
+  }
   // Keys never show in JSON.stringify, Object.keys or a spread of the config.
   Object.defineProperty(config, 'keys', { value: keys, enumerable: false });
   return deepFreeze(config);

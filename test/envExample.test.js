@@ -109,3 +109,19 @@ test('the README says how to run the learner and names the learning routes', () 
     '/api/operator/strategy/rollback', '/api/operator/learning/run',
   ]) assert.ok(readme.includes(route), `${route} is missing from the README`);
 });
+
+// Module B (Module B plan, Task 1): the 23 settings it reads. Task 10 checks the README names each.
+const MODULE_B_NAMES = [
+  'B_MODES', 'B_WARMUP_AGE_H', 'B_WARMUP_SCALE_PCT', 'B_MODE_HOLD_MIN', 'B_SELLOFF_NET_SELL_X', 'B_SELLOFF_MIN_SELLERS',
+  'B_SELLOFF_MIN_RED_RUNS', 'B_SELLOFF_DROP_PCT', 'B_SELLOFF_IMBALANCE', 'B_SELLOFF_EXIT_MIN', 'B_HIGH_VOLUME_X',
+  'B_HIGH_MAX_IMBALANCE', 'B_HIGH_SELLS', 'B_LOW_VOLUME_X', 'B_LOW_HOLD_MIN', 'B_LOW_MIN_SWAPS', 'B_LOW_SHARE_SCALE_PCT',
+  'METRIC_MIN_SWAPS', 'BASELINE_LOOKBACK_H', 'BASELINE_SKIP_H', 'BASELINE_MIN_SAMPLES', 'BASELINE_FLOOR_QUOTE', 'STALE_RISK_SEC',
+];
+
+test('.env.example lists the Module B settings, the modes off and the owner\'s two defaults, with a comment on each', () => {
+  assert.equal(example.B_MODES, 'false');
+  assert.equal(example.B_LOW_SHARE_SCALE_PCT, '0');
+  assert.equal(example.B_HIGH_SELLS, 'false');
+  const text = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
+  for (const name of MODULE_B_NAMES) assert.match(text, new RegExp(`^# .*\\n${name}=`, 'm'), `${name} has a comment line above it`);
+});

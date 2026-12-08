@@ -558,3 +558,82 @@ test('the burn changes no other setting: the live switches, the limits and the e
   const on = load({ BURN_PCT: '1', LIVE_BURNS_ALLOWED: 'true', BURN_EVERY_SEC: '30' });
   for (const k of ['live', 'engine', 'limits', 'ceilings', 'gas', 'send']) assert.deepEqual(on[k], off[k], k);
 });
+
+// ---- Module B modes (Module B plan, Task 1; V2.0 8.2, 7.4, 7.5, 15) ----
+const MODULE_B_DEFAULTS = {
+  on: false, warmupAgeH: 6, warmupScalePct: 50, holdMin: 5, selloffNetSellX: 3, selloffMinSellers: 4, selloffMinRedRuns: 3,
+  selloffDropPct: 20, selloffImbalance: -0.5, selloffExitMin: 30, highVolumeX: 2, highMaxImbalance: 0.2, highSells: false,
+  lowVolumeX: 0.8, lowHoldMin: 30, lowMinSwaps: 3, lowShareScalePct: 0, metricMinSwaps: 3, baselineLookbackH: 72,
+  baselineSkipH: 6, baselineMinSamples: 24, baselineFloorQuote: 1, staleRiskSec: 300,
+};
+
+test('Module B: off by default, with the design values and the owner\'s two defaults; each setting is read', () => {
+  const c = load();
+  assert.deepEqual({ ...c.moduleB }, MODULE_B_DEFAULTS);
+  assert.ok(Object.isFrozen(c.moduleB));
+  const on = load({
+    B_MODES: 'true', B_WARMUP_AGE_H: '7', B_WARMUP_SCALE_PCT: '40', B_MODE_HOLD_MIN: '10', B_SELLOFF_NET_SELL_X: '2.5',
+    B_SELLOFF_MIN_SELLERS: '5', B_SELLOFF_MIN_RED_RUNS: '2', B_SELLOFF_DROP_PCT: '15', B_SELLOFF_IMBALANCE: '-0.4', B_SELLOFF_EXIT_MIN: '20',
+    B_HIGH_VOLUME_X: '3', B_HIGH_MAX_IMBALANCE: '0.1', B_HIGH_SELLS: 'true', B_LOW_VOLUME_X: '0.5', B_LOW_HOLD_MIN: '20', B_LOW_MIN_SWAPS: '4',
+    B_LOW_SHARE_SCALE_PCT: '50', METRIC_MIN_SWAPS: '2', BASELINE_LOOKBACK_H: '48', BASELINE_SKIP_H: '0', BASELINE_MIN_SAMPLES: '12',
+    BASELINE_FLOOR_QUOTE: '0.5', STALE_RISK_SEC: '120', CANDLE_MIN_FLOW_QUOTE: '0.5',
+  });
+  assert.deepEqual({ ...on.moduleB }, {
+    on: true, warmupAgeH: 7, warmupScalePct: 40, holdMin: 10, selloffNetSellX: 2.5, selloffMinSellers: 5, selloffMinRedRuns: 2,
+    selloffDropPct: 15, selloffImbalance: -0.4, selloffExitMin: 20, highVolumeX: 3, highMaxImbalance: 0.1, highSells: true,
+    lowVolumeX: 0.5, lowHoldMin: 20, lowMinSwaps: 4, lowShareScalePct: 50, metricMinSwaps: 2, baselineLookbackH: 48,
+    baselineSkipH: 0, baselineMinSamples: 12, baselineFloorQuote: 0.5, staleRiskSec: 120,
+  });
+});
+
+test('Module B: a value out of its range stops the start, naming the setting and the range', () => {
+  for (const [over, re] of [
+    [{ B_MODES: 'yes please' }, /^ConfigError: B_MODES: must be true or false, got "yes please"$/],
+    [{ B_WARMUP_AGE_H: '5' }, /^ConfigError: B_WARMUP_AGE_H: must be at least 6, got 5$/],
+    [{ B_WARMUP_SCALE_PCT: '101' }, /^ConfigError: B_WARMUP_SCALE_PCT: must be between 0 and 100, got 101$/],
+    [{ B_MODE_HOLD_MIN: '31' }, /^ConfigError: B_MODE_HOLD_MIN: must be between 1 and 30, got 31$/],
+    [{ B_MODE_HOLD_MIN: '2.5' }, /^ConfigError: B_MODE_HOLD_MIN: must be a whole number, got 2.5$/],
+    [{ B_SELLOFF_NET_SELL_X: '1' }, /^ConfigError: B_SELLOFF_NET_SELL_X: must be above 1, got 1$/],
+    [{ B_SELLOFF_MIN_SELLERS: '1' }, /^ConfigError: B_SELLOFF_MIN_SELLERS: must be at least 2, got 1$/],
+    [{ B_SELLOFF_MIN_RED_RUNS: '0' }, /^ConfigError: B_SELLOFF_MIN_RED_RUNS: must be at least 1, got 0$/],
+    [{ B_SELLOFF_DROP_PCT: '0' }, /^ConfigError: B_SELLOFF_DROP_PCT: must be above 0 and at most 100, got 0$/],
+    [{ B_SELLOFF_IMBALANCE: '0.1' }, /^ConfigError: B_SELLOFF_IMBALANCE: must be between -1 and 0, got 0.1$/],
+    [{ B_SELLOFF_EXIT_MIN: '4' }, /^ConfigError: B_SELLOFF_EXIT_MIN: must be at least 5, got 4$/],
+    [{ B_HIGH_VOLUME_X: '1' }, /^ConfigError: B_HIGH_VOLUME_X: must be above 1, got 1$/],
+    [{ B_HIGH_MAX_IMBALANCE: '1.5' }, /^ConfigError: B_HIGH_MAX_IMBALANCE: must be between 0 and 1, got 1.5$/],
+    [{ B_HIGH_SELLS: 'maybe' }, /^ConfigError: B_HIGH_SELLS: must be true or false, got "maybe"$/],
+    [{ B_LOW_VOLUME_X: '1.2' }, /^ConfigError: B_LOW_VOLUME_X: must be between 0 and 1, got 1.2$/],
+    [{ B_LOW_HOLD_MIN: '4' }, /^ConfigError: B_LOW_HOLD_MIN: must be at least 5, got 4$/],
+    [{ B_LOW_MIN_SWAPS: '0' }, /^ConfigError: B_LOW_MIN_SWAPS: must be at least 1, got 0$/],
+    [{ B_LOW_SHARE_SCALE_PCT: '-1' }, /^ConfigError: B_LOW_SHARE_SCALE_PCT: must be between 0 and 100, got -1$/],
+    [{ METRIC_MIN_SWAPS: '0' }, /^ConfigError: METRIC_MIN_SWAPS: must be at least 1, got 0$/],
+    [{ BASELINE_LOOKBACK_H: '23' }, /^ConfigError: BASELINE_LOOKBACK_H: must be between 24 and 168, got 23$/],
+    [{ BASELINE_LOOKBACK_H: '169' }, /^ConfigError: BASELINE_LOOKBACK_H: must be between 24 and 168, got 169$/],
+    [{ BASELINE_SKIP_H: '-1' }, /^ConfigError: BASELINE_SKIP_H: must be at least 0, got -1$/],
+    [{ BASELINE_MIN_SAMPLES: '11' }, /^ConfigError: BASELINE_MIN_SAMPLES: must be at least 12, got 11$/],
+    [{ BASELINE_FLOOR_QUOTE: '0' }, /^ConfigError: BASELINE_FLOOR_QUOTE: must be above 0, got 0$/],
+    [{ STALE_RISK_SEC: '59' }, /^ConfigError: STALE_RISK_SEC: must be between 60 and 300, got 59$/],
+    [{ STALE_RISK_SEC: '301' }, /^ConfigError: STALE_RISK_SEC: must be between 60 and 300, got 301$/],
+  ]) throwsFor(over, re);
+});
+
+test('Module B: refused beside the band strategy, quiet buys, the unwind or the support overlay, or with no flow minimum; and with settings that cannot both hold', () => {
+  throwsFor({ B_MODES: 'true', STRATEGY_MODE: 'band' }, /^ConfigError: B_MODES: needs STRATEGY_MODE=candle: the modes act on the candle strategy's trades$/);
+  throwsFor({ B_MODES: 'true', QUIET_BUYS: 'true' }, /^ConfigError: B_MODES: cannot be true together with QUIET_BUYS=true: no trade in a quiet pool$/);
+  throwsFor({ B_MODES: 'true', UNWIND: 'true' }, /^ConfigError: B_MODES: cannot be true together with UNWIND=true: no trade in a quiet pool$/);
+  throwsFor({ B_MODES: 'true', SUPPORT_MODE_ALLOWED: 'true' }, /^ConfigError: B_MODES: cannot be true together with SUPPORT_MODE_ALLOWED=true: Module B replaces the support overlay$/);
+  // V2.0 8.1: every trade needs organic flow of at least B_MIN_FLOW_HYPE 0.5. Its stand-in,
+  // CANDLE_MIN_FLOW_QUOTE, defaults to 0 (off), so the modes refuse to start without it.
+  throwsFor({ B_MODES: 'true' }, /^ConfigError: B_MODES: needs CANDLE_MIN_FLOW_QUOTE above 0 \(design B_MIN_FLOW_HYPE, 0\.5\): no trade in a quiet pool$/);
+  assert.equal(load({ B_MODES: 'true', CANDLE_MIN_FLOW_QUOTE: '0.5' }).moduleB.on, true);
+  // With the modes off, each still loads as before.
+  assert.equal(load({ STRATEGY_MODE: 'band' }).moduleB.on, false);
+  assert.equal(load({ QUIET_BUYS: 'true' }).quiet.enabled, true);
+  assert.equal(load({ UNWIND: 'true' }).unwind.enabled, true);
+  assert.equal(load({ SUPPORT_MODE_ALLOWED: 'true' }).support.allowed, true);
+  assert.equal(load().candle.minFlowQuote, 0);
+  throwsFor({ BASELINE_LOOKBACK_H: '24', BASELINE_MIN_SAMPLES: '49' }, /^ConfigError: BASELINE_MIN_SAMPLES: must be at most 2 x BASELINE_LOOKBACK_H \(48\): a lookback holds 2 samples an hour, got 49$/);
+  assert.equal(load({ BASELINE_LOOKBACK_H: '24', BASELINE_MIN_SAMPLES: '48' }).moduleB.baselineMinSamples, 48);
+  throwsFor({ B_WARMUP_AGE_H: '6', B_LOW_HOLD_MIN: '331' }, /^ConfigError: B_LOW_HOLD_MIN: must be at most B_WARMUP_AGE_H x 60 - 30 \(330\): LOW's history must be covered when WARMUP ends, got 331$/);
+  assert.equal(load({ B_WARMUP_AGE_H: '7', B_LOW_HOLD_MIN: '331' }).moduleB.lowHoldMin, 331);
+});
