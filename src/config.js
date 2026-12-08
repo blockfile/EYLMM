@@ -475,6 +475,33 @@ function loadConfig(env = {}) {
       baselineFloorQuote: r.num('BASELINE_FLOOR_QUOTE', 1, { gt: 0 }),
       staleRiskSec: r.num('STALE_RISK_SEC', 300, INT(60, 300)),
     },
+    // Module A's scores, watch-only (Module A plan; V2.0 9.2-9.7). Off by default: with A_SCORES off
+    // nothing is read, computed, stored or sent. The design's HYPE names read _QUOTE here. Bands are
+    // code (src/engine/moduleAScores.js), never settings (V2.0 9.3).
+    moduleA: {
+      on: r.bool('A_SCORES', false),
+      minAgeH: r.num('A_MIN_AGE_H', 24, INT(0)),
+      fullAgeDays: r.num('A_FULL_AGE_DAYS', 7, INT(1, 7)),
+      triggerMinPct: r.num('A_TRIGGER_MIN_PCT', 30, PCT),
+      severePct: r.num('A_SEVERE_PCT', 50, PCT),
+      severeApprovalMin: r.num('A_SEVERE_APPROVAL_MIN', 120, INT(1, 120)),
+      candidateMaxH: r.num('A_CANDIDATE_MAX_H', 6, { gt: 0, max: 6 }),
+      reentryNewLowPct: r.num('A_REENTRY_NEW_LOW_PCT', 10, PCT),
+      reentryCooldownH: r.num('A_REENTRY_COOLDOWN_H', 6, { min: 1 }),
+      scorePass: r.num('A_SCORE_PASS', 80, { min: 80, max: 100 }),
+      youngPass: r.num('A_YOUNG_PASS', 85, { min: 85, max: 100 }),
+      healthWaitMin: r.num('A_HEALTH_WAIT_MIN', 60, { min: 0, max: 100 }),
+      timeframeWaitMin: r.num('A_TIMEFRAME_WAIT_MIN', 65, { min: 0, max: 100 }),
+      floorMissWait: r.bool('A_FLOOR_MISS_WAIT', false),
+      costFloorK: r.num('A_COST_FLOOR_K', 1, { min: 1 }),
+      ownSellMaxPct: r.num('A_OWN_SELL_MAX_PCT', 10, { min: 0, max: 25 }),
+      exitSliceFlowPct: r.num('A_EXIT_SLICE_FLOW_PCT', 50, { gt: 0, max: 50 }),
+      ceilingPct: r.num('A_CEILING_PCT', 25, { min: 0, max: 40 }),
+      ceilingMaxQuote: r.num('A_CEILING_MAX_QUOTE', null, { gt: 0 }),
+      positionCeilingPct: r.num('A_POSITION_CEILING_PCT', 100, { min: 0, max: 100 }),
+      tranche1Pct: r.num('A_TRANCHE1_PCT', 25, { gt: 0, max: 25 }),
+      tranche2Pct: r.num('A_TRANCHE2_PCT', 25, { min: 0, max: 25 }),
+    },
     intel: {
       model: r.str('INTEL_MODEL', 'claude-opus-5-5'),
       everyMin: r.num('INTEL_EVERY_MIN', 10, { gt: 0 }),
@@ -554,6 +581,17 @@ function loadConfig(env = {}) {
   }
   if (mb.lowHoldMin > mb.warmupAgeH * 60 - 30) {
     fail('B_LOW_HOLD_MIN', `must be at most B_WARMUP_AGE_H x 60 - 30 (${mb.warmupAgeH * 60 - 30}): LOW's history must be covered when WARMUP ends, got ${mb.lowHoldMin}`);
+  }
+  // Module A (Module A plan, Task 1; V2.0 9.2, 9.6, 9.7): a severe fall is deeper than a trigger,
+  // the wait floors sit under the pass mark, and A_MIN_AGE_H falls inside the young period. With the
+  // scores on, A_CEILING_MAX_QUOTE caps the planned sizes H1 and the cost floor read (V2.0 9.8).
+  const ma = config.moduleA;
+  if (!(ma.severePct > ma.triggerMinPct)) fail('A_SEVERE_PCT', `must be above A_TRIGGER_MIN_PCT (${ma.triggerMinPct}), got ${ma.severePct}`);
+  if (!(ma.healthWaitMin < ma.scorePass)) fail('A_HEALTH_WAIT_MIN', `must be under A_SCORE_PASS (${ma.scorePass}), got ${ma.healthWaitMin}`);
+  if (!(ma.timeframeWaitMin < ma.scorePass)) fail('A_TIMEFRAME_WAIT_MIN', `must be under A_SCORE_PASS (${ma.scorePass}), got ${ma.timeframeWaitMin}`);
+  if (ma.minAgeH > ma.fullAgeDays * 24) fail('A_MIN_AGE_H', `must be at most A_FULL_AGE_DAYS x 24 (${ma.fullAgeDays * 24}), got ${ma.minAgeH}`);
+  if (ma.on && ma.ceilingMaxQuote === null) {
+    fail('A_CEILING_MAX_QUOTE', 'required when A_SCORES=true (design A_CEILING_MAX_HYPE, pilot 10): it caps the planned sizes the scores read');
   }
   // Keys never show in JSON.stringify, Object.keys or a spread of the config.
   Object.defineProperty(config, 'keys', { value: keys, enumerable: false });

@@ -637,3 +637,62 @@ test('Module B: refused beside the band strategy, quiet buys, the unwind or the 
   throwsFor({ B_WARMUP_AGE_H: '6', B_LOW_HOLD_MIN: '331' }, /^ConfigError: B_LOW_HOLD_MIN: must be at most B_WARMUP_AGE_H x 60 - 30 \(330\): LOW's history must be covered when WARMUP ends, got 331$/);
   assert.equal(load({ B_WARMUP_AGE_H: '7', B_LOW_HOLD_MIN: '331' }).moduleB.lowHoldMin, 331);
 });
+
+// Module A's scores, watch-only (Module A plan, Task 1; V2.0 9.2-9.7).
+const MODULE_A_DEFAULTS = {
+  on: false, minAgeH: 24, fullAgeDays: 7, triggerMinPct: 30, severePct: 50, severeApprovalMin: 120, candidateMaxH: 6,
+  reentryNewLowPct: 10, reentryCooldownH: 6, scorePass: 80, youngPass: 85, healthWaitMin: 60, timeframeWaitMin: 65,
+  floorMissWait: false, costFloorK: 1, ownSellMaxPct: 10, exitSliceFlowPct: 50, ceilingPct: 25, ceilingMaxQuote: null,
+  positionCeilingPct: 100, tranche1Pct: 25, tranche2Pct: 25,
+};
+
+test('Module A: off by default with V2.0\'s values; each setting is read', () => {
+  assert.deepEqual({ ...load().moduleA }, MODULE_A_DEFAULTS);
+  const c = load({
+    A_SCORES: 'true', A_MIN_AGE_H: '12', A_FULL_AGE_DAYS: '3', A_TRIGGER_MIN_PCT: '25', A_SEVERE_PCT: '60', A_SEVERE_APPROVAL_MIN: '60',
+    A_CANDIDATE_MAX_H: '4', A_REENTRY_NEW_LOW_PCT: '15', A_REENTRY_COOLDOWN_H: '8', A_SCORE_PASS: '82', A_YOUNG_PASS: '90',
+    A_HEALTH_WAIT_MIN: '55', A_TIMEFRAME_WAIT_MIN: '70', A_FLOOR_MISS_WAIT: 'true', A_COST_FLOOR_K: '1.5', A_OWN_SELL_MAX_PCT: '5',
+    A_EXIT_SLICE_FLOW_PCT: '40', A_CEILING_PCT: '20', A_CEILING_MAX_QUOTE: '10', A_POSITION_CEILING_PCT: '50', A_TRANCHE1_PCT: '20',
+    A_TRANCHE2_PCT: '0',
+  }).moduleA;
+  assert.deepEqual({ ...c }, {
+    on: true, minAgeH: 12, fullAgeDays: 3, triggerMinPct: 25, severePct: 60, severeApprovalMin: 60, candidateMaxH: 4,
+    reentryNewLowPct: 15, reentryCooldownH: 8, scorePass: 82, youngPass: 90, healthWaitMin: 55, timeframeWaitMin: 70,
+    floorMissWait: true, costFloorK: 1.5, ownSellMaxPct: 5, exitSliceFlowPct: 40, ceilingPct: 20, ceilingMaxQuote: 10,
+    positionCeilingPct: 50, tranche1Pct: 20, tranche2Pct: 0,
+  });
+  assert.ok(Object.isFrozen(c));
+});
+
+test('Module A: each setting refuses a value out of its range', () => {
+  for (const [over, re] of [
+    [{ A_MIN_AGE_H: '1.5' }, /A_MIN_AGE_H: must be a whole number, got 1\.5/],
+    [{ A_FULL_AGE_DAYS: '8' }, /A_FULL_AGE_DAYS: must be between 1 and 7/],
+    [{ A_FULL_AGE_DAYS: '0' }, /A_FULL_AGE_DAYS: must be between 1 and 7/],
+    [{ A_TRIGGER_MIN_PCT: '0' }, /A_TRIGGER_MIN_PCT: must be above 0 and at most 100/],
+    [{ A_SEVERE_APPROVAL_MIN: '121' }, /A_SEVERE_APPROVAL_MIN: must be between 1 and 120/],
+    [{ A_CANDIDATE_MAX_H: '7' }, /A_CANDIDATE_MAX_H: must be above 0 and at most 6/],
+    [{ A_REENTRY_COOLDOWN_H: '0.5' }, /A_REENTRY_COOLDOWN_H: must be at least 1/],
+    [{ A_SCORE_PASS: '79' }, /A_SCORE_PASS: must be between 80 and 100/],
+    [{ A_YOUNG_PASS: '84' }, /A_YOUNG_PASS: must be between 85 and 100/],
+    [{ A_COST_FLOOR_K: '0.9' }, /A_COST_FLOOR_K: must be at least 1/],
+    [{ A_OWN_SELL_MAX_PCT: '26' }, /A_OWN_SELL_MAX_PCT: must be between 0 and 25/],
+    [{ A_EXIT_SLICE_FLOW_PCT: '51' }, /A_EXIT_SLICE_FLOW_PCT: must be above 0 and at most 50/],
+    [{ A_CEILING_PCT: '41' }, /A_CEILING_PCT: must be between 0 and 40/],
+    [{ A_CEILING_MAX_QUOTE: '0' }, /A_CEILING_MAX_QUOTE: must be above 0/],
+    [{ A_POSITION_CEILING_PCT: '101' }, /A_POSITION_CEILING_PCT: must be between 0 and 100/],
+    [{ A_TRANCHE1_PCT: '0' }, /A_TRANCHE1_PCT: must be above 0 and at most 25/],
+    [{ A_TRANCHE2_PCT: '26' }, /A_TRANCHE2_PCT: must be between 0 and 25/],
+  ]) throwsFor(over, re);
+});
+
+test('Module A: a severe fall is deeper than a trigger, the wait floors sit under the pass mark, A_MIN_AGE_H fits the young period, and the scores need a ceiling', () => {
+  throwsFor({ A_SEVERE_PCT: '30' }, /A_SEVERE_PCT: must be above A_TRIGGER_MIN_PCT \(30\), got 30/);
+  throwsFor({ A_HEALTH_WAIT_MIN: '80' }, /A_HEALTH_WAIT_MIN: must be under A_SCORE_PASS \(80\), got 80/);
+  throwsFor({ A_TIMEFRAME_WAIT_MIN: '90', A_SCORE_PASS: '90' }, /A_TIMEFRAME_WAIT_MIN: must be under A_SCORE_PASS \(90\), got 90/);
+  throwsFor({ A_FULL_AGE_DAYS: '1', A_MIN_AGE_H: '25' }, /A_MIN_AGE_H: must be at most A_FULL_AGE_DAYS x 24 \(24\), got 25/);
+  throwsFor({ A_SCORES: 'true' }, /A_CEILING_MAX_QUOTE: required when A_SCORES=true/);
+  assert.equal(load({ A_SCORES: 'true', A_CEILING_MAX_QUOTE: '10' }).moduleA.on, true);
+  assert.equal(load({ A_FULL_AGE_DAYS: '1', A_MIN_AGE_H: '24' }).moduleA.minAgeH, 24);
+  assert.equal(load({ A_CEILING_MAX_QUOTE: '10' }).moduleA.on, false, 'a ceiling alone turns nothing on');
+});

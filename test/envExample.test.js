@@ -130,3 +130,18 @@ test('the README names every Module B setting and the waits a mode gives (Module
   for (const name of MODULE_B_NAMES) assert.ok(mentioned(readme, name), `${name} is missing from the README`);
   for (const wait of ['buys_off', 'sells_off', 'missed_candles']) assert.ok(readme.includes(`\`${wait}\``), `the wait ${wait} is missing from the README`);
 });
+
+const MODULE_A_NAMES = [
+  'A_SCORES', 'A_MIN_AGE_H', 'A_FULL_AGE_DAYS', 'A_TRIGGER_MIN_PCT', 'A_SEVERE_PCT', 'A_SEVERE_APPROVAL_MIN', 'A_CANDIDATE_MAX_H',
+  'A_REENTRY_NEW_LOW_PCT', 'A_REENTRY_COOLDOWN_H', 'A_SCORE_PASS', 'A_YOUNG_PASS', 'A_HEALTH_WAIT_MIN', 'A_TIMEFRAME_WAIT_MIN',
+  'A_FLOOR_MISS_WAIT', 'A_COST_FLOOR_K', 'A_OWN_SELL_MAX_PCT', 'A_EXIT_SLICE_FLOW_PCT', 'A_CEILING_PCT', 'A_CEILING_MAX_QUOTE',
+  'A_POSITION_CEILING_PCT', 'A_TRANCHE1_PCT', 'A_TRANCHE2_PCT',
+];
+
+test('.env.example lists the Module A settings, the scores off and the ceiling blank, with a comment on each (Module A plan, Task 1)', () => {
+  assert.equal(MODULE_A_NAMES.length, 22);
+  assert.equal(example.A_SCORES, 'false');
+  assert.equal(example.A_CEILING_MAX_QUOTE, '');
+  const text = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
+  for (const name of MODULE_A_NAMES) assert.match(text, new RegExp(`^# .*\\n${name}=`, 'm'), `${name} has a comment line above it`);
+});
