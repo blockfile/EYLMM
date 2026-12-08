@@ -426,7 +426,38 @@ function closeRun(state, ctx) {
   return { state: end.state, events: [end.event] };
 }
 
+// ---- Sizing a dump or a recovery (Task 6) ----
+// HYPE is currency0 of every HYPE-quoted Montra pool (the zero address sorts first), so the pool price
+// P = sqrtPriceX96^2 / 2^192 is tokens per HYPE and the mid (HYPE per token) is 1/P. Inside one
+// liquidity range: tokens in move sqrt(P) by tokens / L; HYPE in moves 1/sqrt(P) by HYPE / L.
+
+const Q96 = 2n ** 96n;
+const SCALE = 10n ** 12n;
+const scaledSqrt = (ratio) => BigInt(Math.round(Math.sqrt(ratio) * 1e12));
+
+// Tokens to sell to take the mid from `mid` down to `targetMid`: L x (sqrtP_target - sqrtP_now). A sell's
+// fee comes out of the HYPE it gets, so all of it reaches the pool. → raw tokens.
+function tokensToSell({ sqrtPriceX96, liquidity, mid, targetMid }) {
+  if (!(targetMid > 0 && targetMid < mid)) throw new Error(`tokensToSell: the target mid must be above 0 and below the mid (${mid}), got ${targetMid}`);
+  const now = BigInt(sqrtPriceX96);
+  const next = (now * scaledSqrt(mid / targetMid)) / SCALE;
+  return (BigInt(liquidity) * (next - now)) / Q96;
+}
+
+// HYPE to pay to take the mid from `mid` up to `targetMid`: the pool side is L x (1/sqrtP_target -
+// 1/sqrtP_now), and a buy's fee (feePips, the pool's buy fee) comes off the HYPE paid in, so the payment
+// is the pool side / (1 - fee), rounded up. → raw HYPE.
+function hypeToBuy({ sqrtPriceX96, liquidity, mid, targetMid, feePips }) {
+  if (!(targetMid > mid)) throw new Error(`hypeToBuy: the target mid must be above the mid (${mid}), got ${targetMid}`);
+  if (!(Number.isInteger(feePips) && feePips >= 0 && feePips < 1000000)) throw new Error(`hypeToBuy: feePips must be a whole number from 0 to 999999, got ${feePips}`);
+  const now = BigInt(sqrtPriceX96);
+  const next = (now * scaledSqrt(mid / targetMid)) / SCALE;
+  const pool = (BigInt(liquidity) * Q96 * (now - next)) / (now * next);
+  const keep = 1000000n - BigInt(feePips);
+  return (pool * 1000000n + keep - 1n) / keep;
+}
+
 module.exports = {
   SETTINGS, LABELS, MINUTE, readSettings, simEnvOf, toWei, minuteCloses, rollingHigh,
-  isOutsideSwap, isOutsideBuy, quietSince, outsideVolume, drawRoundTrip, newState, decide, recordFill, nextEventAt, closeRun,
+  isOutsideSwap, isOutsideBuy, quietSince, outsideVolume, drawRoundTrip, newState, decide, recordFill, nextEventAt, closeRun, tokensToSell, hypeToBuy,
 };

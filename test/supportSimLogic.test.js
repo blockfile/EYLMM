@@ -684,3 +684,30 @@ test('the run\'s end closes an open episode \'run_end\', and nothing opens after
   assert.equal(L.nextEventAt(c.state, { swaps, settings: S }), null);
   assert.throws(() => L.recordFill(c.state, r.action, fill(700)), /^Error: recordFill: ladder episode E1 is not open$/);
 });
+
+// ---- Task 6: sizing a dump or a recovery ----
+
+const Q96 = 2n ** 96n;
+
+test('tokensToSell: L x (sqrtP_target - sqrtP_now), exact inside one range', () => {
+  // P = 1 token per HYPE (mid 1); a mid of 0.64 is sqrtP 1.25: a quarter of L in tokens.
+  assert.equal(L.tokensToSell({ sqrtPriceX96: Q96, liquidity: 10n ** 20n, mid: 1, targetMid: 0.64 }), 25000000000000000000n);
+  assert.throws(() => L.tokensToSell({ sqrtPriceX96: Q96, liquidity: 1n, mid: 1, targetMid: 1.2 }), /^Error: tokensToSell: the target mid must be above 0 and below the mid \(1\), got 1.2$/);
+});
+
+test('hypeToBuy: the pool side L x (1/sqrtP_target - 1/sqrtP_now), grossed up for the buy fee and rounded up', () => {
+  // A mid of 1.5625 is sqrtP 0.8: a quarter of L reaches the pool; at 3% the payment is that / 0.97.
+  assert.equal(L.hypeToBuy({ sqrtPriceX96: Q96, liquidity: 10n ** 20n, mid: 1, targetMid: 1.5625, feePips: 0 }), 25000000000000000000n);
+  assert.equal(L.hypeToBuy({ sqrtPriceX96: Q96, liquidity: 10n ** 20n, mid: 1, targetMid: 1.5625, feePips: 30000 }), 25773195876288659794n);
+  assert.throws(() => L.hypeToBuy({ sqrtPriceX96: Q96, liquidity: 1n, mid: 1, targetMid: 0.9, feePips: 0 }), /^Error: hypeToBuy: the target mid must be above the mid \(1\), got 0.9$/);
+  assert.throws(() => L.hypeToBuy({ sqrtPriceX96: Q96, liquidity: 1n, mid: 1, targetMid: 2, feePips: 1000000 }), /^Error: hypeToBuy: feePips must be a whole number from 0 to 999999, got 1000000$/);
+});
+
+test('sizing both ways: a sell from sqrtP 3 to 4 is L tokens, a buy back from 4 to 3 is L / 12 HYPE (fee 0), to 1e-11', () => {
+  const L0 = 123456789000000000000n;
+  const near = (x, want) => (x > want ? x - want : want - x) * 10n ** 11n <= want;
+  const tokens = L.tokensToSell({ sqrtPriceX96: 3n * Q96, liquidity: L0, mid: 1 / 9, targetMid: 1 / 16 });
+  assert.ok(near(tokens, L0), String(tokens));
+  const hype = L.hypeToBuy({ sqrtPriceX96: 4n * Q96, liquidity: L0, mid: 1 / 16, targetMid: 1 / 9, feePips: 0 });
+  assert.ok(near(hype, L0 / 12n), String(hype));
+});
