@@ -35,7 +35,7 @@ const SETTINGS = Object.freeze([
   ['SIM_LADDER_MAX_BUYS', 'ladderMaxBuys', 10, 'int'],
   ['SIM_LADDER_STOP_BELOW_PCT', 'ladderStopBelowPct', 0, 'num'],
   ['SIM_SEED', 'seed', 'support-sim', 'str'],
-]);
+].map((t) => Object.freeze(t)));
 const NAMES = new Set(SETTINGS.map(([name]) => name));
 
 // HYPE (a number, at most 6 decimals count) → wei.
@@ -53,7 +53,8 @@ function readSettings(env = {}) {
     const raw = env[name] === undefined || env[name] === null ? '' : String(env[name]).trim();
     if (raw === '') { s[key] = def; continue; }
     if (kind === 'str') { s[key] = raw; continue; }
-    const n = Number(raw);
+    // A plain decimal only: Number() would also take 0x10, 0b11, 1e1 and Infinity.
+    const n = /^-?\d+(\.\d+)?$/.test(raw) ? Number(raw) : NaN;
     if (!Number.isFinite(n)) throw new Error(`${name}: not a number: "${raw}"`);
     if (kind === 'int' && !Number.isInteger(n)) throw new Error(`${name}: must be a whole number, got ${raw}`);
     s[key] = n;

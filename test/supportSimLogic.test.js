@@ -3,6 +3,7 @@
 // No fork, no socket, no file: these tests feed the functions made-up swaps and times.
 const path = require('node:path');
 const fs = require('node:fs');
+const os = require('node:os');
 const { spawnSync } = require('node:child_process');
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -21,6 +22,10 @@ const DEFAULTS = {
 test('settings: the owner\'s numbers are the defaults, every one can be set, and the result is frozen', () => {
   assert.deepEqual({ ...L.readSettings({}) }, DEFAULTS);
   assert.ok(Object.isFrozen(L.readSettings({})));
+  // The table is frozen two levels deep: a tuple cannot be changed, so no default can be.
+  assert.ok(Object.isFrozen(L.SETTINGS) && L.SETTINGS.every((t) => Object.isFrozen(t)));
+  assert.throws(() => { L.SETTINGS[0][2] = 99; }, TypeError);
+  assert.equal(L.readSettings({}).quietMin, 10);
   const s = L.readSettings({
     SIM_QUIET_MIN: '12', SIM_LOW_VOLUME_WINDOW_MIN: '20', SIM_LOW_VOLUME_HYPE: '0.4', SIM_LOW_VOLUME_GAP_MIN: '3', SIM_QUIET_EVERY_MIN: '6',
     SIM_QUIET_BUY_MIN_HYPE: '0.06', SIM_QUIET_BUY_MAX_HYPE: '0.3', SIM_QUIET_HOLD_MIN_SEC: '30', SIM_QUIET_HOLD_MAX_SEC: '90', SIM_OUTSIDE_MIN_HYPE: '0.02',
@@ -50,6 +55,11 @@ test('settings: a value out of its range, or an unknown SIM_ name, stops the run
   for (const [env, re] of [
     [{ SIM_QUIET_MINS: '10' }, /^Error: SIM_QUIET_MINS: not a support sim setting$/],
     [{ SIM_QUIET_MIN: 'ten' }, /^Error: SIM_QUIET_MIN: not a number: "ten"$/],
+    // Only a plain decimal is a number here: hex, binary, exponent and Infinity are refused.
+    [{ SIM_QUIET_MIN: '0x10' }, /^Error: SIM_QUIET_MIN: not a number: "0x10"$/],
+    [{ SIM_QUIET_MIN: '0b11' }, /^Error: SIM_QUIET_MIN: not a number: "0b11"$/],
+    [{ SIM_QUIET_MIN: '1e1' }, /^Error: SIM_QUIET_MIN: not a number: "1e1"$/],
+    [{ SIM_QUIET_MIN: 'Infinity' }, /^Error: SIM_QUIET_MIN: not a number: "Infinity"$/],
     [{ SIM_QUIET_MIN: '0' }, /^Error: SIM_QUIET_MIN: must be above 0, got 0$/],
     [{ SIM_LOW_VOLUME_WINDOW_MIN: '0' }, /^Error: SIM_LOW_VOLUME_WINDOW_MIN: must be above 0, got 0$/],
     [{ SIM_LOW_VOLUME_HYPE: '0' }, /^Error: SIM_LOW_VOLUME_HYPE: must be above 0, got 0$/],
@@ -64,6 +74,8 @@ test('settings: a value out of its range, or an unknown SIM_ name, stops the run
     [{ SIM_QUIET_HOLD_MAX_SEC: '59' }, /^Error: SIM_QUIET_HOLD_MAX_SEC: must be at least SIM_QUIET_HOLD_MIN_SEC \(60\), got 59$/],
     [{ SIM_OUTSIDE_MIN_HYPE: '-0.1' }, /^Error: SIM_OUTSIDE_MIN_HYPE: must be 0 or more, got -0.1$/],
     [{ SIM_DUMP_WINDOW_H: '0' }, /^Error: SIM_DUMP_WINDOW_H: must be above 0, got 0$/],
+    [{ SIM_QUIET_HOLD_MAX_SEC: '90.5' }, /^Error: SIM_QUIET_HOLD_MAX_SEC: must be a whole number, got 90.5$/],
+    [{ SIM_DUMP_TRIGGER_PCT: '0' }, /^Error: SIM_DUMP_TRIGGER_PCT: must be above 0 and below 100, got 0$/],
     [{ SIM_DUMP_TRIGGER_PCT: '100' }, /^Error: SIM_DUMP_TRIGGER_PCT: must be above 0 and below 100, got 100$/],
     [{ SIM_LADDER_FIRST_HYPE: '0' }, /^Error: SIM_LADDER_FIRST_HYPE: must be at least 0.000001, got 0$/],
     [{ SIM_LADDER_STEP_HYPE: '0' }, /^Error: SIM_LADDER_STEP_HYPE: must be at least 0.000001, got 0$/],
@@ -71,6 +83,8 @@ test('settings: a value out of its range, or an unknown SIM_ name, stops the run
     [{ SIM_LADDER_MAX_HYPE: '0.05' }, /^Error: SIM_LADDER_MAX_HYPE: must be at least SIM_LADDER_FIRST_HYPE \(0.1\), got 0.05$/],
     [{ SIM_LADDER_MAX_BUYS: '0' }, /^Error: SIM_LADDER_MAX_BUYS: must be at least 1, got 0$/],
     [{ SIM_LADDER_MAX_BUYS: '2.5' }, /^Error: SIM_LADDER_MAX_BUYS: must be a whole number, got 2.5$/],
+    [{ SIM_LADDER_STOP_BELOW_PCT: '35' }, /^Error: SIM_LADDER_STOP_BELOW_PCT: must be 0 \(off\), or above SIM_DUMP_TRIGGER_PCT \(35\) and below 100, got 35$/],
+    [{ SIM_LADDER_STOP_BELOW_PCT: '100' }, /^Error: SIM_LADDER_STOP_BELOW_PCT: must be 0 \(off\), or above SIM_DUMP_TRIGGER_PCT \(35\) and below 100, got 100$/],
     [{ SIM_LADDER_STOP_BELOW_PCT: '30' }, /^Error: SIM_LADDER_STOP_BELOW_PCT: must be 0 \(off\), or above SIM_DUMP_TRIGGER_PCT \(35\) and below 100, got 30$/],
   ]) assert.throws(() => L.readSettings(env), (err) => re.test(`Error: ${err.message}`), JSON.stringify(env));
 });
@@ -92,11 +106,62 @@ test('settings: toWei counts HYPE to the micro-HYPE', () => {
 const PURE = ['scripts/fork-sim/supportLogic.js'];
 const ALLOWED = ['scripts/fork-sim/config.js', 'src/learn/random.js'];
 
-test('the support sim\'s pure modules load nothing but each other, config.js, src/learn/random.js and packages', () => {
-  const script = `for (const m of ${JSON.stringify(PURE.map((p) => `./${p}`))}) require(m); console.log(JSON.stringify(Object.keys(require.cache)))`;
-  const r = spawnSync(process.execPath, ['-e', script], { cwd: ROOT, encoding: 'utf8' });
+// What a pure module may require of Node itself. A network-capable built-in (http, https, http2, net,
+// tls, dgram, dns, child_process, worker_threads, cluster, inspector) never belongs on this list: it
+// would let a pure module open a socket or a process, and loopback (anvil) passes noNetwork.js.
+// config.js needs fs/os/path, src/learn/random.js crypto, the key writer and sha256 fs/path/crypto.
+// Only requires made by project files count: ethers loads http/https for its providers inside
+// node_modules, and loading is not opening; the source scan below keeps the pure modules from calling them.
+const ALLOWED_BUILTINS = ['fs', 'os', 'path', 'crypto'];
+
+// Loads files in a child process; → { loaded: project-relative paths in require.cache, builtins: ids
+// (node: prefix and subpath stripped) that project files required }.
+function loadIn(files) {
+  const script = `
+    const Module = require('node:module');
+    const builtins = new Set();
+    const orig = Module.prototype.require;
+    Module.prototype.require = function (id) {
+      if (!/(^|[\\\\/])node_modules[\\\\/]/.test(this.filename || '') && Module.isBuiltin(id)) builtins.add(String(id).replace(/^node:/, '').split('/')[0]);
+      return orig.apply(this, arguments);
+    };
+    for (const m of ${JSON.stringify(files)}) require(m);
+    console.log(JSON.stringify({ cache: Object.keys(require.cache), builtins: [...builtins] }));`;
+  const r = spawnSync(process.execPath, ['-e', script], { cwd: ROOT, encoding: 'utf8', timeout: 30000 });
+  assert.equal(r.signal, null, 'the child was not killed (a handle left open at load would hang it)');
   assert.equal(r.status, 0, r.stderr);
-  const loaded = JSON.parse(r.stdout).map((p) => path.relative(ROOT, p).split(path.sep).join('/'));
+  const out = JSON.parse(r.stdout);
+  return { loaded: out.cache.map((p) => path.relative(ROOT, p).split(path.sep).join('/')), builtins: out.builtins };
+}
+
+// The network entry points a pure module's code (comments removed) must never name.
+const NETWORK = /\b(fetch|WebSocket|XMLHttpRequest|EventSource|createRequire)\b|Provider\b|FetchRequest|process\.binding|\bimport\s*\(/;
+const stripComments = (src) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"`])\/\/.*$/gm, '$1');
+
+test('the support sim\'s pure modules load nothing but each other, config.js, src/learn/random.js and packages, open no network, and hold no handle', () => {
+  const { loaded, builtins } = loadIn(PURE.map((p) => `./${p}`));
   for (const p of PURE) assert.ok(loaded.includes(p), `${p} was loaded`);
   assert.deepEqual(loaded.filter((p) => !/(^|\/)node_modules\//.test(p) && !PURE.includes(p) && !ALLOWED.includes(p)), []);
+  // Built-ins never enter require.cache, so they are watched at require time.
+  assert.deepEqual(builtins.filter((b) => !ALLOWED_BUILTINS.includes(b)), [], 'a pure module (or config.js, random.js) required a built-in off the list');
+  // The source holds no call that reaches a network.
+  for (const p of PURE) {
+    const hit = NETWORK.exec(stripComments(fs.readFileSync(path.join(ROOT, p), 'utf8')));
+    assert.equal(hit, null, `${p} names a network entry point: ${hit && hit[0]}`);
+  }
+  // The checks bite: probes in a temporary directory (never the repo).
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'purity-probe-'));
+  try {
+    const probe = (name, text) => { const f = path.join(tmp, name); fs.writeFileSync(f, text); return f; };
+    for (const [name, text] of [
+      ['fetch.js', "module.exports = () => fetch('http://127.0.0.1:8545');\n"],
+      ['provider.js', "const { JsonRpcProvider } = require('ethers');\nmodule.exports = () => new JsonRpcProvider('http://127.0.0.1:8545');\n"],
+      ['dyn.js', "module.exports = () => import('node:http');\n"],
+      ['binding.js', "module.exports = () => process.binding('tcp_wrap');\n"],
+    ]) assert.ok(NETWORK.test(stripComments(text)), `${name} is flagged`);
+    assert.ok(!NETWORK.test(stripComments("// fetch(url) in a comment\n/* new JsonRpcProvider() */\nconst a = 1; // createRequire\n")), 'comments are not flagged');
+    const http = probe('http.js', "require('node:http'); require('fs/promises'); module.exports = 1;\n");
+    assert.deepEqual(loadIn([http]).builtins.sort(), ['fs', 'http']);
+    assert.deepEqual(loadIn([http]).builtins.filter((b) => !ALLOWED_BUILTINS.includes(b)), ['http']);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
