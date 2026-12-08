@@ -117,20 +117,59 @@ test('bounded reads: the first minute reads the stored swaps once; later minutes
   assert.deepEqual(got.map((r) => r.trigger.high), [0.001, 0.002, 0.002]);
 });
 
-test('the job yields after each of the five passes; passes that outrun the budget record the minute as unknown (timeout) (hard line)', async () => {
+test('the job yields once the swaps are merged and after each of the five passes; turns that outrun the budget record the minute as unknown (timeout) (hard line)', async () => {
   await insertSwaps(db, [swapAt(T0 - 3590, 0.001)]);
   const mono = { ms: 0 };
   let turns = 0;
   const counting = await stepper({ monotonic: () => mono.ms, yieldNow: async () => { turns += 1; await new Promise((r) => setImmediate(r)); } });
   await counting.at(T0);
-  assert.deepEqual([turns, (await rows()).map((r) => r.outcome)], [5, ['scored']]);
+  assert.deepEqual([turns, (await rows()).map((r) => r.outcome)], [6, ['scored']], 'one turn before the first pass (final review F2), one after each');
   await clearDatabase(db);
   await insertSwaps(db, [swapAt(T0 - 3590, 0.001)]);
   turns = 0;
   const jumping = await stepper({ monotonic: () => mono.ms, yieldNow: async () => { turns += 1; mono.ms += 30_000; } });
   await jumping.at(T0);
-  assert.deepEqual([turns, (await rows()).map((r) => [r.outcome, r.reason, r.health])], [1, [['unknown', 'timeout', null]]], '30 s after the first pass: over the 20 s budget');
+  assert.deepEqual([turns, (await rows()).map((r) => [r.outcome, r.reason, r.health])], [1, [['unknown', 'timeout', null]]], '30 s at the first turn, before any pass: over the 20 s budget');
   assert.deepEqual(messages(jumping.log), [['warn', `module A: minute ${M0} unknown (timeout)`]]);
+});
+
+// Final review F2: swaps whose price counts its reads. The closes pass (pass 1) reads every price;
+// the swaps read, the merge with the tape and the flags read none. `onRead` runs as the stored swaps
+// are read.
+const watched = (x, priced) => {
+  const { priceAfter, ...rest } = x;
+  return Object.defineProperty(rest, 'priceAfter', { enumerable: true, get() { priced.n += 1; return priceAfter; } });
+};
+const watchedSwaps = (priced, onRead = () => {}) => dbOverriding(db, 'swaps', 'find', (call, args) => {
+  const cursor = call(...args);
+  const toArray = cursor.toArray.bind(cursor);
+  cursor.toArray = async () => { const got = await toArray(); onRead(); return got.map((x) => watched(x, priced)); };
+  return cursor;
+});
+
+test('the tick gets a turn between the swaps and the first pass: whether they were read or merged from the tape, no price has been read when the job first yields (hard line)', async () => {
+  await insertSwaps(db, [swapAt(T0 - 3590, 0.001)]);
+  const priced = { n: 0 };
+  let seen = [];
+  const { at } = await stepper({ dbh: watchedSwaps(priced), yieldNow: async () => { seen.push(priced.n); await new Promise((r) => setImmediate(r)); } });
+  await at(T0);
+  assert.deepEqual([seen.length, seen[0], seen[1] > 0], [6, 0, true], 'read from the database: a turn, then the closes pass');
+  [priced.n, seen] = [0, []];
+  await at(T0 + 60, { swaps: [watched(swapAt(T0 + 30, 0.002), priced)] });
+  assert.deepEqual([seen.length, seen[0], seen[1] > 0], [6, 0, true], 'merged from the tape: a turn, then the closes pass');
+  assert.deepEqual((await rows()).map((r) => r.outcome), ['scored', 'scored']);
+});
+
+test('a computation over its budget once the swaps are read runs no pass: unknown (timeout) (hard line)', async () => {
+  await insertSwaps(db, [swapAt(T0 - 3590, 0.001)]);
+  const mono = { ms: 0 };
+  const priced = { n: 0 };
+  let turns = 0;
+  const { at, log } = await stepper({ dbh: watchedSwaps(priced, () => { mono.ms += 21_000; }), monotonic: () => mono.ms, yieldNow: async () => { turns += 1; } });
+  await at(T0);
+  assert.deepEqual((await rows()).map((r) => [r.outcome, r.reason, r.health]), [['unknown', 'timeout', null]], 'the read is 21 s old: fresh, but the 20 s budget is spent');
+  assert.deepEqual([turns, priced.n], [1, 0], 'one turn, and the closes pass never ran');
+  assert.deepEqual(messages(log), [['warn', `module A: minute ${M0} unknown (timeout)`]]);
 });
 
 test('the evaluation time is taken after the reads: swaps that take 31 s to read leave the read stale, no_score (V2.0 7.5)', async () => {

@@ -14,8 +14,8 @@ const { assessSteps, unscored, gateOf, restore, CLOSE_MINUTES, STALE_MS } = requ
 // closed chain minute, the tick starts a job and never waits for it (hard line). One job at a time,
 // and its slot stays busy until its computation and its record have both settled: a minute that
 // closes meanwhile is skipped, logged once. The computation is five passes (assessSteps), and the
-// job hands the event loop back after each, so the tick waits at most one pass; its reads and its
-// passes have `budgetMs`, its record `recordBudgetMs`. It reads the stored swaps once (7 days),
+// job hands the event loop back once the swaps are read and merged and after each pass, so the tick
+// waits at most one pass; its reads and its passes have `budgetMs`, its record `recordBudgetMs`. It reads the stored swaps once (7 days),
 // then extends them from each tick's tape, and makes no RPC call. It sends nothing, writes no
 // decision and changes no state but state.moduleA. With A_SCORES off it does nothing.
 
@@ -119,9 +119,10 @@ function createModuleAStep({
     return c;
   }
 
-  // The minute's computation. `clock()` is the evaluation time: the kick's now() plus the job's age,
-  // taken after the reads (a read that aged past STALE_MS meanwhile is stale). Between passes it
-  // yields, then stops when the job is over budget or has been timed out.
+  // The minute's computation. The evaluation time is `clock()`, the kick's now() plus the job's age,
+  // taken after the reads: a read that aged past STALE_MS meanwhile is stale, no_score. Then it
+  // yields, after the swaps are read and merged and between passes, and stops when the job is over
+  // budget or has been timed out: no pass runs in the turn of the merge, or after the budget.
   async function compute(input, clock, overdue) {
     const { M, m, mode, state } = input;
     const read = m ? m.read : null;
@@ -131,9 +132,14 @@ function createModuleAStep({
     if (early) return unscored({ M, nowMs: clock(), mode, outcome: 'no_score', reason: early, stored, coveredFrom, settings: s }); // no swap is read
     if (coveredFrom === null) coveredFrom = await coverageStart(read, input.poolInfo);
     const { swaps, prevPrice } = await swapsFor(read, m.tape, M);
+    const nowMs = clock();
+    const gate = gateOf({ nowMs, readAt, read, tapeComplete });
+    if (gate) return unscored({ M, nowMs, mode, outcome: 'no_score', reason: gate, stored, coveredFrom, settings: s }); // no pass runs
+    await yieldNow(); // the tick runs between the merge and the first pass (hard line)
+    if (overdue()) throw timeout();
     const limit = runtimeLimitsOf(state).maxImpactBps;
     const it = assessSteps({
-      M, nowMs: clock(), read, readAt, tapeComplete, probe: m.probe, capitalQuote: m.val ? m.val.capitalQuote : null, removable: removableOf(read), swaps, prevPrice,
+      M, nowMs, read, readAt, tapeComplete, probe: m.probe, capitalQuote: m.val ? m.val.capitalQuote : null, removable: removableOf(read), swaps, prevPrice,
       coveredFrom, flags: flagsOf(state, input.nowMs, m), mode, stored, config, ourAddress: tradingAddress, excluded,
       maxImpactBps: known(limit) ? limit : config.limits.maxImpactBps,
     });

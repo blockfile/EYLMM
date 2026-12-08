@@ -261,7 +261,7 @@ Off by default, and watch-only. With `A_SCORES=true` the agent scores each close
 - **When it runs.**
   - Once per closed chain minute, on its own. The tick starts it last and never waits for it.
   - It makes no RPC call. It reads the stored swaps and the pool read the tick already made.
-  - The work is five short passes, and the job hands the event loop back after each one, so a tick waits at most one pass (about 30 ms on 200,000 swaps).
+  - The work is five short passes, and the job hands the event loop back once the swaps are read and merged and after each pass, so a tick waits at most one pass (about 30 ms on 200,000 swaps). A minute over its time budget runs no further pass.
   - One minute runs at a time, with at most 20 seconds to compute and 20 to record. A minute that closes while one is still in flight, its record included, is skipped, with one log line.
   - A minute that fails, runs out of time or has more than 300,000 stored swaps to read is recorded as `unknown`, with the reason `error`, `timeout` or `too_many_swaps` and a log line. The tick goes on as before.
   - The minute is the one before the pool read's block while that block is at most 30 seconds behind the clock. With no fresh read for more than 30 seconds (none, or a node stuck on an old head), each minute of the clock is still recorded, as `no_score` (`stale_read`), so an episode's clocks keep running.
