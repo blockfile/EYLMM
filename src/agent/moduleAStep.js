@@ -15,9 +15,10 @@ const { assessSteps, unscored, gateOf, restore, CLOSE_MINUTES, STALE_MS } = requ
 // and its slot stays busy until its computation and its record have both settled: a minute that
 // closes meanwhile is skipped, logged once. The computation is five passes (assessSteps), and the
 // job hands the event loop back once the swaps are read and merged and after each pass, so the tick
-// waits at most one pass; its reads and its passes have `budgetMs`, its record `recordBudgetMs`. It reads the stored swaps once (7 days),
-// then extends them from each tick's tape, and makes no RPC call. It sends nothing, writes no
-// decision and changes no state but state.moduleA. With A_SCORES off it does nothing.
+// waits at most one pass; its reads and its passes have `budgetMs`, its record `recordBudgetMs`. It
+// reads the stored swaps once (7 days), then extends them from each tick's tape, and makes no RPC
+// call. It sends nothing, writes no decision and changes no state but state.moduleA. With A_SCORES
+// off it does nothing.
 
 const DAY_SEC = 86400; // the tape holds the last day of swaps (marketStep.js)
 const SETTLE_SLACK_MS = 5000; // settled() waits the two budgets and this
