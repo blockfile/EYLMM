@@ -6,7 +6,7 @@
 
 **Architecture:**
 - A pure core, run by `npm test` with no fork:
-  - `supportLogic.js`: the settings, the rolling 24 h high, quiet detection, round-trip scheduling, the ladder state machine, and the sizing of a dump or a recovery.
+  - `supportLogic.js`: the settings, the rolling 24 h high, behaviour 1's switch (it activates on a quiet pool or a low-volume chart and stops at the first outside swap), round-trip scheduling, the ladder state machine, and the sizing of a dump or a recovery.
   - `supportScenario.js`, `scenario.support.json` and `scenario.support.window.json`: the scenario format, the default scenario, and a scenario that shows the 24 h high rolling off.
   - `supportKey.js`: the answer key's records and files, and its check against the chain's swaps.
   - `supportRun.js`: the run loop on chain time, against a `chain` it is handed. The tests hand it an in-memory pool (`test/helpers/fakeSupportChain.js`).
@@ -34,17 +34,37 @@
 > - A real end-to-end check on a local fork is a separate manual step (a script the build's verifier runs once, alone: fork.js --detach, accounts, launch, the sim scenario, read back the key, fork.js --stop, procs.js exit 0), never part of npm test.
 > - The plan's deferred section records: the mainnet Module A dump ladder (with the owner's averaging-down decision) is separate work under Module A's own plan; this sim's quiet_round_trip behaviour must never be ported to ELYMM's live code.
 
-**The owner's behaviour (verbatim):**
+**The owner's behaviour as first given (verbatim). BEHAVIOUR 1's start and stop rule is replaced by the owner's change below; BEHAVIOUR 2 stands:**
 
 > BEHAVIOUR 1, pattern label "quiet_round_trip": when the pool has had no OUTSIDE buy (a swap by a wallet that is not a sim bot wallet, of at least a small minimum size) for SIM_QUIET_MIN (default 10) minutes of chain time, the bot buys a small amount (default random 0.05-0.2 HYPE) and, after a hold (default random 1-3 min), sells the tokens that buy got; it repeats every SIM_QUIET_EVERY_MIN (default 5) while the pool stays quiet; the first outside buy stops it (the quiet clock restarts). While a ladder episode (behaviour 2) is open, no quiet round trips run (a sell would undercut the support). Settings names may be refined by the planner but every number is a setting with that default.
 >
 > BEHAVIOUR 2, pattern label "dump_support_ladder": H24 = the highest 1-minute close (the pool price after the minute's last swap; a minute with no swap carries the close forward) in the last 24 h of chain time, rolling. An episode opens when the current price is at least SIM_DUMP_TRIGGER_PCT (default 35) below H24. First buy: small (default 0.1 HYPE). After each ladder buy, if no outside buy (at least the minimum size) follows within SIM_FOLLOW_WAIT_MIN (default 5) minutes, the bot buys again, small (default 0.1 HYPE, a setting), "little by little". The episode ends when: an outside buyer follows (end reason "followed"); or the ladder budget SIM_LADDER_MAX_HYPE (default 2) is spent; or SIM_LADDER_MAX_BUYS (default 10) buys are made; or the price recovers above the trigger level (H24 x (1 - trigger)); or an optional deepest-drop stop SIM_LADDER_STOP_BELOW_PCT (default off) is hit. One episode at a time; a new episode needs the price to have recovered above the trigger level first. No sells in the ladder.
+
+**Behaviour 1 as the owner changed it (2026-12-08, about 11:00 UTC, in Tagalog). It replaces BEHAVIOUR 1's start and stop rule above ("no outside BUY for SIM_QUIET_MIN; the first outside buy stops it"). Behaviour 2 does not change.**
+
+> "buy and sell naman na kapag nadetect nya na walang movement or matagal na yung last transaction magsisimula sya mag buy and sell pero pag nagkaroon na ng volume mag aautomatic stop yung bot aantayin nya naman madetect na low volume chart bago mag activate ulit"
+
+In English: when it detects no movement, or that the last transaction was long ago, it starts buying and selling. When volume comes, it stops on its own. Then it waits until it detects a low-volume chart before it activates again. He wants this exact behaviour. The rule, as this plan builds it (every number a setting):
+
+1. An outside swap, for behaviour 1, is any swap, a buy or a sell, by a wallet that is not a sim bot wallet, of at least `SIM_OUTSIDE_MIN_HYPE` (0.015 HYPE) on the pool side. The ladder's `followed` still needs an outside buy.
+2. Behaviour 1 has two states: STOPPED (the state at the run's start) and ACTIVE.
+3. STOPPED to ACTIVE ("activate") when either holds:
+   - quiet: the last outside swap is at least `SIM_QUIET_MIN` (10) minutes old. The quiet clock starts at the last outside swap, even one from before the sim's start (the launch's first buy is one). With no outside swap yet, it starts at the sim's start, as the plan had it. Nothing happens before the sim's start, so an old enough swap activates the bot at that start.
+   - low volume: the outside volume (pool-side HYPE, buys and sells) of the last `SIM_LOW_VOLUME_WINDOW_MIN` (30) minutes is under `SIM_LOW_VOLUME_HYPE` (0.5), and the last outside swap is at least `SIM_LOW_VOLUME_GAP_MIN` (5) minutes old. Without the gap, the small trade that stopped the bot would restart it at once.
+   When both hold, the recorded reason is `quiet`.
+4. While ACTIVE: quiet round trips as before (buy a drawn size, hold a drawn time, sell exactly what the buy got). The first starts when the bot activates; the next one `SIM_QUIET_EVERY_MIN` (5) minutes after the previous one started, while still ACTIVE.
+5. ACTIVE to STOPPED ("auto stop") at the first outside swap, a buy or a sell. A round trip whose buy already filled still sells at its hold's end: the bot never keeps the tokens. No new round trip starts while STOPPED. Then rule 3 decides when it activates again.
+6. While a ladder episode is open, no round trip starts. The switch still activates and stops underneath, and a sell due during the episode still waits for its end (`deferredBy`).
+7. The key records every activation (`quiet_activate`) and every stop (`quiet_stop`) as its own event, and each round trip's records carry the id of the activation it belongs to.
 
 **Settings and defaults (every number is a setting):**
 
 | Setting | Key in `readSettings` | Default | Kind |
 | --- | --- | --- | --- |
 | `SIM_QUIET_MIN` | `quietMin` | 10 | number, above 0 |
+| `SIM_LOW_VOLUME_WINDOW_MIN` | `lowVolumeWindowMin` | 30 | number, above 0 |
+| `SIM_LOW_VOLUME_HYPE` | `lowVolumeHype` | 0.5 | number, above 0 (pool-side HYPE) |
+| `SIM_LOW_VOLUME_GAP_MIN` | `lowVolumeGapMin` | 5 | number, 0 or more and under `SIM_QUIET_MIN` |
 | `SIM_QUIET_EVERY_MIN` | `quietEveryMin` | 5 | number, above 0 |
 | `SIM_QUIET_BUY_MIN_HYPE` | `quietBuyMinHype` | 0.05 | number, at least 0.000001 |
 | `SIM_QUIET_BUY_MAX_HYPE` | `quietBuyMaxHype` | 0.2 | number, at least the min |
@@ -76,14 +96,14 @@
 
 ## Spec points this plan decides
 
-1. **Outside buy.** A buy by any wallet that is not a sim bot wallet, of at least `SIM_OUTSIDE_MIN_HYPE` of pool-side HYPE (the Swap event's HYPE, after the fee). The owner and fee wallets count: that is the task's rule. ELYMM leaves them out, the sim does not.
+1. **Outside swap, outside buy.** An outside swap is a buy or a sell by any wallet that is not a sim bot wallet, of at least `SIM_OUTSIDE_MIN_HYPE` of pool-side HYPE (the Swap event's HYPE, after the fee). An outside buy is an outside swap that buys. The owner and fee wallets count: that is the task's rule. ELYMM leaves them out, the sim does not. Behaviour 1 (the quiet clock, the volume, the stop) counts outside swaps; the ladder's `followed` counts outside buys only.
 2. **The current price and H24.** The current price is the live mid at the head block (ELYMM's `readPool` `mid`, HYPE per token). H24 counts the price after every swap, the bot's own included. The window is the last `SIM_DUMP_WINDOW_H` x 60 one-minute closes (1440 at 24 h), the minute the head is in included with its close so far: a minute's close counts until `SIM_DUMP_WINDOW_H` hours after the minute began. Every decision's view names the swap whose close made H24 (`h24Tx`).
 3. **End precedence:** `followed` > `recovered` > `stop_below` > `max_buys` > `budget`. The caps end the episode at once, on the decision right after the ladder buy that reaches them: the task says the episode ends when `SIM_LADDER_MAX_BUYS` buys are made, or when the budget is spent. No wait follows the last buy.
 4. **Budget.** The ladder never spends past `SIM_LADDER_MAX_HYPE`. The budget is spent when the next full buy would pass it: the episode ends `budget` right after the buy that left too little. There is no cut-down last buy.
 5. **Re-arm.** After an end the ladder is armed if the price is then above the trigger level. Otherwise it re-arms the next time the price is above the level. So a `recovered` end re-arms at once.
 6. **The deepest-drop stop.** With `SIM_LADDER_STOP_BELOW_PCT` on, the ladder never buys at or past it. An open episode that falls that far ends `stop_below`. A price already that far below H24 opens no episode, and the ladder stays armed: a bounce back into the band (at least the trigger, less than the stop) opens one. The owner's band is 35-50%.
-7. **A round trip in flight.** A round trip already holding when an outside buy lands still sells at its time. A sell that falls due while an episode is open waits. `deferredBy` in the key names the episode, and the sell goes right after the episode ends.
-8. **Bounds.** Round trips repeat while the pool is quiet, and the scenario bounds the quiet spans (`quietMin`). At the run's end `closeRun` ends an open episode as `run_end`. Nothing new starts, and an open round trip still sells.
+7. **A round trip in flight.** A round trip already holding when the bot stops still sells at its time; its sell's trigger says so (`afterStop`). A sell that falls due while an episode is open waits. `deferredBy` in the key names the episode, and the sell goes right after the episode ends.
+8. **Bounds.** Round trips repeat while the bot is active, and outside swaps stop it. At the run's end `closeRun` ends an open episode as `run_end`. Nothing new starts (no activation, no round trip), and an open round trip still sells. An activation still open at the end has no stop record: the run ended, not the activation.
 9. **Both cap ends in one run, little by little.** With the defaults, 10 x 0.1 = 1.0 HYPE stays under 2, so `max_buys` always comes first. The default scenario's `set` phase lowers `SIM_LADDER_MAX_HYPE` to 0.5 before the third dump, and the step stays 0.1, so E3 ends `budget` after five 0.1 HYPE buys. No scenario step makes the ladder buy more than the owner's small amounts.
 10. **A fresh pool.** The sim refuses a pool that has any swap but the launch's first buy, which is labelled `organic` / `launch`. Then the key holds every swap in the run's blocks, and H24 starts clean.
 11. **A dump starts in a later chain minute than the last swap.** Otherwise the pump's top close has not closed yet: a pump and a dump in one minute leave no high.
@@ -92,16 +112,24 @@
 14. **The bot wallet** is `out/wallets.json`'s `bot`, which is also ELYMM's sim key on the fork (hence 13). There is one bot wallet. The key's `bots` is a list, so more can be added later.
 15. **Price per swap** is `readPool` at the swap's block. The sim sends one transaction at a time, so each block holds at most one swap. The price before is `readPool` at the head just before the send.
 16. **Anti-snipe.** The bot never buys while `buyFee > totalFee`. The default scenario starts with `waitFor: "window-end"`, and the sim's `startAt` is the window's end.
-17. **Settings precedence:** the defaults, then the environment's `SIM_*`, then the scenario's `settings`, then each `set` phase. An unknown `SIM_*` name stops the sim, and so does a `set` while an episode is open.
-18. **What a run must show.** The key's integrity checks run on every run. The coverage checks (labels, end reasons, the number of episodes) run only when the scenario names them in `expect`, so a scenario of organic trades only (false-alarm data) checks out too.
+17. **Settings precedence:** the defaults, then the environment's `SIM_*`, then the scenario's `settings`, then each `set` phase. An unknown `SIM_*` name stops the sim, and so does a `set` while an episode is open. A `set` may not change `SIM_OUTSIDE_MIN_HYPE` (the scenario check refuses it): what counts as an outside swap stays one thing for the whole run, so a stop, an activation's values and the key's `outsideSwap` flags all read it the same way.
+18. **What a run must show.** The key's integrity checks run on every run. The coverage checks (labels, end reasons, the number of episodes, activation reasons, stop sides, a stop during a hold) run only when the scenario names them in `expect`, so a scenario of organic trades only (false-alarm data) checks out too.
 19. **Repeats.** On the in-memory pool a run repeats exactly. On a fork the pattern order, the sizes, the holds and the settings repeat; addresses, hashes, blocks and timestamps do not. The summary records the scenario itself, its sha256 and the `SIM_*` environment, and each run's key is also kept in `out/support-runs/`.
+20. **Behaviour 1's switch, in code.** The state's `active` is null (STOPPED) or `{ id, at, block, reason, lastRoundTripAt }` (ACTIVE, `A1`, `A2`, ...). Each decision first runs the switch, then the ladder, then the round trips:
+    - Stop: while ACTIVE, the first outside swap in a block after the activation's block stops it.
+    - Activate: while STOPPED (and not closing), at the head's time `now`. The quiet clock is `since` = the last outside swap's time, even when that is before the sim's start; with no outside swap yet, the sim's start. `quiet` when `now - since` is at least `SIM_QUIET_MIN`. Otherwise `low_volume` when `now - since` is at least `SIM_LOW_VOLUME_GAP_MIN` and the outside volume is under `SIM_LOW_VOLUME_HYPE`. The outside volume at `now` is the pool-side HYPE of the outside swaps with `now - SIM_LOW_VOLUME_WINDOW_MIN x 60 < time <= now`: a swap leaves the window that long after it, to the second.
+    - `nextEventAt` includes the first time an activation can hold. With no new swap the volume only falls, as swaps leave the window, so that time is the quiet time, the gap's end, or the first time a swap's leaving takes the volume under the bar, whichever comes first, and never before the sim's start. The runner warps there.
+    - A round trip starts at the activation, and the next `SIM_QUIET_EVERY_MIN` after the previous one's buy (its fill's time), in the same activation. The first round trip of a new activation does not wait on an earlier activation's.
+    - An activation can land while an episode is open (an episode outlasts `SIM_QUIET_MIN`). Its first round trip then starts when the episode ends.
+21. **Activation and stop records.** A `quiet_activate` event (`label` `quiet_round_trip`, `id` `A1`...) carries the view, the `reason`, the values that decided it (`quietSince`, `quietForMin`, `lastOutsideSwapTx`, `outsideVolumeHype`) and the settings used (`quietMinSetting`, `lowVolumeWindowMin`, `lowVolumeHype`, `lowVolumeGapMin`, `outsideMinHype`). A `quiet_stop` event (same `id`) carries the view, `activatedAt`, `activateReason`, `stoppedBy` (`{ tx, wallet, address, side, hype, block, time }` of the outside swap; `hype` is pool-side) and `holding` (the round trip holding then: bought before the stopping swap and not yet sold; or null). A round trip's buy and sell triggers carry `activationId`; a sell's `afterStop` says whether the bot had stopped by then. A swap record says whether it is an outside swap (`outsideSwap`) as well as an outside buy (`outsideBuy`). The summary lists each activation with its round trips and its stop, and counts `activateReasons` and `stopSides`, and it records `startAt` (when the bot may first act), which the quiet clock needs.
+22. **Behaviour 1 in the default run.** In one run: an activation by quiet, a stop on an outside sell, a stop on an outside buy while a round trip holds (its sell comes after the stop), an activation by low volume (the pump has left the 30-minute window, under 0.5 HYPE of outside swaps in it, 5 minutes since the last), and every ladder path the plan had. Its `expect` names `activateReasons`, `stopSides` and `stopWhileHolding`, so `checkKey` proves them.
 
 ## File structure
 
 | File | Task | Responsibility |
 | --- | --- | --- |
 | `test/forkSimIsolation.test.js` | 1 | Static scan: nothing in `src/`, the entry points (`scripts/check.js` among them) or the deployment loads `scripts/` or names the fork-sim |
-| `scripts/fork-sim/supportLogic.js` | 2-6 | Pure: settings, rolling high, quiet round trips, ladder, sizing |
+| `scripts/fork-sim/supportLogic.js` | 2-6 | Pure: settings, rolling high, behaviour 1's switch and round trips, ladder, sizing |
 | `test/supportSimLogic.test.js` | 2-6 (+7, 8, 10 add to `PURE`) | Its tests, and the "pure modules load only what is allowed" check |
 | `scripts/fork-sim/supportScenario.js` | 7 | Pure: the scenario format and its loader |
 | `scripts/fork-sim/scenario.support.json` | 7 | The default scenario |
@@ -121,23 +149,27 @@
 
 ## Shared shapes (every task uses these names exactly)
 
-- **Settings** (`readSettings` returns them frozen): `quietMin`, `quietEveryMin`, `quietBuyMinHype`, `quietBuyMaxHype`, `quietHoldMinSec`, `quietHoldMaxSec`, `outsideMinHype`, `dumpWindowH`, `dumpTriggerPct`, `ladderFirstHype`, `ladderStepHype`, `followWaitMin`, `ladderMaxHype`, `ladderMaxBuys`, `ladderStopBelowPct`, `seed`.
-- **Swap point** (`run.swaps`, what `supportLogic` reads): `{ block, time, price, trader, side, poolQuoteHype, tx }`, in chain order. `price` is HYPE per token after the swap. `trader` is lower case. `poolQuoteHype` is a number.
-- **State** (`newState`): `{ startAt, bots, armed, closing, episode, episodeCount, roundTrip, roundTripCount, lastRoundTripAt }`.
+- **Settings** (`readSettings` returns them frozen): `quietMin`, `lowVolumeWindowMin`, `lowVolumeHype`, `lowVolumeGapMin`, `quietEveryMin`, `quietBuyMinHype`, `quietBuyMaxHype`, `quietHoldMinSec`, `quietHoldMaxSec`, `outsideMinHype`, `dumpWindowH`, `dumpTriggerPct`, `ladderFirstHype`, `ladderStepHype`, `followWaitMin`, `ladderMaxHype`, `ladderMaxBuys`, `ladderStopBelowPct`, `seed`.
+- **Swap point** (`run.swaps`, what `supportLogic` reads): `{ block, time, price, trader, wallet, side, poolQuoteHype, tx }`, in chain order. `price` is HYPE per token after the swap. `trader` is lower case. `wallet` is the wallet's name (`trader3`, `bot`, ...); the tests may leave it out, and a stop then names `null`. `poolQuoteHype` is a number.
+- **State** (`newState`): `{ startAt, bots, armed, closing, episode, episodeCount, roundTrip, roundTripCount, active, activationCount }`.
+  - `active`: `null` (STOPPED) or `{ id, at, block, reason, lastRoundTripAt }` (ACTIVE).
   - `episode`: `{ id, openedAt, openBlock, h24, h24MinuteTime, triggerLevel, drawdownPctAtOpen, buys, spentWei, lastBuyAt }`.
-  - `roundTrip`: `{ id, buyTx, boughtAt, holdSec, sellDueAt, tokensRaw, deferredBy }`.
+  - `roundTrip`: `{ id, activationId, buyTx, boughtAt, holdSec, sellDueAt, tokensRaw, deferredBy }`.
 - **View** (what the bot sees at a decision; every event and trigger carries it): `{ now, block, price, h24, h24MinuteTime, h24Tx, triggerLevel, drawdownPct }`.
 - **Decision:** `decide(state, { now, block, price, swaps, settings })` → `{ state, events, action }`.
-- **Action:** `{ label, id, step, side, hypeWei (a buy) | tokensRaw (a sell), holdSec (quiet_buy only), trigger }`.
-- **Event:** `{ event: 'episode_open' | 'episode_end', label, id, reason?, ...view, openedAt?, buys?, spentWei?, followerTx? }`.
+- **Action:** `{ label, id, step, side, hypeWei (a buy) | tokensRaw (a sell), holdSec (quiet_buy only), trigger }`. A round trip's trigger carries `activationId`.
+- **Event:** one of
+  - `{ event: 'episode_open' | 'episode_end', label, id, reason?, ...view, openedAt?, buys?, spentWei?, followerTx? }`;
+  - `{ event: 'quiet_activate', label: 'quiet_round_trip', id: 'A<n>', ...view, reason, quietSince, quietForMin, lastOutsideSwapTx, outsideVolumeHype, quietMinSetting, lowVolumeWindowMin, lowVolumeHype, lowVolumeGapMin, outsideMinHype }`;
+  - `{ event: 'quiet_stop', label: 'quiet_round_trip', id: 'A<n>', ...view, activatedAt, activateReason, stoppedBy: { tx, wallet, address, side, hype, block, time }, holding }`.
 - **Fill** (`chain.swap` returns it; the runner and `recordFill` read it): `{ tx, block, time, side, address, hypeRaw, tokensRaw, poolQuoteRaw, feeRaw, approveTx: { tx, block, time } | null }`. A `chain.swap` that throws after it sent something attaches `err.sent = { approveTx, failedTx: { what: 'approve' | 'swap', tx, block, time } | null }`.
 - **Chain** (what `runSupport` is handed): `head()`, `poolAt(block?)`, `warpTo(time)`, `swap({ who, side, amountInRaw, label })`, `tokenBalance(address)`, `antiSnipeEndsAt()`. The full contract is in `supportRun.js`'s header comment.
 - **Wallets:** `{ bot: { name, address }, byName(name) → { name, address } }`.
-- **Labels:** `organic`, `quiet_round_trip`, `dump_support_ladder`. **Ids:** `RT1`... and `E1`....
+- **Labels:** `organic`, `quiet_round_trip`, `dump_support_ladder`. **Ids:** `RT1`... (round trips), `A1`... (activations) and `E1`... (episodes).
 - **Steps:** `quiet_buy`, `quiet_sell`, `ladder_buy_N`, or the organic role: `launch`, `pump`, `dump`, `follower`, `recovery`, `noise`.
-- **End reasons:** `followed`, `recovered`, `stop_below`, `max_buys`, `budget`, `run_end`.
+- **End reasons:** `followed`, `recovered`, `stop_below`, `max_buys`, `budget`, `run_end`. **Activation reasons:** `quiet`, `low_volume`. **Stop sides:** `buy`, `sell`.
 - **Key record kinds:** `swap`, `approve`, `event`, `failed`.
-- **Scenario `expect`:** `{ labels?, endReasons?, episodes? }`: what a run of the scenario must show (`checkKey`'s coverage checks).
+- **Scenario `expect`:** `{ labels?, endReasons?, episodes?, activateReasons?, stopSides?, stopWhileHolding? }`: what a run of the scenario must show (`checkKey`'s coverage checks).
 
 ## Task order
 
@@ -361,30 +393,33 @@ const ROOT = path.join(__dirname, '..');
 // ---- Task 2: settings ----
 
 const DEFAULTS = {
-  quietMin: 10, quietEveryMin: 5, quietBuyMinHype: 0.05, quietBuyMaxHype: 0.2, quietHoldMinSec: 60, quietHoldMaxSec: 180,
-  outsideMinHype: 0.015, dumpWindowH: 24, dumpTriggerPct: 35, ladderFirstHype: 0.1, ladderStepHype: 0.1, followWaitMin: 5,
-  ladderMaxHype: 2, ladderMaxBuys: 10, ladderStopBelowPct: 0, seed: 'support-sim',
+  quietMin: 10, lowVolumeWindowMin: 30, lowVolumeHype: 0.5, lowVolumeGapMin: 5, quietEveryMin: 5, quietBuyMinHype: 0.05, quietBuyMaxHype: 0.2,
+  quietHoldMinSec: 60, quietHoldMaxSec: 180, outsideMinHype: 0.015, dumpWindowH: 24, dumpTriggerPct: 35, ladderFirstHype: 0.1, ladderStepHype: 0.1,
+  followWaitMin: 5, ladderMaxHype: 2, ladderMaxBuys: 10, ladderStopBelowPct: 0, seed: 'support-sim',
 };
 
 test('settings: the owner\'s numbers are the defaults, every one can be set, and the result is frozen', () => {
   assert.deepEqual({ ...L.readSettings({}) }, DEFAULTS);
   assert.ok(Object.isFrozen(L.readSettings({})));
   const s = L.readSettings({
-    SIM_QUIET_MIN: '12', SIM_QUIET_EVERY_MIN: '6', SIM_QUIET_BUY_MIN_HYPE: '0.06', SIM_QUIET_BUY_MAX_HYPE: '0.3', SIM_QUIET_HOLD_MIN_SEC: '30',
-    SIM_QUIET_HOLD_MAX_SEC: '90', SIM_OUTSIDE_MIN_HYPE: '0.02', SIM_DUMP_WINDOW_H: '12', SIM_DUMP_TRIGGER_PCT: '40', SIM_LADDER_FIRST_HYPE: '0.2',
-    SIM_LADDER_STEP_HYPE: '0.05', SIM_FOLLOW_WAIT_MIN: '3', SIM_LADDER_MAX_HYPE: '1', SIM_LADDER_MAX_BUYS: '4', SIM_LADDER_STOP_BELOW_PCT: '50', SIM_SEED: 'run-2',
+    SIM_QUIET_MIN: '12', SIM_LOW_VOLUME_WINDOW_MIN: '20', SIM_LOW_VOLUME_HYPE: '0.4', SIM_LOW_VOLUME_GAP_MIN: '3', SIM_QUIET_EVERY_MIN: '6',
+    SIM_QUIET_BUY_MIN_HYPE: '0.06', SIM_QUIET_BUY_MAX_HYPE: '0.3', SIM_QUIET_HOLD_MIN_SEC: '30', SIM_QUIET_HOLD_MAX_SEC: '90', SIM_OUTSIDE_MIN_HYPE: '0.02',
+    SIM_DUMP_WINDOW_H: '12', SIM_DUMP_TRIGGER_PCT: '40', SIM_LADDER_FIRST_HYPE: '0.2', SIM_LADDER_STEP_HYPE: '0.05', SIM_FOLLOW_WAIT_MIN: '3',
+    SIM_LADDER_MAX_HYPE: '1', SIM_LADDER_MAX_BUYS: '4', SIM_LADDER_STOP_BELOW_PCT: '50', SIM_SEED: 'run-2',
   });
   assert.deepEqual({ ...s }, {
-    quietMin: 12, quietEveryMin: 6, quietBuyMinHype: 0.06, quietBuyMaxHype: 0.3, quietHoldMinSec: 30, quietHoldMaxSec: 90, outsideMinHype: 0.02,
-    dumpWindowH: 12, dumpTriggerPct: 40, ladderFirstHype: 0.2, ladderStepHype: 0.05, followWaitMin: 3, ladderMaxHype: 1, ladderMaxBuys: 4,
-    ladderStopBelowPct: 50, seed: 'run-2',
+    quietMin: 12, lowVolumeWindowMin: 20, lowVolumeHype: 0.4, lowVolumeGapMin: 3, quietEveryMin: 6, quietBuyMinHype: 0.06, quietBuyMaxHype: 0.3,
+    quietHoldMinSec: 30, quietHoldMaxSec: 90, outsideMinHype: 0.02, dumpWindowH: 12, dumpTriggerPct: 40, ladderFirstHype: 0.2, ladderStepHype: 0.05,
+    followWaitMin: 3, ladderMaxHype: 1, ladderMaxBuys: 4, ladderStopBelowPct: 50, seed: 'run-2',
   });
   // Numbers from a scenario file work as well as strings from the environment; blank is the default.
-  assert.equal(L.readSettings({ SIM_QUIET_MIN: 2, SIM_FOLLOW_WAIT_MIN: '' }).quietMin, 2);
+  assert.equal(L.readSettings({ SIM_QUIET_MIN: 12, SIM_FOLLOW_WAIT_MIN: '' }).quietMin, 12);
   assert.equal(L.readSettings({ SIM_FOLLOW_WAIT_MIN: '' }).followWaitMin, 5);
+  // The low-volume gap may be 0: then only the volume decides.
+  assert.equal(L.readSettings({ SIM_LOW_VOLUME_GAP_MIN: 0 }).lowVolumeGapMin, 0);
 });
 
-test('settings: the outside-buy minimum is ELYMM\'s dust rule, as traders.js states it', () => {
+test('settings: the outside-swap minimum is ELYMM\'s dust rule, as traders.js states it', () => {
   const traders = fs.readFileSync(path.join(ROOT, 'scripts', 'fork-sim', 'traders.js'), 'utf8');
   const m = /const DUST_HYPE = ([0-9.]+);/.exec(traders);
   assert.ok(m, 'traders.js states DUST_HYPE');
@@ -396,6 +431,11 @@ test('settings: a value out of its range, or an unknown SIM_ name, stops the run
     [{ SIM_QUIET_MINS: '10' }, /^Error: SIM_QUIET_MINS: not a support sim setting$/],
     [{ SIM_QUIET_MIN: 'ten' }, /^Error: SIM_QUIET_MIN: not a number: "ten"$/],
     [{ SIM_QUIET_MIN: '0' }, /^Error: SIM_QUIET_MIN: must be above 0, got 0$/],
+    [{ SIM_LOW_VOLUME_WINDOW_MIN: '0' }, /^Error: SIM_LOW_VOLUME_WINDOW_MIN: must be above 0, got 0$/],
+    [{ SIM_LOW_VOLUME_HYPE: '0' }, /^Error: SIM_LOW_VOLUME_HYPE: must be above 0, got 0$/],
+    [{ SIM_LOW_VOLUME_GAP_MIN: '-1' }, /^Error: SIM_LOW_VOLUME_GAP_MIN: must be 0 or more and under SIM_QUIET_MIN \(10\), got -1$/],
+    [{ SIM_LOW_VOLUME_GAP_MIN: '10' }, /^Error: SIM_LOW_VOLUME_GAP_MIN: must be 0 or more and under SIM_QUIET_MIN \(10\), got 10$/],
+    [{ SIM_QUIET_MIN: '4' }, /^Error: SIM_LOW_VOLUME_GAP_MIN: must be 0 or more and under SIM_QUIET_MIN \(4\), got 5$/],
     [{ SIM_QUIET_EVERY_MIN: '-1' }, /^Error: SIM_QUIET_EVERY_MIN: must be above 0, got -1$/],
     [{ SIM_QUIET_BUY_MIN_HYPE: '0' }, /^Error: SIM_QUIET_BUY_MIN_HYPE: must be at least 0.000001, got 0$/],
     [{ SIM_QUIET_BUY_MAX_HYPE: '0.04' }, /^Error: SIM_QUIET_BUY_MAX_HYPE: must be at least SIM_QUIET_BUY_MIN_HYPE \(0.05\), got 0.04$/],
@@ -466,7 +506,13 @@ const LABELS = Object.freeze({ quiet: 'quiet_round_trip', ladder: 'dump_support_
 
 // [environment name, key, default, kind]. kind: 'num' a number, 'int' a whole number, 'str' text.
 const SETTINGS = Object.freeze([
+  // Behaviour 1's switch: it activates after SIM_QUIET_MIN with no outside swap, or on a low-volume chart
+  // (under SIM_LOW_VOLUME_HYPE of outside swaps in SIM_LOW_VOLUME_WINDOW_MIN, the last one at least
+  // SIM_LOW_VOLUME_GAP_MIN ago); the first outside swap stops it.
   ['SIM_QUIET_MIN', 'quietMin', 10, 'num'],
+  ['SIM_LOW_VOLUME_WINDOW_MIN', 'lowVolumeWindowMin', 30, 'num'],
+  ['SIM_LOW_VOLUME_HYPE', 'lowVolumeHype', 0.5, 'num'],
+  ['SIM_LOW_VOLUME_GAP_MIN', 'lowVolumeGapMin', 5, 'num'],
   ['SIM_QUIET_EVERY_MIN', 'quietEveryMin', 5, 'num'],
   ['SIM_QUIET_BUY_MIN_HYPE', 'quietBuyMinHype', 0.05, 'num'],
   ['SIM_QUIET_BUY_MAX_HYPE', 'quietBuyMaxHype', 0.2, 'num'],
@@ -508,6 +554,10 @@ function readSettings(env = {}) {
   }
   const need = (ok, name, why) => { if (!ok) throw new Error(`${name}: ${why}`); };
   need(s.quietMin > 0, 'SIM_QUIET_MIN', `must be above 0, got ${s.quietMin}`);
+  need(s.lowVolumeWindowMin > 0, 'SIM_LOW_VOLUME_WINDOW_MIN', `must be above 0, got ${s.lowVolumeWindowMin}`);
+  need(s.lowVolumeHype > 0, 'SIM_LOW_VOLUME_HYPE', `must be above 0, got ${s.lowVolumeHype}`);
+  // Under SIM_QUIET_MIN: at SIM_QUIET_MIN the quiet rule activates the bot anyway.
+  need(s.lowVolumeGapMin >= 0 && s.lowVolumeGapMin < s.quietMin, 'SIM_LOW_VOLUME_GAP_MIN', `must be 0 or more and under SIM_QUIET_MIN (${s.quietMin}), got ${s.lowVolumeGapMin}`);
   need(s.quietEveryMin > 0, 'SIM_QUIET_EVERY_MIN', `must be above 0, got ${s.quietEveryMin}`);
   need(s.quietBuyMinHype >= 0.000001, 'SIM_QUIET_BUY_MIN_HYPE', `must be at least 0.000001, got ${s.quietBuyMinHype}`);
   need(s.quietBuyMaxHype >= s.quietBuyMinHype, 'SIM_QUIET_BUY_MAX_HYPE', `must be at least SIM_QUIET_BUY_MIN_HYPE (${s.quietBuyMinHype}), got ${s.quietBuyMaxHype}`);
@@ -686,7 +736,7 @@ EOF
 )"
 ```
 
-### Task 4: Outside buys and quiet round trips
+### Task 4: Outside swaps, the bot's switch and quiet round trips
 
 **Files:**
 - Modify: `scripts/fork-sim/supportLogic.js` (one `require` at the top; append a section; replace `module.exports`)
@@ -695,21 +745,24 @@ EOF
 **Interfaces:**
 - Consumes: `readSettings`, `rollingHigh`, `LABELS`, `MINUTE`; `seededRandom(seed)` from `src/learn/random.js` (pure; ELYMM's own).
 - Produces:
-  - `isOutsideBuy(swap, { bots, outsideMinHype })` → boolean.
-  - `quietSince(state, swaps, settings)` → `{ since, lastOutsideBuy }`.
+  - `isOutsideSwap(swap, { bots, outsideMinHype })` → boolean: a buy or a sell.
+  - `isOutsideBuy(swap, { bots, outsideMinHype })` → boolean: an outside swap that buys.
+  - `quietSince(state, swaps, settings)` → `{ since, lastOutsideSwap }`.
+  - `outsideVolume(state, swaps, now, settings)` → number, pool-side HYPE.
   - `drawRoundTrip(seed, id, settings)` → `{ buyWei, holdSec }`.
-  - `newState({ startAt, bots })` → state.
-  - `decide(state, ctx)` → `{ state, events, action }`. Task 5 replaces it.
+  - `newState({ startAt, bots })` → state, STOPPED (`active: null`).
+  - `decide(state, ctx)` → `{ state, events, action }`, the events `quiet_activate` and `quiet_stop` (shapes in "Shared shapes"). Task 5 replaces it.
   - `recordFill(state, action, fill)` → state. Task 5 replaces it.
   - `nextEventAt(state, { swaps, settings })` → whole seconds or `null`. Task 5 replaces it.
   - `closeRun(state, ctx)` → `{ state, events }`. Task 5 replaces it.
+  - Internal, kept by Task 5: `activeStep(state, view, ctx)` → `{ state, events }` (the switch), `roundTripStep(state, view, ctx)` → `{ state, events, action }`, `activationDueAt(state, swaps, settings)`, `roundTripStartAt(active, settings)`, `viewOf(ctx)`.
 
 - [ ] **Step 1: Write the failing tests**
 
 Append to `test/supportSimLogic.test.js`:
 
 ```js
-// ---- Task 4: outside buys and quiet round trips ----
+// ---- Task 4: outside swaps, the bot's switch and quiet round trips ----
 
 const BOT = '0x00000000000000000000000000000000000000b0';
 const TRADER = '0x00000000000000000000000000000000000000a1';
@@ -721,42 +774,63 @@ const sw = (time, price, { trader = TRADER, side = 'buy', hype = 1 } = {}) => ({
 });
 const ctx = (now, price, swaps, settings = S) => ({ now, block: now, price, swaps, settings });
 const fill = (time, { hypeRaw = 0n, tokensRaw = 0n } = {}) => ({ tx: `0xf${time}`, block: time, time, hypeRaw, tokensRaw });
+// What decide() returned, past its state: [events, action].
+const outcome = (r) => [r.events, r.action];
 
-test('outside buys: a buy of at least SIM_OUTSIDE_MIN_HYPE (pool side) by any wallet but the bot\'s; the owner\'s counts', () => {
+test('outside swaps: a buy or a sell of at least SIM_OUTSIDE_MIN_HYPE (pool side) by any wallet but the bot\'s, the owner\'s too; an outside buy is one that buys', () => {
   const o = { bots: [BOT], outsideMinHype: 0.015 };
+  assert.equal(L.isOutsideSwap(sw(1, 1, { hype: 0.015 }), o), true);
+  assert.equal(L.isOutsideSwap(sw(1, 1, { side: 'sell', hype: 0.015 }), o), true);
+  assert.equal(L.isOutsideSwap(sw(1, 1, { hype: 0.0149 }), o), false);
+  assert.equal(L.isOutsideSwap(sw(1, 1, { side: 'sell', hype: 0.0149 }), o), false);
+  assert.equal(L.isOutsideSwap(sw(1, 1, { trader: BOT, hype: 5 }), o), false);
+  assert.equal(L.isOutsideSwap(sw(1, 1, { trader: `0x${BOT.slice(2).toUpperCase()}`, side: 'sell', hype: 5 }), o), false);
+  assert.equal(L.isOutsideSwap(sw(1, 1, { trader: OWNER, hype: 1 }), o), true);
   assert.equal(L.isOutsideBuy(sw(1, 1, { hype: 0.015 }), o), true);
-  assert.equal(L.isOutsideBuy(sw(1, 1, { hype: 0.0149 }), o), false);
   assert.equal(L.isOutsideBuy(sw(1, 1, { side: 'sell', hype: 5 }), o), false);
   assert.equal(L.isOutsideBuy(sw(1, 1, { trader: BOT, hype: 5 }), o), false);
-  assert.equal(L.isOutsideBuy(sw(1, 1, { trader: `0x${BOT.slice(2).toUpperCase()}`, hype: 5 }), o), false);
-  assert.equal(L.isOutsideBuy(sw(1, 1, { trader: OWNER, hype: 1 }), o), true);
 });
 
-test('the quiet clock: the last outside buy, or the sim\'s start if later; the bot\'s swaps, dust and sells never reset it', () => {
+test('the quiet clock: the last outside swap, a buy or a sell, even one before the sim\'s start, or the sim\'s start when there is none; the bot\'s swaps and dust never reset it', () => {
   const st = L.newState({ startAt: 500, bots: [BOT] });
   assert.equal(L.quietSince(st, [], S).since, 500);
-  assert.equal(L.quietSince(st, [sw(100, 1)], S).since, 500);
-  const swaps = [sw(1000, 1), sw(1100, 1.1, { trader: BOT }), sw(1200, 1.1, { hype: 0.01 }), sw(1300, 1, { side: 'sell' })];
+  assert.equal(L.quietSince(st, [sw(100, 1)], S).since, 100);
+  assert.equal(L.quietSince(st, [sw(100, 1, { trader: BOT }), sw(200, 1, { hype: 0.01 })], S).since, 500, 'no outside swap yet: the sim\'s start');
+  const swaps = [sw(1000, 1), sw(1100, 1.1, { side: 'sell' }), sw(1200, 1.1, { trader: BOT }), sw(1300, 1, { hype: 0.01 }), sw(1400, 1, { side: 'sell', hype: 0.01 })];
   const q = L.quietSince(st, swaps, S);
-  assert.equal(q.since, 1000);
-  assert.equal(q.lastOutsideBuy.tx, swaps[0].tx);
+  assert.equal(q.since, 1100);
+  assert.equal(q.lastOutsideSwap.tx, swaps[1].tx);
 });
 
-test('a quiet round trip: SIM_QUIET_MIN after the last outside buy it buys a drawn size, and after its hold sells exactly what that buy got', () => {
+test('the outside volume: the pool-side HYPE of the outside swaps, buys and sells, in the last SIM_LOW_VOLUME_WINDOW_MIN; a swap leaves the window that long after it, to the second', () => {
+  const st = L.newState({ startAt: 0, bots: [BOT] });
+  const swaps = [sw(100, 1, { hype: 0.25 }), sw(200, 1, { side: 'sell', hype: 0.125 }), sw(300, 1, { trader: BOT, hype: 2 }), sw(400, 1, { hype: 0.01 })];
+  assert.equal(L.outsideVolume(st, swaps, 400, S), 0.375, 'the bot\'s swap and the dust are not outside volume');
+  assert.equal(L.outsideVolume(st, swaps, 100 + 1800 - 1, S), 0.375);
+  assert.equal(L.outsideVolume(st, swaps, 100 + 1800, S), 0.125);
+  assert.equal(L.outsideVolume(st, swaps, 200 + 1800, S), 0);
+  assert.equal(L.outsideVolume(st, swaps, 150, S), 0.25, 'a swap after now is not seen');
+});
+
+test('quiet: the bot starts STOPPED; SIM_QUIET_MIN after the last outside swap it activates (\'quiet\', with the values that decided it) and buys at once; after the hold it sells exactly what the buy got; the next one SIM_QUIET_EVERY_MIN after the last one\'s buy', () => {
   const swaps = [sw(1000, 1)];
   let st = L.newState({ startAt: 0, bots: [BOT] });
+  assert.equal(st.active, null);
   assert.equal(L.nextEventAt(st, { swaps, settings: S }), 1600);
-  assert.equal(L.decide(st, ctx(1599, 1, swaps)).action, null);
+  assert.deepEqual(outcome(L.decide(st, ctx(1599, 1, swaps))), [[], null]);
   const r = L.decide(st, ctx(1600, 1, swaps));
+  const [act] = r.events;
+  assert.deepEqual(
+    { event: act.event, label: act.label, id: act.id, reason: act.reason, quietSince: act.quietSince, quietForMin: act.quietForMin, lastOutsideSwapTx: act.lastOutsideSwapTx, outsideVolumeHype: act.outsideVolumeHype },
+    { event: 'quiet_activate', label: 'quiet_round_trip', id: 'A1', reason: 'quiet', quietSince: 1000, quietForMin: 10, lastOutsideSwapTx: swaps[0].tx, outsideVolumeHype: 1 },
+  );
+  assert.deepEqual([act.quietMinSetting, act.lowVolumeWindowMin, act.lowVolumeHype, act.lowVolumeGapMin, act.outsideMinHype], [10, 30, 0.5, 5, 0.015]);
+  assert.equal(act.h24Tx, swaps[0].tx, 'the view names the swap whose close is the high');
   const draw = L.drawRoundTrip(S.seed, 'RT1', S);
   assert.deepEqual(
-    { label: r.action.label, id: r.action.id, step: r.action.step, side: r.action.side, hypeWei: r.action.hypeWei, holdSec: r.action.holdSec },
-    { label: 'quiet_round_trip', id: 'RT1', step: 'quiet_buy', side: 'buy', hypeWei: draw.buyWei, holdSec: draw.holdSec },
+    { label: r.action.label, id: r.action.id, step: r.action.step, side: r.action.side, hypeWei: r.action.hypeWei, holdSec: r.action.holdSec, activationId: r.action.trigger.activationId },
+    { label: 'quiet_round_trip', id: 'RT1', step: 'quiet_buy', side: 'buy', hypeWei: draw.buyWei, holdSec: draw.holdSec, activationId: 'A1' },
   );
-  assert.deepEqual([r.action.trigger.quietForMin, r.action.trigger.quietMinSetting], [10, 10]);
-  assert.equal(r.action.trigger.quietSince, 1000);
-  assert.equal(r.action.trigger.h24Tx, swaps[0].tx, 'the view names the swap whose close is the high');
-  assert.equal(r.action.trigger.lastOutsideBuyTx, swaps[0].tx);
   st = L.recordFill(r.state, r.action, fill(1601, { hypeRaw: draw.buyWei, tokensRaw: 123456789n }));
   swaps.push(sw(1601, 1.01, { trader: BOT, hype: 0.1 }));
   const due = 1601 + draw.holdSec;
@@ -764,28 +838,74 @@ test('a quiet round trip: SIM_QUIET_MIN after the last outside buy it buys a dra
   assert.equal(L.decide(st, ctx(due - 1, 1.01, swaps)).action, null);
   const sell = L.decide(st, ctx(due, 1.01, swaps)).action;
   assert.deepEqual({ id: sell.id, step: sell.step, side: sell.side, tokensRaw: sell.tokensRaw }, { id: 'RT1', step: 'quiet_sell', side: 'sell', tokensRaw: 123456789n });
-  assert.equal(sell.trigger.heldSec, draw.holdSec);
+  assert.deepEqual([sell.trigger.heldSec, sell.trigger.activationId, sell.trigger.afterStop], [draw.holdSec, 'A1', false]);
   st = L.recordFill(st, sell, fill(due + 1, { hypeRaw: 1n, tokensRaw: 123456789n }));
   swaps.push(sw(due + 1, 1, { trader: BOT, side: 'sell', hype: 0.09 }));
   assert.equal(st.roundTrip, null);
-  // While the pool stays quiet, the next one comes SIM_QUIET_EVERY_MIN after the last one's buy.
+  // Still active: the next one SIM_QUIET_EVERY_MIN after the last one's buy, in the same activation.
   assert.equal(L.nextEventAt(st, { swaps, settings: S }), 1601 + 300);
-  assert.equal(L.decide(st, ctx(1901, 1, swaps)).action.id, 'RT2');
+  const next = L.decide(st, ctx(1901, 1, swaps));
+  assert.deepEqual([next.events, next.action.id, next.action.trigger.activationId], [[], 'RT2', 'A1']);
 });
 
-test('the first outside buy stops the round trips: the quiet clock restarts; a round trip already holding still sells', () => {
-  const swaps = [sw(1000, 1)];
-  let st = L.newState({ startAt: 0, bots: [BOT] });
-  const buy = L.decide(st, ctx(1600, 1, swaps)).action;
-  st = L.recordFill(st, buy, fill(1601, { hypeRaw: buy.hypeWei, tokensRaw: 5n }));
-  swaps.push(sw(1601, 1.01, { trader: BOT }), sw(1650, 1.05, { hype: 0.5 }));
-  const due = 1601 + buy.holdSec;
-  const sell = L.decide(st, ctx(due, 1.05, swaps)).action;
-  assert.equal(sell.step, 'quiet_sell');
-  st = L.recordFill(st, sell, fill(due + 1, { tokensRaw: 5n }));
-  assert.equal(L.nextEventAt(st, { swaps, settings: S }), 1650 + 600);
-  assert.equal(L.decide(st, ctx(2249, 1.05, swaps)).action, null);
-  assert.equal(L.decide(st, ctx(2250, 1.05, swaps)).action.id, 'RT2');
+test('low volume: under SIM_LOW_VOLUME_HYPE of outside swaps in the window and SIM_LOW_VOLUME_GAP_MIN since the last one, the bot activates (\'low_volume\') before SIM_QUIET_MIN; not before the gap, nor while a bigger swap is in the window; \'quiet\' when both hold', () => {
+  const st = L.newState({ startAt: 0, bots: [BOT] });
+  // Small outside trades: 0.25 + 0.125 HYPE, the last at 1800.
+  const small = [sw(1500, 1, { hype: 0.25 }), sw(1800, 1, { side: 'sell', hype: 0.125 })];
+  assert.equal(L.nextEventAt(st, { swaps: small, settings: S }), 2100, 'SIM_LOW_VOLUME_GAP_MIN after the last outside swap');
+  assert.deepEqual(outcome(L.decide(st, ctx(2099, 1, small))), [[], null]);
+  const low = L.decide(st, ctx(2100, 1, small));
+  assert.deepEqual(
+    { event: low.events[0].event, id: low.events[0].id, reason: low.events[0].reason, quietForMin: low.events[0].quietForMin, outsideVolumeHype: low.events[0].outsideVolumeHype, buy: low.action.step },
+    { event: 'quiet_activate', id: 'A1', reason: 'low_volume', quietForMin: 5, outsideVolumeHype: 0.375, buy: 'quiet_buy' },
+  );
+  // 2 HYPE at 400 is in the window until 2200: the bot waits for it to leave, which comes before the quiet (2400).
+  const big = [sw(400, 1, { hype: 2 }), ...small];
+  assert.equal(L.nextEventAt(st, { swaps: big, settings: S }), 2200);
+  assert.deepEqual(outcome(L.decide(st, ctx(2199, 1, big))), [[], null]);
+  assert.equal(L.decide(st, ctx(2200, 1, big)).events[0].reason, 'low_volume');
+  // 2 HYPE at 700 would stay until 2500: the quiet comes first.
+  const later = [sw(700, 1, { hype: 2 }), ...small];
+  assert.equal(L.nextEventAt(st, { swaps: later, settings: S }), 2400);
+  assert.equal(L.decide(st, ctx(2400, 1, later)).events[0].reason, 'quiet');
+  // Both hold at 2400 with the small trades alone: the reason is 'quiet'.
+  assert.equal(L.decide(st, ctx(2400, 1, small)).events[0].reason, 'quiet');
+});
+
+test('the first outside swap after the activation stops the bot, a sell or a buy, and dust and the bot\'s own swaps do not; a round trip holding still sells; nothing starts until it activates again, the gap after the stopping trade', () => {
+  // One small outside buy: the volume is low, so the bot activates the gap later.
+  const swaps = [sw(1000, 1, { hype: 0.125 })];
+  let r = L.decide(L.newState({ startAt: 0, bots: [BOT] }), ctx(1300, 1, swaps));
+  assert.deepEqual([r.events[0].reason, r.action.id], ['low_volume', 'RT1']);
+  let st = L.recordFill(r.state, r.action, fill(1301, { hypeRaw: r.action.hypeWei, tokensRaw: 5n }));
+  const due = 1301 + r.action.holdSec;
+  swaps.push(sw(1301, 1.01, { trader: BOT, hype: 0.1 }), sw(1310, 1.01, { hype: 0.01 }));
+  r = L.decide(st, ctx(1311, 1.01, swaps));
+  assert.deepEqual([r.events, r.state.active.id], [[], 'A1'], 'the bot\'s own buy and dust stop nothing');
+  // An outside sell during RT1's hold stops it.
+  swaps.push(sw(1320, 1, { trader: OWNER, side: 'sell', hype: 0.25 }));
+  r = L.decide(st, ctx(1320, 1, swaps));
+  assert.deepEqual(
+    { event: r.events[0].event, id: r.events[0].id, activatedAt: r.events[0].activatedAt, holding: r.events[0].holding, stoppedBy: r.events[0].stoppedBy, active: r.state.active, action: r.action },
+    { event: 'quiet_stop', id: 'A1', activatedAt: 1300, holding: 'RT1', stoppedBy: { tx: swaps[3].tx, wallet: null, address: OWNER, side: 'sell', hype: 0.25, block: 1320, time: 1320 }, active: null, action: null },
+  );
+  st = r.state;
+  // RT1 still sells at its time, and says the bot had stopped.
+  assert.equal(L.nextEventAt(st, { swaps, settings: S }), due);
+  const sell = L.decide(st, ctx(due, 1, swaps));
+  assert.deepEqual([sell.events, sell.action.step, sell.action.trigger.activationId, sell.action.trigger.afterStop], [[], 'quiet_sell', 'A1', true]);
+  st = L.recordFill(sell.state, sell.action, fill(due + 1, { tokensRaw: 5n }));
+  swaps.push(sw(due + 1, 0.99, { trader: BOT, side: 'sell', hype: 0.1 }));
+  // Stopped: no round trip, and no activation until SIM_LOW_VOLUME_GAP_MIN after the sell that stopped it.
+  assert.equal(L.nextEventAt(st, { swaps, settings: S }), 1620);
+  assert.deepEqual(outcome(L.decide(st, ctx(1619, 0.99, swaps))), [[], null]);
+  r = L.decide(st, ctx(1620, 0.99, swaps));
+  assert.deepEqual([r.events[0].id, r.events[0].reason, r.events[0].outsideVolumeHype, r.action.id, r.action.trigger.activationId], ['A2', 'low_volume', 0.375, 'RT2', 'A2']);
+  // An outside buy during RT2's hold stops it too.
+  st = L.recordFill(r.state, r.action, fill(1621, { hypeRaw: r.action.hypeWei, tokensRaw: 6n }));
+  swaps.push(sw(1621, 1, { trader: BOT, hype: 0.1 }), sw(1650, 1.02, { hype: 0.5 }));
+  r = L.decide(st, ctx(1650, 1.02, swaps));
+  assert.deepEqual([r.events[0].event, r.events[0].id, r.events[0].holding, r.events[0].stoppedBy.side, r.events[0].stoppedBy.hype], ['quiet_stop', 'A2', 'RT2', 'buy', 0.5]);
 });
 
 test('round-trip draws: from SIM_SEED and the id alone, inside the settings\' bounds, and not all alike', () => {
@@ -801,29 +921,44 @@ test('round-trip draws: from SIM_SEED and the id alone, inside the settings\' bo
   assert.ok(new Set(draws.map((d) => d.holdSec)).size > 10);
 });
 
-test('nothing happens before the sim\'s start; once the run closes no round trip starts, though one holding still sells', () => {
+test('nothing happens before the sim\'s start; once the run closes nothing activates and no round trip starts, though one holding still sells', () => {
   const swaps = [sw(1000, 1)];
   let st = L.newState({ startAt: 5000, bots: [BOT] });
-  assert.equal(L.nextEventAt(st, { swaps, settings: S }), 5600);
-  assert.equal(L.decide(st, ctx(4999, 1, swaps)).action, null);
-  const buy = L.decide(st, ctx(5600, 1, swaps)).action;
-  st = L.recordFill(st, buy, fill(5601, { tokensRaw: 7n }));
-  st = L.closeRun(st, ctx(5610, 1, swaps)).state;
-  const due = 5601 + buy.holdSec;
+  // The last outside swap (1000) is more than SIM_QUIET_MIN old at the sim's start: the bot activates
+  // ('quiet') the moment it may act, and not before.
+  assert.equal(L.nextEventAt(st, { swaps, settings: S }), 5000);
+  assert.deepEqual(outcome(L.decide(st, ctx(4999, 1, swaps))), [[], null]);
+  const r = L.decide(st, ctx(5000, 1, swaps));
+  assert.deepEqual([r.events[0].reason, r.events[0].quietSince, r.events[0].quietForMin, r.action.step], ['quiet', 1000, 4000 / 60, 'quiet_buy']);
+  // A small outside swap 2 minutes before the start: low volume, SIM_LOW_VOLUME_GAP_MIN after that swap.
+  const small = [sw(4880, 1, { hype: 0.25 })];
+  assert.equal(L.nextEventAt(st, { swaps: small, settings: S }), 5180);
+  const low = L.decide(st, ctx(5180, 1, small));
+  assert.deepEqual([low.events[0].reason, low.events[0].quietSince, low.events[0].quietForMin], ['low_volume', 4880, 5]);
+  st = L.recordFill(r.state, r.action, fill(5001, { tokensRaw: 7n }));
+  st = L.closeRun(st, ctx(5010, 1, swaps)).state;
+  const due = 5001 + r.action.holdSec;
   assert.equal(L.nextEventAt(st, { swaps, settings: S }), due);
   const sell = L.decide(st, ctx(due, 1, swaps)).action;
   assert.equal(sell.step, 'quiet_sell');
   st = L.recordFill(st, sell, fill(due + 1, { tokensRaw: 7n }));
   assert.equal(L.nextEventAt(st, { swaps, settings: S }), null);
-  assert.equal(L.decide(st, ctx(due + 3600, 1, swaps)).action, null);
+  assert.deepEqual(outcome(L.decide(st, ctx(due + 3600, 1, swaps))), [[], null], 'still active, but no round trip once the run closes');
+  // An outside swap stops it; closing, it does not activate again.
+  swaps.push(sw(due + 100, 1, { hype: 0.5 }));
+  const late = L.decide(st, ctx(due + 3600, 1, swaps));
+  assert.deepEqual([late.events.map((e) => e.event), late.action], [['quiet_stop'], null]);
+  assert.equal(L.nextEventAt(late.state, { swaps, settings: S }), null);
   assert.throws(() => L.recordFill(st, sell, fill(due + 2)), /^Error: recordFill: round trip RT1 is not open$/);
+  // A round trip's buy is recorded only while its own activation is active.
+  assert.throws(() => L.recordFill(L.newState({ startAt: 0, bots: [BOT] }), r.action, fill(5001)), /^Error: recordFill: round trip RT1 belongs to A1, which is not active$/);
 });
 ```
 
 - [ ] **Step 2: Run them to see them fail**
 
 Run: `node --test --import ./test/helpers/noNetwork.js test/supportSimLogic.test.js`
-Expected: FAIL in the six new tests: `TypeError: L.isOutsideBuy is not a function` (and `L.newState`, `L.drawRoundTrip`).
+Expected: the 11 earlier tests pass and the eight new ones FAIL: `TypeError: L.isOutsideSwap is not a function` (and `L.newState`, which the clock, volume and switch tests call first, and `L.drawRoundTrip`).
 
 - [ ] **Step 3: Write the implementation**
 
@@ -836,20 +971,39 @@ const { seededRandom } = require('../../src/learn/random');
 Append above `module.exports`:
 
 ```js
-// ---- Outside buys and quiet round trips (Task 4) ----
+// ---- Outside swaps, the bot's switch and quiet round trips (Task 4) ----
 
-// An outside buy: a buy by a wallet that is not a sim bot wallet, of at least SIM_OUTSIDE_MIN_HYPE on
-// the pool side (the HYPE the pool's Swap moved, after the fee; ELYMM's dust rule is measured there).
-// The owner and fee wallets count: the sim's rule is "not a bot wallet".
-function isOutsideBuy(swap, { bots, outsideMinHype }) {
-  return swap.side === 'buy' && !bots.includes(String(swap.trader).toLowerCase()) && swap.poolQuoteHype >= outsideMinHype;
+// An outside swap: a buy or a sell by a wallet that is not a sim bot wallet, of at least
+// SIM_OUTSIDE_MIN_HYPE on the pool side (the HYPE the pool's Swap moved, after the fee; ELYMM's dust
+// rule is measured there). The owner and fee wallets count: the sim's rule is "not a bot wallet".
+function isOutsideSwap(swap, { bots, outsideMinHype }) {
+  return !bots.includes(String(swap.trader).toLowerCase()) && swap.poolQuoteHype >= outsideMinHype;
 }
 
-// The chain time the pool has been quiet since: the last outside buy, or the sim's start if later.
+// An outside buy: an outside swap that buys. Only an outside buy follows a ladder buy (Task 5).
+function isOutsideBuy(swap, o) {
+  return swap.side === 'buy' && isOutsideSwap(swap, o);
+}
+
+const outsideOf = (state, settings) => (w) => isOutsideSwap(w, { bots: state.bots, outsideMinHype: settings.outsideMinHype });
+
+// The quiet clock: the chain time of the last outside swap, a buy or a sell, even one from before the
+// sim's start (the launch's first buy is one); with no outside swap yet, the sim's start.
 function quietSince(state, swaps, settings) {
+  const outside = outsideOf(state, settings);
   let last = null;
-  for (const w of swaps) if (isOutsideBuy(w, { bots: state.bots, outsideMinHype: settings.outsideMinHype }) && (last === null || w.block > last.block)) last = w;
-  return { since: Math.max(state.startAt, last ? last.time : -Infinity), lastOutsideBuy: last };
+  for (const w of swaps) if (outside(w) && (last === null || w.block > last.block)) last = w;
+  return { since: last ? last.time : state.startAt, lastOutsideSwap: last };
+}
+
+// The outside volume at chain time `now`: the pool-side HYPE of the outside swaps, buys and sells, of the
+// last SIM_LOW_VOLUME_WINDOW_MIN (now - window < time <= now: a swap leaves the window that long after it).
+function outsideVolume(state, swaps, now, settings) {
+  const from = now - settings.lowVolumeWindowMin * MINUTE;
+  const outside = outsideOf(state, settings);
+  let sum = 0;
+  for (const w of swaps) if (w.time > from && w.time <= now && outside(w)) sum += w.poolQuoteHype;
+  return sum;
 }
 
 // A round trip's size and hold, drawn from SIM_SEED and its id alone: the same seed draws the same.
@@ -863,11 +1017,12 @@ function drawRoundTrip(seed, id, settings) {
   return { buyWei: BigInt(micro) * WEI_PER_MICRO, holdSec };
 }
 
-// The sim's state at its start. startAt: the chain time it may first act (after the anti-snipe window).
+// The sim's state at its start, behaviour 1 STOPPED (active: null). startAt: the chain time it may
+// first act (after the anti-snipe window).
 function newState({ startAt, bots }) {
   return {
     startAt, bots: bots.map((a) => String(a).toLowerCase()), armed: true, closing: false,
-    episode: null, episodeCount: 0, roundTrip: null, roundTripCount: 0, lastRoundTripAt: null,
+    episode: null, episodeCount: 0, roundTrip: null, roundTripCount: 0, active: null, activationCount: 0,
   };
 }
 
@@ -888,13 +1043,77 @@ function viewOf({ now, block, price, swaps, settings }) {
   };
 }
 
-// The next round trip may start SIM_QUIET_MIN after the quiet began, and SIM_QUIET_EVERY_MIN after the
-// last one's buy.
-const roundTripStartAt = (s, since, settings) => Math.max(since + settings.quietMin * MINUTE,
-  s.lastRoundTripAt === null ? -Infinity : s.lastRoundTripAt + settings.quietEveryMin * MINUTE);
+// Whether the stopped bot activates at `now`, and the values that decide it. 'quiet': SIM_QUIET_MIN
+// since the quiet clock started. Else 'low_volume': SIM_LOW_VOLUME_GAP_MIN since then, and under
+// SIM_LOW_VOLUME_HYPE of outside volume. Else null. Both: 'quiet'.
+function activationCheck(state, swaps, now, settings) {
+  const q = quietSince(state, swaps, settings);
+  const quietSec = now - q.since;
+  const volume = outsideVolume(state, swaps, now, settings);
+  let reason = null;
+  if (quietSec >= settings.quietMin * MINUTE) reason = 'quiet';
+  else if (quietSec >= settings.lowVolumeGapMin * MINUTE && volume < settings.lowVolumeHype) reason = 'low_volume';
+  return {
+    reason, quietSince: q.since, quietForMin: quietSec / MINUTE, lastOutsideSwapTx: q.lastOutsideSwap ? q.lastOutsideSwap.tx : null,
+    outsideVolumeHype: volume, quietMinSetting: settings.quietMin, lowVolumeWindowMin: settings.lowVolumeWindowMin,
+    lowVolumeHype: settings.lowVolumeHype, lowVolumeGapMin: settings.lowVolumeGapMin, outsideMinHype: settings.outsideMinHype,
+  };
+}
 
-// Behaviour 1: buy a little when nobody is buying, sell exactly that after a hold. No round trip starts
-// while a ladder episode is open or the run is closing, and a sell due during an episode waits for its end.
+// The first chain time the stopped bot may activate, from the swaps so far: the quiet time, or before it
+// the first time from the gap's end that the volume is under the bar. With no new swap the volume only
+// falls, one step as each swap leaves the window, so those times are the only ones to try.
+function activationDueAt(state, swaps, settings) {
+  const { since } = quietSince(state, swaps, settings);
+  const quietAt = since + settings.quietMin * MINUTE;
+  const gapAt = since + settings.lowVolumeGapMin * MINUTE;
+  const leaves = swaps.filter(outsideOf(state, settings)).map((w) => w.time + settings.lowVolumeWindowMin * MINUTE).filter((t) => t > gapAt);
+  for (const t of [gapAt, ...leaves.sort((a, b) => a - b)]) {
+    if (t >= quietAt) break;
+    if (outsideVolume(state, swaps, t, settings) < settings.lowVolumeHype) return t;
+  }
+  return quietAt;
+}
+
+// Behaviour 1's switch. STOPPED, the bot activates when activationCheck says so (never once the run is
+// closing). ACTIVE, the first outside swap in a block after the activation's stops it, a buy or a sell;
+// the round trip holding then still sells (roundTripStep). Each activation and each stop is an event
+// with the values that decided it.
+function activeStep(state, view, { swaps, settings }) {
+  let s = state;
+  const events = [];
+  if (s.active) {
+    const a = s.active;
+    const outside = outsideOf(s, settings);
+    const stop = swaps.find((w) => w.block > a.block && w.time <= view.now && outside(w)) || null;
+    if (stop) {
+      events.push({
+        event: 'quiet_stop', label: LABELS.quiet, id: a.id, ...view, activatedAt: a.at, activateReason: a.reason,
+        stoppedBy: { tx: stop.tx, wallet: stop.wallet === undefined ? null : stop.wallet, address: String(stop.trader).toLowerCase(), side: stop.side, hype: stop.poolQuoteHype, block: stop.block, time: stop.time },
+        holding: s.roundTrip ? s.roundTrip.id : null,
+      });
+      s = { ...s, active: null };
+    }
+  }
+  if (!s.active && !s.closing) {
+    const c = activationCheck(s, swaps, view.now, settings);
+    if (c.reason) {
+      const n = s.activationCount + 1;
+      s = { ...s, activationCount: n, active: { id: `A${n}`, at: view.now, block: view.block, reason: c.reason, lastRoundTripAt: null } };
+      events.push({ event: 'quiet_activate', label: LABELS.quiet, id: `A${n}`, ...view, ...c });
+    }
+  }
+  return { state: s, events };
+}
+
+// While active, a round trip starts at the activation, and the next SIM_QUIET_EVERY_MIN after the last
+// one's buy in the same activation.
+const roundTripStartAt = (active, settings) => (active.lastRoundTripAt === null ? active.at : active.lastRoundTripAt + settings.quietEveryMin * MINUTE);
+
+// Behaviour 1's round trips: while the bot is active, buy a drawn size, hold a drawn time, sell exactly
+// that. A round trip whose buy filled sells at its hold's end even when the bot stopped meanwhile. No
+// round trip starts while a ladder episode is open or the run is closing, and a sell due during an
+// episode waits for its end.
 function roundTripStep(s, view, { swaps, settings }) {
   const none = (state) => ({ state, events: [], action: null });
   if (s.roundTrip) {
@@ -903,40 +1122,49 @@ function roundTripStep(s, view, { swaps, settings }) {
     if (s.episode) return none(rt.deferredBy ? s : { ...s, roundTrip: { ...rt, deferredBy: s.episode.id } });
     return { state: s, events: [], action: {
       label: LABELS.quiet, id: rt.id, step: 'quiet_sell', side: 'sell', tokensRaw: rt.tokensRaw,
-      trigger: { ...view, buyTx: rt.buyTx, holdSec: rt.holdSec, heldSec: view.now - rt.boughtAt, deferredBy: rt.deferredBy },
+      trigger: {
+        ...view, activationId: rt.activationId, afterStop: !s.active || s.active.id !== rt.activationId,
+        buyTx: rt.buyTx, holdSec: rt.holdSec, heldSec: view.now - rt.boughtAt, deferredBy: rt.deferredBy,
+      },
     } };
   }
-  if (s.episode || s.closing) return none(s);
-  const q = quietSince(s, swaps, settings);
-  if (view.now < roundTripStartAt(s, q.since, settings)) return none(s);
+  if (!s.active || s.episode || s.closing) return none(s);
+  if (view.now < roundTripStartAt(s.active, settings)) return none(s);
   const id = `RT${s.roundTripCount + 1}`;
   const draw = drawRoundTrip(settings.seed, id, settings);
+  const q = quietSince(s, swaps, settings);
   return { state: s, events: [], action: {
     label: LABELS.quiet, id, step: 'quiet_buy', side: 'buy', hypeWei: draw.buyWei, holdSec: draw.holdSec,
-    // quietForMin: how long the pool has been quiet; quietMinSetting: SIM_QUIET_MIN.
+    // activationId: the active span it belongs to; quietForMin: how long since the last outside swap.
     trigger: {
-      ...view, quietSince: q.since, quietForMin: (view.now - q.since) / MINUTE, quietMinSetting: settings.quietMin,
-      lastOutsideBuyTx: q.lastOutsideBuy ? q.lastOutsideBuy.tx : null, everyMin: settings.quietEveryMin, holdSec: draw.holdSec,
+      ...view, activationId: s.active.id, activateReason: s.active.reason, activatedAt: s.active.at,
+      quietSince: q.since, quietForMin: (view.now - q.since) / MINUTE, lastOutsideSwapTx: q.lastOutsideSwap ? q.lastOutsideSwap.tx : null,
+      everyMin: settings.quietEveryMin, holdSec: draw.holdSec,
     },
   } };
 }
 
 // One decision at chain time `now` (the head block's timestamp), with the head's `block` and pool
-// `price` (HYPE per token), over every swap so far (`swaps`: { block, time, price, trader, side,
+// `price` (HYPE per token), over every swap so far (`swaps`: { block, time, price, trader, wallet, side,
 // poolQuoteHype, tx } in chain order, the bot's own included), under `settings`.
 // → { state, events, action }: at most one action ({ label, id, step, side, hypeWei | tokensRaw, trigger });
 // the runner sends it, hands the fill to recordFill, and asks again.
 function decide(state, ctx) {
   if (ctx.now < state.startAt) return { state, events: [], action: null };
-  return roundTripStep(state, viewOf(ctx), ctx);
+  const view = viewOf(ctx);
+  const sw = activeStep(state, view, ctx);
+  const rt = roundTripStep(sw.state, view, ctx);
+  return { state: rt.state, events: [...sw.events, ...rt.events], action: rt.action };
 }
 
 // The state after the runner sent `action`. fill: { tx, block, time, hypeRaw, tokensRaw } (raw amounts).
 function recordFill(state, action, fill) {
   if (action.step === 'quiet_buy') {
+    const a = state.active;
+    if (!a || a.id !== action.trigger.activationId) throw new Error(`recordFill: round trip ${action.id} belongs to ${action.trigger.activationId}, which is not active`);
     return {
-      ...state, roundTripCount: state.roundTripCount + 1, lastRoundTripAt: fill.time,
-      roundTrip: { id: action.id, buyTx: fill.tx, boughtAt: fill.time, holdSec: action.holdSec, sellDueAt: fill.time + action.holdSec, tokensRaw: BigInt(fill.tokensRaw), deferredBy: null },
+      ...state, roundTripCount: state.roundTripCount + 1, active: { ...a, lastRoundTripAt: fill.time },
+      roundTrip: { id: action.id, activationId: a.id, buyTx: fill.tx, boughtAt: fill.time, holdSec: action.holdSec, sellDueAt: fill.time + action.holdSec, tokensRaw: BigInt(fill.tokensRaw), deferredBy: null },
     };
   }
   if (action.step === 'quiet_sell') {
@@ -946,19 +1174,21 @@ function recordFill(state, action, fill) {
   throw new Error(`recordFill: unknown step ${action.step}`);
 }
 
-// The chain time of the bot's next own event (a sell due, a round trip due, a ladder buy due), whole
-// seconds, never before startAt; null: nothing is scheduled. Swaps can open an episode at any time: the
-// runner decides again after every scenario step.
+// The chain time of the bot's next own event (a sell due, an activation, a round trip due), whole
+// seconds, never before startAt; null: nothing is scheduled. Swaps can stop the bot or open an episode
+// at any time: the runner decides again after every scenario step.
 function nextEventAt(state, { swaps, settings }) {
   const s = state;
   const times = [];
   if (s.roundTrip && !s.episode) times.push(s.roundTrip.sellDueAt);
-  if (!s.roundTrip && !s.episode && !s.closing) times.push(roundTripStartAt(s, quietSince(s, swaps, settings).since, settings));
+  if (!s.active && !s.closing) times.push(activationDueAt(s, swaps, settings));
+  if (s.active && !s.roundTrip && !s.episode && !s.closing) times.push(roundTripStartAt(s.active, settings));
   if (!times.length) return null;
   return Math.ceil(Math.max(s.startAt, Math.min(...times)));
 }
 
-// The run's end: nothing new starts; an open round trip still sells at its time.
+// The run's end: nothing new starts (no activation, no round trip); an open round trip still sells at
+// its time.
 function closeRun(state) {
   return { state: { ...state, closing: true }, events: [] };
 }
@@ -969,14 +1199,14 @@ Replace `module.exports` with:
 ```js
 module.exports = {
   SETTINGS, LABELS, MINUTE, readSettings, simEnvOf, toWei, minuteCloses, rollingHigh,
-  isOutsideBuy, quietSince, drawRoundTrip, newState, decide, recordFill, nextEventAt, closeRun,
+  isOutsideSwap, isOutsideBuy, quietSince, outsideVolume, drawRoundTrip, newState, decide, recordFill, nextEventAt, closeRun,
 };
 ```
 
 - [ ] **Step 4: Run them to see them pass**
 
 Run: `node --test --import ./test/helpers/noNetwork.js test/supportSimLogic.test.js`
-Expected: PASS, 17 tests.
+Expected: PASS, 19 tests.
 
 - [ ] **Step 5: Run the suite**
 
@@ -988,12 +1218,16 @@ Expected: PASS, no failures.
 ```bash
 git add scripts/fork-sim/supportLogic.js test/supportSimLogic.test.js
 git commit -m "$(cat <<'EOF'
-feat(fork-sim): quiet round trips: buy a little when nobody buys, sell exactly that after a hold
+feat(fork-sim): behaviour 1's switch: activate on a quiet or low-volume chart, stop on volume
 
-An outside buy is any wallet but the bot's, of at least SIM_OUTSIDE_MIN_HYPE on the pool side.
-SIM_QUIET_MIN after the last one, the bot buys a drawn size, holds a drawn time, and sells exactly
-what the buy got. While the pool stays quiet it goes again every SIM_QUIET_EVERY_MIN. Draws come
-from SIM_SEED and the round trip's id alone: the same seed draws the same.
+An outside swap is a buy or a sell by any wallet but the bot's, of at least SIM_OUTSIDE_MIN_HYPE on
+the pool side. The bot starts stopped. It activates SIM_QUIET_MIN after the last outside swap
+('quiet'), or once the outside volume of the last SIM_LOW_VOLUME_WINDOW_MIN is under
+SIM_LOW_VOLUME_HYPE and the last outside swap is SIM_LOW_VOLUME_GAP_MIN old ('low_volume'). While
+active it buys a drawn size, holds a drawn time and sells exactly what the buy got, again every
+SIM_QUIET_EVERY_MIN. The first outside swap stops it; a round trip already holding still sells. Each
+activation and stop is an event with the values that decided it. Draws come from SIM_SEED and the
+round trip's id alone: the same seed draws the same.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 EOF
@@ -1009,11 +1243,11 @@ EOF
 **Interfaces:**
 - Consumes: everything from Tasks 2-4.
 - Produces: the same exports, now with the ladder.
-  - `decide` runs the ladder first. Round trips run only when the ladder has nothing to do.
+  - `decide` runs behaviour 1's switch first (`activeStep`: it still activates and stops while an episode is open), then the ladder. Round trips run only when the ladder has nothing to do.
   - `recordFill` takes a `dump_support_ladder` action.
   - `nextEventAt` includes the next ladder buy.
   - `closeRun` ends an open episode as `run_end`.
-  - The events (`episode_open`, `episode_end`) have the shape given in "Shared shapes".
+  - The events (`episode_open`, `episode_end`) have the shape given in "Shared shapes". In one decision the switch's events come before the ladder's.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1095,12 +1329,12 @@ test('the price back above the trigger level ends it \'recovered\', the ladder\'
   assert.equal(L.decide(d.state, ctx(401, 1.8, swaps)).events[0].id, 'E2');
 });
 
-test('the SIM_LADDER_MAX_BUYS-th buy ends the episode \'max_buys\' at once, on the decision right after it: no extra buy, no extra wait; no round trip runs meanwhile', () => {
+test('the SIM_LADDER_MAX_BUYS-th buy ends the episode \'max_buys\' at once, on the decision right after it: no extra buy, no extra wait; the bot activates underneath, yet no round trip runs meanwhile', () => {
   const { r, swaps } = openAt(1.8);
   let st = ladderFill(r, swaps, 302, 1.8);
   let t = 302;
   for (let n = 2; n <= 10; n += 1) {
-    assert.equal(L.decide(st, ctx(t + 150, 1.8, swaps)).action, null, 'quiet since the pump, yet no round trip during the episode');
+    assert.equal(L.decide(st, ctx(t + 150, 1.8, swaps)).action, null, 'no round trip during the episode, active or not');
     t += 300;
     const d = L.decide(st, ctx(t, 1.8, swaps));
     assert.equal(d.action.step, `ladder_buy_${n}`);
@@ -1108,13 +1342,15 @@ test('the SIM_LADDER_MAX_BUYS-th buy ends the episode \'max_buys\' at once, on t
     st = ladderFill(d, swaps, t, 1.8);
   }
   assert.deepEqual([st.episode.buys, st.episode.spentWei], [10, 1000000000000000000n]);
+  // SIM_QUIET_MIN after the dump (300), at the next decision (903), the bot activated under the episode.
+  assert.deepEqual([st.active.id, st.active.reason, st.active.at], ['A1', 'quiet', 903]);
   const end = L.decide(st, ctx(t, 1.8, swaps));
   assert.deepEqual(
     { reason: end.events[0].reason, buys: end.events[0].buys, spentWei: end.events[0].spentWei, now: end.events[0].now },
     { reason: 'max_buys', buys: 10, spentWei: 1000000000000000000n, now: t },
   );
-  // Once the episode is over, the quiet round trips resume (no outside buy since the pump).
-  assert.equal(end.action.label, 'quiet_round_trip');
+  // Once the episode is over, the active bot's first round trip starts at once.
+  assert.deepEqual([end.action.label, end.action.step, end.action.trigger.activationId], ['quiet_round_trip', 'quiet_buy', 'A1']);
 });
 
 test('the ladder never spends past SIM_LADDER_MAX_HYPE: right after the buy that leaves too little for the next full one, it ends \'budget\', with no cut-down buy', () => {
@@ -1174,25 +1410,28 @@ test('the high is the highest close within SIM_DUMP_WINDOW_H: a close that left 
   assert.ok(Math.abs(hour.drawdownPct - 37.5) < 1e-9);
 });
 
-test('a round trip\'s sell due during a ladder episode waits for its end, then goes at once, saying why it waited', () => {
+test('a dump during a round trip\'s hold stops the bot and opens an episode; the sell, due during the episode, waits for its end, then goes at once, saying why it waited', () => {
   const swaps = [sw(60, 1), sw(120, 3, { hype: 10 })];
-  let st = L.newState({ startAt: 0, bots: [BOT] });
-  const buy = L.decide(st, ctx(720, 3, swaps)).action;
-  assert.equal(buy.step, 'quiet_buy');
-  st = L.recordFill(st, buy, fill(721, { hypeRaw: buy.hypeWei, tokensRaw: 99n }));
+  const quiet = L.decide(L.newState({ startAt: 0, bots: [BOT] }), ctx(720, 3, swaps));
+  const buy = quiet.action;
+  assert.deepEqual([quiet.events[0].reason, buy.step], ['quiet', 'quiet_buy']);
+  let st = L.recordFill(quiet.state, buy, fill(721, { hypeRaw: buy.hypeWei, tokensRaw: 99n }));
   swaps.push(sw(721, 3.01, { trader: BOT, hype: 0.1 }), sw(780, 1.8, { side: 'sell', hype: 10 }));
   const open = L.decide(st, ctx(781, 1.8, swaps));
+  // The dump is an outside swap: the switch's stop comes first, during RT1's hold, then E1 opens.
+  assert.deepEqual(open.events.map((e) => [e.event, e.id]), [['quiet_stop', 'A1'], ['episode_open', 'E1']]);
+  assert.equal(open.events[0].holding, 'RT1');
   assert.equal(open.action.step, 'ladder_buy_1');
   st = ladderFill(open, swaps, 782, 1.806);
   const held = L.decide(st, ctx(Math.max(721 + buy.holdSec, 783), 1.806, swaps));
   assert.deepEqual([held.action, held.state.roundTrip.deferredBy], [null, 'E1']);
   assert.equal(L.nextEventAt(held.state, { swaps, settings: S }), 782 + 300);
   swaps.push(sw(1000, 1.85, { hype: 0.5 }));
-  const after = L.decide(held.state, ctx(1001, 1.85, swaps));
-  assert.equal(after.events[0].reason, 'followed');
+  const ended = L.decide(held.state, ctx(1001, 1.85, swaps));
+  assert.equal(ended.events[0].reason, 'followed');
   assert.deepEqual(
-    { step: after.action.step, id: after.action.id, tokensRaw: after.action.tokensRaw, deferredBy: after.action.trigger.deferredBy },
-    { step: 'quiet_sell', id: 'RT1', tokensRaw: 99n, deferredBy: 'E1' },
+    { step: ended.action.step, id: ended.action.id, tokensRaw: ended.action.tokensRaw, deferredBy: ended.action.trigger.deferredBy, afterStop: ended.action.trigger.afterStop },
+    { step: 'quiet_sell', id: 'RT1', tokensRaw: 99n, deferredBy: 'E1', afterStop: true },
   );
 });
 
@@ -1212,7 +1451,7 @@ test('the run\'s end closes an open episode \'run_end\', and nothing opens after
 - [ ] **Step 2: Run them to see them fail**
 
 Run: `node --test --import ./test/helpers/noNetwork.js test/supportSimLogic.test.js`
-Expected: the 17 earlier tests pass and the 12 new ones FAIL. Task 4's `decide` has no ladder, so most fail with `TypeError: Cannot read properties of null (reading 'hypeWei')` (no ladder action). The stop gate's bounce fails with `(reading 'step')` (no ladder action either), and the others with `Cannot read properties of undefined (reading 'event')` or `(reading 'h24')` (no ladder event).
+Expected: the 19 earlier tests pass and the 12 new ones FAIL. Task 4's `decide` has no ladder, so eight fail with `TypeError: Cannot read properties of null (reading 'hypeWei')` (no ladder action). The opening test and the stop gate's bounce fail with `Cannot read properties of undefined (reading 'event')`, and the window test with `(reading 'h24')` (no ladder event). The hold test fails with an `AssertionError`: its events are the switch's `quiet_stop` alone, with no `episode_open`.
 
 - [ ] **Step 3: Write the implementation**
 
@@ -1294,17 +1533,19 @@ Then replace everything from `// One decision at chain time` down to the line ab
 
 ```js
 // One decision at chain time `now` (the head block's timestamp), with the head's `block` and pool
-// `price` (HYPE per token), over every swap so far (`swaps`: { block, time, price, trader, side,
-// poolQuoteHype, tx } in chain order, the bot's own included), under `settings`.
-// → { state, events, action }: at most one action ({ label, id, step, side, hypeWei | tokensRaw, trigger });
-// the runner sends it, hands the fill to recordFill, and asks again.
+// `price` (HYPE per token), over every swap so far (`swaps`: { block, time, price, trader, wallet, side,
+// poolQuoteHype, tx } in chain order, the bot's own included), under `settings`. Behaviour 1's switch
+// goes first (it activates and stops while an episode is open too), then the ladder, then the round
+// trips. → { state, events, action }: at most one action ({ label, id, step, side, hypeWei | tokensRaw,
+// trigger }); the runner sends it, hands the fill to recordFill, and asks again.
 function decide(state, ctx) {
   if (ctx.now < state.startAt) return { state, events: [], action: null };
   const view = viewOf(ctx);
-  const ladder = ladderStep(state, view, ctx);
-  if (ladder.action) return ladder;
+  const sw = activeStep(state, view, ctx);
+  const ladder = ladderStep(sw.state, view, ctx);
+  if (ladder.action) return { state: ladder.state, events: [...sw.events, ...ladder.events], action: ladder.action };
   const rt = roundTripStep(ladder.state, view, ctx);
-  return { state: rt.state, events: [...ladder.events, ...rt.events], action: rt.action };
+  return { state: rt.state, events: [...sw.events, ...ladder.events, ...rt.events], action: rt.action };
 }
 
 // The state after the runner sent `action`. fill: { tx, block, time, hypeRaw, tokensRaw } (raw amounts).
@@ -1315,9 +1556,11 @@ function recordFill(state, action, fill) {
     return { ...state, episode: { ...ep, buys: ep.buys + 1, spentWei: ep.spentWei + BigInt(fill.hypeRaw), lastBuyAt: fill.time } };
   }
   if (action.step === 'quiet_buy') {
+    const a = state.active;
+    if (!a || a.id !== action.trigger.activationId) throw new Error(`recordFill: round trip ${action.id} belongs to ${action.trigger.activationId}, which is not active`);
     return {
-      ...state, roundTripCount: state.roundTripCount + 1, lastRoundTripAt: fill.time,
-      roundTrip: { id: action.id, buyTx: fill.tx, boughtAt: fill.time, holdSec: action.holdSec, sellDueAt: fill.time + action.holdSec, tokensRaw: BigInt(fill.tokensRaw), deferredBy: null },
+      ...state, roundTripCount: state.roundTripCount + 1, active: { ...a, lastRoundTripAt: fill.time },
+      roundTrip: { id: action.id, activationId: a.id, buyTx: fill.tx, boughtAt: fill.time, holdSec: action.holdSec, sellDueAt: fill.time + action.holdSec, tokensRaw: BigInt(fill.tokensRaw), deferredBy: null },
     };
   }
   if (action.step === 'quiet_sell') {
@@ -1327,21 +1570,22 @@ function recordFill(state, action, fill) {
   throw new Error(`recordFill: unknown step ${action.step}`);
 }
 
-// The chain time of the bot's next own event (a sell due, a round trip due, a ladder buy due), whole
-// seconds, never before startAt; null: nothing is scheduled. Swaps can open an episode at any time: the
-// runner decides again after every scenario step.
+// The chain time of the bot's next own event (a sell due, an activation, a round trip due, a ladder buy
+// due), whole seconds, never before startAt; null: nothing is scheduled. Swaps can stop the bot or open
+// an episode at any time: the runner decides again after every scenario step.
 function nextEventAt(state, { swaps, settings }) {
   const s = state;
   const times = [];
   if (s.episode) times.push(ladderDueAt(s.episode, settings));
   if (s.roundTrip && !s.episode) times.push(s.roundTrip.sellDueAt);
-  if (!s.roundTrip && !s.episode && !s.closing) times.push(roundTripStartAt(s, quietSince(s, swaps, settings).since, settings));
+  if (!s.active && !s.closing) times.push(activationDueAt(s, swaps, settings));
+  if (s.active && !s.roundTrip && !s.episode && !s.closing) times.push(roundTripStartAt(s.active, settings));
   if (!times.length) return null;
   return Math.ceil(Math.max(s.startAt, Math.min(...times)));
 }
 
-// The run's end: an open episode ends ('run_end'), nothing new starts, and an open round trip still
-// sells at its time. ctx: as decide's.
+// The run's end: an open episode ends ('run_end'), nothing new starts (no activation, no round trip),
+// and an open round trip still sells at its time. ctx: as decide's.
 function closeRun(state, ctx) {
   const s = { ...state, closing: true };
   if (!s.episode) return { state: s, events: [] };
@@ -1355,7 +1599,7 @@ function closeRun(state, ctx) {
 - [ ] **Step 4: Run them to see them pass**
 
 Run: `node --test --import ./test/helpers/noNetwork.js test/supportSimLogic.test.js`
-Expected: PASS, 29 tests.
+Expected: PASS, 31 tests.
 
 - [ ] **Step 5: Run the suite**
 
@@ -1375,7 +1619,8 @@ stop_below, max_buys or budget, in that order. The caps end it right after the b
 them, and it never spends past the budget. The ladder never buys at or past the deepest-drop stop:
 a dump that far opens nothing until the price bounces back into the band. The next episode needs
 the price back above the trigger level. No round trip starts during an episode, and a sell due
-then waits for its end.
+then waits for its end. Behaviour 1's switch still activates and stops underneath an episode: the
+first round trip of an activation made during one starts when it ends.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 EOF
@@ -1475,14 +1720,14 @@ Replace `module.exports` with:
 ```js
 module.exports = {
   SETTINGS, LABELS, MINUTE, readSettings, simEnvOf, toWei, minuteCloses, rollingHigh,
-  isOutsideBuy, quietSince, drawRoundTrip, newState, decide, recordFill, nextEventAt, closeRun, tokensToSell, hypeToBuy,
+  isOutsideSwap, isOutsideBuy, quietSince, outsideVolume, drawRoundTrip, newState, decide, recordFill, nextEventAt, closeRun, tokensToSell, hypeToBuy,
 };
 ```
 
 - [ ] **Step 4: Run them to see them pass**
 
 Run: `node --test --import ./test/helpers/noNetwork.js test/supportSimLogic.test.js`
-Expected: PASS, 32 tests.
+Expected: PASS, 34 tests.
 
 - [ ] **Step 5: Run the suite**
 
@@ -1520,9 +1765,9 @@ EOF
 - Produces:
   - `checkScenario(s, where = 'scenario')` → `s`. It throws `"<where>: phase N (name)[, trade K]: <why>"`, or `"<where>: expect: <why>"`.
   - `loadSupportScenario(file = DEFAULT_SUPPORT_SCENARIO)` → a checked scenario.
-  - `DEFAULT_SUPPORT_SCENARIO`, `WINDOW_SUPPORT_SCENARIO`, `ROLES`, `WAIT_FOR`, `END_REASONS`.
-  - A phase has exactly one of `trades`, `quietMin`, `waitFor` or `set`. A trade is `{ wallet (a name, or a list of names for a `toDrawdownPct` trade), side, role, hype | pct | toDrawdownPct }`.
-  - A scenario may name what its run must show: `expect: { labels?, endReasons?, episodes? }`.
+  - `DEFAULT_SUPPORT_SCENARIO`, `WINDOW_SUPPORT_SCENARIO`, `ROLES`, `WAIT_FOR`, `END_REASONS`, `ACTIVATE_REASONS` (`quiet`, `low_volume`), `STOP_SIDES` (`buy`, `sell`).
+  - A phase has exactly one of `trades`, `quietMin`, `waitFor` or `set`. A `set` may not name `SIM_OUTSIDE_MIN_HYPE`. A trade is `{ wallet (a name, or a list of names for a `toDrawdownPct` trade), side, role, hype | pct | toDrawdownPct }`.
+  - A scenario may name what its run must show: `expect: { labels?, endReasons?, episodes?, activateReasons?, stopSides?, stopWhileHolding? }`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1552,6 +1797,7 @@ test('the scenario format refuses what it cannot run, naming the phase and the t
     [one({ waitFor: 'ladder-buys' }), /^scenario: phase 1 \(p\): waitFor "ladder-buys" needs a whole count of at least 1$/],
     [one({ set: { SIM_QUIET_MIN: '0' } }), /^scenario: phase 1 \(p\): set: SIM_QUIET_MIN: must be above 0, got 0$/],
     [one({ set: { QUIET_MIN: '3' } }), /^scenario: phase 1 \(p\): set: QUIET_MIN is not a SIM_\* setting$/],
+    [one({ set: { SIM_OUTSIDE_MIN_HYPE: '0.1' } }), /^scenario: phase 1 \(p\): set: SIM_OUTSIDE_MIN_HYPE is set once, in settings or the environment$/],
     [{ name: 't', settings: { SIM_NOPE: 1 }, phases: [{ name: 'p', quietMin: 1 }] }, /^scenario: settings: SIM_NOPE: not a support sim setting$/],
     [trade({ side: 'hold' }), /^scenario: phase 1 \(p\), trade 1: side must be buy or sell$/],
     [trade({ role: 'whale' }), /^scenario: phase 1 \(p\), trade 1: role must be one of pump, dump, follower, recovery, noise$/],
@@ -1565,23 +1811,29 @@ test('the scenario format refuses what it cannot run, naming the phase and the t
     [trade({ role: 'dump', side: 'sell', hype: undefined, toDrawdownPct: 100 }), /^scenario: phase 1 \(p\), trade 1: toDrawdownPct must be above 0 and below 100$/],
     [trade({ role: 'noise', hype: undefined, toDrawdownPct: 40 }), /^scenario: phase 1 \(p\), trade 1: toDrawdownPct is for a dump or a recovery$/],
     [expecting([]), /^scenario: expect: must be an object$/],
-    [expecting({ swaps: 3 }), /^scenario: expect: swaps is not labels, endReasons or episodes$/],
+    [expecting({ swaps: 3 }), /^scenario: expect: swaps is not labels, endReasons, episodes, activateReasons, stopSides or stopWhileHolding$/],
     [expecting({ labels: ['wash'] }), /^scenario: expect: labels must be a list of quiet_round_trip, dump_support_ladder, organic$/],
     [expecting({ endReasons: ['gone'] }), /^scenario: expect: endReasons must be a list of followed, recovered, stop_below, max_buys, budget, run_end$/],
     [expecting({ episodes: 1.5 }), /^scenario: expect: episodes must be a whole number$/],
+    [expecting({ activateReasons: ['bored'] }), /^scenario: expect: activateReasons must be a list of quiet, low_volume$/],
+    [expecting({ stopSides: ['both'] }), /^scenario: expect: stopSides must be a list of buy, sell$/],
+    [expecting({ stopWhileHolding: 'yes' }), /^scenario: expect: stopWhileHolding must be true or false$/],
   ]) assert.throws(() => checkScenario(s), (err) => re.test(err.message), re.source);
   // A set is checked together with the settings before it.
   assert.throws(() => checkScenario({ name: 't', settings: { SIM_LADDER_MAX_HYPE: '1' }, phases: [{ name: 'p', set: { SIM_LADDER_FIRST_HYPE: '1.5' } }] }),
     /^Error: scenario: phase 1 \(p\): set: SIM_LADDER_MAX_HYPE: must be at least SIM_LADDER_FIRST_HYPE \(1.5\), got 1$/);
+  assert.throws(() => checkScenario({ name: 't', settings: { SIM_LOW_VOLUME_GAP_MIN: '8' }, phases: [{ name: 'p', set: { SIM_QUIET_MIN: '6' } }] }),
+    /^Error: scenario: phase 1 \(p\): set: SIM_LOW_VOLUME_GAP_MIN: must be 0 or more and under SIM_QUIET_MIN \(6\), got 8$/);
   assert.equal(checkScenario(trade({ wallet: ['trader1', 'trader2'], role: 'dump', side: 'sell', hype: undefined, toDrawdownPct: 40 })).name, 't');
-  assert.equal(checkScenario(expecting({ labels: ['organic'], endReasons: [], episodes: 0 })).name, 't');
+  assert.equal(checkScenario(expecting({ labels: ['organic'], endReasons: [], episodes: 0, activateReasons: [], stopSides: ['sell'], stopWhileHolding: false })).name, 't');
 });
 
-test('the default scenario loads, and drives both behaviours, a deferred round-trip sell, background noise and the ladder\'s three end paths in one run', () => {
+test('the default scenario loads, and drives both behaviours in one run: the bot activating on a quiet pool and on low volume, stopped by an outside sell and by an outside buy during a hold, a deferred round-trip sell, background noise and the ladder\'s three end paths', () => {
   const s = loadSupportScenario(DEFAULT_SUPPORT_SCENARIO);
   const S = readSettings(s.settings || {});
   const phases = s.phases;
   const at = (name) => phases.findIndex((p) => p.name === name);
+  const phase = (name) => phases[at(name)];
   assert.equal(phases[0].waitFor, 'window-end', 'the bot never trades inside the anti-snipe window');
   const trades = phases.filter((p) => p.trades).flatMap((p) => p.trades.map((t) => ({ ...t, phase: p.name, at: phases.indexOf(p) })));
   // Big enough for a 50% drawdown: the pool's floor is the opening price, so the high must be 2x or more
@@ -1590,13 +1842,27 @@ test('the default scenario loads, and drives both behaviours, a deferred round-t
   const dumps = trades.filter((t) => t.role === 'dump');
   assert.equal(dumps.length, 3);
   for (const d of dumps) assert.ok(d.toDrawdownPct >= 35 && d.toDrawdownPct <= 50, `${d.phase}: the owner's 35-50%`);
-  // The quiet spans before the first dump hold three round trips (one at SIM_QUIET_MIN, then one every
-  // SIM_QUIET_EVERY_MIN), and the hold phase waits for a fourth. The outside sell and the dust buy
-  // inside them are no outside buys.
-  const quietMin = phases.slice(0, at('dump-1')).reduce((a, p) => a + (p.quietMin || 0), 0);
-  assert.ok(quietMin >= S.quietMin + 2 * S.quietEveryMin + S.quietHoldMaxSec / 60, `${quietMin} quiet minutes before dump-1`);
-  assert.ok(trades.filter((t) => t.phase === 'quiet-noise').every((t) => t.side === 'sell' || t.hype < S.outsideMinHype), 'nothing in the quiet is an outside buy');
-  // dump-1 lands while a round trip holds, so that sell waits for E1's end (deferredBy).
+  // Behaviour 1 before the first dump. quiet-1: SIM_QUIET_MIN with no outside swap after the pump: A1, 'quiet'.
+  assert.deepEqual(phases.slice(at('pump') + 1, at('dump-1')).map((p) => p.name), ['quiet-1', 'stop-on-sell', 'quiet-1b', 'hold-1', 'stop-on-buy', 'low-volume', 'hold']);
+  assert.ok(phase('quiet-1').quietMin >= S.quietMin);
+  // stop-on-sell: a dust buy, which stops nothing, then a small outside sell, which stops A1.
+  const [dust, sell] = phase('stop-on-sell').trades;
+  assert.ok(dust.side === 'buy' && dust.hype < S.outsideMinHype, 'dust: under the outside minimum even before the fee');
+  assert.ok(sell.side === 'sell' && sell.pct <= 2, 'small, so the volume can be low half an hour after the pump');
+  // quiet-1b: SIM_QUIET_MIN again: A2, 'quiet'. hold-1 waits until its round trip holds, and stop-on-buy lands in that hold.
+  assert.ok(phase('quiet-1b').quietMin >= S.quietMin);
+  assert.equal(phase('hold-1').waitFor, 'round-trip-holding');
+  const [buy] = phase('stop-on-buy').trades;
+  assert.ok(buy.side === 'buy' && buy.hype * 0.97 >= S.outsideMinHype && buy.hype < S.lowVolumeHype, 'an outside buy on the pool side (x 0.97), and small');
+  assert.ok(phase('stop-on-buy').gapSec < S.quietHoldMinSec, 'it lands inside the hold');
+  // low-volume: by its end the pump has left the window (the phases since it last at least
+  // SIM_LOW_VOLUME_WINDOW_MIN, hold-1's wait not counted), and stop-on-buy is SIM_LOW_VOLUME_GAP_MIN
+  // old but not SIM_QUIET_MIN: A3 activates on low volume. The run test measures the volume itself.
+  const sincePump = phase('quiet-1').quietMin + (phase('stop-on-sell').gapSec * 2) / 60 + phase('quiet-1b').quietMin
+    + phase('stop-on-buy').gapSec / 60 + phase('low-volume').quietMin;
+  assert.ok(sincePump >= S.lowVolumeWindowMin, `${sincePump} minutes from the pump to the end of low-volume`);
+  assert.ok(phase('low-volume').quietMin >= S.lowVolumeGapMin && phase('low-volume').quietMin < S.quietMin);
+  // dump-1 lands while A3's round trip holds: it stops A3, and that sell waits for E1's end (deferredBy).
   assert.equal(phases[at('dump-1') - 1].waitFor, 'round-trip-holding');
   // E1: three ladder buys, then a follower.
   assert.deepEqual({ waitFor: phases[at('ladder-1')].waitFor, count: phases[at('ladder-1')].count }, { waitFor: 'ladder-buys', count: 3 });
@@ -1618,18 +1884,23 @@ test('the default scenario loads, and drives both behaviours, a deferred round-t
   for (const t of noise.filter((x) => x.side === 'buy')) assert.ok(t.hype >= 0.02 && t.hype <= 0.3 && t.hype * 0.97 >= S.outsideMinHype, `${t.phase} ${t.hype}`);
   // An outside wallet that buys and then sells all of it: a round-trip look-alike that is organic.
   assert.ok(noise.some((t, i) => t.side === 'sell' && t.pct === 100 && noise.slice(0, i).some((b) => b.side === 'buy' && b.wallet === t.wallet)));
-  // Dust during E2 is under the outside-buy minimum on the pool side, even before the fee.
+  // Dust during E2 is under the outside-swap minimum on the pool side, even before the fee.
   assert.ok(trades.find((t) => t.phase === 'noise-2' && t.side === 'buy').hype < S.outsideMinHype);
   // What a run must show (supportCheck.js's coverage checks).
-  assert.deepEqual(s.expect, { labels: ['organic', 'quiet_round_trip', 'dump_support_ladder'], endReasons: ['followed', 'max_buys', 'budget'] });
+  assert.deepEqual(s.expect, {
+    labels: ['organic', 'quiet_round_trip', 'dump_support_ladder'], endReasons: ['followed', 'max_buys', 'budget'],
+    activateReasons: ['quiet', 'low_volume'], stopSides: ['sell', 'buy'], stopWhileHolding: true,
+  });
 });
 
-test('the window scenario: a fall from a high older than SIM_DUMP_WINDOW_H opens nothing, a fall from the 24 h high does; no round trips', () => {
+test('the window scenario: a fall from a high older than SIM_DUMP_WINDOW_H opens nothing, a fall from the 24 h high does; the bot never activates, so no round trips', () => {
   const s = loadSupportScenario(WINDOW_SUPPORT_SCENARIO);
   const S = readSettings(s.settings || {});
   const phases = s.phases;
   const at = (name) => phases.findIndex((p) => p.name === name);
-  assert.ok(S.quietMin > phases.reduce((a, p) => a + (p.quietMin || 0), 0), 'SIM_QUIET_MIN outlasts every quiet span: no round trips');
+  // The bot never activates: SIM_QUIET_MIN and SIM_LOW_VOLUME_GAP_MIN both outlast every quiet span.
+  const spans = phases.reduce((a, p) => a + (p.quietMin || 0), 0);
+  assert.ok(S.quietMin > spans && S.lowVolumeGapMin > spans, 'no activation: no round trips');
   assert.ok(phases[at('a-day-later')].quietMin * 60 > S.dumpWindowH * 3600, 'the pump top leaves the window');
   const pct = (name) => phases[at(name)].trades[0].toDrawdownPct;
   // dip: 20% below H. old-high-dump: 25% below the carried 0.8 H, which is 40% below H. Both under the trigger.
@@ -1666,9 +1937,11 @@ Create `scripts/fork-sim/supportScenario.js`:
 //   waitFor: "ladder-buys", count  until the open ladder episode has made `count` buys
 //   waitFor: "episode-end"         until the open ladder episode ends
 //   waitFor: "round-trip-holding"  until a quiet round trip holds its tokens (a next step lands in its hold)
-//   set: { SIM_...: value }        settings from here on (never inside a ladder episode)
+//   set: { SIM_...: value }        settings from here on (never inside a ladder episode; never
+//                                  SIM_OUTSIDE_MIN_HYPE, which is set once for the run)
 // A scenario may also say what its run must show, for supportCheck.js's coverage checks:
-//   expect: { labels: [...], endReasons: [...], episodes: N }   (each optional)
+//   expect: { labels: [...], endReasons: [...], episodes: N,
+//             activateReasons: [...], stopSides: [...], stopWhileHolding: true | false }   (each optional)
 // Pure: it reads the file and checks it; nothing here talks to a chain.
 const fs = require('node:fs');
 const path = require('node:path');
@@ -1679,6 +1952,9 @@ const WINDOW_SUPPORT_SCENARIO = path.join(__dirname, 'scenario.support.window.js
 const ROLES = Object.freeze(['pump', 'dump', 'follower', 'recovery', 'noise']);
 const WAIT_FOR = Object.freeze(['window-end', 'ladder-buys', 'episode-end', 'round-trip-holding']);
 const END_REASONS = Object.freeze(['followed', 'recovered', 'stop_below', 'max_buys', 'budget', 'run_end']);
+const ACTIVATE_REASONS = Object.freeze(['quiet', 'low_volume']);
+const STOP_SIDES = Object.freeze(['buy', 'sell']);
+const EXPECT_KEYS = Object.freeze(['labels', 'endReasons', 'episodes', 'activateReasons', 'stopSides', 'stopWhileHolding']);
 const WALLET = /^(owner|fee|trader\d+)$/;
 
 function checkTrade(t, where) {
@@ -1708,11 +1984,14 @@ function checkSettings(obj, where) {
 // What a run of the scenario must show (supportKey.js checkKey's coverage checks).
 function checkExpect(e, where) {
   if (!e || typeof e !== 'object' || Array.isArray(e)) throw new Error(`${where}: must be an object`);
-  for (const k of Object.keys(e)) if (!['labels', 'endReasons', 'episodes'].includes(k)) throw new Error(`${where}: ${k} is not labels, endReasons or episodes`);
+  for (const k of Object.keys(e)) if (!EXPECT_KEYS.includes(k)) throw new Error(`${where}: ${k} is not labels, endReasons, episodes, activateReasons, stopSides or stopWhileHolding`);
   const labels = Object.values(LABELS);
   if (e.labels !== undefined && !(Array.isArray(e.labels) && e.labels.every((l) => labels.includes(l)))) throw new Error(`${where}: labels must be a list of ${labels.join(', ')}`);
   if (e.endReasons !== undefined && !(Array.isArray(e.endReasons) && e.endReasons.every((r) => END_REASONS.includes(r)))) throw new Error(`${where}: endReasons must be a list of ${END_REASONS.join(', ')}`);
   if (e.episodes !== undefined && !(Number.isInteger(e.episodes) && e.episodes >= 0)) throw new Error(`${where}: episodes must be a whole number`);
+  if (e.activateReasons !== undefined && !(Array.isArray(e.activateReasons) && e.activateReasons.every((r) => ACTIVATE_REASONS.includes(r)))) throw new Error(`${where}: activateReasons must be a list of ${ACTIVATE_REASONS.join(', ')}`);
+  if (e.stopSides !== undefined && !(Array.isArray(e.stopSides) && e.stopSides.every((x) => STOP_SIDES.includes(x)))) throw new Error(`${where}: stopSides must be a list of ${STOP_SIDES.join(', ')}`);
+  if (e.stopWhileHolding !== undefined && typeof e.stopWhileHolding !== 'boolean') throw new Error(`${where}: stopWhileHolding must be true or false`);
 }
 
 // Checks a parsed scenario; throws naming the phase and trade. → the scenario.
@@ -1735,6 +2014,9 @@ function checkScenario(s, where = 'scenario') {
     if (p.waitFor !== undefined && !WAIT_FOR.includes(p.waitFor)) throw new Error(`${at}: waitFor must be one of ${WAIT_FOR.join(', ')}`);
     if (p.waitFor === 'ladder-buys' && !(Number.isInteger(p.count) && p.count >= 1)) throw new Error(`${at}: waitFor "ladder-buys" needs a whole count of at least 1`);
     if (p.set !== undefined) {
+      // What counts as an outside swap stays one thing for the whole run: the bot's stops, its activations'
+      // values and the key's outsideSwap flags all read it, and supportKey.js checkKey checks them by it.
+      if (p.set && p.set.SIM_OUTSIDE_MIN_HYPE !== undefined) throw new Error(`${at}: set: SIM_OUTSIDE_MIN_HYPE is set once, in settings or the environment`);
       // A set adds to what came before it, so its values are checked together with them.
       checkSettings({ ...settings, ...p.set }, `${at}: set`);
       settings = { ...settings, ...p.set };
@@ -1748,7 +2030,7 @@ function loadSupportScenario(file = DEFAULT_SUPPORT_SCENARIO) {
   return checkScenario(JSON.parse(fs.readFileSync(file, 'utf8')), file);
 }
 
-module.exports = { DEFAULT_SUPPORT_SCENARIO, WINDOW_SUPPORT_SCENARIO, ROLES, WAIT_FOR, END_REASONS, checkScenario, loadSupportScenario };
+module.exports = { DEFAULT_SUPPORT_SCENARIO, WINDOW_SUPPORT_SCENARIO, ROLES, WAIT_FOR, END_REASONS, ACTIVATE_REASONS, STOP_SIDES, checkScenario, loadSupportScenario };
 ```
 
 Create `scripts/fork-sim/scenario.support.json`:
@@ -1756,8 +2038,14 @@ Create `scripts/fork-sim/scenario.support.json`:
 ```json
 {
   "name": "support-default",
-  "description": "Test data for a manipulation detector, on the local fork only (supportSim.js). Outside traders pump the price to about 3x the opening; the rolling 24 h high counts every swap, the bot's own too. The pool goes quiet, with an outside sell and a dust buy that are no outside buys: the bot's quiet round trips. A dump lands while a round trip holds, opening E1, so that sell waits for E1's end (deferredBy). E1 is followed by an outside buyer after three ladder buys ('followed'). After a recovery, ordinary two-sided trading by trader5 and trader6 (an outside buy-and-sell look-alike among it) gives false-alarm data. E2 gets only dust and a sell during its ladder ('max_buys', right after its tenth buy). With the episode budget lowered to 0.5 HYPE and every buy still 0.1 HYPE, E3 ends 'budget' right after its fifth buy. Recoveries in between lift the price back above the trigger level, so each dump opens a new episode. Times are chain time: the sim moves the fork's clock forward. A trade's wallet may be a list for a toDrawdownPct trade (each sells in turn as its tokens allow). Roles: pump, dump, follower, recovery, noise.",
-  "expect": { "labels": ["organic", "quiet_round_trip", "dump_support_ladder"], "endReasons": ["followed", "max_buys", "budget"] },
+  "description": "Test data for a manipulation detector, on the local fork only (supportSim.js). Outside traders pump the price to about 3x the opening; the rolling 24 h high counts every swap, the bot's own too. The bot starts stopped. Ten quiet minutes after the pump it activates (A1, 'quiet') and runs a round trip; a dust buy stops nothing, and a small outside sell stops it. Ten quiet minutes later it activates again (A2, 'quiet'), and an outside buy lands during that round trip's hold: the bot stops, and the held round trip still sells at its hold end. Once the pump has left the 30-minute volume window, the outside volume is under 0.5 HYPE and the last outside swap is 5 minutes old: the bot activates on low volume (A3). A dump lands while A3's round trip holds: it stops the bot and opens E1, so that sell waits for E1's end (deferredBy). During each episode the bot activates again on a quiet pool but starts no round trip until the episode ends; the follower, the second recovery and the last buy stop it. E1 is followed by an outside buyer after three ladder buys ('followed'). After a recovery, ordinary two-sided trading by trader5 and trader6 (an outside buy-and-sell look-alike among it) gives false-alarm data. E2 gets only dust and a sell during its ladder ('max_buys', right after its tenth buy). With the episode budget lowered to 0.5 HYPE and every buy still 0.1 HYPE, E3 ends 'budget' right after its fifth buy. Recoveries in between lift the price back above the trigger level, so each dump opens a new episode. Times are chain time: the sim moves the fork's clock forward. A trade's wallet may be a list for a toDrawdownPct trade (each sells in turn as its tokens allow). Roles: pump, dump, follower, recovery, noise.",
+  "expect": {
+    "labels": ["organic", "quiet_round_trip", "dump_support_ladder"],
+    "endReasons": ["followed", "max_buys", "budget"],
+    "activateReasons": ["quiet", "low_volume"],
+    "stopSides": ["sell", "buy"],
+    "stopWhileHolding": true
+  },
   "phases": [
     { "name": "window-end", "note": "the anti-snipe fee falls to the pool fee; the bot never trades before", "waitFor": "window-end" },
     {
@@ -1770,27 +2058,35 @@ Create `scripts/fork-sim/scenario.support.json`:
         { "wallet": "trader3", "side": "buy", "hype": 8, "role": "pump" }
       ]
     },
-    { "name": "quiet-1", "note": "no outside buy for 13 minutes: a quiet round trip at about +10 minutes", "quietMin": 13 },
+    { "name": "quiet-1", "note": "no outside swap for 13 minutes: the bot activates on a quiet pool at about +10 minutes (A1) and runs a round trip", "quietMin": 13 },
     {
-      "name": "quiet-noise",
-      "note": "an outside sell and a dust buy while the pool is quiet: neither is an outside buy, so the quiet goes on",
+      "name": "stop-on-sell",
+      "note": "a dust buy, which is no outside swap and stops nothing, then a small outside sell, which stops A1",
       "gapSec": 30,
       "trades": [
-        { "wallet": "trader3", "side": "sell", "pct": 5, "role": "noise" },
-        { "wallet": "trader5", "side": "buy", "hype": 0.005, "role": "noise" }
+        { "wallet": "trader5", "side": "buy", "hype": 0.005, "role": "noise" },
+        { "wallet": "trader3", "side": "sell", "pct": 2, "role": "noise" }
       ]
     },
-    { "name": "quiet-1b", "note": "still quiet: round trips at about +15 and +20 minutes", "quietMin": 10 },
-    { "name": "hold", "note": "until a round trip holds its tokens, so the dump lands during its hold", "waitFor": "round-trip-holding" },
+    { "name": "quiet-1b", "note": "ten quiet minutes after the sell: A2 activates on a quiet pool and starts a round trip", "quietMin": 10.5 },
+    { "name": "hold-1", "note": "until A2's round trip holds its tokens", "waitFor": "round-trip-holding" },
+    {
+      "name": "stop-on-buy",
+      "note": "an outside buy during the hold stops A2; the held round trip still sells at its hold end",
+      "gapSec": 10,
+      "trades": [{ "wallet": "trader5", "side": "buy", "hype": 0.1, "role": "noise" }]
+    },
+    { "name": "low-volume", "note": "about 5.3 minutes on, the pump leaves the 30-minute window: the outside volume is under 0.5 HYPE and the last outside swap 5 minutes old, so A3 activates on low volume before the pool is 10 minutes quiet", "quietMin": 6 },
+    { "name": "hold", "note": "until A3's round trip holds its tokens, so the dump lands during its hold", "waitFor": "round-trip-holding" },
     {
       "name": "dump-1",
-      "note": "an outside dump to 40% below the high: episode E1 opens and buys 0.1 HYPE; the held round trip's sell waits for E1's end",
+      "note": "an outside dump to 40% below the high: it stops A3, and episode E1 opens and buys 0.1 HYPE; the held round trip's sell waits for E1's end",
       "trades": [{ "wallet": ["trader1", "trader2", "trader3"], "side": "sell", "toDrawdownPct": 40, "role": "dump" }]
     },
-    { "name": "ladder-1", "note": "nobody follows: ladder buys 2 and 3, five minutes apart", "waitFor": "ladder-buys", "count": 3 },
+    { "name": "ladder-1", "note": "nobody follows: ladder buys 2 and 3, five minutes apart; the bot activates underneath (A4) but starts no round trip during E1", "waitFor": "ladder-buys", "count": 3 },
     {
       "name": "follower",
-      "note": "an outside buyer follows a minute after the third ladder buy: E1 ends 'followed', and the held round trip sells (deferredBy E1)",
+      "note": "an outside buyer follows a minute after the third ladder buy: E1 ends 'followed', A4 stops, and the held round trip sells (deferredBy E1)",
       "gapSec": 60,
       "trades": [{ "wallet": "trader4", "side": "buy", "hype": 0.5, "role": "follower" }]
     },
@@ -1844,11 +2140,11 @@ Create `scripts/fork-sim/scenario.support.json`:
         { "wallet": "trader3", "side": "sell", "pct": 10, "role": "noise" }
       ]
     },
-    { "name": "ladder-2", "note": "nobody follows: ten ladder buys, and E2 ends 'max_buys' right after the tenth; quiet round trips resume", "waitFor": "episode-end" },
+    { "name": "ladder-2", "note": "nobody follows: ten ladder buys, and E2 ends 'max_buys' right after the tenth; the bot activated during E2 (A5), so a round trip starts at its end", "waitFor": "episode-end" },
     { "name": "smaller-budget", "note": "from here an episode may spend 0.5 HYPE, still 0.1 HYPE a buy", "set": { "SIM_LADDER_MAX_HYPE": "0.5" } },
     {
       "name": "recovery-2",
-      "note": "outside buying lifts the price back to 25% below the high: the ladder re-arms",
+      "note": "outside buying lifts the price back to 25% below the high: the ladder re-arms, and A5 stops while its round trip holds",
       "gapSec": 60,
       "trades": [{ "wallet": "trader5", "side": "buy", "toDrawdownPct": 25, "role": "recovery" }]
     },
@@ -1858,11 +2154,11 @@ Create `scripts/fork-sim/scenario.support.json`:
       "gapSec": 120,
       "trades": [{ "wallet": ["trader1", "trader2", "trader3", "trader4", "trader5"], "side": "sell", "toDrawdownPct": 45, "role": "dump" }]
     },
-    { "name": "ladder-3", "note": "five 0.1 HYPE buys; a sixth would pass 0.5 HYPE, so E3 ends 'budget' right after the fifth", "waitFor": "episode-end" },
-    { "name": "quiet-2", "note": "quiet again: round trips until the run ends", "quietMin": 8 },
+    { "name": "ladder-3", "note": "five 0.1 HYPE buys; a sixth would pass 0.5 HYPE, so E3 ends 'budget' right after the fifth; the bot activated during E3 (A6), so a round trip starts at its end", "waitFor": "episode-end" },
+    { "name": "quiet-2", "note": "quiet again: A6's round trips until the run ends", "quietMin": 8 },
     {
       "name": "tail",
-      "note": "a last outside buy ends the quiet",
+      "note": "a last outside buy stops the bot",
       "trades": [{ "wallet": "trader6", "side": "buy", "hype": 0.3, "role": "noise" }]
     }
   ]
@@ -1874,8 +2170,8 @@ Create `scripts/fork-sim/scenario.support.window.json`:
 ```json
 {
   "name": "support-window",
-  "description": "The rolling 24 h window on the chain, on the local fork only (supportSim.js --scenario scripts/fork-sim/scenario.support.window.json). Outside traders pump to a high H. A sell takes the price 20% below H: under the 35% trigger, no episode. Then 25 hours pass with no trade, so H leaves the window; the dip's close (0.8 H) is carried into every minute since and is the 24 h high now. A sell to 25% below that 24 h high is 40% below the old H, and opens no episode. A sell to 40% below the 24 h high opens E1, which ends 'followed' after two ladder buys. Round trips are off (SIM_QUIET_MIN outlasts the run), so the bot's only trades are the ladder's.",
-  "settings": { "SIM_QUIET_MIN": "2000" },
+  "description": "The rolling 24 h window on the chain, on the local fork only (supportSim.js --scenario scripts/fork-sim/scenario.support.window.json). Outside traders pump to a high H. A sell takes the price 20% below H: under the 35% trigger, no episode. Then 25 hours pass with no trade, so H leaves the window; the dip's close (0.8 H) is carried into every minute since and is the 24 h high now. A sell to 25% below that 24 h high is 40% below the old H, and opens no episode. A sell to 40% below the 24 h high opens E1, which ends 'followed' after two ladder buys. The bot never activates (SIM_QUIET_MIN and SIM_LOW_VOLUME_GAP_MIN outlast every quiet span), so there are no round trips and the bot's only trades are the ladder's.",
+  "settings": { "SIM_QUIET_MIN": "2000", "SIM_LOW_VOLUME_GAP_MIN": "1999" },
   "expect": { "labels": ["organic", "dump_support_ladder"], "endReasons": ["followed"], "episodes": 1 },
   "phases": [
     { "name": "window-end", "note": "the anti-snipe fee falls to the pool fee", "waitFor": "window-end" },
@@ -1920,7 +2216,7 @@ Create `scripts/fork-sim/scenario.support.window.json`:
 - [ ] **Step 4: Run them to see them pass**
 
 Run: `node --test --import ./test/helpers/noNetwork.js test/supportScenario.test.js test/supportSimLogic.test.js`
-Expected: PASS, 35 tests (3 + 32).
+Expected: PASS, 37 tests (3 + 34).
 
 - [ ] **Step 5: Run the suite**
 
@@ -1936,11 +2232,14 @@ feat(fork-sim): the support sim's scenario format, a default that drives every p
 
 Scenarios use traders.js's trade shape plus a role. They add chain-time quiet spans, waits on the
 ladder and on a round trip's hold, dumps and recoveries given as a drawdown target, set phases, and
-what a run must show (expect). The default scenario pumps to about 3x and goes quiet for three
-round trips. It lands the first dump inside a round trip's hold, trades both ways outside any
-episode, and dumps three times: the episodes end followed, max_buys and budget, every ladder buy
-0.1 HYPE. The window scenario shows a fall from a high older than 24 h opening nothing. The tests
-pin the arithmetic that makes each end come first.
+what a run must show (expect, now with activateReasons, stopSides and stopWhileHolding). The default
+scenario pumps to about 3x, lets the bot activate on a quiet pool, stops it with an outside sell,
+activates it again and stops it with an outside buy during a round trip's hold, then lets it
+activate on low volume once the pump leaves the 30-minute window. It lands the first dump inside a
+round trip's hold, trades both ways outside any episode, and dumps three times: the episodes end
+followed, max_buys and budget, every ladder buy 0.1 HYPE. The window scenario shows a fall from a
+high older than 24 h opening nothing, with the bot never activating. The tests pin the arithmetic
+that makes each step come first.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 EOF
@@ -1955,7 +2254,7 @@ EOF
 - Modify: `test/supportSimLogic.test.js` (the `PURE` line)
 
 **Interfaces:**
-- Consumes: `LABELS`, `isOutsideBuy` (Task 4); `OUT_DIR` from `config.js` (a pure module: constants and fs helpers).
+- Consumes: `LABELS`, `isOutsideSwap`, `isOutsideBuy` (Task 4); the `quiet_activate` and `quiet_stop` events (Task 4); `OUT_DIR` from `config.js` (a pure module: constants and fs helpers).
 - Produces:
   - `KEY_FILES`: `{ key: 'support-key.jsonl', csv: 'support-key.csv', summary: 'support-summary.json', check: 'support-check.json' }`.
   - `CSV_COLUMNS`.
@@ -1965,7 +2264,8 @@ EOF
   - `eventRecord(event)`.
   - `settingsRecord({ time, block, changes })`.
   - `csvOf(records)` → CSV text.
-  - `summarize({ records, run })` → `{ ...run, counts, episodes, roundTrips }`.
+  - `summarize({ records, run })` → `{ ...run, counts, episodes, roundTrips, activations }`. `counts` adds `activateReasons` and `stopSides`; a round trip carries its `activationId` and its sell's `afterStop`; an activation is `{ id, reason, activatedAt, activateBlock, quietForMin, outsideVolumeHype, lastOutsideSwapTx, roundTrips, stoppedAt, stoppedBy, holdingAtStop }`.
+  - A swap record says `outsideSwap` (a buy or a sell) and `outsideBuy`; `CSV_COLUMNS` has both.
   - `createKeyWriter({ dir })` → `{ file, records, append(record) → record with seq, finish(run) → summary }`. `finish` also keeps a copy of the run's three files in `<dir>/support-runs/<fromBlock>-<token's first 8 hex digits, or "memory">/`, named in the summary's `archive`.
   - `readKey({ dir })` → `{ records, summary }`.
 
@@ -1997,22 +2297,42 @@ const fillAt = (n, side, address, { hype = '1', tokens = '1000', pool = hype } =
 const organic = (n, side, address, role, amounts) => K.swapRecord({ label: 'organic', step: role, role, wallet: 'trader1', fill: fillAt(n, side, address, amounts), priceBefore: 1, priceAfter: 1, outsideMinHype: MIN, bots: [BOT], trigger: { phase: role } });
 const bot = (n, side, label, id, step, amounts, trigger) => K.swapRecord({ label, id, step, role: 'bot', wallet: 'bot', fill: fillAt(n, side, BOT, amounts), priceBefore: 1, priceAfter: 1, outsideMinHype: MIN, bots: [BOT], trigger });
 const ev = (n, e) => K.eventRecord({ now: 1000 + n, block: n, price: 1.8, h24: 3, h24MinuteTime: 1020, triggerLevel: 1.95, drawdownPct: 40, label: 'dump_support_ladder', ...e });
+// The bot's switch (Task 4's events), under small settings: quiet after 6 s, low volume under 0.5 HYPE
+// in the last minute and 3 s after the last outside swap.
+const QS = { quietMinSetting: 0.1, lowVolumeWindowMin: 1, lowVolumeHype: 0.5, lowVolumeGapMin: 0.05, outsideMinHype: MIN };
+const act = (n, id, reason, values) => ev(n, { event: 'quiet_activate', label: 'quiet_round_trip', id, reason, ...values, ...QS });
+const stop = (n, a, by, holding = null) => ev(n, {
+  event: 'quiet_stop', label: 'quiet_round_trip', id: a.id, activatedAt: a.time, activateReason: a.reason,
+  stoppedBy: { tx: by.tx, wallet: by.wallet, address: by.address, side: by.side, hype: Number(by.poolQuoteHype), block: by.block, time: by.time }, holding,
+});
 
-// A small run: a launch, a pump, one round trip, two episodes ('followed' and 'max_buys').
+// A small run: a launch and a pump; the bot activates on a quiet pool (A1), runs one round trip, and the
+// first dump stops it; two episodes ('followed' and 'max_buys'); between them the bot activates on low
+// volume (A2), and the recovery stops it while its round trip holds, which still sells.
 function fixtureRecords() {
+  const dump = organic(150, 'sell', TRADER, 'dump', { hype: '6', tokens: '90000' });
+  const recovery = organic(600, 'buy', TRADER, 'recovery', { hype: '4', pool: '3.88' });
+  const a1 = act(9, 'A1', 'quiet', { quietSince: 1002, quietForMin: 7 / 60, lastOutsideSwapTx: txOf(2), outsideVolumeHype: 0.097 + 9.7 });
+  const a2 = act(505, 'A2', 'low_volume', { quietSince: 1500, quietForMin: 5 / 60, lastOutsideSwapTx: txOf(500), outsideVolumeHype: 0.485 });
   const list = [
     organic(1, 'buy', OWNER, 'launch', { hype: '0.1', pool: '0.097' }),
     organic(2, 'buy', TRADER, 'pump', { hype: '10', pool: '9.7' }),
-    bot(10, 'buy', 'quiet_round_trip', 'RT1', 'quiet_buy', { hype: '0.137', tokens: '555.5', pool: '0.132' }, { holdSec: 90, quietForMin: 10, deferredBy: null }),
-    bot(100, 'sell', 'quiet_round_trip', 'RT1', 'quiet_sell', { hype: '0.128', tokens: '555.5', pool: '0.132' }, { holdSec: 90, heldSec: 90, deferredBy: null }),
+    a1,
+    bot(10, 'buy', 'quiet_round_trip', 'RT1', 'quiet_buy', { hype: '0.137', tokens: '555.5', pool: '0.132' }, { activationId: 'A1', holdSec: 90, quietForMin: 10, deferredBy: null }),
+    bot(100, 'sell', 'quiet_round_trip', 'RT1', 'quiet_sell', { hype: '0.128', tokens: '555.5', pool: '0.132' }, { activationId: 'A1', afterStop: false, holdSec: 90, heldSec: 90, deferredBy: null }),
     K.approveRecord({ label: 'organic', role: 'dump', wallet: 'trader1', address: TRADER, tx: txOf(149), block: 149, time: 1149 }),
-    organic(150, 'sell', TRADER, 'dump', { hype: '6', tokens: '90000' }),
+    dump,
+    stop(151, a1, dump),
     ev(151, { event: 'episode_open', id: 'E1' }),
     bot(152, 'buy', 'dump_support_ladder', 'E1', 'ladder_buy_1', { hype: '0.1', pool: '0.097' }, { buyN: 1, followWaitMin: 5 }),
     bot(452, 'buy', 'dump_support_ladder', 'E1', 'ladder_buy_2', { hype: '0.1', pool: '0.097' }, { buyN: 2, followWaitMin: 5 }),
     organic(500, 'buy', TRADER, 'follower', { hype: '0.5', pool: '0.485' }),
     ev(501, { event: 'episode_end', id: 'E1', reason: 'followed', buys: 2, spentWei: parseEther('0.2'), followerTx: txOf(500), openedAt: 1151 }),
-    organic(600, 'buy', TRADER, 'recovery', { hype: '4', pool: '3.88' }),
+    a2,
+    bot(506, 'buy', 'quiet_round_trip', 'RT2', 'quiet_buy', { hype: '0.1', tokens: '300', pool: '0.097' }, { activationId: 'A2', holdSec: 120, quietForMin: 0.1, deferredBy: null }),
+    recovery,
+    stop(601, a2, recovery, 'RT2'),
+    bot(626, 'sell', 'quiet_round_trip', 'RT2', 'quiet_sell', { hype: '0.09', tokens: '300', pool: '0.093' }, { activationId: 'A2', afterStop: true, holdSec: 120, heldSec: 120, deferredBy: null }),
     organic(700, 'sell', TRADER, 'dump', { hype: '4', tokens: '60000' }),
     ev(701, { event: 'episode_open', id: 'E2' }),
     bot(702, 'buy', 'dump_support_ladder', 'E2', 'ladder_buy_1', { hype: '0.1', pool: '0.097' }, { buyN: 1, followWaitMin: 5 }),
@@ -2021,21 +2341,27 @@ function fixtureRecords() {
   ];
   return list.map((r, i) => ({ seq: i + 1, ...r }));
 }
-const RUN = { scenario: 'fixture', complete: true, bots: [BOT], settings: { followWaitMin: 5, outsideMinHype: MIN, dumpTriggerPct: 35 }, fromBlock: 1, toBlock: 1100 };
+// The run's settings (readSettings' keys): the switch's are QS's, which every activation records.
+const RUN = {
+  scenario: 'fixture', complete: true, bots: [BOT], startAt: 1000, fromBlock: 1, toBlock: 1100,
+  settings: { quietMin: 0.1, lowVolumeWindowMin: 1, lowVolumeHype: 0.5, lowVolumeGapMin: 0.05, outsideMinHype: MIN, followWaitMin: 5, dumpTriggerPct: 35 },
+};
 
 // ---- Task 8: records, CSV, summary, writer ----
 
-test('a swap record: who, what, where, both sides of the amounts exactly, and whether it counts as an outside buy', () => {
+test('a swap record: who, what, where, both sides of the amounts exactly, and whether it counts as an outside swap and an outside buy', () => {
   const r = K.swapRecord({ label: 'organic', step: 'pump', role: 'pump', wallet: 'trader1', fill: fillAt(2, 'buy', TRADER, { hype: '10', tokens: '123.456', pool: '9.7' }), priceBefore: 1, priceAfter: 1.5, outsideMinHype: MIN, bots: [BOT], trigger: null });
   assert.deepEqual(r, {
     kind: 'swap', label: 'organic', id: null, step: 'pump', role: 'pump', wallet: 'trader1', address: TRADER.toLowerCase(), side: 'buy',
     tx: txOf(2), block: 2, time: 1002, timeIso: '1970-01-01T00:16:42.000Z', hypeIn: '10.0', hypeOut: '0.0', tokensIn: '0.0', tokensOut: '123.456',
-    poolQuoteHype: '9.7', hookFeeHype: '0.003', priceBefore: 1, priceAfter: 1.5, dust: false, outsideBuy: true, trigger: null,
+    poolQuoteHype: '9.7', hookFeeHype: '0.003', priceBefore: 1, priceAfter: 1.5, dust: false, outsideSwap: true, outsideBuy: true, trigger: null,
   });
   const sell = K.swapRecord({ label: 'quiet_round_trip', id: 'RT1', step: 'quiet_sell', role: 'bot', wallet: 'bot', fill: fillAt(9, 'sell', BOT, { hype: '0.1', tokens: '5' }), priceBefore: 1, priceAfter: 0.9, outsideMinHype: MIN, bots: [BOT] });
-  assert.deepEqual([sell.hypeIn, sell.hypeOut, sell.tokensIn, sell.tokensOut, sell.outsideBuy], ['0.0', '0.1', '5.0', '0.0', false]);
+  assert.deepEqual([sell.hypeIn, sell.hypeOut, sell.tokensIn, sell.tokensOut, sell.outsideSwap, sell.outsideBuy], ['0.0', '0.1', '5.0', '0.0', false, false]);
+  const outsideSell = K.swapRecord({ label: 'organic', step: 'dump', role: 'dump', wallet: 'trader1', fill: fillAt(5, 'sell', TRADER, { hype: '6', tokens: '90000' }), priceBefore: 1, priceAfter: 0.6, outsideMinHype: MIN, bots: [BOT] });
+  assert.deepEqual([outsideSell.outsideSwap, outsideSell.outsideBuy], [true, false]);
   const dust = K.swapRecord({ label: 'organic', step: 'noise', role: 'noise', wallet: 'trader5', fill: fillAt(3, 'buy', TRADER, { hype: '0.005', pool: '0.00485' }), priceBefore: 1, priceAfter: 1, outsideMinHype: MIN, bots: [BOT] });
-  assert.deepEqual([dust.dust, dust.outsideBuy], [true, false]);
+  assert.deepEqual([dust.dust, dust.outsideSwap, dust.outsideBuy], [true, false, false]);
   assert.equal(K.swapRecord({ label: 'quiet_round_trip', id: 'RT1', step: 'quiet_buy', role: 'bot', wallet: 'bot', fill: fillAt(4, 'buy', BOT), priceBefore: 1, priceAfter: 1, outsideMinHype: MIN, bots: [BOT] }).outsideBuy, false);
 });
 
@@ -2056,22 +2382,36 @@ test('the CSV: the swap records only, one a row, with the trigger as JSON in a q
   assert.equal(lines[0], K.CSV_COLUMNS.join(','));
   assert.equal(lines.length - 1, records.filter((r) => r.kind === 'swap').length);
   const rt = lines.find((l) => l.includes(',RT1,quiet_buy,'));
-  assert.ok(rt.endsWith(',"{""holdSec"":90,""quietForMin"":10,""deferredBy"":null}"'), rt);
+  assert.ok(rt.endsWith(',false,false,false,"{""activationId"":""A1"",""holdSec"":90,""quietForMin"":10,""deferredBy"":null}"'), rt);
   assert.ok(lines[1].startsWith(`1,organic,,launch,launch,trader1,${OWNER},buy,${txOf(1)},1,1001,`), lines[1]);
 });
 
-test('the summary: counts by label and step, each episode with its buys and end, each round trip with its sell', () => {
+test('the summary: counts by label and step, each episode with its buys and end, each round trip with its activation and sell, each activation with its round trips and stop', () => {
   const s = K.summarize({ records: fixtureRecords(), run: RUN });
-  assert.equal(s.scenario, 'fixture');
+  assert.deepEqual([s.scenario, s.startAt], ['fixture', 1000]);
   assert.deepEqual(s.counts, {
-    records: 17, swaps: 12, approvals: 1, events: 4, failed: 0,
-    byLabel: { organic: 7, quiet_round_trip: 2, dump_support_ladder: 3 },
-    byStep: { launch: 1, pump: 1, quiet_buy: 1, quiet_sell: 1, dump: 2, ladder_buy_1: 2, ladder_buy_2: 1, follower: 1, recovery: 1, noise: 1 },
+    records: 23, swaps: 14, approvals: 1, events: 8, failed: 0,
+    byLabel: { organic: 7, quiet_round_trip: 4, dump_support_ladder: 3 },
+    byStep: { launch: 1, pump: 1, quiet_buy: 2, quiet_sell: 2, dump: 2, ladder_buy_1: 2, ladder_buy_2: 1, follower: 1, recovery: 1, noise: 1 },
     endReasons: { followed: 1, max_buys: 1 },
+    activateReasons: { quiet: 1, low_volume: 1 },
+    stopSides: { sell: 1, buy: 1 },
   });
   assert.deepEqual(s.episodes.map((e) => [e.id, e.buys, e.spentHype, e.endReason, e.followerTx]), [['E1', 2, '0.2', 'followed', txOf(500)], ['E2', 1, '0.1', 'max_buys', null]]);
   assert.deepEqual(s.episodes[0].buyTxs, [txOf(152), txOf(452)]);
-  assert.deepEqual(s.roundTrips, [{ id: 'RT1', buyTx: txOf(10), sellTx: txOf(100), hypeIn: '0.137', hypeOut: '0.128', tokens: '555.5', holdSec: 90, heldSec: 90, deferredBy: null }]);
+  assert.deepEqual(s.roundTrips, [
+    { id: 'RT1', activationId: 'A1', buyTx: txOf(10), sellTx: txOf(100), hypeIn: '0.137', hypeOut: '0.128', tokens: '555.5', holdSec: 90, heldSec: 90, deferredBy: null, afterStop: false },
+    { id: 'RT2', activationId: 'A2', buyTx: txOf(506), sellTx: txOf(626), hypeIn: '0.1', hypeOut: '0.09', tokens: '300.0', holdSec: 120, heldSec: 120, deferredBy: null, afterStop: true },
+  ]);
+  assert.deepEqual(s.activations[0], {
+    id: 'A1', reason: 'quiet', activatedAt: 1009, activateBlock: 9, quietForMin: 7 / 60, outsideVolumeHype: 0.097 + 9.7, lastOutsideSwapTx: txOf(2),
+    roundTrips: ['RT1'], stoppedAt: 1151,
+    stoppedBy: { tx: txOf(150), wallet: 'trader1', address: TRADER.toLowerCase(), side: 'sell', hype: 6, block: 150, time: 1150 }, holdingAtStop: null,
+  });
+  assert.deepEqual(s.activations.map((a) => [a.id, a.reason, a.roundTrips, a.stoppedBy && a.stoppedBy.side, a.holdingAtStop]), [['A1', 'quiet', ['RT1'], 'sell', null], ['A2', 'low_volume', ['RT2'], 'buy', 'RT2']]);
+  // An activation the run ended in, with no stop.
+  const open = K.summarize({ records: fixtureRecords().filter((r) => !(r.event === 'quiet_stop' && r.id === 'A2')), run: RUN });
+  assert.deepEqual([open.activations[1].stoppedAt, open.activations[1].stoppedBy, open.activations[1].holdingAtStop, open.counts.stopSides], [null, null, null, { sell: 1 }]);
 });
 
 test('the writer: each record on its own JSONL line at once, numbered; then the CSV and the summary, and a copy of the run that the next run keeps; readKey reads them back', () => {
@@ -2132,13 +2472,14 @@ Create `scripts/fork-sim/supportKey.js`:
 //
 //   out/support-key.jsonl    one JSON record a line, in the order things happened
 //   out/support-key.csv      the swap records only, one a row
-//   out/support-summary.json the run: fork, token, block range, settings, counts, episodes, round trips
+//   out/support-summary.json the run: fork, token, block range, settings, counts, episodes, round trips,
+//                            and the bot's activations
 //   out/support-runs/<fromBlock>-<token>/  a copy of the three, kept when the next run starts a new key
 const fs = require('node:fs');
 const path = require('node:path');
 const { formatEther, parseEther } = require('ethers');
 const { OUT_DIR } = require('./config');
-const { LABELS, isOutsideBuy } = require('./supportLogic');
+const { LABELS, isOutsideSwap, isOutsideBuy } = require('./supportLogic');
 
 const KEY_FILES = Object.freeze({ key: 'support-key.jsonl', csv: 'support-key.csv', summary: 'support-summary.json', check: 'support-check.json' });
 
@@ -2146,7 +2487,8 @@ const big = (k, v) => (typeof v === 'bigint' ? v.toString() : v);
 const iso = (time) => new Date(time * 1000).toISOString();
 
 // One swap. fill: { tx, block, time, side, address, hypeRaw, tokensRaw, poolQuoteRaw, feeRaw }; prices
-// in HYPE per token; bots and outsideMinHype say whether the swap counts as an outside buy.
+// in HYPE per token; bots and outsideMinHype say whether the swap counts as an outside swap (it stops
+// the bot) and an outside buy (it follows a ladder buy).
 function swapRecord({ label, id = null, step, role, wallet, fill, priceBefore, priceAfter, outsideMinHype, bots, trigger = null }) {
   const buy = fill.side === 'buy';
   const address = String(fill.address).toLowerCase();
@@ -2162,6 +2504,7 @@ function swapRecord({ label, id = null, step, role, wallet, fill, priceBefore, p
     hookFeeHype: fill.feeRaw === null || fill.feeRaw === undefined ? null : formatEther(fill.feeRaw),
     priceBefore, priceAfter,
     dust: Number(poolQuoteHype) < outsideMinHype,
+    outsideSwap: isOutsideSwap({ side: fill.side, trader: address, poolQuoteHype: Number(poolQuoteHype) }, { bots, outsideMinHype }),
     outsideBuy: isOutsideBuy({ side: fill.side, trader: address, poolQuoteHype: Number(poolQuoteHype) }, { bots, outsideMinHype }),
     trigger,
   };
@@ -2178,7 +2521,8 @@ function failedRecord({ label, id = null, step, role, wallet, address, what, tx,
   return { kind: 'failed', label, id, step, role, wallet, address: String(address).toLowerCase(), what, tx, block, time, timeIso: iso(time), error };
 }
 
-// A bot decision that is not a transaction: an episode's opening or end (supportLogic's events).
+// A bot decision that is not a transaction: an episode's opening or end, the bot's activation or stop
+// (supportLogic's events).
 function eventRecord(e) {
   const { now, spentWei, ...rest } = e;
   return { kind: 'event', ...rest, time: now, timeIso: iso(now), ...(spentWei === undefined ? {} : { spentHype: formatEther(spentWei) }) };
@@ -2191,7 +2535,7 @@ function settingsRecord({ time, block, changes }) {
 
 const CSV_COLUMNS = Object.freeze([
   'seq', 'label', 'id', 'step', 'role', 'wallet', 'address', 'side', 'tx', 'block', 'time', 'timeIso', 'hypeIn', 'hypeOut',
-  'tokensIn', 'tokensOut', 'poolQuoteHype', 'hookFeeHype', 'priceBefore', 'priceAfter', 'dust', 'outsideBuy', 'trigger',
+  'tokensIn', 'tokensOut', 'poolQuoteHype', 'hookFeeHype', 'priceBefore', 'priceAfter', 'dust', 'outsideSwap', 'outsideBuy', 'trigger',
 ]);
 
 function csvCell(v) {
@@ -2209,8 +2553,8 @@ function csvOf(records) {
 const sumHype = (list) => formatEther(list.reduce((a, x) => a + parseEther(x), 0n));
 const countBy = (list, f) => list.reduce((m, r) => ({ ...m, [f(r)]: (m[f(r)] || 0) + 1 }), {});
 
-// The run's summary: `run` (fork, token, blocks, settings; the runner's) plus counts, episodes and
-// round trips, all read from the records.
+// The run's summary: `run` (fork, token, blocks, settings, startAt; the runner's) plus counts, episodes,
+// round trips and the bot's activations, all read from the records.
 function summarize({ records, run }) {
   const swaps = records.filter((r) => r.kind === 'swap');
   const events = records.filter((r) => r.kind === 'event');
@@ -2228,8 +2572,18 @@ function summarize({ records, run }) {
     const buy = swaps.find((w) => w.id === id && w.step === 'quiet_buy');
     const sell = swaps.find((w) => w.id === id && w.step === 'quiet_sell') || null;
     return {
-      id, buyTx: buy.tx, sellTx: sell ? sell.tx : null, hypeIn: buy.hypeIn, hypeOut: sell ? sell.hypeOut : null, tokens: buy.tokensOut,
+      id, activationId: buy.trigger.activationId, buyTx: buy.tx, sellTx: sell ? sell.tx : null, hypeIn: buy.hypeIn, hypeOut: sell ? sell.hypeOut : null, tokens: buy.tokensOut,
       holdSec: buy.trigger.holdSec, heldSec: sell ? sell.time - buy.time : null, deferredBy: sell ? sell.trigger.deferredBy : null,
+      afterStop: sell ? sell.trigger.afterStop : null,
+    };
+  });
+  // Behaviour 1's switch: each activation, the round trips it started, and the outside swap that stopped it.
+  const activations = events.filter((e) => e.event === 'quiet_activate').map((a) => {
+    const stop = events.find((e) => e.event === 'quiet_stop' && e.id === a.id) || null;
+    return {
+      id: a.id, reason: a.reason, activatedAt: a.time, activateBlock: a.block, quietForMin: a.quietForMin, outsideVolumeHype: a.outsideVolumeHype,
+      lastOutsideSwapTx: a.lastOutsideSwapTx, roundTrips: roundTrips.filter((rt) => rt.activationId === a.id).map((rt) => rt.id),
+      stoppedAt: stop ? stop.time : null, stoppedBy: stop ? stop.stoppedBy : null, holdingAtStop: stop ? stop.holding : null,
     };
   });
   return {
@@ -2239,8 +2593,10 @@ function summarize({ records, run }) {
       failed: records.filter((r) => r.kind === 'failed').length,
       byLabel: countBy(swaps, (w) => w.label), byStep: countBy(swaps, (w) => w.step),
       endReasons: countBy(episodes.filter((e) => e.endReason), (e) => e.endReason),
+      activateReasons: countBy(activations, (a) => a.reason),
+      stopSides: countBy(activations.filter((a) => a.stoppedBy), (a) => a.stoppedBy.side),
     },
-    episodes, roundTrips,
+    episodes, roundTrips, activations,
   };
 }
 
@@ -2292,7 +2648,7 @@ module.exports = { KEY_FILES, CSV_COLUMNS, swapRecord, approveRecord, failedReco
 - [ ] **Step 4: Run them to see them pass**
 
 Run: `node --test --import ./test/helpers/noNetwork.js test/supportKey.test.js test/supportSimLogic.test.js`
-Expected: PASS, 37 tests (5 + 32).
+Expected: PASS, 39 tests (5 + 34).
 
 - [ ] **Step 5: Run the suite**
 
@@ -2309,8 +2665,10 @@ feat(fork-sim): the support sim's answer key: labelled records, CSV and a summar
 Every swap, approval, reverted transaction and bot decision becomes one JSONL record, written the
 moment it happens, so a run that stops halfway still leaves what it did. A swap record carries the
 label, the id, the step, the wallet, the tx, the block and time, both sides' amounts, the pool-side
-HYPE, the prices before and after, and the trigger values. The CSV and the summary serve a detector
-that reads files. Each run's three files are also kept in out/support-runs/, so the next run on the
+HYPE, the prices before and after, whether it is an outside swap and an outside buy, and the trigger
+values. The bot's activations and stops are records too, and the summary lists each activation with
+its reason, its round trips and the outside swap that stopped it. The CSV and the summary serve a
+detector that reads files. Each run's three files are also kept in out/support-runs/, so the next run on the
 same fork does not lose them.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -2321,14 +2679,14 @@ EOF
 ### Task 9: The key against the chain
 
 **Files:**
-- Modify: `scripts/fork-sim/supportKey.js` (insert `checkKey` above `module.exports`; replace `module.exports`)
+- Modify: `scripts/fork-sim/supportKey.js` (the `supportLogic` line; insert `checkKey` above `module.exports`; replace `module.exports`)
 - Modify: `test/supportKey.test.js` (append a section)
 
 **Interfaces:**
-- Consumes: Task 8's records and `summarize`.
+- Consumes: Task 8's records and `summarize`; the summary's `startAt` (the quiet clock's start when no outside swap came yet), `bots` and `settings` (the run's at its start), and the key's `settings_changed` records; `SETTINGS` and `readSettings` (Task 2); the `quiet_activate` and `quiet_stop` records (Task 4's events).
 - Produces: `checkKey({ records, summary, chainSwaps })` → `[{ name, ok, detail }]`. `chainSwaps` is `readback.js` `readSwapLogs`' swaps (`{ block, tx, trader, side, quoteRaw }`), each with its block's `time`.
-  - 9 integrity checks, on every run. Each passes when the run has none of what it checks (no round trip, no episode).
-  - The coverage checks, only when `summary.expect` names them (the scenario's `expect`): one for `labels`, one for `endReasons`, one for `episodes`. The default scenario names `labels` and `endReasons`, so its run has 11.
+  - 12 integrity checks, on every run. Each passes when the run has none of what it checks (no round trip, no episode, no activation).
+  - The coverage checks, only when `summary.expect` names them (the scenario's `expect`): one each for `labels`, `endReasons`, `episodes`, `activateReasons` and `stopSides`, and one for `stopWhileHolding` when it is true. The default scenario names `labels`, `endReasons`, `activateReasons`, `stopSides` and `stopWhileHolding: true`, so its run has 17; the window scenario names `labels`, `endReasons` and `episodes`, so its run has 15.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -2341,10 +2699,10 @@ Append to `test/supportKey.test.js`:
 const chainOf = (records) => records.filter((r) => r.kind === 'swap').map((w) => ({ block: w.block, tx: w.tx, trader: w.address, side: w.side, quoteRaw: parseEther(w.poolQuoteHype), time: w.time }));
 const failed = (records, chain = chainOf(records), run = RUN) => K.checkKey({ records, summary: K.summarize({ records, run }), chainSwaps: chain }).filter((c) => !c.ok).map((c) => c.name);
 
-test('checkKey passes a key that matches its chain: 9 integrity checks, and no coverage check when the scenario expects nothing', () => {
+test('checkKey passes a key that matches its chain: 12 integrity checks, and no coverage check when the scenario expects nothing', () => {
   const records = fixtureRecords();
   const results = K.checkKey({ records, summary: K.summarize({ records, run: RUN }), chainSwaps: chainOf(records) });
-  assert.equal(results.length, 9);
+  assert.equal(results.length, 12);
   assert.deepEqual(results.filter((c) => !c.ok), []);
 });
 
@@ -2364,12 +2722,15 @@ test('checkKey catches a swap the key misses or holds twice, a swap the chain la
 
 test('checkKey catches a round trip that sold another amount, too early or not at all, and one inside an episode', () => {
   const TRIP = 'each quiet round trip sold exactly the tokens its buy got, after its hold, from the bot wallet';
+  const STOPS = 'every stop names the first outside swap after its activation, as the key has it, and the round trip holding then, and every activation met by an outside swap stopped';
   const INSIDE = 'no quiet round-trip swap lands inside an open ladder episode';
-  const withSell = (change) => fixtureRecords().map((r) => (r.step === 'quiet_sell' ? { ...r, ...change } : r));
+  const isSell1 = (r) => r.id === 'RT1' && r.step === 'quiet_sell';
+  const withSell = (change) => fixtureRecords().map((r) => (isSell1(r) ? { ...r, ...change } : r));
   assert.deepEqual(failed(withSell({ tokensIn: '555.4' })), [TRIP]);
   assert.deepEqual(failed(withSell({ time: 1099 })), [TRIP]);
-  const noSell = fixtureRecords().filter((r) => r.step !== 'quiet_sell');
-  assert.deepEqual(failed(noSell), [TRIP]);
+  // RT1 never sold, so it still held at A1's stop, which says nothing held.
+  const noSell = fixtureRecords().filter((r) => !isSell1(r));
+  assert.deepEqual(failed(noSell), [TRIP, STOPS]);
   const late = withSell({ time: 1300 });
   assert.deepEqual(failed(late, chainOf(late)), [INSIDE]);
 });
@@ -2399,20 +2760,104 @@ test('the coverage checks run only for what the scenario expects: an organic-onl
   assert.deepEqual(failed(organicOnly), []);
   const run = { ...RUN, expect: { labels: ['organic', 'quiet_round_trip', 'dump_support_ladder'], endReasons: ['followed', 'max_buys'], episodes: 2 } };
   const records = fixtureRecords();
-  assert.equal(K.checkKey({ records, summary: K.summarize({ records, run }), chainSwaps: chainOf(records) }).length, 12);
+  assert.equal(K.checkKey({ records, summary: K.summarize({ records, run }), chainSwaps: chainOf(records) }).length, 15);
   assert.deepEqual(failed(records, undefined, run), []);
   const swapEnd = (reason) => fixtureRecords().map((r) => (r.event === 'episode_end' && r.id === 'E2' ? { ...r, reason } : r));
   assert.deepEqual(failed(swapEnd('recovered'), undefined, run), [ENDS_X]);
   assert.deepEqual(failed(organicOnly, undefined, run), [LABELS_X, ENDS_X, COUNT_X]);
+});
+
+test('checkKey catches a round trip outside its activation\'s span, a stop that names another swap or none or describes it wrongly, and an activation the swaps or the run\'s settings do not bear out', () => {
+  const SPAN = 'every quiet round trip\'s buy lies inside an active span of its own activation, which ends at the first outside swap after it (its sell may come after the stop, and says so)';
+  const STOPS = 'every stop names the first outside swap after its activation, as the key has it, and the round trip holding then, and every activation met by an outside swap stopped';
+  const ACTS = 'every activation came while the bot was stopped, under the run\'s settings, and its reason and values agree with the key\'s swaps';
+  const change = (match, f) => fixtureRecords().map((r) => (match(r) ? f(r) : r));
+  const trigger = (id, step, t) => change((r) => r.id === id && r.step === step, (r) => ({ ...r, trigger: { ...r.trigger, ...t } }));
+  const reseq = (list) => list.map(({ seq, ...r }, i) => ({ seq: i + 1, ...r }));
+  // RT2's buy came after A1's stop, and A2's before RT1's buy; RT2's sell, after the recovery that stopped A2, says it came before.
+  assert.deepEqual(failed(trigger('RT2', 'quiet_buy', { activationId: 'A1' })), [SPAN]);
+  assert.deepEqual(failed(trigger('RT1', 'quiet_buy', { activationId: 'A2' })), [SPAN]);
+  assert.deepEqual(failed(trigger('RT2', 'quiet_sell', { afterStop: false })), [SPAN]);
+  // RT2 bought after the recovery, the outside swap that stops A2, though A2's stop record comes later: the
+  // span ends at the swap, not at the record.
+  const lateBuy = fixtureRecords().map(({ seq, ...r }) => r);
+  const buy2 = lateBuy.splice(lateBuy.findIndex((r) => r.id === 'RT2' && r.step === 'quiet_buy'), 1)[0];
+  lateBuy.splice(lateBuy.findIndex((r) => r.step === 'recovery') + 1, 0, { ...buy2, block: 601, time: 1601, trigger: { ...buy2.trigger, holdSec: 60 } });
+  Object.assign(lateBuy.find((r) => r.id === 'RT2' && r.step === 'quiet_sell'), { block: 690, time: 1690 });
+  Object.assign(lateBuy.find((r) => r.event === 'quiet_stop' && r.id === 'A2'), { holding: null });
+  const lateKey = reseq(lateBuy);
+  assert.deepEqual(failed(lateKey, chainOf(lateKey)), [SPAN]);
+  // A1's stop names the follower, not the dump; A2 met the recovery and has no stop (and RT2's sell, after
+  // the recovery, says the bot had not stopped).
+  assert.deepEqual(failed(change((r) => r.event === 'quiet_stop' && r.id === 'A1', (r) => ({ ...r, stoppedBy: { ...r.stoppedBy, tx: txOf(500) } }))), [STOPS]);
+  assert.deepEqual(failed(fixtureRecords().filter((r) => !(r.event === 'quiet_stop' && r.id === 'A2'))), [STOPS]);
+  const unstopped = trigger('RT2', 'quiet_sell', { afterStop: false }).filter((r) => !(r.event === 'quiet_stop' && r.id === 'A2'));
+  assert.deepEqual(failed(unstopped), [SPAN, STOPS]);
+  // A1's stop names the dump, but with another wallet, size, block or time than the key's record of it.
+  for (const wrong of [{ wallet: 'trader9' }, { hype: 99 }, { block: 1 }, { time: 1 }]) {
+    assert.deepEqual(failed(change((r) => r.event === 'quiet_stop' && r.id === 'A1', (r) => ({ ...r, stoppedBy: { ...r.stoppedBy, ...wrong } }))), [STOPS], JSON.stringify(wrong));
+  }
+  // The round trip holding at a stop: none at A1's (RT1 had sold), RT2 at A2's.
+  assert.deepEqual(failed(change((r) => r.event === 'quiet_stop' && r.id === 'A1', (r) => ({ ...r, holding: 'RT2' }))), [STOPS]);
+  assert.deepEqual(failed(change((r) => r.event === 'quiet_stop' && r.id === 'A2', (r) => ({ ...r, holding: null }))), [STOPS]);
+  // With no stop, A1 was still active when A2 came.
+  assert.deepEqual(failed(fixtureRecords().filter((r) => !(r.event === 'quiet_stop' && r.id === 'A1'))), [STOPS, ACTS]);
+  // A2 was 5 s quiet, under SIM_QUIET_MIN (6 s): 'quiet' is wrong. A1's volume left out the launch, and its last outside swap is the pump.
+  assert.deepEqual(failed(change((r) => r.event === 'quiet_activate' && r.id === 'A2', (r) => ({ ...r, reason: 'quiet' }))), [ACTS]);
+  assert.deepEqual(failed(change((r) => r.event === 'quiet_activate' && r.id === 'A1', (r) => ({ ...r, outsideVolumeHype: 9.7 }))), [ACTS]);
+  assert.deepEqual(failed(change((r) => r.event === 'quiet_activate' && r.id === 'A1', (r) => ({ ...r, lastOutsideSwapTx: txOf(1) }))), [ACTS]);
+  // A bigger follower: 0.6 HYPE in A2's window is not low volume, so A2 had no reason to activate.
+  const bigFollower = change((r) => r.step === 'follower', (r) => ({ ...r, poolQuoteHype: '0.6' }));
+  assert.deepEqual(failed(bigFollower, chainOf(bigFollower)), [ACTS]);
+  // A1 says it decided under SIM_QUIET_MIN 3 s; the run's was 6 s. Its reason would be the same.
+  assert.deepEqual(failed(change((r) => r.event === 'quiet_activate' && r.id === 'A1', (r) => ({ ...r, quietMinSetting: 0.05 }))), [ACTS]);
+  // A set before A2 (SIM_LOW_VOLUME_HYPE 0.6): A2 must have decided under it.
+  const withSet = (lowVolumeHype) => {
+    const list = fixtureRecords().map(({ seq, ...r }) => (r.event === 'quiet_activate' && r.id === 'A2' ? { ...r, lowVolumeHype } : r));
+    list.splice(list.findIndex((r) => r.event === 'quiet_activate' && r.id === 'A2'), 0, K.settingsRecord({ time: 1502, block: 502, changes: { SIM_LOW_VOLUME_HYPE: '0.6' } }));
+    return reseq(list);
+  };
+  assert.deepEqual(failed(withSet(0.6)), []);
+  assert.deepEqual(failed(withSet(0.5)), [ACTS]);
+});
+
+test('the switch\'s coverage checks run only for what the scenario expects: both reasons, both sides, a stop during a hold', () => {
+  const TRIP = 'each quiet round trip sold exactly the tokens its buy got, after its hold, from the bot wallet';
+  const REASONS_X = 'the bot activated for every reason the scenario expects';
+  const SIDES_X = 'an outside swap of every side the scenario expects stopped the bot';
+  const HOLD_X = 'a stop landed while a quiet round trip held its tokens, and that round trip sold after it';
+  const run = { ...RUN, expect: { activateReasons: ['quiet', 'low_volume'], stopSides: ['sell', 'buy'], stopWhileHolding: true } };
+  const records = fixtureRecords();
+  assert.equal(K.checkKey({ records, summary: K.summarize({ records, run }), chainSwaps: chainOf(records) }).length, 15);
+  assert.deepEqual(failed(records, undefined, run), []);
+  // stopWhileHolding: false checks nothing.
+  const noHold = { ...RUN, expect: { stopWhileHolding: false } };
+  assert.equal(K.checkKey({ records, summary: K.summarize({ records, run: noHold }), chainSwaps: chainOf(records) }).length, 12);
+  // Without A2: no low-volume activation, no stop by a buy, no stop during a hold.
+  assert.deepEqual(failed(records.filter((r) => r.id !== 'A2' && r.id !== 'RT2'), undefined, run), [REASONS_X, SIDES_X, HOLD_X]);
+  // RT2 never sold: the stop came during its hold, but no sell after it.
+  assert.deepEqual(failed(records.filter((r) => !(r.id === 'RT2' && r.step === 'quiet_sell')), undefined, run), [TRIP, HOLD_X]);
 });
 ```
 
 - [ ] **Step 2: Run them to see them fail**
 
 Run: `node --test --import ./test/helpers/noNetwork.js test/supportKey.test.js`
-Expected: FAIL in the five new tests: `TypeError: K.checkKey is not a function`.
+Expected: FAIL in the seven new tests: `TypeError: K.checkKey is not a function`. The five earlier tests pass.
 
 - [ ] **Step 3: Write the implementation**
+
+In `scripts/fork-sim/supportKey.js`, replace the `supportLogic` line:
+
+```js
+const { LABELS, isOutsideSwap, isOutsideBuy } = require('./supportLogic');
+```
+
+with:
+
+```js
+const { SETTINGS, LABELS, readSettings, isOutsideSwap, isOutsideBuy } = require('./supportLogic');
+```
 
 Insert above `module.exports` in `scripts/fork-sim/supportKey.js`:
 
@@ -2477,6 +2922,89 @@ function checkKey({ records, summary, chainSwaps }) {
   const pastStop = swaps.filter((w) => w.label === LABELS.ladder && w.trigger && w.trigger.stopBelowPct > 0 && w.trigger.drawdownPct >= w.trigger.stopBelowPct).map((w) => `${w.id} ${w.step}`);
   check('no ladder buy at or past the deepest-drop stop (SIM_LADDER_STOP_BELOW_PCT, when it is on)', pastStop.length === 0, pastStop.length ? pastStop : 'none');
 
+  // Behaviour 1's switch, from its records in the order things happened (seq). The owner's stop is the
+  // first outside swap after the activation: the span, afterStop and holding are read from that swap,
+  // and the stop record must name it.
+  const acts = records.filter((r) => r.kind === 'event' && r.event === 'quiet_activate');
+  const stops = records.filter((r) => r.kind === 'event' && r.event === 'quiet_stop');
+  const stopOf = (id) => stops.find((e) => e.id === id) || null;
+  const quietSwaps = swaps.filter((w) => w.label === LABELS.quiet);
+  const near = (x, y) => Math.abs(Number(x) - Number(y)) <= 1e-9;
+  // An outside swap for an activation: not the bot's, and at least its SIM_OUTSIDE_MIN_HYPE pool-side.
+  const outsideFor = (a) => (w) => !bots.includes(w.address) && Number(w.poolQuoteHype) >= a.outsideMinHype;
+  const stopSwapOf = (a) => swaps.find((w) => w.block > a.block && outsideFor(a)(w)) || null;
+  const badSpans = [];
+  for (const buy of quietSwaps.filter((w) => w.step === 'quiet_buy')) {
+    const id = buy.trigger ? buy.trigger.activationId : null;
+    const a = acts.find((e) => e.id === id) || null;
+    const st = stopOf(id);
+    // The span ends at the first outside swap after the activation, whatever the stop record says.
+    const end = a ? stopSwapOf(a) : null;
+    if (!a || !(a.seq < buy.seq) || (st && !(buy.seq < st.seq)) || (end && !(buy.seq < end.seq))) badSpans.push(`${buy.id} buy, ${id}`);
+    const sell = quietSwaps.find((w) => w.id === buy.id && w.step === 'quiet_sell');
+    if (sell && (!sell.trigger || sell.trigger.activationId !== id || sell.trigger.afterStop !== Boolean(end && end.seq < sell.seq))) badSpans.push(`${buy.id} sell, ${id}`);
+  }
+  check('every quiet round trip\'s buy lies inside an active span of its own activation, which ends at the first outside swap after it (its sell may come after the stop, and says so)', badSpans.length === 0,
+    badSpans.length ? badSpans : `${acts.length} activations`);
+
+  const badStops = stops.filter((e) => !acts.some((a) => a.id === e.id)).map((e) => `${e.id}: a stop with no activation`);
+  for (const a of acts) {
+    const first = stopSwapOf(a);
+    const st = stopOf(a.id);
+    if (!first) {
+      if (st) badStops.push(`${a.id}: stopped, with no outside swap after it`);
+    } else if (!st) {
+      badStops.push(`${a.id}: ${first.tx} did not stop it`);
+    } else {
+      const by = st.stoppedBy || {};
+      if (lower(by.tx) !== lower(first.tx) || by.side !== first.side || lower(by.address) !== first.address || !(st.seq > first.seq)) badStops.push(`${a.id}: stopped by ${by.tx}, the first outside swap after it is ${first.tx}`);
+      else if (by.wallet !== first.wallet || !near(by.hype, first.poolQuoteHype) || by.block !== first.block || by.time !== first.time) badStops.push(`${a.id}: stoppedBy does not describe ${first.tx} as the key has it`);
+      // The round trip holding then: bought before the stopping swap, and not sold before it.
+      const held = quietSwaps.filter((w) => w.step === 'quiet_buy' && w.seq < first.seq).map((b) => b.id)
+        .find((rt) => !quietSwaps.some((w) => w.id === rt && w.step === 'quiet_sell' && w.seq < first.seq)) || null;
+      if ((st.holding || null) !== held) badStops.push(`${a.id}: holding ${st.holding}, the key says ${held}`);
+    }
+  }
+  check('every stop names the first outside swap after its activation, as the key has it, and the round trip holding then, and every activation met by an outside swap stopped', badStops.length === 0,
+    badStops.length ? badStops : `${stops.length} stops`);
+
+  // The settings in force at a record: the run's at its start (summary.settings, readSettings' keys), then
+  // each settings_changed record before it, read as the run read them.
+  const nameOf = Object.fromEntries(SETTINGS.map(([name, key]) => [key, name]));
+  const settingsAt = (seq) => {
+    const env = {};
+    for (const [key, v] of Object.entries(summary.settings || {})) if (nameOf[key]) env[nameOf[key]] = v;
+    for (const r of records) if (r.kind === 'event' && r.event === 'settings_changed' && r.seq < seq) Object.assign(env, r.changes);
+    return readSettings(env);
+  };
+  // Each activation's values again, from the swaps before it (supportLogic's activationCheck): the quiet
+  // clock from the last outside swap (the sim's start when none came yet), the volume of the window up
+  // to it, and the reason they give, under the settings it records, which must be the run's then.
+  const badActs = [];
+  acts.forEach((a, i) => {
+    const prev = i > 0 ? stopOf(acts[i - 1].id) : null;
+    if (i > 0 && !(prev && prev.seq < a.seq)) badActs.push(`${a.id}: came while ${acts[i - 1].id} was active`);
+    const run = settingsAt(a.seq);
+    const used = [a.quietMinSetting, a.lowVolumeWindowMin, a.lowVolumeHype, a.lowVolumeGapMin, a.outsideMinHype];
+    const want = [run.quietMin, run.lowVolumeWindowMin, run.lowVolumeHype, run.lowVolumeGapMin, run.outsideMinHype];
+    if (!used.every((v, k) => near(v, want[k]))) badActs.push(`${a.id}: decided under ${JSON.stringify(used)}; the run's settings then were ${JSON.stringify(want)}`);
+    const outside = outsideFor(a);
+    const before = swaps.filter((w) => w.seq < a.seq && outside(w));
+    let last = null;
+    for (const w of before) if (last === null || w.block > last.block) last = w;
+    const since = last ? last.time : summary.startAt;
+    const quietSec = a.time - since;
+    const volume = before.filter((w) => w.time > a.time - a.lowVolumeWindowMin * 60 && w.time <= a.time).reduce((x, w) => x + Number(w.poolQuoteHype), 0);
+    let reason = null;
+    if (quietSec >= a.quietMinSetting * 60) reason = 'quiet';
+    else if (quietSec >= a.lowVolumeGapMin * 60 && volume < a.lowVolumeHype) reason = 'low_volume';
+    if (a.reason !== reason || a.quietSince !== since || !near(a.quietForMin, quietSec / 60) || !near(a.outsideVolumeHype, volume) || lower(a.lastOutsideSwapTx) !== lower(last ? last.tx : null)) {
+      badActs.push(`${a.id}: the key says ${a.reason}, ${a.quietForMin} min quiet, ${a.outsideVolumeHype} HYPE; the swaps say ${reason}, ${quietSec / 60} min, ${volume} HYPE`);
+    }
+  });
+  check('every activation came while the bot was stopped, under the run\'s settings, and its reason and values agree with the key\'s swaps', badActs.length === 0,
+    badActs.length ? badActs : `${acts.length} activations`);
+
   const expect = summary.expect || null;
   if (expect && expect.labels) {
     const absent = expect.labels.filter((l) => !(summary.counts.byLabel[l] > 0));
@@ -2489,6 +3017,20 @@ function checkKey({ records, summary, chainSwaps }) {
   }
   if (expect && expect.episodes !== undefined) {
     check('the run opened as many ladder episodes as the scenario expects', summary.episodes.length === expect.episodes, `${summary.episodes.length} opened, ${expect.episodes} expected`);
+  }
+  if (expect && expect.activateReasons) {
+    const reasons = acts.map((a) => a.reason);
+    const absent = expect.activateReasons.filter((r) => !reasons.includes(r));
+    check('the bot activated for every reason the scenario expects', absent.length === 0, absent.length ? `no activation for ${absent.join(', ')}; activations: ${JSON.stringify(reasons)}` : reasons);
+  }
+  if (expect && expect.stopSides) {
+    const sides = stops.map((e) => (e.stoppedBy ? e.stoppedBy.side : null));
+    const absent = expect.stopSides.filter((x) => !sides.includes(x));
+    check('an outside swap of every side the scenario expects stopped the bot', absent.length === 0, absent.length ? `no stop by an outside ${absent.join(', ')}; stops: ${JSON.stringify(sides)}` : sides);
+  }
+  if (expect && expect.stopWhileHolding === true) {
+    const held = stops.filter((e) => e.holding && quietSwaps.some((w) => w.id === e.holding && w.step === 'quiet_sell' && w.seq > e.seq)).map((e) => `${e.id} stopped while ${e.holding} held`);
+    check('a stop landed while a quiet round trip held its tokens, and that round trip sold after it', held.length > 0, held.length ? held : 'no stop during a hold');
   }
   return results;
 }
@@ -2503,7 +3045,7 @@ module.exports = { KEY_FILES, CSV_COLUMNS, swapRecord, approveRecord, failedReco
 - [ ] **Step 4: Run them to see them pass**
 
 Run: `node --test --import ./test/helpers/noNetwork.js test/supportKey.test.js`
-Expected: PASS, 10 tests.
+Expected: PASS, 12 tests.
 
 - [ ] **Step 5: Run the suite**
 
@@ -2517,15 +3059,20 @@ git add scripts/fork-sim/supportKey.js test/supportKey.test.js
 git commit -m "$(cat <<'EOF'
 feat(fork-sim): check the answer key against the chain's swaps
 
-checkKey runs nine integrity checks on every run:
+checkKey runs twelve integrity checks on every run:
 - every swap on chain in the run's blocks has exactly one record, and every keyed swap is on chain;
 - the key and the chain agree on trader (tx.from), side, block, time and pool-side HYPE;
 - every episode opened at or below its trigger level and ended;
 - every round trip sold exactly what it bought, after its hold, and none landed inside an episode;
 - ladder buys kept their wait, an episode's only outside buy is the follower that ended it, and
-  no ladder buy came at or past the deepest-drop stop.
-The coverage checks (labels, end reasons, the number of episodes) run only for what the scenario's
-expect names, so a scenario of organic trades only checks out too.
+  no ladder buy came at or past the deepest-drop stop;
+- every round trip's buy lies inside its own activation's active span, which ends at the first
+  outside swap after it (its sell may come after the stop, and says so); every stop names that
+  swap as the key has it, and the round trip holding then; and every activation came while the
+  bot was stopped, under the run's settings, with a reason and values the swaps bear out.
+The coverage checks (labels, end reasons, the number of episodes, activation reasons, stop sides,
+a stop during a hold) run only for what the scenario's expect names, so a scenario of organic
+trades only checks out too.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 EOF
@@ -2547,7 +3094,7 @@ EOF
   - a checked scenario (Task 7), its `waitFor: "round-trip-holding"` among the waits;
   - the **chain** and **wallets** shapes. A `chain.swap` that the chain reverts throws with `err.sent = { approveTx, failedTx }` (the **Fill** shape's failure).
 - Produces:
-  - `runSupport({ chain, wallets, scenario, env, writer, launchFill, log })` → `{ error, settings, settingsChanges, warpedSec, swaps, state }`. It never throws for a failed step: the error is returned, and the key keeps what happened before it, a reverted transaction (and the approval mined before it) included.
+  - `runSupport({ chain, wallets, scenario, env, writer, launchFill, log })` → `{ error, settings, settingsChanges, warpedSec, swaps, state, startAt }` (`startAt`: when the bot may first act, and the quiet clock's start while no outside swap has come; the summary records it for `checkKey`). It never throws for a failed step: the error is returned, and the key keeps what happened before it, a reverted transaction (and the approval mined before it) included.
   - `TARGET_ROUNDS` (4).
   - `fakeSupportChain({ mc0Hype, supply, feePips, startTime, windowSec, hype, launchBuyHype, tickSec, revertSell })` → `{ chain, swaps, L, sqrt0, launch(owner) → fill, hypeOf(address) }`. `revertSell: n`: the run's n-th sell mines its approval (when it needs one), then reverts, as `supportChain.js` reports a revert.
 
@@ -2719,7 +3266,7 @@ async function runOn(scenario, { env = {}, tickSec = 0, firstBuy = true, revertS
     const head = await fake.chain.head();
     const summary = writer.finish({
       scenario: scenario.name, expect: scenario.expect || null, complete: !out.error, error: out.error ? out.error.message : null, bots: [wallets.bot.address],
-      fromBlock: launchFill ? launchFill.block : 101, toBlock: head.block, settings: out.settings, settingsChanges: out.settingsChanges, warpedSec: out.warpedSec,
+      fromBlock: launchFill ? launchFill.block : 101, toBlock: head.block, settings: out.settings, settingsChanges: out.settingsChanges, warpedSec: out.warpedSec, startAt: out.startAt,
     });
     return { out, summary, records: writer.records, fake, wallets };
   } finally {
@@ -2727,30 +3274,50 @@ async function runOn(scenario, { env = {}, tickSec = 0, firstBuy = true, revertS
   }
 }
 
-test('the default scenario on an in-memory pool: quiet round trips, one held through E1; E1 \'followed\', E2 \'max_buys\', E3 \'budget\'; noise; the key checks out', async () => {
+test('the default scenario on an in-memory pool: the bot activates on a quiet pool and on low volume, an outside sell and an outside buy stop it, once during a hold; E1 \'followed\', E2 \'max_buys\', E3 \'budget\'; noise; the key checks out', async () => {
   const { out, summary, records, fake, wallets } = await runOn(loadSupportScenario());
   assert.equal(out.error, null);
   assert.deepEqual(summary.episodes.map((e) => [e.id, e.endReason, e.buys, e.spentHype]), [['E1', 'followed', 3, '0.3'], ['E2', 'max_buys', 10, '1.0'], ['E3', 'budget', 5, '0.5']]);
   for (const e of summary.episodes) assert.ok(e.drawdownPctAtOpen >= 35 && e.drawdownPctAtOpen <= 50.5, `${e.id} opened ${e.drawdownPctAtOpen}% below the high`);
-  // Round trips: four in the quiet before the first dump, the fourth held through E1 (its sell waits
-  // for E1's end), and more once the episodes are over. Every one sold.
-  const firstDump = records.find((r) => r.step === 'dump');
-  const before = summary.roundTrips.filter((rt) => records.find((r) => r.tx === rt.buyTx).seq < firstDump.seq);
-  assert.equal(before.length, 4, 'four round trips before the first dump');
-  assert.deepEqual(summary.roundTrips.filter((rt) => rt.deferredBy !== null).map((rt) => [rt.id, rt.deferredBy]), [['RT4', 'E1']]);
-  assert.equal(summary.roundTrips.length, 7, 'round trips resume after the episodes');
+  // Behaviour 1's switch. Before the first dump: A1 on a quiet pool, stopped by an outside sell (the
+  // dust buy before it stopped nothing); A2 on a quiet pool, stopped by an outside buy while RT2 held;
+  // A3 on low volume, stopped by the dump while RT3 held. Then the bot activates on a quiet pool during
+  // each episode, starts no round trip until it ends, and the follower, the second recovery and the
+  // tail stop it.
+  const phaseOf = (tx) => records.find((r) => r.kind === 'swap' && r.tx === tx).trigger.phase;
+  assert.deepEqual(summary.activations.map((a) => [a.id, a.reason, a.roundTrips, phaseOf(a.stoppedBy.tx), a.stoppedBy.side, a.holdingAtStop]), [
+    ['A1', 'quiet', ['RT1'], 'stop-on-sell', 'sell', null],
+    ['A2', 'quiet', ['RT2'], 'stop-on-buy', 'buy', 'RT2'],
+    ['A3', 'low_volume', ['RT3'], 'dump-1', 'sell', 'RT3'],
+    ['A4', 'quiet', [], 'follower', 'buy', 'RT3'],
+    ['A5', 'quiet', ['RT4'], 'recovery-2', 'buy', 'RT4'],
+    ['A6', 'quiet', ['RT5', 'RT6'], 'tail', 'buy', null],
+  ]);
+  assert.deepEqual([summary.counts.activateReasons, summary.counts.stopSides], [{ quiet: 5, low_volume: 1 }, { sell: 2, buy: 4 }]);
+  // On chain time, to the second: A1 SIM_QUIET_MIN after the pump's last buy, A2 SIM_QUIET_MIN after
+  // the sell that stopped A1, and A3 the moment that last pump buy left the 30-minute window, 5 to 10
+  // minutes after the buy that stopped A2, with less than 0.5 HYPE of outside swaps in the window.
+  const [a1, a2, a3] = summary.activations;
+  const lastPump = records.filter((r) => r.kind === 'swap' && r.step === 'pump').pop();
+  assert.deepEqual([a1.activatedAt - lastPump.time, a2.activatedAt - a1.stoppedBy.time, a3.activatedAt - lastPump.time], [600, 600, 1800]);
+  assert.ok(a3.quietForMin >= 5 && a3.quietForMin < 10 && a3.outsideVolumeHype < 0.5, `A3: ${a3.quietForMin} min, ${a3.outsideVolumeHype} HYPE`);
+  // Round trips: RT2 and RT4 sold after their stop, RT3 held through E1 too (its sell waited for E1's
+  // end); every one sold.
+  assert.deepEqual(summary.roundTrips.map((rt) => [rt.id, rt.activationId, rt.afterStop, rt.deferredBy]), [
+    ['RT1', 'A1', false, null], ['RT2', 'A2', true, null], ['RT3', 'A3', true, 'E1'], ['RT4', 'A5', true, null], ['RT5', 'A6', false, null], ['RT6', 'A6', false, null],
+  ]);
   assert.ok(summary.roundTrips.every((rt) => rt.sellTx !== null), 'every round trip sold');
-  // The noise: 13 organic trades, both sides, some outside buys and some not (dust, sells).
+  // The noise: 14 organic trades, both sides, some outside buys and some not (dust, sells).
   const noise = records.filter((r) => r.kind === 'swap' && r.step === 'noise');
-  assert.equal(noise.length, 13);
-  assert.deepEqual([noise.filter((r) => r.outsideBuy).length, noise.filter((r) => r.side === 'sell').length], [6, 5]);
+  assert.equal(noise.length, 14);
+  assert.deepEqual([noise.filter((r) => r.outsideBuy).length, noise.filter((r) => r.side === 'sell').length], [7, 5]);
   // The rolling high counts the bot's own swaps: every episode's high is the close of RT1's quiet buy,
   // a little above the pump's top.
   const highs = summary.episodes.map((e) => records.find((r) => r.kind === 'swap' && r.tx === e.h24Tx));
   assert.deepEqual(highs.map((r) => [r.label, r.id, r.step]), Array(3).fill(['quiet_round_trip', 'RT1', 'quiet_buy']));
-  // The default scenario's expect adds two coverage checks to the nine; all pass.
+  // The default scenario's expect adds five coverage checks to the twelve; all pass.
   const checks = K.checkKey({ records, summary, chainSwaps: fake.swaps });
-  assert.equal(checks.length, 11);
+  assert.equal(checks.length, 17);
   assert.deepEqual(checks.filter((c) => !c.ok), []);
   // The settings change is in the key, and the bot never traded inside the anti-snipe window.
   assert.deepEqual(out.settingsChanges.map((c) => c.changes), [{ SIM_LADDER_MAX_HYPE: '0.5' }]);
@@ -2790,7 +3357,10 @@ test('on a clock that moves by itself the episodes end the same way, and the key
   const { out, summary, records, fake } = await runOn(loadSupportScenario(), { tickSec: 7 });
   assert.equal(out.error, null);
   assert.deepEqual(summary.episodes.map((e) => [e.id, e.endReason, e.buys]), [['E1', 'followed', 3], ['E2', 'max_buys', 10], ['E3', 'budget', 5]]);
-  assert.deepEqual(summary.roundTrips.filter((rt) => rt.deferredBy !== null).map((rt) => rt.id), ['RT4']);
+  assert.deepEqual(summary.roundTrips.filter((rt) => rt.deferredBy !== null).map((rt) => rt.id), ['RT3']);
+  assert.deepEqual(summary.activations.map((a) => [a.id, a.reason, a.stoppedBy.side, a.holdingAtStop]), [
+    ['A1', 'quiet', 'sell', null], ['A2', 'quiet', 'buy', 'RT2'], ['A3', 'low_volume', 'sell', 'RT3'], ['A4', 'quiet', 'buy', 'RT3'], ['A5', 'quiet', 'buy', 'RT4'], ['A6', 'quiet', 'buy', null],
+  ]);
   assert.deepEqual(K.checkKey({ records, summary, chainSwaps: fake.swaps }).filter((c) => !c.ok), []);
 });
 
@@ -2801,11 +3371,11 @@ test('a launch with no first buy: the key starts with the scenario\'s first trad
   assert.deepEqual(records.filter((r) => r.kind === 'swap').map((r) => r.step), ['pump', 'quiet_buy', 'quiet_sell']);
 });
 
-test('the window scenario: a fall from a high that left the 24 h window opens nothing; a fall from the 24 h high opens E1', async () => {
+test('the window scenario: a fall from a high that left the 24 h window opens nothing; a fall from the 24 h high opens E1; the bot never activates', async () => {
   const { out, summary, records, fake } = await runOn(loadSupportScenario(WINDOW_SUPPORT_SCENARIO));
   assert.equal(out.error, null);
   assert.deepEqual(summary.episodes.map((e) => [e.id, e.endReason, e.buys, e.spentHype]), [['E1', 'followed', 2, '0.2']]);
-  assert.equal(summary.roundTrips.length, 0);
+  assert.deepEqual([summary.activations.length, summary.roundTrips.length], [0, 0]);
   const top = Math.max(...records.filter((r) => r.step === 'pump').map((r) => r.priceAfter));
   const of = (phase) => records.filter((r) => r.kind === 'swap' && r.trigger && r.trigger.phase === phase);
   // old-high-dump took the price 40% below the pump's top, yet opened nothing: that top had left the window.
@@ -2818,7 +3388,7 @@ test('the window scenario: a fall from a high that left the 24 h window opens no
   assert.ok(open.h24 / top > 0.79 && open.h24 / top < 0.8, `E1's high is ${open.h24 / top} of the pump's top`);
   assert.equal(records.find((r) => r.tx === open.h24Tx).trigger.phase, 'dip');
   const checks = K.checkKey({ records, summary, chainSwaps: fake.swaps });
-  assert.equal(checks.length, 12);
+  assert.equal(checks.length, 15);
   assert.deepEqual(checks.filter((c) => !c.ok), []);
 });
 
@@ -2885,13 +3455,18 @@ function describe(r) {
   return `support: #${r.seq} ${r.label}${r.id ? ` ${r.id}` : ''} ${r.step} ${r.wallet} ${r.side} ${short(hype)} HYPE / ${short(tokens)} tokens, price ${r.priceBefore === null ? '-' : short(r.priceBefore)} -> ${short(r.priceAfter)}, block ${r.block} ${r.timeIso}`;
 }
 
-const describeEvent = (r) => `support: #${r.seq} ${r.id} ${r.event}${r.reason ? ` (${r.reason})` : ''} at ${r.timeIso}: price ${short(r.price)}, high ${short(r.h24)}, ${Number(r.drawdownPct).toFixed(2)}% below it`;
+function describeEvent(r) {
+  const head = `support: #${r.seq} ${r.id} ${r.event}${r.reason ? ` (${r.reason})` : ''} at ${r.timeIso}`;
+  if (r.event === 'quiet_activate') return `${head}: ${r.quietForMin.toFixed(2)} min since the last outside swap, ${short(r.outsideVolumeHype)} HYPE of outside swaps in the last ${r.lowVolumeWindowMin} min`;
+  if (r.event === 'quiet_stop') return `${head}: stopped by ${r.stoppedBy.wallet} ${r.stoppedBy.side} ${short(r.stoppedBy.hype)} HYPE (${r.stoppedBy.tx})${r.holding ? `, ${r.holding} holding` : ''}`;
+  return `${head}: price ${short(r.price)}, high ${short(r.h24)}, ${Number(r.drawdownPct).toFixed(2)}% below it`;
+}
 
 async function record(run, { label, id = null, step, role, wallet, fill, priceBefore, trigger = null }) {
   if (fill.approveTx) run.writer.append(K.approveRecord({ label, id, role, wallet, address: fill.address, ...fill.approveTx }));
   const after = await run.chain.poolAt(fill.block);
   const rec = run.writer.append(K.swapRecord({ label, id, step, role, wallet, fill, priceBefore, priceAfter: after.price, outsideMinHype: run.settings.outsideMinHype, bots: run.bots, trigger }));
-  run.swaps.push({ block: fill.block, time: fill.time, price: after.price, trader: rec.address, side: fill.side, poolQuoteHype: Number(rec.poolQuoteHype), tx: fill.tx });
+  run.swaps.push({ block: fill.block, time: fill.time, price: after.price, trader: rec.address, wallet: rec.wallet, side: fill.side, poolQuoteHype: Number(rec.poolQuoteHype), tx: fill.tx });
   run.log(describe(rec));
   return rec;
 }
@@ -3097,7 +3672,8 @@ async function finish(run) {
 // the launch made none. Settings:
 // the defaults, then the environment's SIM_* values, then the scenario's `settings`, then each `set`.
 // Never throws for a failed step: → { error (null when complete), settings (at the start),
-// settingsChanges, warpedSec, swaps, state }, so the caller still writes the summary.
+// settingsChanges, warpedSec, swaps, state, startAt (when the bot may first act) }, so the caller still
+// writes the summary.
 async function runSupport({ chain, wallets, scenario, env = {}, writer, launchFill, log = () => {} }) {
   const base = { ...L.simEnvOf(env), ...(scenario.settings || {}) };
   const run = {
@@ -3116,7 +3692,7 @@ async function runSupport({ chain, wallets, scenario, env = {}, writer, launchFi
     error = err;
     log(`support: STOPPED: ${err.message}`);
   }
-  return { error, settings: startSettings, settingsChanges: run.changes, warpedSec: run.warpedSec, swaps: run.swaps, state: run.state };
+  return { error, settings: startSettings, settingsChanges: run.changes, warpedSec: run.warpedSec, swaps: run.swaps, state: run.state, startAt: run.state ? run.state.startAt : null };
 }
 
 module.exports = { runSupport, TARGET_ROUNDS };
@@ -3125,7 +3701,7 @@ module.exports = { runSupport, TARGET_ROUNDS };
 - [ ] **Step 4: Run them to see them pass**
 
 Run: `node --test --import ./test/helpers/noNetwork.js test/supportRun.test.js test/supportSimLogic.test.js`
-Expected: PASS, 39 tests (7 + 32). Measured on the in-memory pool when this plan was written: the default scenario ends E1 `followed` (3 buys, 0.3 HYPE), E2 `max_buys` (10, 1.0) and E3 `budget` (5, 0.5). It has 57 swaps (13 of them noise) and 7 round trips: four before the first dump, RT4 held through E1 (`deferredBy` E1), and every episode's high is the close of RT1's quiet buy. The bot ends with about 18.15 of its 20 HYPE, and all 11 checks pass on the fake chain's swaps. The window scenario opens only E1 (`followed`, 2 buys), from a high of 0.799 of the pump's top, and its 12 checks pass.
+Expected: PASS, 41 tests (7 + 34). Measured on the in-memory pool when this plan was amended (2026-12-08): the default scenario ends E1 `followed` (3 buys, 0.3 HYPE), E2 `max_buys` (10, 1.0) and E3 `budget` (5, 0.5). The bot activates six times, five on a quiet pool and once on low volume: A1 at exactly 600 s after the pump's last buy, stopped by trader3's small sell (the dust buy before it stopped nothing); A2 600 s after that sell, stopped by trader5's 0.1 HYPE buy while RT2 held (RT2 sold after the stop); A3 `low_volume` at exactly 1800 s after the pump's last buy (5.27 minutes after the last outside swap, 0.27 HYPE in the window), stopped by dump-1 while RT3 held; A4, A5 and A6 on a quiet pool during E1, E2 and E3, stopped by the follower, recovery-2 and the tail. Stops: 2 by a sell, 4 by a buy. It has 56 swaps (14 of them noise) and 6 round trips (RT1 to RT6): three before the first dump, RT3 held through E1 (`deferredBy` E1), RT2, RT3 and RT4 sold after their stop, and every episode's high is the close of RT1's quiet buy. The bot ends with about 18.14 of its 20 HYPE, and all 17 checks pass on the fake chain's swaps. With `tickSec: 7` the same six activations, stops and episodes come, each a few seconds later. The window scenario opens only E1 (`followed`, 2 buys), from a high of 0.799 of the pump's top; the bot never activates, and its 15 checks pass.
 
 - [ ] **Step 5: Run the suite**
 
@@ -3140,10 +3716,13 @@ git commit -m "$(cat <<'EOF'
 feat(fork-sim): the support sim's run loop on chain time, tested on an in-memory pool
 
 The loop takes the scenario step by step and moves the chain clock to whichever comes first, the
-next step or the bot's next event. The bot decides from the head block's time and price, and every
-swap goes into the key as it happens. It reaches a chain only through what it is handed, so the
-whole default scenario runs in npm test on an in-memory pool with no fork. There the episodes end
-followed, max_buys and budget, and a round trip held through E1 sells after it. A clock that moves
+next step or the bot's next event (a trade, an activation, a round trip, a ladder buy). The bot
+decides from the head block's time and price after every swap, so the first outside swap after an
+activation stops it at once, and every swap, activation and stop goes into the key as it happens.
+It reaches a chain only through what it is handed, so the whole default scenario runs in npm test
+on an in-memory pool with no fork. There the bot activates on a quiet pool and on low volume, an
+outside sell and an outside buy stop it, round trips held through a stop or through E1 sell after
+it, and the episodes end followed, max_buys and budget. A clock that moves
 on by itself, as the fork's does, changes none of it. The window scenario shows a high that left the
 24 h window opens nothing. A transaction the chain reverts goes into the key, with the approval mined
 before it, and stops the run.
@@ -3452,9 +4031,11 @@ EOF
   - the CLI `node scripts/fork-sim/supportSim.js [--scenario file] [--slippage-bps 1000] [--rpc url]`;
   - `walletsFor(provider, walletsFile)` → `{ signers, wallets }`;
   - `out/support-key.jsonl`, `out/support-key.csv` and `out/support-summary.json`, and a copy of the three in `out/support-runs/<fromBlock>-<token>/` (Task 8's `archive`).
-  - The summary says how to repeat the run and where a detector reads: `scenarioFile`, `scenarioSha256` and `scenarioContent` (the file as run), `simEnv` (the `SIM_*` values the run read), `expect`, and `detector` (the fork block, the token, pool, hook, PoolManager and router, the block range, the wallets by name, and notes on blocks, funding and time).
+  - The summary says how to repeat the run and where a detector reads: `scenarioFile`, `scenarioSha256` and `scenarioContent` (the file as run), `simEnv` (the `SIM_*` values the run read), `expect`, `startAt` (when the bot could first act: the quiet clock's start while no outside swap has come, which `checkKey` needs), and `detector` (the fork block, the token, pool, hook, PoolManager and router, the block range, the wallets by name, and notes on blocks, funding and time).
 
 The order inside `main` is part of the safety. Everything that needs no chain comes first: the scenario, the settings, the launch file, the wallets file and the fork record. Then the ELYMM refusal. Then `connectFork` and `assertEnvOnFork`. A bad input stops the sim before any request.
+
+When to start it: the launch's first buy is an outside swap, and the quiet clock runs from it. Started more than `SIM_LOW_VOLUME_GAP_MIN` after the launch (or after a longer anti-snipe window), the bot activates at `startAt`, before the pump, as the owner's rule says. Its activation and round-trip ids are then one higher than the default scenario's notes; on the in-memory pool with a 400 s window such a run makes seven activations, and all 17 checks pass. `supportE2E.js` runs `launch.js --window 60` and this runner back to back, so its run has no such activation. The README says so.
 
 - [ ] **Step 1: Write the checks**
 
@@ -3484,8 +4065,12 @@ Create `scripts/fork-sim/supportSim.js`:
 // The support sim (README.md, "supportSim.js"): test data for a manipulation detector, on the local
 // fork ONLY. A bot wallet trades two patterns on a fresh token while scripted outside traders move the
 // price, and every transaction is written to an answer key:
-//   quiet_round_trip     no outside buy for SIM_QUIET_MIN minutes: a small buy, a short hold, a sell
-//                        of exactly the tokens it got; again every SIM_QUIET_EVERY_MIN while quiet
+//   quiet_round_trip     the bot starts stopped. It activates when no outside swap (a buy or a sell)
+//                        came for SIM_QUIET_MIN minutes, or when the outside swaps of the last
+//                        SIM_LOW_VOLUME_WINDOW_MIN come to under SIM_LOW_VOLUME_HYPE and the last is
+//                        SIM_LOW_VOLUME_GAP_MIN old. While active: a small buy, a short hold, a sell of
+//                        exactly the tokens it got, again every SIM_QUIET_EVERY_MIN. The first outside
+//                        swap stops it; a round trip holding then still sells
 //   dump_support_ladder  the price SIM_DUMP_TRIGGER_PCT below the rolling 24 h high: a small buy,
 //                        then another every SIM_FOLLOW_WAIT_MIN while no outside buyer follows,
 //                        until followed, recovered, or out of buys or budget
@@ -3565,7 +4150,7 @@ async function main() {
       token: launch.token, poolId: launch.poolId, symbol: launch.symbol, bots: [wallets.bot.address.toLowerCase()],
       fromBlock, toBlock: head.block, startedAtBlock: started.block,
       warpedSec: out.warpedSec, clockAheadSec: head.time - Math.floor(Date.now() / 1000),
-      settings: out.settings, settingsChanges: out.settingsChanges,
+      settings: out.settings, settingsChanges: out.settingsChanges, startAt: out.startAt,
       detector: {
         rpc: provider.forkUrl, chainId: CHAIN_ID, forkBlockNumber: probe.forkBlockNumber,
         token: launch.token, poolId: launch.poolId, poolManager: launch.addresses.poolManager, hook: launch.hook, router: launch.addresses.router,
@@ -3582,6 +4167,7 @@ async function main() {
     });
     const reasons = summary.episodes.map((e) => `${e.id} ${e.endReason} after ${e.buys} buys (${e.spentHype} HYPE)`).join('; ');
     console.log(`support: ${out.error ? 'STOPPED' : 'done'}: ${summary.counts.swaps} swaps (${JSON.stringify(summary.counts.byLabel)}), ${summary.roundTrips.length} round trips; episodes: ${reasons || 'none'}`);
+    console.log(`support: the bot activated ${summary.activations.length} times (${JSON.stringify(summary.counts.activateReasons)}); outside swaps stopped it ${JSON.stringify(summary.counts.stopSides)}`);
     console.log(`support: blocks ${summary.fromBlock}-${summary.toBlock}; the fork's clock is ${summary.clockAheadSec} s ahead of the wall clock: never start ELYMM on this fork`);
     console.log(`support: key in out/support-key.jsonl and out/support-key.csv, summary in out/support-summary.json, a copy kept in out/${summary.archive}; check it with supportCheck.js (a kept run: --run ${summary.archive})`);
     if (out.error) process.exitCode = 1;
@@ -3626,8 +4212,8 @@ the wallets file and the fork record. Then it refuses if ELYMM runs, connects th
 checks that the fork is the recorded one. It runs the loop on throwaway wallets and writes the key
 and a summary that tells a detector where to read: the fork block, the token, pool, hook and router,
 the wallets by name, how they were funded, and that time is measured in seconds, never blocks. The
-summary holds the scenario as run (and its sha256) and the SIM_* values, and a copy of the run is
-kept in out/support-runs/. It warns that ELYMM must never run on this fork, because its clock is
+summary holds the scenario as run (and its sha256), the SIM_* values and the bot's start time, it
+counts the bot's activations and stops, and a copy of the run is kept in out/support-runs/. It warns that ELYMM must never run on this fork, because its clock is
 now ahead.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
@@ -3649,7 +4235,7 @@ EOF
   - `OUT_DIR` and `readJson`.
 - Produces: the CLI `node scripts/fork-sim/supportCheck.js [--run support-runs/<fromBlock>-<token>] [--rpc url]`, and `support-check.json` next to the key it read (`out/`, or the kept run's directory): `{ checkedAt, ok, passed, total, fromBlock, toBlock, chainSwaps, checks }`.
   - The first check is "the key is from this fork (fork block, anvil pid), after its fork block, and on this token". When it fails, the check stops there, before any read of the run's blocks: one check, exit 1.
-  - Then `checkKey`'s 9 integrity checks, and the coverage checks the scenario's `expect` names. The default scenario: 1 + 9 + 2 = 12. The window scenario: 1 + 9 + 3 = 13.
+  - Then `checkKey`'s 12 integrity checks (the switch's three read the summary's `startAt` and `settings` and the key's activation, stop and `settings_changed` records; nothing more from the chain), and the coverage checks the scenario's `expect` names. The default scenario: 1 + 12 + 5 = 18. The window scenario: 1 + 12 + 3 = 16.
   - The pool it reads is the one the summary's `detector` names, so a kept run checks out after `out/launch.json` moved on to another token, while its fork runs.
 
 - [ ] **Step 1: Write the check**
@@ -4009,7 +4595,7 @@ test('the README says what the sim writes, how a detector reads the fork, and th
   for (const s of [
     '### supportSim.js', '### supportCheck.js', '### supportE2E.js', '`scenario.support.json`', '`scenario.support.window.json`',
     '`support-key.jsonl`', '`support-key.csv`', '`support-summary.json`', '`support-check.json`', '`support-e2e.json`', '`support-runs/`',
-    '`quiet_round_trip`', '`dump_support_ladder`', 'http://127.0.0.1:8545', 'chain id 99901', '`tx.from`', '`forkBlockNumber`',
+    '`quiet_round_trip`', '`dump_support_ladder`', '`quiet_activate`', '`quiet_stop`', '`low_volume`', '`afterStop`', '`activations`', 'http://127.0.0.1:8545', 'chain id 99901', '`tx.from`', '`forkBlockNumber`',
     '`anvil_setBalance`', '`--run`', '`scenarioSha256`', '`--fork-block`',
     'never ported to ELYMM', '`supportSim.js` is the one exception', 'test/supportSimLogic.test.js',
   ]) assert.ok(README.includes(s), s);
@@ -4017,6 +4603,9 @@ test('the README says what the sim writes, how a detector reads the fork, and th
   assert.match(README, /never\s+start\s+ELYMM\s+on\s+a\s+fork\s+the\s+support\s+sim\s+has\s+run\s+on/i);
   assert.match(README, /never\s+measure\s+time\s+in\s+blocks/i);
   assert.match(README, /H24\s+counts\s+every\s+swap,\s+the\s+bot's\s+own\s+included/);
+  // Behaviour 1 as the owner changed it: a switch that activates and stops.
+  assert.match(README, /The\s+bot\s+starts\s+stopped/);
+  assert.match(README, /The\s+first\s+outside\s+swap\s+after\s+the\s+activation,\s+a\s+buy\s+or\s+a\s+sell,\s+stops\s+it/);
 });
 ```
 
@@ -4081,6 +4670,13 @@ fork after:
 It refuses a pool that has any swap besides the launch's first buy, so run `launch.js` again before
 each run. The default scenario covers about 2 hours of chain time in a few minutes of wall time.
 
+Start `supportSim.js` within `SIM_LOW_VOLUME_GAP_MIN` (5 minutes) of `launch.js`, with an anti-snipe
+window shorter than that (the 60 s above). The launch's first buy is an outside swap, so a later
+start meets a low-volume chart and the bot activates at once, before the pump. That is the owner's
+rule. Its activations and round trips are then numbered one higher than the scenario's notes say;
+on the in-memory pool with a 400 s window such a run makes seven activations, the first stopped by
+the pump, and all 17 checks pass.
+
 **Never start ELYMM on a fork the support sim has run on.** The sim moves the fork's clock forward
 with `evm_increaseTime`, so an hour of quiet takes seconds. ELYMM's windows run on `Date.now()`, so
 on that fork they would disagree with the chain. The sim refuses to start, and to warp, while ELYMM
@@ -4088,14 +4684,23 @@ runs on the fork. Afterwards stop the fork (`fork.js --stop`) and start a new on
 
 The two patterns:
 
-- `quiet_round_trip`. No outside buy for `SIM_QUIET_MIN` minutes of chain time: the bot buys a
-  random amount from `SIM_QUIET_BUY_MIN_HYPE` to `SIM_QUIET_BUY_MAX_HYPE`, holds it for a random
-  `SIM_QUIET_HOLD_MIN_SEC` to `SIM_QUIET_HOLD_MAX_SEC`, then sells exactly the tokens that buy got.
-  It goes again every `SIM_QUIET_EVERY_MIN` minutes while the quiet lasts. An outside buy restarts
-  the quiet clock; a round trip already holding still sells. An outside buy is a buy of at least
-  `SIM_OUTSIDE_MIN_HYPE` on the pool side by any wallet but the bot's (the owner and fee wallets
-  count); dust and sells are not. No round trip starts while a ladder episode is open, and a sell
-  due then waits for the episode's end (`deferredBy` in the key).
+- `quiet_round_trip`. The bot starts stopped, and a switch turns its round trips on and off. It
+  activates when no outside swap has come for `SIM_QUIET_MIN` minutes of chain time (reason
+  `quiet`), or earlier on a low-volume chart: the outside swaps of the last
+  `SIM_LOW_VOLUME_WINDOW_MIN` minutes come to under `SIM_LOW_VOLUME_HYPE` pool-side, and the last
+  one is at least `SIM_LOW_VOLUME_GAP_MIN` minutes old (reason `low_volume`; `quiet` when both
+  hold). The quiet clock runs from the last outside swap, even one from before the sim started
+  (the launch's first buy is one); with none yet, from when the bot may first act. While active,
+  the bot buys a random amount from `SIM_QUIET_BUY_MIN_HYPE` to
+  `SIM_QUIET_BUY_MAX_HYPE` at once, holds it for a random `SIM_QUIET_HOLD_MIN_SEC` to
+  `SIM_QUIET_HOLD_MAX_SEC`, then sells exactly the tokens that buy got; the next round trip starts
+  `SIM_QUIET_EVERY_MIN` minutes after the last one's buy. The first outside swap after the
+  activation, a buy or a sell, stops it: no round trip starts until it activates again, and one
+  already holding still sells at its hold's end (`afterStop` in the key). An outside swap is a buy
+  or a sell of at least `SIM_OUTSIDE_MIN_HYPE` on the pool side by any wallet but the bot's (the
+  owner and fee wallets count); dust is not. No round trip starts while a ladder episode is open
+  (the switch still activates and stops underneath), and a sell due then waits for the episode's
+  end (`deferredBy` in the key).
 - `dump_support_ladder`. H24 is the highest of the last 1440 one-minute closes
   (`SIM_DUMP_WINDOW_H` x 60), the current minute's included: a minute leaves the window 24 hours
   after it began, and a minute with no swap keeps the close before it. H24 counts every swap, the
@@ -4111,17 +4716,22 @@ The two patterns:
   the price has been above the trigger level again.
 
 Settings come from the defaults, then `SIM_*` variables in the environment (never from a `.env`),
-then the scenario's `settings`, then each `set` phase. An unknown `SIM_*` name stops the sim.
+then the scenario's `settings`, then each `set` phase. An unknown `SIM_*` name stops the sim, and
+so does a `set` while an episode is open. `SIM_OUTSIDE_MIN_HYPE` is set once for the run, in the
+environment or the scenario's `settings`: a `set` may not change what counts as an outside swap.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `SIM_QUIET_MIN` | 10 | minutes with no outside buy before a round trip |
-| `SIM_QUIET_EVERY_MIN` | 5 | minutes from one round trip's buy to the next one's |
+| `SIM_QUIET_MIN` | 10 | minutes with no outside swap before the bot activates (`quiet`) |
+| `SIM_LOW_VOLUME_WINDOW_MIN` | 30 | the low-volume window, in minutes (above 0) |
+| `SIM_LOW_VOLUME_HYPE` | 0.5 | the bot activates (`low_volume`) when the window's outside swaps come to under this, pool-side HYPE (above 0) |
+| `SIM_LOW_VOLUME_GAP_MIN` | 5 | ... and the last outside swap is at least this many minutes old (0 or more, under `SIM_QUIET_MIN`) |
+| `SIM_QUIET_EVERY_MIN` | 5 | minutes from one round trip's buy to the next one's, while active |
 | `SIM_QUIET_BUY_MIN_HYPE` | 0.05 | the smallest round-trip buy |
 | `SIM_QUIET_BUY_MAX_HYPE` | 0.2 | the largest round-trip buy |
 | `SIM_QUIET_HOLD_MIN_SEC` | 60 | the shortest hold |
 | `SIM_QUIET_HOLD_MAX_SEC` | 180 | the longest hold |
-| `SIM_OUTSIDE_MIN_HYPE` | 0.015 | the smallest outside buy, pool-side HYPE (ELYMM's `OUTSIDE_SWAP_MIN_QUOTE`) |
+| `SIM_OUTSIDE_MIN_HYPE` | 0.015 | the smallest outside swap (a buy or a sell), pool-side HYPE (ELYMM's `OUTSIDE_SWAP_MIN_QUOTE`) |
 | `SIM_DUMP_WINDOW_H` | 24 | the rolling high's window, in hours |
 | `SIM_DUMP_TRIGGER_PCT` | 35 | how far below the high an episode opens |
 | `SIM_LADDER_FIRST_HYPE` | 0.1 | the first ladder buy |
@@ -4138,35 +4748,41 @@ The default scenario (`scenario.support.json`):
 | --- | --- |
 | window-end | the anti-snipe fee falls to the pool fee; the bot never buys before |
 | pump | trader1-3 buy 32 HYPE: about 3x the opening price |
-| quiet-1 | 13 minutes with no outside buy: a round trip at about +10 minutes |
-| quiet-noise | trader3 sells 5% and trader5 buys 0.005 HYPE (dust): neither is an outside buy |
-| quiet-1b | 10 more quiet minutes: round trips at about +15 and +20 |
-| hold | until a round trip holds its tokens |
-| dump-1 | outside sells to 40% below the high, during that hold: E1 opens and buys 0.1 HYPE; the held round trip's sell waits |
-| ladder-1 | ladder buys 2 and 3, five minutes apart |
-| follower | trader4 buys 0.5 HYPE: E1 ends `followed`, and the held round trip sells |
+| quiet-1 | 13 minutes with no outside swap: the bot activates (A1, `quiet`) at +10 minutes and runs a round trip |
+| stop-on-sell | trader5 buys 0.005 HYPE (dust: it stops nothing), then trader3 sells 2%: the outside sell stops A1 |
+| quiet-1b | 10.5 quiet minutes: A2 activates (`quiet`) and starts a round trip |
+| hold-1 | until A2's round trip holds its tokens |
+| stop-on-buy | trader5 buys 0.1 HYPE during that hold: the outside buy stops A2, and the held round trip still sells |
+| low-volume | 6 minutes: once the pump leaves the 30-minute window, the outside volume is under 0.5 HYPE and the last outside swap 5 minutes old: A3 activates (`low_volume`) and starts a round trip |
+| hold | until A3's round trip holds its tokens |
+| dump-1 | outside sells to 40% below the high, during that hold: it stops A3, E1 opens and buys 0.1 HYPE; the held round trip's sell waits |
+| ladder-1 | ladder buys 2 and 3, five minutes apart; the bot activates underneath (A4), with no round trip during E1 |
+| follower | trader4 buys 0.5 HYPE: E1 ends `followed`, A4 stops, and the held round trip sells |
 | recovery-1 | buys back to 25% below the high: the ladder re-arms |
 | noise-1, noise-1b, noise-1c | trader5 and trader6 trade both ways (0.02-0.3 HYPE buys, sells; trader6 sells all it bought): false-alarm data |
 | dump-2 | sells to 45% below: E2 |
 | noise-2 | a 0.005 HYPE buy (dust) and a sell: neither is a follower |
-| ladder-2 | ten buys: E2 ends `max_buys` right after the tenth; round trips resume |
+| ladder-2 | ten buys: E2 ends `max_buys` right after the tenth; the bot activated during E2 (A5), so a round trip starts |
 | smaller-budget | `SIM_LADDER_MAX_HYPE` is 0.5 from here, still 0.1 HYPE a buy |
-| recovery-2 | back to 25% below: the ladder re-arms |
+| recovery-2 | back to 25% below: the ladder re-arms, and A5 stops while its round trip holds |
 | dump-3 | to 45% below: E3 |
-| ladder-3 | five 0.1 HYPE buys; a sixth would pass 0.5 HYPE: E3 ends `budget` right after the fifth |
-| quiet-2 | 8 minutes: round trips |
-| tail | trader6 buys 0.3 HYPE: the quiet ends |
+| ladder-3 | five 0.1 HYPE buys; a sixth would pass 0.5 HYPE: E3 ends `budget` right after the fifth; the bot activated during E3 (A6) |
+| quiet-2 | 8 minutes: A6's round trips |
+| tail | trader6 buys 0.3 HYPE: the outside buy stops A6 |
 
-On the in-memory pool of `test/supportRun.test.js` it makes 57 swaps over about 2 hours of chain
-time: 25 organic (13 of them noise), 7 round trips (14 swaps) and 18 ladder buys. Four round trips
-come before the first dump, and RT4 holds through E1 (`deferredBy` E1). E1 ends `followed` after 3
-buys (0.3 HYPE), E2 `max_buys` after 10 (1.0 HYPE), E3 `budget` after 5 (0.5 HYPE). Every
-episode's H24 there is the close of RT1's quiet buy: the bot's own buy set the high.
+On the in-memory pool of `test/supportRun.test.js` it makes 56 swaps over about 2.2 hours of chain
+time: 26 organic (14 of them noise), 6 round trips (12 swaps) and 18 ladder buys. The bot activates
+six times, five times `quiet` and once `low_volume` (A3, 5.3 minutes after the last outside swap,
+with 0.27 HYPE of outside swaps in the window); outside swaps stop it twice by a sell and four
+times by a buy. Three round trips come before the first dump; RT2 sells after the buy that stopped
+A2, and RT3 holds through E1 (`deferredBy` E1). E1 ends `followed` after 3 buys (0.3 HYPE), E2
+`max_buys` after 10 (1.0 HYPE), E3 `budget` after 5 (0.5 HYPE). Every episode's H24 there is the
+close of RT1's quiet buy: the bot's own buy set the high.
 
 `scenario.support.window.json` shows the 24 h window on the chain: a pump to a high H, a dip to
 0.8 H, then 25 hours with no trade. A sell to 40% below H then opens nothing, because H left the
-window. A sell to 40% below the 24 h high (the dip's close, carried) opens E1. Round trips are off
-in it (`SIM_QUIET_MIN` 2000).
+window. A sell to 40% below the 24 h high (the dip's close, carried) opens E1. The bot never
+activates in it (`SIM_QUIET_MIN` 2000, `SIM_LOW_VOLUME_GAP_MIN` 1999), so it makes no round trips.
 
 Only the in-memory pool repeats a run exactly. On the fork the block producer's timing moves the
 blocks a little, and the public chain moves on, so the same scenario gives a key of the same shape,
@@ -4183,12 +4799,12 @@ not the same bytes. To come close, fork the same block and reuse the wallets:
 - `quietMin`: minutes of chain time with no outside trade (the bot acts meanwhile)
 - `waitFor`: `"window-end"`, `"ladder-buys"` with a `count`, `"episode-end"`, or
   `"round-trip-holding"` (until a round trip holds its tokens, so the next step lands in its hold)
-- `set`: `SIM_*` settings from here on (never inside an episode)
+- `set`: `SIM_*` settings from here on (never inside an episode, and not `SIM_OUTSIDE_MIN_HYPE`)
 
 The wallet is `owner`, `fee` or `traderN`; the bot wallet is the sim's own. The roles are `pump`,
 `dump`, `follower`, `recovery` and `noise` (the launch's first buy is recorded as `launch`). A
-scenario's `expect` (`labels`, `endReasons`, `episodes`) says what its run must show:
-`supportCheck.js` checks it.
+scenario's `expect` (`labels`, `endReasons`, `episodes`, `activateReasons`, `stopSides`,
+`stopWhileHolding`) says what its run must show: `supportCheck.js` checks it.
 
 **The answer key.** `out/support-key.jsonl` has one record a line, in the order things happened,
 each numbered (`seq`):
@@ -4197,19 +4813,26 @@ each numbered (`seq`):
   or `E1`...), `step` (`quiet_buy`, `quiet_sell`, `ladder_buy_N`, or the organic trade's role),
   `role`, `wallet`, `address`, `side`, `tx`, `block`, `time`, `timeIso`, `hypeIn`, `hypeOut`,
   `tokensIn`, `tokensOut`, `poolQuoteHype`, `hookFeeHype`, `priceBefore` and `priceAfter` (HYPE per
-  token), `dust`, `outsideBuy`, and `trigger`: what the bot saw (the price, H24 with the minute and
-  `h24Tx` that set it, the trigger level, the drawdown), and why it acted (`quietForMin` and
-  `quietMinSetting`; `spentHypeBefore`, `followWaitMin` and `stopBelowPct`; `deferredBy`).
+  token), `dust`, `outsideSwap` (it would stop the bot), `outsideBuy` (it would follow a ladder
+  buy), and `trigger`: what the bot saw (the price, H24 with the minute and `h24Tx` that set it,
+  the trigger level, the drawdown), and why it acted (a round trip's buy: `activationId`,
+  `activateReason`, `quietForMin`, `lastOutsideSwapTx`, `everyMin`; its sell: `afterStop`,
+  `heldSec`, `deferredBy`; a ladder buy: `spentHypeBefore`, `followWaitMin`, `stopBelowPct`).
 - `kind: "approve"`: an approval before a wallet's first sell.
 - `kind: "failed"`: a transaction the chain reverted (`what`: `approve` or `swap`); the run stopped
   right after it.
-- `kind: "event"`: `episode_open`, `episode_end` (with `reason`, `buys`, `spentHype`, `followerTx`),
-  each with the view the bot decided on, and `settings_changed`.
+- `kind: "event"`: `quiet_activate` (`id` `A1`..., with `reason` `quiet` or `low_volume`,
+  `quietSince`, `quietForMin`, `lastOutsideSwapTx`, `outsideVolumeHype` and the settings that
+  decided it), `quiet_stop` (with `stoppedBy`, the outside swap that stopped the bot: its `tx`,
+  `wallet`, `address`, `side` and pool-side `hype`; and `holding`, the round trip holding then),
+  `episode_open`, `episode_end` (with `reason`, `buys`, `spentHype`, `followerTx`), each with the
+  view the bot decided on, and `settings_changed`.
 
 `out/support-key.csv` has the swap records, one a row. `out/support-summary.json` has the run: the
 fork, the token, the blocks, the settings, the scenario as run (`scenarioContent`,
-`scenarioSha256`, `simEnv`, `expect`), the counts, each episode and round trip, `clockAheadSec`,
-and `detector`. A copy of all three stays in `out/support-runs/<fromBlock>-<token>/` (the summary's
+`scenarioSha256`, `simEnv`, `expect`), `startAt` (when the bot could first act), the counts, each
+episode and round trip, each activation (`activations`: its reason, its round trips and the swap
+that stopped it), `clockAheadSec`, and `detector`. A copy of all three stays in `out/support-runs/<fromBlock>-<token>/` (the summary's
 `archive`), so the next run does not overwrite it.
 
 **Pointing a detector at it.** Keep the fork running while the detector reads: `fork.js --stop`
@@ -4229,7 +4852,8 @@ discards the chain.
 - To watch the run live, read `out/launch.json`'s `token` and `launchBlock` as soon as `launch.js`
   is done, and follow the pool from there.
 - H24 counts every swap, the bot's own included: a high may be the bot's own buy (`h24Tx`).
-- Score by `tx`: `label` names the pattern (or `organic`), `id` the round trip or episode.
+- Score by `tx`: `label` names the pattern (or `organic`), `id` the round trip or episode; a round
+  trip's `activationId` names the activation it ran in.
 
 ### supportCheck.js
 
@@ -4248,11 +4872,19 @@ nothing more. Then these integrity checks, on every run:
 - each round trip sold exactly what its buy got, after its hold, from the bot wallet, and none
   landed inside an episode;
 - ladder buys are `SIM_FOLLOW_WAIT_MIN` apart, the only outside buy inside an episode is the
-  follower that ended it, and no ladder buy came at or past the deepest-drop stop.
+  follower that ended it, and no ladder buy came at or past the deepest-drop stop;
+- every round trip's buy lies inside its own activation's active span (an active span ends at the
+  first outside swap after the activation; its sell may come after the stop, and `afterStop` says
+  so); every stop names that swap as the key has it (its tx, wallet, address, side, pool-side
+  HYPE, block and time) and the round trip holding then, and every activation met by an outside
+  swap stopped; every activation came while the bot was stopped, under the run's settings (the
+  summary's `settings` and each `set` before it), and its reason and values agree with the key's
+  swaps.
 
 Then the coverage checks the scenario's `expect` names: the labels the run must have, the end
-reasons, the number of episodes. A scenario of organic trades only names none, and checks out.
-The default scenario: 1 + 9 + 2 = 12 checks; the window scenario: 13. Evidence in
+reasons, the number of episodes, the activation reasons, the sides of the outside swaps that
+stopped the bot, and a stop during a round trip's hold. A scenario of organic trades only names
+none, and checks out. The default scenario: 1 + 12 + 5 = 18 checks; the window scenario: 16. Evidence in
 `support-check.json` next to the key; it exits 1 if a check fails.
 
 ### supportE2E.js
@@ -4271,7 +4903,7 @@ Ctrl+C. The children get no `SIM_*` values: the scenario file says what runs. Ev
 
 ```markdown
 | `support-key.jsonl`, `support-key.csv` | the support sim's answer key: every swap, approval, failed transaction and bot decision, labelled |
-| `support-summary.json` | the support sim's run: fork, token, blocks, the scenario as run, settings, episodes, round trips, and how a detector reads it |
+| `support-summary.json` | the support sim's run: fork, token, blocks, the scenario as run, settings, episodes, round trips, the bot's activations, and how a detector reads it |
 | `support-check.json` | the last `supportCheck.js` evidence (a kept run's sits in its own directory) |
 | `support-runs/` | a copy of each support sim run's key and summary, by first block and token |
 | `support-e2e.json` | the last `supportE2E.js` evidence |
@@ -4310,8 +4942,9 @@ git add scripts/fork-sim/README.md test/supportSimDocs.test.js
 git commit -m "$(cat <<'EOF'
 docs(fork-sim): the support sim: patterns, settings, the key, and how a detector reads the fork
 
-The README now covers both patterns, every SIM_ setting with its default, both scenarios, the
-scenario format and the answer key, field by field. It says how to point a detector at the fork:
+The README now covers both patterns (behaviour 1 as the owner's switch: it activates on a quiet
+pool or a low-volume chart, and the first outside swap stops it), every SIM_ setting with its
+default, both scenarios, the scenario format and the answer key, field by field. It says how to point a detector at the fork:
 RPC 127.0.0.1:8545, chain 99901, the summary's block range above the fork block, the trader from
 tx.from, wallets funded with anvil_setBalance, block timestamps (never block counts), and keeping
 the fork running. It says which checks supportCheck.js runs, how supportE2E.js runs it all, and
@@ -4352,10 +4985,12 @@ Expected, exit 0, in a few minutes:
 - Each wallet funded with `code cleared`: owner 25, fee 2, bot 20, trader1-6 100 HYPE.
 - `launch: FSIM 0x... launched in block M`, where M is above N, and `creator's first buy 0.1 HYPE`.
 - `support: scenario "support-default" on FSIM 0x..., fork http://127.0.0.1:8545 (fork block N), bot 0x...`, the phases in order (`support: --- window-end`, `pump`, ... `tail`), each swap as a `support: #n` line.
+- The switch: `A1 quiet_activate (quiet)`, then `A1 quiet_stop ...: stopped by trader3 sell ...`; `A2 quiet_activate (quiet)`, then `A2 quiet_stop ...: stopped by trader5 buy ..., RT2 holding`; `A3 quiet_activate (low_volume)` (5 to 10 minutes after the last outside swap, under 0.5 HYPE in the window), then `A3 quiet_stop ...: stopped by trader1 sell ..., RT3 holding` in dump-1. Later activations (`quiet`) come during the episodes and stop at the follower, recovery-2 and the tail.
 - `E1 episode_open`, then `E1 episode_end (followed)`; `E2 ... (max_buys)`; `E3 ... (budget)`.
-- `support: done: ... swaps (...), K round trips; episodes: E1 followed after 3 buys (0.3 HYPE); E2 max_buys after 10 buys (1.0 HYPE); E3 budget after 5 buys (0.5 HYPE)`. Expect K to be 4 or more. The in-memory pool gives 7; the real pool's liquidity and fees can move round-trip times a little.
-- `support: blocks A-B; the fork's clock is C s ahead of the wall clock: never start ELYMM on this fork`. C is about 7000.
-- 12 `support-check: PASS ...` lines, then `support-check: 12/12 checks passed; evidence in scripts/fork-sim/out/support-check.json` (backslashes on Windows).
+- `support: done: ... swaps (...), K round trips; episodes: E1 followed after 3 buys (0.3 HYPE); E2 max_buys after 10 buys (1.0 HYPE); E3 budget after 5 buys (0.5 HYPE)`. Expect K to be 4 or more. The in-memory pool gives 6; the real pool's liquidity and fees can move round-trip times a little.
+- `support: the bot activated N times ({"quiet":...,"low_volume":...}); outside swaps stopped it {"sell":...,"buy":...}`, with both reasons and both sides. The in-memory pool gives 6 times, `{"quiet":5,"low_volume":1}`, `{"sell":2,"buy":4}`.
+- `support: blocks A-B; the fork's clock is C s ahead of the wall clock: never start ELYMM on this fork`. C is about 7800.
+- 18 `support-check: PASS ...` lines, then `support-check: 18/18 checks passed; evidence in scripts/fork-sim/out/support-check.json` (backslashes on Windows).
 - The second run: `the pool has S swap(s) besides the launch's first buy: launch a fresh token (launch.js) for the support sim`, then `support-e2e: PASS a second run on the same token is refused`.
 - `fork: stopped; no recorded fork process is running and port 8545 is free`, then `procs: nothing of the harness is running; ...`.
 - `support-e2e: all 10 steps passed; evidence in out/support-e2e.json`.
@@ -4375,6 +5010,7 @@ Add this section at the end of `scripts/fork-sim/README.md`, with the numbers th
 
 - `supportE2E.js`, all <steps> steps passed in <wall time>; fork block <N>, token <symbol> <address>, blocks <fromBlock>-<toBlock>.
 - <swaps> swaps: <organic> organic, <round trips> round trips (<round-trip swaps> swaps), <ladder> ladder buys; <approvals> approvals.
+- The bot activated <activations> times (<quiet> `quiet`, <low_volume> `low_volume`); outside swaps stopped it <sell stops> times by a sell and <buy stops> by a buy; <the round trips that sold after their stop>.
 - E1 followed after 3 buys (0.3 HYPE); E2 max_buys after 10 (1.0 HYPE); E3 budget after 5 (0.5 HYPE). <deferred round trip, or "no round trip was held through an episode">.
 - <warpedSec> s warped; the fork's clock ended <clockAheadSec> s ahead of the wall clock.
 - A second run on the same token was refused (the fresh-pool rule); procs.js exit 0 after fork.js --stop.
@@ -4392,7 +5028,8 @@ git add scripts/fork-sim/README.md
 git commit -m "$(cat <<'EOF'
 docs(fork-sim): the first support sim run on a local fork, with its numbers
 
-supportE2E.js ran the default scenario end to end on a fresh fork. The episodes ended followed,
+supportE2E.js ran the default scenario end to end on a fresh fork. The bot activated on a quiet
+pool and on low volume, an outside sell and an outside buy stopped it, the episodes ended followed,
 max_buys and budget, and the key passed every check against the chain. A second run on the same
 token was refused. The fork was stopped and nothing of the harness was left running.
 
@@ -4410,11 +5047,13 @@ EOF
 | Static isolation test: `src/` and the entry points (`scripts/check.js` among them) load nothing under `scripts/`, literal or computed | 1 (and 2's purity check, with its allowed list) |
 | Every number a setting with the owner's default | 2 |
 | Rolling 24 h high: 1-minute closes, carry-forward, the last 1440 closes, `h24Tx` | 3, 4 |
-| Quiet detection: outside vs sim wallets, minimum size, why a round trip fired (`quietForMin`) | 4 |
+| Outside swaps: outside vs sim wallets, minimum size, a buy or a sell (the ladder's follower is still an outside buy) | 4, 5 |
+| The owner's switch for behaviour 1: STOPPED at the start; activation on a quiet pool (`SIM_QUIET_MIN`) or a low-volume chart (`SIM_LOW_VOLUME_WINDOW_MIN`, `SIM_LOW_VOLUME_HYPE`, `SIM_LOW_VOLUME_GAP_MIN`), `quiet` when both hold; round trips at the activation and every `SIM_QUIET_EVERY_MIN`; the stop at the first outside swap; a held round trip's sell after the stop; no round trip during an episode, with the switch tracking underneath | 2, 4, 5 |
+| Each activation and stop in the key with the values that decided it; round trips tied to their activation (`activationId`, `afterStop`); `checkKey`'s span check (a span ends at the first outside swap after the activation), stop check (the swap named in full, and the round trip holding then) and activation check (under the run's settings then; `SIM_OUTSIDE_MIN_HYPE` never changes in a run) | 7, 8, 9 |
 | Round-trip scheduling, and a sell held through an episode (`deferredBy`) | 4, 5; the default scenario's `hold` phase (7, 10) |
 | Every ladder transition and end reason: caps end at once, the budget rule, the stop gate on opening | 5: open, next buy, followed, recovered, max_buys, budget, stop_below, the precedence, the window roll, re-arm, run_end |
 | Dumps and recoveries to a drawdown target | 6, 10 |
-| Scenario driver: pump, dump 35-50%, quiet spans, follower after N ladder buys, noise outside episodes, a smaller budget; a default that hits both behaviours and all three end paths; a window-roll scenario | 7, 10 |
+| Scenario driver: pump, dump 35-50%, quiet spans, follower after N ladder buys, noise outside episodes, a smaller budget; a default that hits both behaviours, both activation reasons, a stop by an outside sell and by an outside buy, a stop during a hold, and all three end paths; a window-roll scenario | 7, 10 |
 | Answer key: label, id, step, wallet, tx, block, time, HYPE and tokens in/out, prices, trigger values; approvals and failed transactions; organic roles; per-run summary with the scenario as run; kept runs | 8, 10, 12 |
 | The key read back against the chain: integrity always, coverage from the scenario's `expect`; refused before any chain read when the key is from another fork or token | 9, 13 |
 | TESTNET ONLY, the recorded fork, throwaway keys, signers and the read client bound to the ForkProvider, the ELYMM refusal | 11, 12 |
@@ -4424,15 +5063,20 @@ EOF
 
 **2. Placeholder scan.** Every code step holds the file's real code, checked in a scratch copy:
 - Task 1 ran against this worktree's `src/`, entry points, `deploy/` and `package.json`.
-- Tasks 2-10 ran stage by stage on Node 24 under `test/helpers/noNetwork.js`. Each task's new tests failed on the code of the task before, with the failure this plan names, and then passed on that task's code.
+- Tasks 2-10 ran stage by stage on Node 24 under `test/helpers/noNetwork.js`. Each task's new tests failed on the code of the task before, with the failure this plan names, and then passed on that task's code. After the owner's change to behaviour 1 (2026-12-08), Tasks 2-10 ran again that way from a fresh archive of 97d0b77 (Node 24.18), and Task 15's test failed on the old README and passed on the edited one.
+- After the review of that change (2026-12-08): the quiet clock (Task 4), the `set` refusal (Task 7), the fixture's run settings (Task 8) and `checkKey`'s switch checks (Task 9) changed. Tasks 4 and 7-10 ran stage by stage again from a fresh archive of 97d0b77, with the stated failures and counts. The new assertions were also run one by one on the code before these fixes, and each failed there: the quiet clock (500 for 100; 5300 for 5000), the `set` of `SIM_OUTSIDE_MIN_HYPE` (accepted), a round trip bought after the stopping swap but before a late stop record (no check failed), a stop record with a wrong wallet, size, block or time (none), a wrong or missing `holding` (none), and an activation recording settings the run did not use (none). On the new code all pass. The reviewers' probes on the default run's key now fail the right check: the tail moved ahead of RT6's buy (the span check), every `holding` rewritten (the stop check), A2's `stoppedBy` rewritten (the stop check), and A1 recording `SIM_QUIET_MIN` 1 and `SIM_LOW_VOLUME_GAP_MIN` 0.5 (the activation check).
 - Tasks 11-14 were loaded, and their no-fork refusals run: the guard's signer and read-client refusals, the bad setting and the missing scenario before `connectFork`, the missing key (`supportCheck.js` and `--run`), and `supportE2E.js` loading without starting anything.
 - Task 15's five README edits were applied to a copy of this README, and its test passed on it.
-- The suite on the scratch copy: every test of this plan passed. The only failures were tests that read `docs/API.md` and `.env.example`, which the scratch copy leaves out on purpose.
+- The suite on the scratch copy: every test of this plan passed. The only failures were tests that read `docs/API.md` and `.env.example`, which the scratch copy leaves out on purpose. After the change, and again after its review fixes, the six test files of this plan ran together on the whole plan's code: 62 tests (4 + 34 + 3 + 12 + 7 + 2), all passing. The rest of the suite was not run then, because it starts mongod (mongodb-memory-server).
 
 The only fill-ins are Task 16's README numbers, which only that run can give. Step 4 names where each one comes from.
 
 **3. Type consistency.** These names are used the same way everywhere:
 - `decide`, `recordFill`, `nextEventAt` and `closeRun` (Tasks 4-5, used in 10);
+- `isOutsideSwap` and `isOutsideBuy` (Task 4; used in 5 and 8), the `quiet_activate` and `quiet_stop` events and their `A<n>` ids (Task 4; in 8, 9 and 10's log), `activationId` and `afterStop` (Tasks 4, 8, 9);
+- `ACTIVATE_REASONS` and `STOP_SIDES` (Task 7), and the `expect` keys `activateReasons`, `stopSides` and `stopWhileHolding` (Tasks 7, 9);
+- `startAt` (Task 4's state; Task 10 returns it, Tasks 10 and 12 put it in the summary, Task 9 reads it);
+- the summary's `settings` (readSettings' keys: Tasks 10 and 12 write it, Task 8's fixture has it, Task 9 reads it with `SETTINGS`, `readSettings` and the `settings_changed` records);
 - the **View** (Tasks 4-5, 8);
 - the fill shape and its failure, `err.sent = { approveTx, failedTx }` (Tasks 8, 10, 11);
 - `KEY_FILES` (Tasks 8, 12, 13);
@@ -4444,13 +5088,19 @@ The only fill-ins are Task 16's README numbers, which only that run can give. St
 
 Each `PURE` line in `test/supportSimLogic.test.js` (Tasks 2, 7, 8, 10) adds only the module that task creates.
 
-**Measured in the scratch copy** (in-memory pool):
-- The default scenario: 57 swaps, 6 approvals, 7 events. E1 `followed`, 3 buys, 0.3 HYPE. E2 `max_buys`, 10, 1.0. E3 `budget`, 5, 0.5.
-- 7 round trips, four before the first dump; RT4 held 719 s through E1 (`deferredBy` E1).
-- 13 noise trades, 6 of them outside buys. Every episode's H24 is the close of RT1's quiet buy.
-- The bot ends with 18.147 of its 20 HYPE. 7443 s warped over 2.10 h of chain time; 11 checks pass.
-- With a clock that moves 7 s at every read: the same episodes and the same deferred round trip.
-- The window scenario: E1 only (`followed`, 2 buys), opened from 0.799 of the pump's top. `old-high-dump` ended at 0.599 of the top and opened nothing. 12 checks pass.
+**Measured in the scratch copy** (in-memory pool; after the owner's change to behaviour 1, 2026-12-08):
+- The default scenario: 56 swaps, 6 approvals, 19 events (6 activations, 6 stops, 3 episode opens, 3 ends, 1 settings change). E1 `followed`, 3 buys, 0.3 HYPE. E2 `max_buys`, 10, 1.0. E3 `budget`, 5, 0.5.
+- Six activations, five `quiet` and one `low_volume`:
+  - A1 `quiet`, 600 s after the pump's last buy; stopped by trader3's 2% sell (stop-on-sell). The dust buy before it stopped nothing.
+  - A2 `quiet`, 600 s after that sell; stopped by trader5's 0.1 HYPE buy while RT2 held.
+  - A3 `low_volume`, 1800 s after the pump's last buy (the moment it left the window): 5.27 minutes after the last outside swap, 0.270 HYPE of outside swaps in the window; stopped by dump-1 while RT3 held.
+  - A4, A5 and A6 `quiet`, during E1, E2 and E3, ten minutes after the last outside swap (dump-1's sell, noise-2's sell, dump-3's last sell); stopped by the follower (RT3 still held, deferred), recovery-2 (RT4 held) and the tail.
+  - Stops: 2 by a sell, 4 by a buy.
+- 6 round trips, three before the first dump; RT3 held 722 s through E1 (`deferredBy` E1); RT2, RT3 and RT4 sold after their stop (`afterStop`). A4 started none: E1 was open.
+- 14 noise trades, 7 of them outside buys and 5 sells. Every episode's H24 is the close of RT1's quiet buy.
+- The bot ends with 18.138 of its 20 HYPE. 7752 s warped over 2.19 h of chain time; 17 checks pass.
+- With a clock that moves 7 s at every read: the same activations, stops, episodes and deferred round trip, each activation a few seconds later; 17 checks pass.
+- The window scenario: E1 only (`followed`, 2 buys), opened from 0.799 of the pump's top. `old-high-dump` ended at 0.599 of the top and opened nothing. The bot never activates. 15 checks pass.
 - A run repeats exactly on the in-memory pool.
 
 ## Requirements not placed in a task
