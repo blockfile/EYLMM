@@ -116,4 +116,30 @@ async function poolVolumeSince(db, sinceBlockTime, { excluded = [] } = {}) {
   return { poolVolQuote: row ? row.pool : 0, ourVolQuote: row ? row.ours : 0 };
 }
 
-module.exports = { insertSwaps, fillSwapLiquidity, swapsSince, lastSwapUpTo, swapsBetween, swapsPage, lastSwapTimeOf, poolVolumeSince };
+// Module A (Module A plan, Task 7): the swaps with fromSec <= block time < untilSec, in chain order,
+// with what its measurements read, the price after each one too.
+async function swapFlowsBetween(db, fromSec, untilSec) {
+  return db.collection('swaps').find(
+    { blockTime: { $gte: fromSec, $lt: untilSec } },
+    { projection: { _id: 0, txHash: 1, blockNumber: 1, logIndex: 1, blockTime: 1, trader: 1, side: 1, quote: 1, ours: 1, priceAfter: 1 } },
+  ).sort({ blockNumber: 1, logIndex: 1 }).toArray();
+}
+
+// The pool's price before second `sec`: the priceAfter of the last stored swap before it (the latest
+// block time, then the last in chain order within it), or null. Two reads on the blockTime index.
+async function priceBefore(db, sec) {
+  const at = await db.collection('swaps').find({ blockTime: { $lt: sec } }, { projection: { _id: 0, blockTime: 1 } }).sort({ blockTime: -1 }).limit(1).next();
+  if (!at) return null;
+  const last = await db.collection('swaps').find({ blockTime: at.blockTime }, NO_ID).sort({ blockNumber: -1, logIndex: -1 }).limit(1).next();
+  return last && typeof last.priceAfter === 'number' && Number.isFinite(last.priceAfter) && last.priceAfter > 0 ? last.priceAfter : null;
+}
+
+// The block time of the oldest stored swap, or null.
+async function firstSwapTime(db) {
+  const first = await db.collection('swaps').find({}, { projection: { _id: 0, blockTime: 1 } }).sort({ blockTime: 1 }).limit(1).next();
+  return first ? first.blockTime : null;
+}
+
+module.exports = {
+  insertSwaps, fillSwapLiquidity, swapsSince, lastSwapUpTo, swapsBetween, swapsPage, lastSwapTimeOf, poolVolumeSince, swapFlowsBetween, priceBefore, firstSwapTime,
+};
