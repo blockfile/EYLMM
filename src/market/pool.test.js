@@ -55,7 +55,10 @@ test('resolvePool refuses a hook the registry does not name, and a token that is
 });
 
 test('readPool reads the latest block, then poolView pinned to that block number', async () => {
-  const w = poolWorld({ latest: BLOCK0 + 5, sqrtPriceX96: 2n * 2n ** 96n, tick: -1200, activeLiquidity: 123n, totalFee: 20_000, creatorFee: 15_000, buyFee: 40_000, earlyBuyFeeUntil: 1_800_000_300 });
+  const w = poolWorld({
+    latest: BLOCK0 + 5, sqrtPriceX96: 2n * 2n ** 96n, tick: -1200, activeLiquidity: 123n, totalFee: 20_000, creatorFee: 15_000, buyFee: 40_000, earlyBuyFeeUntil: 1_800_000_300,
+    seedLiquidity: 77n, seedTickLower: -1800, seedTickUpper: 600,
+  });
   const pool = await resolvePool(w.rpc, { registry: A.registry, token: TOKEN_ADDR });
   w.rpc.calls.length = 0;
   const r = await readPool(w.rpc, pool);
@@ -69,6 +72,9 @@ test('readPool reads the latest block, then poolView pinned to that block number
     creatorFee: 15_000,
     buyFee: 40_000,
     earlyBuyFeeUntil: 1_800_000_300,
+    seedLiquidity: 77n,
+    seedTickLower: -1800,
+    seedTickUpper: 600,
     mid: 0.25, // quote is currency0: 4 tokens per quote
   });
   assert.deepEqual(w.rpc.calls.map((c) => c.method), ['eth_getBlockByNumber', 'eth_call']);

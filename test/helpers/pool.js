@@ -47,6 +47,11 @@ function poolViewOf(s) {
   cfg[ci('exists')] = true;
   cfg[ci('quoteIsCurrency0')] = s.quoteIsCurrency0;
   cfg[ci('earlyBuyFeeUntil')] = BigInt(s.earlyBuyFeeUntil);
+  // The seed range (Module A plan, Task 8). Callers that build the view directly
+  // (src/learn/cycle.test.js, test/helpers/launches.js) pass none: 0.
+  cfg[ci('seedLiquidity')] = BigInt(s.seedLiquidity ?? 0);
+  cfg[ci('seedTickLower')] = BigInt(s.seedTickLower ?? 0);
+  cfg[ci('seedTickUpper')] = BigInt(s.seedTickUpper ?? 0);
   v[at('config')] = cfg;
   v[at('sqrtPriceX96')] = s.sqrtPriceX96;
   v[at('tick')] = BigInt(s.tick);
@@ -59,7 +64,8 @@ function poolViewOf(s) {
 
 // opts: { quote (address; ZeroAddress = native HYPE), tokenDecimals, quoteDecimals, tokenSymbol,
 //         quoteSymbol, sqrtPriceX96, tick, activeLiquidity, totalFee, creatorFee, buyFee,
-//         earlyBuyFeeUntil, latest (block number), knownHook, balances ({ [token|quote]: { [owner]: bigint } }),
+//         earlyBuyFeeUntil, seedLiquidity, seedTickLower, seedTickUpper (0 unless set),
+//         latest (block number), knownHook, balances ({ [token|quote]: { [owner]: bigint } }),
 //         hype ({ [owner]: bigint }), quoteOut ((zeroForOne, amountIn) => bigint, may throw), extra }
 function poolWorld(opts = {}) {
   const quote = getAddress(opts.quote ?? A.montra);
@@ -75,6 +81,9 @@ function poolWorld(opts = {}) {
     creatorFee: opts.creatorFee ?? 7_000,
     buyFee: opts.buyFee ?? opts.totalFee ?? 10_000,
     earlyBuyFeeUntil: opts.earlyBuyFeeUntil ?? 0,
+    seedLiquidity: opts.seedLiquidity ?? 0n,
+    seedTickLower: opts.seedTickLower ?? 0,
+    seedTickUpper: opts.seedTickUpper ?? 0,
     latest: opts.latest ?? BLOCK0,
     quoteOut: opts.quoteOut || ((zeroForOne, amountIn) => amountIn * 99n / 100n),
   };

@@ -60,6 +60,11 @@ async function readPool(rpc, poolInfo, { blockTag = 'latest' } = {}) {
     creatorFee: Number(v.creatorFee),
     buyFee: Number(v.buyFee),
     earlyBuyFeeUntil: Number(v.config.earlyBuyFeeUntil),
+    // The seed position's liquidity and range, as poolView returns them at this block: Module A's
+    // H2 (V2.0 9.3) reads the share of active liquidity outside providers can pull from them.
+    seedLiquidity: BigInt(v.config.seedLiquidity),
+    seedTickLower: Number(v.config.seedTickLower),
+    seedTickUpper: Number(v.config.seedTickUpper),
     mid: midFromSqrt(sqrtPriceX96, poolInfo),
   };
 }
