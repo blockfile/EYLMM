@@ -65,7 +65,7 @@ function createModuleAStep({
   let closed = false;
   let stored = restore(null); // { episodeCount, episode, lastEnded }
   let lastMinute = null;
-  let lastReadMs = null; // now() at the last tick that had a read
+  let lastReadMs = null; // now() at the last tick that had a fresh read
   let coveredFrom = null;
   let job = null;
   let cache = null; // { swaps, prevPrice, fromSec, key: { blockNumber, logIndex }, toSec }
@@ -189,8 +189,11 @@ function createModuleAStep({
   }
 
   // Starts the evaluation of the minute that just closed, when it is new and the slot is free.
-  // Never throws; never waits. A tick with no read starts the wall-clock minute once the last read
-  // is over STALE_MS old: it is recorded as no_score, and the episode clocks run.
+  // Never throws; never waits. A read is fresh when its block is at most STALE_MS behind the clock;
+  // a fresh read names the minute by its block. A tick with no fresh read (none, or a node stuck on
+  // an old head) starts the wall-clock minute once the last fresh read is over STALE_MS old: the
+  // read, if any, is handed on, the gate records the minute as no_score (stale_read), and the
+  // episode clocks run (V2.0 9.2 "Clocks").
   function maybeRun({ nowMs, m, state, mode, poolInfo }) {
     if (!s.on || closed) return { job: null };
     try {
@@ -204,9 +207,10 @@ function createModuleAStep({
         if (known(was.coveredFrom)) coveredFrom = was.coveredFrom;
       }
       const hasRead = Boolean(m && m.read && known(m.read.blockTime));
-      if (hasRead) lastReadMs = at;
+      const fresh = hasRead && at - m.read.blockTime * 1000 <= STALE_MS; // a stuck head is no fresh read (V2.0 7.5)
+      if (fresh) lastReadMs = at;
       else if (at - lastReadMs <= STALE_MS) return { job: null };
-      const M = hasRead ? Math.floor(m.read.blockTime / 60) - 1 : Math.floor(at / 60_000) - 1;
+      const M = fresh ? Math.floor(m.read.blockTime / 60) - 1 : Math.floor(at / 60_000) - 1;
       if (lastMinute !== null && M <= lastMinute) return { job: null };
       lastMinute = M;
       if (job) {

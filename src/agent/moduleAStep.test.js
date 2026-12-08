@@ -19,9 +19,9 @@ const A = '0x00000000000000000000000000000000000000a1';
 const CALM = Object.freeze({
   state: 'calm', source: 'rules', reasons: [], suggest: { threshold_mult: 1, size_mult: 1, allow_buys: true, allow_sells: true, pause_minutes: 0 }, intelId: null,
 });
-const mAt = (sec, { complete = true, swaps = [], readAt = sec * 1000 } = {}) => ({
+const mAt = (sec, { complete = true, swaps = [], readAt = sec * 1000, head = sec } = {}) => ({
   read: {
-    blockNumber: sec, blockTime: sec, mid: 0.001, totalFee: 30000, buyFee: 30000, earlyBuyFeeUntil: 0, tick: 5, activeLiquidity: 100n,
+    blockNumber: head, blockTime: head, mid: 0.001, totalFee: 30000, buyFee: 30000, earlyBuyFeeUntil: 0, tick: 5, activeLiquidity: 100n,
     seedLiquidity: 75n, seedTickLower: -100, seedTickUpper: 100,
   },
   readAt, tape: { points: [], swaps, complete }, val: { capitalQuote: 40 }, effective: CALM, probe: { depth: null, probeQuote: null, stale: true },
@@ -227,6 +227,34 @@ test('no read for over 30 s: each wall-clock minute is recorded as no_score, so 
   const [r] = await rows();
   assert.deepEqual([r.minute, r.outcome, r.reason, r.verdict, r.change], [M0 + 1, 'no_score', 'stale_read', 'expired', { from: 'wait', to: 'expired', reason: 'window_over' }]);
   assert.deepEqual([(await stored()).episode, (await stored()).lastEnded.lowFinal], [null, false]);
+});
+
+// Final review F1: a node that answers with an old head. Each tick reads fresh, but its block stays
+// at T0 - 5. Once the block is over 30 s behind, the read is not fresh: the wall-clock minute is
+// recorded, its gate says stale_read, and the clocks run (V2.0 9.2 "Clocks").
+test('a head stuck 30 s and more behind the clock: each wall-clock minute is recorded as no_score (stale_read), so a waiting episode expires on time (V2.0 9.2, 9.6)', async () => {
+  const triggerSec = T0 + 60 - 6 * 3600; // the minute M0 + 1 ends 6 h after it
+  const episode = {
+    id: 2, state: 'wait', triggerSec, triggerMinute: triggerSec / 60 - 1, high: 0.0015, highMinute: triggerSec / 60 - 30, low: 0.001, d: 0.33, dmax: 0.33,
+    severe: false, severeSec: null, approved: false, eligibleSec: null, endedSec: null, endReason: null,
+  };
+  const { config, kick, at } = await stepper({ env: { ...ENV, A_FLOOR_MISS_WAIT: 'true' } });
+  await getState(db, config);
+  await patchState(db, { moduleA: { lastMinute: M0 - 1, coveredFrom: T0 - 7 * 3600, episodeCount: 2, episode, lastEnded: null } });
+  for (let s = T0; s <= T0 + 55; s += 5) assert.deepEqual(await kick(s, { head: T0 - 5 }), { job: null }, `${s - T0} s: the block minute is recorded, then the last fresh read is 30 s old or less`);
+  for (let s = T0 + 60; s <= T0 + 600; s += 5) await at(s, { head: T0 - 5 });
+  const got = await rows();
+  assert.deepEqual(got.map((r) => [r.minute, r.outcome, r.reason]), Array.from({ length: 10 }, (_, i) => [M0 + 1 + i, 'no_score', 'stale_read']));
+  assert.deepEqual([got[0].verdict, got[0].change], ['expired', { from: 'wait', to: 'expired', reason: 'window_over' }], 'on time: the minute that ends 6 h after the trigger');
+  assert.deepEqual([(await stored()).episode, (await stored()).lastEnded.endedSec, (await stored()).lastMinute], [null, T0 + 60, M0 + 10]);
+});
+
+test('a head up to 30 s behind the clock is fresh: the minute is still the block\'s, and it is scored as before (Module A plan, spec point 3)', async () => {
+  await insertSwaps(db, [swapAt(T0 - 3590, 0.001)]);
+  const { at } = await stepper({ monotonic: () => 0 });
+  await at(T0 + 25, { head: T0 - 5 }); // the wall clock's minute would be M0
+  await at(T0 + 85, { head: T0 + 55 }); // and here M0 + 1
+  assert.deepEqual((await rows()).map((r) => [r.minute, r.outcome, r.reason]), [[M0 - 1, 'scored', null], [M0, 'scored', null]]);
 });
 
 test('with the lease lost it writes nothing; once closed it starts nothing', async () => {

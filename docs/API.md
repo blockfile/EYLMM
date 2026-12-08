@@ -222,7 +222,7 @@ What the agent is doing and why.
   - `inputs`: the last minute read, in quote units, from organic swaps only: `at` (the minute's end), `v30` (volume over the last 30 minutes), `ns30` (net selling), `i30` (imbalance, `null` under `METRIC_MIN_SWAPS` transactions), `n30` (transactions of at least `OUTSIDE_SWAP_MIN_QUOTE`), `sellers30` (net sellers), `runs30` (red runs), `hi30` (the highest 1-minute close) and `p` (the last close).
 - `moduleA`: Module A's scores (`A_SCORES`; README, "Module A scores"). They are watch-only: Module A buys nothing and changes no decision. The field is always there. With the setting off, `on` is `false` and every other field is `null`. With it on, it shows the last minute the agent scored, and each field is `null` until the agent has one:
   - `id`: that minute's item in [`GET /api/module-a/evaluations`](#get-apimodule-aevaluationslimitbefore), which has every input.
-  - `minute`: the end of the closed chain minute it scored (design V2.0's `t`). A minute with no pool read is not scored.
+  - `minute`: the end of the closed chain minute it scored (design V2.0's `t`): the minute before the pool read's block, while that block is at most 30 s behind the clock. With no fresh read for over 30 s (none, or a node stuck on an old head), it is the minute before the clock's, and it is not scored (`"no_score"`, `"stale_read"`).
   - `outcome`:
     - `"scored"`;
     - `"no_score"`: a data gate failed. `reason` is `"stale_read"` (no pool read for over 30 s, or the read or its block is more than 30 s old) or `"swaps_behind"` (the stored swaps are not whole);
