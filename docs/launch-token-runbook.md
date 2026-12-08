@@ -226,20 +226,28 @@ NODE
 5. **Launch (owner).**
    - On Montra, launch the token from the owner wallet, on the 3% fee tier. Make the owner wallet itself the one fee recipient: no splitter.
    - Record the token's address.
-   - Send the bot wallet its budget: 10 to 20 HYPE. On paper it stays untouched.
+   - Send the bot wallet its whole budget, 10 to 20 HYPE, in one transfer before step 9. On paper it stays untouched.
+   - Nobody sends the bot wallet HYPE or token while it trades live. The bot books money that arrives by hand as profit. So a budget split over two transfers, or a top-up, loosens that day's 5% loss limit: the day's start stays at the first amount. Only the 15% drawdown stop keeps working as set.
    - Keep some HYPE in the owner wallet. Once live fee claims are on, it pays the gas of each claim, and of each transfer to the bot.
 
-6. **The new token (developer).** In the second line, put the new token's address in place of `0x…`. The launch starts on a fresh database, `elymm_launch`. Nothing has used it before: the smoke test used `elymm_launch_smoke`.
+6. **The new token (developer).** Run this as soon as the token exists. The website's swap lists and volumes start at the agent's first start on the new token. Swaps before that start are never stored: the launch, the owner's first buy, the anti-snipe rush.
+
+   - In the second line, put the new token's address in place of `0x…`.
+   - In the third line, put the budget the owner sent the bot wallet in step 5, in HYPE, in place of `…` (the explorer shows it). The paper row is created once, at this start. At the budget, the paper minutes run at live's scale, and the website's capital does not jump at go-live.
+   - The launch starts on a fresh database, `elymm_launch`. Nothing has used it before: the smoke test used `elymm_launch_smoke`.
 
    ```bash
    cd /var/www/elymm-launch
    NEW_TOKEN=0x…
-   sed -i "s|^TOKEN=.*|TOKEN=$NEW_TOKEN|; s|^MONGODB_DB=.*|MONGODB_DB=elymm_launch|" .env
+   BUDGET=…
+   sed -i "s|^TOKEN=.*|TOKEN=$NEW_TOKEN|; s|^MONGODB_DB=.*|MONGODB_DB=elymm_launch|; s|^PAPER_START_QUOTE=.*|PAPER_START_QUOTE=$BUDGET|" .env
    grep -nE '^[A-Z0-9_]+=.*<[A-Z0-9_]+>' .env | cut -d= -f1
+   grep -nE '^(TOKEN|MONGODB_DB|PAPER_START_QUOTE)=' .env
    npm run check
    ```
 
-   - `grep` must print nothing.
+   - The first `grep` must print nothing.
+   - The second prints the three edited lines, one each, with the new token, `elymm_launch` and the budget.
    - `npm run check`'s `pool` line names the new token, over HYPE. Its `fee` line reads 3%. It shows `ANTI-SNIPE WINDOW` while that window is open.
 
    Run step 3's settings block again. Now `database` must read `elymm_launch`, and `token` the new token. Then:
@@ -252,6 +260,9 @@ NODE
 
    - The agent may take up to 200 s to finish its tick. Run `pm2 logs` again until the new start line names the new token.
    - `/api/status` must show the new token as `token`. If it still shows the smoke token, ask again a few seconds later.
+   - Neither proves the agent started. The start line is logged before the agent's start checks, and `token` comes from the API's own settings. So also check two things:
+     - `pm2 logs` shows no `ELYMM agent stopped:` line after the start line. An agent that fails a start check stops, and pm2 starts it again, printing the same start line each time.
+     - `/api/status` shows `agent.alive: true`, with `agent.startedAt` later than the restart.
 
 7. **The fee recipient (developer, read-only).** Before any live switch, check that the pool's fee recipient is the owner wallet. With live fee claims on, the agent refuses to start otherwise; on paper it does not check. This block only reads the chain: its RPC refuses every send. Copy it whole:
 
@@ -268,6 +279,7 @@ const { callView } = require('./src/montra/call');
 const { HOOK, TOKEN } = require('./src/montra/abi');
 const { redactText } = require('./src/log');
 const OWNER = '0x6Ec15Ee6395c9D072c95BC60e3BfD3b31b463fB0';
+const BOT = '0x150E78bD91440eB9bdb72361A9ac08148Ac71761';
 const is = (a) => `${a} ${String(a).toLowerCase() === OWNER.toLowerCase() ? 'ok' : `WRONG: it must be ${OWNER}`}`;
 (async () => {
   const c = loadConfig(env);
@@ -275,14 +287,17 @@ const is = (a) => `${a} ${String(a).toLowerCase() === OWNER.toLowerCase() ? 'ok'
   const pool = await resolvePool(rpc, { registry: c.registry, token: c.token });
   const [recipient] = await callView(rpc, { to: pool.hook, iface: HOOK, fn: 'recipientOf', args: [pool.poolId] });
   const [creator] = await callView(rpc, { to: pool.token, iface: TOKEN, fn: 'creator' });
+  const wei = BigInt(await rpc.call('eth_getBalance', [BOT, 'latest']));
   console.log(`pool ${pool.tokenSymbol}/${pool.quoteSymbol} ${pool.poolId}`);
   console.log(`fee recipient, recipientOf(poolId): ${is(recipient)}`);
   console.log(`token creator, creator():           ${is(creator)}`);
+  console.log(`bot wallet ${BOT}: ${Number(wei / 10n ** 14n) / 1e4} HYPE`);
 })().catch((err) => { console.error(`check failed: ${redactText(err.message)}`); process.exit(1); });
 NODE
 ```
 
    - Both lines must end in `ok`: the owner wallet is the pool's fee recipient and the token's creator.
+   - The last line shows the bot wallet's HYPE. Before step 9 it must be the whole budget from step 5.
    - The explorer gives the same answer: the hook's `recipientOf`, read with the pool id that `npm run check` prints.
    - If either line is wrong, stop and tell the owner. Nothing goes live.
 
@@ -360,7 +375,12 @@ What you should see:
 2. **A warning, expected on paper.** `funding setup: live fee claims are off in the environment (LIVE_FUNDING_ALLOWED=false), so the fee key is not loaded; no self-rebate is booked until they are on`. Paper reads no key. The line stays until live fee claims are on (step 10).
 3. **Health and status.** `/api/health` shows `agentAlive: true`. `/api/status` shows `mode: "paper"`.
 4. **The first minutes: candles forming.** The waits read `no_candle` until the first 1-minute candle closes. They read `state_unknown` for about 3 minutes, until the market state can be read. Nothing trades in an unknown state.
-5. **The anti-snipe window,** on the new token only. For the window Montra sets at launch, any dip-buy is blocked by the `anti_snipe` check. Its detail says the window is open (`anti-snipe window open until …`). Sales are never blocked by it. The bot holds no token yet, though, so sales wait with `no_tokens`.
+   - After every restart, `state_unknown` also lasts until that run's first depth probe: about 30 s, longer while the read RPC lags. Look further only if it lasts past about 5 minutes while `depth probe failed` or `swaps behind` warnings repeat in the log.
+   - Three more waits:
+     - `no_depth`: no depth probe yet, or the last is over 300 s old.
+     - `pool_too_thin`: even MIN_TRADE_QUOTE would move the price over 70 bps. That is right on such a pool, not a fault.
+     - `no_capital`: the wallet holds nothing to trade.
+5. **The anti-snipe window,** on the new token only. For the window Montra sets at launch, any dip-buy is blocked by the `anti_snipe` check. Its detail says the window is open: `buy fee <n> pips > total <n>: anti-snipe window open` while the early-buy fee is still raised, or `anti-snipe window open until <time>, block time <time>`. Sales are never blocked by it. The bot holds no token yet, though, so sales wait with `no_tokens`.
 6. **Each decision.** A decision is written when it changes, and every 5 minutes while it does not. Each one is a wait with its reason, a block with its check, or a paper trade:
    - **Waits:**
      - `no_move`: the candles did not fall or rise 0.5%.
@@ -390,7 +410,7 @@ curl -s -X PUT -H "x-api-key: $OP_KEY" -H "content-type: application/json" -d '{
 ## Go live (only on the owner's OK)
 
 9. **Live swaps and live burns, together.** Before you start:
-   - the bot wallet holds its HYPE (step 5);
+   - the bot wallet holds its whole budget (step 5), with every transfer landed: step 7's last line shows it;
    - step 7 printed `ok` twice;
    - `curl -s "$API/api/status"` shows `"paused":false` and `"killed":false`. A pause or a kill holds across the switch to live. A paper loss can leave one: a `daily_loss` pause, or the agent's own kill for drawdown. If `paused` is true, `pauses` says why. Tell the owner, and clear it only on his OK:
 
@@ -400,6 +420,12 @@ curl -s -X PUT -H "x-api-key: $OP_KEY" -H "content-type: application/json" -d '{
      ```
 
      After a kill, the body must be `{"confirm":"resume-after-kill"}`. The command must read `applied`, and `/api/status` must then show both `false`. A resume resets the loss limits' start to the capital at the next valuation.
+
+     **A pause by `claude` is not cleared by a resume.** Claude's market read can ask for one, and it lasts until its `until`. Do not resend the resume, and do not ask Claude again: a new read without a pause leaves the stored one in force. Either:
+     - wait for it to end;
+     - or, on the owner's OK, switch under it. The switch applies, nothing trades or burns until the pause ends, and trading then starts with no further step.
+
+     `INTEL_MAX_PAUSE_MIN=0` in `.env`, before a restart, stops new ones; one already stored still runs to its `until`.
 
    Live swaps and live burns go on in one edit. Each live trade's burn then goes soon after it, at most one burn a minute, so no backlog builds up. A backlog burned at once would count in full against that day's loss limits.
 
@@ -422,7 +448,14 @@ curl -s -X PUT -H "x-api-key: $OP_KEY" -H "content-type: application/json" -d '{
 
    - The command must read `applied`.
    - The status must read `mode: "live"`, with `tradingWallet` the bot wallet, `0x150E78bD91440eB9bdb72361A9ac08148Ac71761`.
+   - The status must also read `"paused":false` and `"killed":false`.
+     - A `daily_loss` pause, or a kill by the agent for drawdown, comes from the paper minutes: the paper row tripped between the check above and the switch.
+     - `curl -s "$API/api/pnl?mode=live"` shows the live row untouched: its `capitalQuote` equals its `dayStartCapitalQuote` and `peakCapitalQuote`.
+     - On the owner's OK, resume as above, then read the status again.
+     - Never clear this way a kill whose reason names the fee recipient, or a `barred` pause.
    - Trades then show as `live_filled`.
+   - The first live decision can take up to 5 minutes to show. A wait is written when it changes, and every 5 minutes, so one that matches the last paper wait waits too.
+   - From now on the website's capital, trades and burns are the bot wallet's own. Its capital is now the wallet's balance.
    - `/api/burns?mode=live` shows `liveAllowed: true` and `bps: 100`. The log says `burn #<id>: burned <amount> raw token (<tx hash>)` for each burn.
    - An error naming `TRADING_PRIVATE_KEY` means the key is missing or wrong. The agent refuses to start until it is fixed.
 
@@ -511,7 +544,7 @@ curl -s -H "x-api-key: $OP_KEY" "$API/api/operator/commands?limit=3"
 ```
 
 - **A pause** stops new trades, fee claims, burns and gas top-ups. It does not stop the agent settling sends already out. The `reason` is 1 to 200 characters.
-- **A resume** clears an operator pause and a daily-loss pause, but not a kill.
+- **A resume** clears an operator pause, a daily-loss pause and a `barred` pause. It never clears a kill (that needs the confirm body, step 11), or Claude's pause (`by: "claude"`), which lasts until its `until`.
 - **`/api/status`** shows `paused` and `pauses`.
 
 ## Stop and roll back
