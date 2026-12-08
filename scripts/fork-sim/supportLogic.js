@@ -7,6 +7,7 @@
 // (test/forkSimIsolation.test.js), and its quiet round trips are never to be ported to ELYMM.
 
 const { seededRandom } = require('../../src/learn/random');
+const { formatEther } = require('ethers');
 
 const WEI_PER_MICRO = 10n ** 12n;
 const MINUTE = 60;
@@ -289,21 +290,93 @@ function roundTripStep(s, view, { swaps, settings }) {
   } };
 }
 
+// ---- The dump-support ladder (Task 5) ----
+
+// The next ladder buy is due at the opening, then SIM_FOLLOW_WAIT_MIN after the last one; it is
+// SIM_LADDER_FIRST_HYPE, then SIM_LADDER_STEP_HYPE.
+const ladderDueAt = (ep, settings) => (ep.buys === 0 ? ep.openedAt : ep.lastBuyAt + settings.followWaitMin * MINUTE);
+const ladderNextWei = (ep, settings) => toWei(ep.buys === 0 ? settings.ladderFirstHype : settings.ladderStepHype);
+// The deepest-drop stop: on (above 0), and the price that far below H24 or further.
+const pastStop = (view, settings) => settings.ladderStopBelowPct > 0 && view.drawdownPct >= settings.ladderStopBelowPct;
+
+function endEpisode(s, view, reason, follower = null) {
+  const ep = s.episode;
+  const event = { event: 'episode_end', label: LABELS.ladder, id: ep.id, reason, ...view, openedAt: ep.openedAt, buys: ep.buys, spentWei: ep.spentWei, followerTx: follower ? follower.tx : null };
+  return { state: { ...s, episode: null, armed: view.triggerLevel !== null && view.price > view.triggerLevel }, event };
+}
+
+// Behaviour 2: when the price is SIM_DUMP_TRIGGER_PCT or more below the rolling high (H24), buy a
+// little, and again every SIM_FOLLOW_WAIT_MIN while no outside buyer follows. An open episode ends, the
+// first of these: an outside buy after its opening ('followed'); the price back above the trigger level
+// ('recovered'); the deepest-drop stop ('stop_below', off by default); SIM_LADDER_MAX_BUYS made
+// ('max_buys'); the next full buy past SIM_LADDER_MAX_HYPE ('budget'). The caps end it on the decision
+// right after the buy that reaches them. One episode at a time; after an end, a new one needs the price
+// back above the trigger level first. The ladder never buys at or past the stop: a price that far below
+// H24 opens nothing, and the ladder stays armed for a bounce back into the band.
+function ladderStep(state, view, { swaps, settings }) {
+  let s = state;
+  const events = [];
+  if (s.episode) {
+    const ep = s.episode;
+    const follower = swaps.find((w) => w.block > ep.openBlock && isOutsideBuy(w, { bots: s.bots, outsideMinHype: settings.outsideMinHype })) || null;
+    let reason = null;
+    if (follower) reason = 'followed';
+    else if (view.price > view.triggerLevel) reason = 'recovered';
+    else if (pastStop(view, settings)) reason = 'stop_below';
+    else if (ep.buys >= settings.ladderMaxBuys) reason = 'max_buys';
+    else if (ep.spentWei + ladderNextWei(ep, settings) > toWei(settings.ladderMaxHype)) reason = 'budget';
+    if (reason) {
+      const end = endEpisode(s, view, reason, follower);
+      s = end.state;
+      events.push(end.event);
+    }
+  }
+  if (!s.episode && !s.armed && view.triggerLevel !== null && view.price > view.triggerLevel) s = { ...s, armed: true };
+  if (!s.episode && !s.closing && s.armed && view.triggerLevel !== null && view.price <= view.triggerLevel && !pastStop(view, settings)) {
+    const n = s.episodeCount + 1;
+    const ep = {
+      id: `E${n}`, openedAt: view.now, openBlock: view.block, h24: view.h24, h24MinuteTime: view.h24MinuteTime, triggerLevel: view.triggerLevel,
+      drawdownPctAtOpen: view.drawdownPct, buys: 0, spentWei: 0n, lastBuyAt: null,
+    };
+    s = { ...s, episode: ep, episodeCount: n, armed: false };
+    events.push({ event: 'episode_open', label: LABELS.ladder, id: ep.id, ...view });
+  }
+  if (s.episode && view.now >= ladderDueAt(s.episode, settings)) {
+    const ep = s.episode;
+    return { state: s, events, action: {
+      label: LABELS.ladder, id: ep.id, step: `ladder_buy_${ep.buys + 1}`, side: 'buy', hypeWei: ladderNextWei(ep, settings),
+      trigger: {
+        ...view, h24AtOpen: ep.h24, buyN: ep.buys + 1, spentHypeBefore: formatEther(ep.spentWei), followWaitMin: settings.followWaitMin,
+        waitedSec: ep.lastBuyAt === null ? 0 : view.now - ep.lastBuyAt, stopBelowPct: settings.ladderStopBelowPct,
+      },
+    } };
+  }
+  return { state: s, events, action: null };
+}
+
 // One decision at chain time `now` (the head block's timestamp), with the head's `block` and pool
 // `price` (HYPE per token), over every swap so far (`swaps`: { block, time, price, trader, wallet, side,
-// poolQuoteHype, tx } in chain order, the bot's own included), under `settings`.
-// → { state, events, action }: at most one action ({ label, id, step, side, hypeWei | tokensRaw, trigger });
-// the runner sends it, hands the fill to recordFill, and asks again.
+// poolQuoteHype, tx } in chain order, the bot's own included), under `settings`. Behaviour 1's switch
+// goes first (it activates and stops while an episode is open too), then the ladder, then the round
+// trips. → { state, events, action }: at most one action ({ label, id, step, side, hypeWei | tokensRaw,
+// trigger }); the runner sends it, hands the fill to recordFill, and asks again.
 function decide(state, ctx) {
   if (ctx.now < state.startAt) return { state, events: [], action: null };
   const view = viewOf(ctx);
   const sw = activeStep(state, view, ctx);
-  const rt = roundTripStep(sw.state, view, ctx);
-  return { state: rt.state, events: [...sw.events, ...rt.events], action: rt.action };
+  const ladder = ladderStep(sw.state, view, ctx);
+  if (ladder.action) return { state: ladder.state, events: [...sw.events, ...ladder.events], action: ladder.action };
+  const rt = roundTripStep(ladder.state, view, ctx);
+  return { state: rt.state, events: [...sw.events, ...ladder.events, ...rt.events], action: rt.action };
 }
 
 // The state after the runner sent `action`. fill: { tx, block, time, hypeRaw, tokensRaw } (raw amounts).
 function recordFill(state, action, fill) {
+  if (action.label === LABELS.ladder) {
+    const ep = state.episode;
+    if (!ep || ep.id !== action.id) throw new Error(`recordFill: ladder episode ${action.id} is not open`);
+    return { ...state, episode: { ...ep, buys: ep.buys + 1, spentWei: ep.spentWei + BigInt(fill.hypeRaw), lastBuyAt: fill.time } };
+  }
   if (action.step === 'quiet_buy') {
     const a = state.active;
     if (!a || a.id !== action.trigger.activationId) throw new Error(`recordFill: round trip ${action.id} belongs to ${action.trigger.activationId}, which is not active`);
@@ -319,12 +392,13 @@ function recordFill(state, action, fill) {
   throw new Error(`recordFill: unknown step ${action.step}`);
 }
 
-// The chain time of the bot's next own event (a sell due, an activation, a round trip due), whole
-// seconds, never before startAt; null: nothing is scheduled. Swaps can stop the bot or open an episode
-// at any time: the runner decides again after every scenario step.
+// The chain time of the bot's next own event (a sell due, an activation, a round trip due, a ladder buy
+// due), whole seconds, never before startAt; null: nothing is scheduled. Swaps can stop the bot or open
+// an episode at any time: the runner decides again after every scenario step.
 function nextEventAt(state, { swaps, settings }) {
   const s = state;
   const times = [];
+  if (s.episode) times.push(ladderDueAt(s.episode, settings));
   if (s.roundTrip && !s.episode) times.push(s.roundTrip.sellDueAt);
   if (!s.active && !s.closing) times.push(activationDueAt(s, swaps, settings));
   if (s.active && !s.roundTrip && !s.episode && !s.closing) times.push(roundTripStartAt(s.active, settings));
@@ -332,10 +406,13 @@ function nextEventAt(state, { swaps, settings }) {
   return Math.ceil(Math.max(s.startAt, Math.min(...times)));
 }
 
-// The run's end: nothing new starts (no activation, no round trip); an open round trip still sells at
-// its time.
-function closeRun(state) {
-  return { state: { ...state, closing: true }, events: [] };
+// The run's end: an open episode ends ('run_end'), nothing new starts (no activation, no round trip),
+// and an open round trip still sells at its time. ctx: as decide's.
+function closeRun(state, ctx) {
+  const s = { ...state, closing: true };
+  if (!s.episode) return { state: s, events: [] };
+  const end = endEpisode(s, viewOf(ctx), 'run_end');
+  return { state: end.state, events: [end.event] };
 }
 
 module.exports = {
