@@ -132,7 +132,9 @@ test('filled in, the template loads with the owner\'s launch settings', () => {
   assert.equal(c.engine.minTradeQuote, '0.01');
   assert.equal(c.outsideTradesBetween, 1);
   assert.equal(c.outsideSwapMinQuote, 0.015);
-  like(c.intel, { canHalt: true, canShrink: true });
+  // No Claude pause (the owner, 2026-12-08): a resume cannot clear one, and at a launch it could hold
+  // the bot for up to 2 hours. Claude can still stop trades with a manipulated or unknown read.
+  like(c.intel, { canHalt: true, canShrink: true, maxPauseMin: 0 });
 });
 
 test('the runbook\'s go-live edits load: live swaps with live burns, then live funding, each key read as the agent reads it', () => {
