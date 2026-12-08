@@ -180,4 +180,4 @@ function medianOf(values) {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-module.exports = { windowInputs, v30History, baselineOf, medianOf, known, WINDOW_SEC, BUCKET_SEC };
+module.exports = { windowInputs, v30History, baselineOf, medianOf, minuteCandles, quoteOf, isSide, inWindow, known, WINDOW_SEC, BUCKET_SEC };

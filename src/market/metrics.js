@@ -155,4 +155,4 @@ function keepSince(points, cutoffSec) {
   return sorted.slice(Math.max(0, i - 1));
 }
 
-module.exports = { computeMetrics, withOutsideFlow, organicFilter, volatilityOf, keepSince, WINDOWS };
+module.exports = { computeMetrics, withOutsideFlow, organicFilter, volatilityOf, keepSince, isOurs, WINDOWS };
