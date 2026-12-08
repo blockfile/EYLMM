@@ -227,6 +227,11 @@ test('outside swaps: a buy or a sell of at least SIM_OUTSIDE_MIN_HYPE (pool side
   assert.equal(L.isOutsideSwap(sw(1, 1, { trader: BOT, hype: 5 }), o), false);
   assert.equal(L.isOutsideSwap(sw(1, 1, { trader: `0x${BOT.slice(2).toUpperCase()}`, side: 'sell', hype: 5 }), o), false);
   assert.equal(L.isOutsideSwap(sw(1, 1, { trader: OWNER, hype: 1 }), o), true);
+  // A checksummed bots list (the caller did not lowercase it) still knows the bot's own swap.
+  const checksummed = { bots: ['0x00000000000000000000000000000000000000B0'], outsideMinHype: 0.015 };
+  assert.equal(L.isOutsideSwap(sw(1, 1, { trader: BOT, hype: 5 }), checksummed), false);
+  assert.equal(L.isOutsideBuy(sw(1, 1, { trader: BOT, hype: 5 }), checksummed), false);
+  assert.equal(L.isOutsideSwap(sw(1, 1, { trader: OWNER, hype: 5 }), checksummed), true);
   assert.equal(L.isOutsideBuy(sw(1, 1, { hype: 0.015 }), o), true);
   assert.equal(L.isOutsideBuy(sw(1, 1, { side: 'sell', hype: 5 }), o), false);
   assert.equal(L.isOutsideBuy(sw(1, 1, { trader: BOT, hype: 5 }), o), false);
@@ -311,6 +316,25 @@ test('low volume: under SIM_LOW_VOLUME_HYPE of outside swaps in the window and S
   assert.equal(L.decide(st, ctx(2400, 1, later)).events[0].reason, 'quiet');
   // Both hold at 2400 with the small trades alone: the reason is 'quiet'.
   assert.equal(L.decide(st, ctx(2400, 1, small)).events[0].reason, 'quiet');
+  // Fractional minute settings at chain-scale times: nextEventAt names the first second the bot activates,
+  // for every two-decimal value (a time is compared with the same sum that computes it, never a difference).
+  const SINCE = 1765000000;
+  const cs = L.newState({ startAt: 0, bots: [BOT] });
+  const first = (swaps, settings, reason, label) => {
+    const at = L.nextEventAt(cs, { swaps, settings });
+    const hit = L.decide(cs, ctx(at, 1, swaps, settings));
+    assert.deepEqual([label, hit.events.map((e) => e.event), hit.events[0] && hit.events[0].reason], [label, ['quiet_activate'], reason]);
+    assert.deepEqual([label, L.decide(cs, ctx(at - 1, 1, swaps, settings)).events], [label, []], 'one second earlier it does nothing');
+  };
+  for (let i = 1; i <= 20000; i++) {
+    const v = (i / 100).toFixed(2);
+    // The quiet rule alone: no gap, the volume over the bar for the whole of it (a 1000-minute window).
+    first([sw(SINCE, 1, { hype: 1 })], L.readSettings({ SIM_QUIET_MIN: v, SIM_LOW_VOLUME_GAP_MIN: '0', SIM_LOW_VOLUME_WINDOW_MIN: '1000' }), 'quiet', `quiet ${v}`);
+    // The gap alone: the quiet time far off, the volume under the bar.
+    first([sw(SINCE, 1, { hype: 0.1 })], L.readSettings({ SIM_QUIET_MIN: '1000', SIM_LOW_VOLUME_GAP_MIN: v }), 'low_volume', `gap ${v}`);
+    // The window alone: no gap, the one swap over the bar until it leaves the window.
+    first([sw(SINCE, 1, { hype: 1 })], L.readSettings({ SIM_QUIET_MIN: '1000', SIM_LOW_VOLUME_GAP_MIN: '0', SIM_LOW_VOLUME_WINDOW_MIN: v }), 'low_volume', `window ${v}`);
+  }
 });
 
 test('the first outside swap after the activation stops the bot, a sell or a buy, and dust and the bot\'s own swaps do not; a round trip holding still sells; nothing starts until it activates again, the gap after the stopping trade', () => {
@@ -347,6 +371,24 @@ test('the first outside swap after the activation stops the bot, a sell or a buy
   swaps.push(sw(1621, 1, { trader: BOT, hype: 0.1 }), sw(1650, 1.02, { hype: 0.5 }));
   r = L.decide(st, ctx(1650, 1.02, swaps));
   assert.deepEqual([r.events[0].event, r.events[0].id, r.events[0].holding, r.events[0].stoppedBy.side, r.events[0].stoppedBy.hype], ['quiet_stop', 'A2', 'RT2', 'buy', 0.5]);
+  // SIM_LOW_VOLUME_GAP_MIN 0: the activation lands in the block of the small outside swap, which does not stop it.
+  const G = L.readSettings({ SIM_LOW_VOLUME_GAP_MIN: '0' });
+  const gs = [sw(1000, 1, { hype: 0.125 })];
+  r = L.decide(L.newState({ startAt: 0, bots: [BOT] }), ctx(1000, 1, gs, G));
+  assert.deepEqual([r.events[0].reason, r.events[0].id, r.action.id], ['low_volume', 'A1', 'RT1']);
+  st = L.recordFill(r.state, r.action, fill(1001, { tokensRaw: 9n }));
+  const gdue = 1001 + r.action.holdSec;
+  r = L.decide(st, ctx(1001, 1, gs, G));
+  assert.deepEqual([r.events, r.state.active.id], [[], 'A1'], 'the swap in the activation block stops nothing');
+  // A later small outside swap stops A1 and, the gap being 0, activates A2 in the same decision; RT1 still holds.
+  gs.push(sw(1020, 1, { hype: 0.1 }));
+  r = L.decide(st, ctx(1020, 1, gs, G));
+  assert.deepEqual([r.events.map((e) => e.event + ':' + e.id), r.state.active.id, r.state.roundTrip.id, r.action], [['quiet_stop:A1', 'quiet_activate:A2'], 'A2', 'RT1', null]);
+  // The swap in A2's own block (1020) does not stop A2; RT1 sells with its own activation id, after A1's stop.
+  const gsell = L.decide(r.state, ctx(gdue, 1, gs, G));
+  assert.deepEqual([gsell.events, gsell.state.active.id, gsell.action.step, gsell.action.trigger.activationId, gsell.action.trigger.afterStop], [[], 'A2', 'quiet_sell', 'A1', true]);
+  // An unknown step is refused.
+  assert.throws(() => L.recordFill(st, { step: 'quiet_other', id: 'RT1' }, fill(1)), /^Error: recordFill: unknown step quiet_other$/);
 });
 
 test('round-trip draws: from SIM_SEED and the id alone, inside the settings\' bounds, and not all alike', () => {

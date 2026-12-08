@@ -122,7 +122,7 @@ function rollingHigh(points, now, windowSec) {
 // SIM_OUTSIDE_MIN_HYPE on the pool side (the HYPE the pool's Swap moved, after the fee; ELYMM's dust
 // rule is measured there). The owner and fee wallets count: the sim's rule is "not a bot wallet".
 function isOutsideSwap(swap, { bots, outsideMinHype }) {
-  return !bots.includes(String(swap.trader).toLowerCase()) && swap.poolQuoteHype >= outsideMinHype;
+  return !bots.map((a) => String(a).toLowerCase()).includes(String(swap.trader).toLowerCase()) && swap.poolQuoteHype >= outsideMinHype;
 }
 
 // An outside buy: an outside swap that buys. Only an outside buy follows a ladder buy (Task 5).
@@ -142,12 +142,11 @@ function quietSince(state, swaps, settings) {
 }
 
 // The outside volume at chain time `now`: the pool-side HYPE of the outside swaps, buys and sells, of the
-// last SIM_LOW_VOLUME_WINDOW_MIN (now - window < time <= now: a swap leaves the window that long after it).
+// last SIM_LOW_VOLUME_WINDOW_MIN (time + window > now, time <= now: a swap leaves the window that long after it; the same sum activationDueAt uses).
 function outsideVolume(state, swaps, now, settings) {
-  const from = now - settings.lowVolumeWindowMin * MINUTE;
   const outside = outsideOf(state, settings);
   let sum = 0;
-  for (const w of swaps) if (w.time > from && w.time <= now && outside(w)) sum += w.poolQuoteHype;
+  for (const w of swaps) if (w.time + settings.lowVolumeWindowMin * MINUTE > now && w.time <= now && outside(w)) sum += w.poolQuoteHype;
   return sum;
 }
 
@@ -196,8 +195,9 @@ function activationCheck(state, swaps, now, settings) {
   const quietSec = now - q.since;
   const volume = outsideVolume(state, swaps, now, settings);
   let reason = null;
-  if (quietSec >= settings.quietMin * MINUTE) reason = 'quiet';
-  else if (quietSec >= settings.lowVolumeGapMin * MINUTE && volume < settings.lowVolumeHype) reason = 'low_volume';
+  // Times are compared with the same sums activationDueAt computes (since + minutes * 60), never a difference.
+  if (now >= q.since + settings.quietMin * MINUTE) reason = 'quiet';
+  else if (now >= q.since + settings.lowVolumeGapMin * MINUTE && volume < settings.lowVolumeHype) reason = 'low_volume';
   return {
     reason, quietSince: q.since, quietForMin: quietSec / MINUTE, lastOutsideSwapTx: q.lastOutsideSwap ? q.lastOutsideSwap.tx : null,
     outsideVolumeHype: volume, quietMinSetting: settings.quietMin, lowVolumeWindowMin: settings.lowVolumeWindowMin,
