@@ -141,3 +141,29 @@ test('16.6: a pause is RISK (Stop); after the resume, 5 minutes with no cause; a
   ]);
   assert.equal(await statusCount('module_b'), 4);
 });
+
+// Final review, Important 2 (Task 2's and Task 8's open item): the tick builds the step with every
+// wallet organic flow leaves out. The fee wallet is only in the tick's own list (tick.js
+// excludedWallets), so a step built with `excluded: []` or config.excludedWallets fails here.
+const { fee } = require('../../test/helpers/agentHarness');
+
+test('B_MODES on: the owner\'s, EXCLUDED_WALLETS\' and the fee wallet\'s swaps are no organic flow in the mode\'s inputs', async () => {
+  const OWNER_WALLET = '0x0000000000000000000000000000000000000e01';
+  const DEV_WALLET = '0x0000000000000000000000000000000000000d02';
+  const a = await agentFor({ env: { ...MODES, OWNER_ADDRESS: OWNER_WALLET, EXCLUDED_WALLETS: DEV_WALLET }, withFee: true });
+  await lock(a);
+  a.world.externalSwap({ trader: traderB, side: 'buy', quote: 20 }); // 12:00: the tape is whole from the first tick
+  await run(a, 20 * 60, 60); // 12:00 to 12:19
+  a.world.externalSwap({ trader: traderA, side: 'buy', quote: 30 });
+  a.world.externalSwap({ trader: OWNER_WALLET, side: 'buy', quote: 100 });
+  a.world.externalSwap({ trader: DEV_WALLET, side: 'sell', quote: 70 });
+  a.world.externalSwap({ trader: fee.address, side: 'sell', quote: 50 });
+  await run(a, 13 * 60, 60); // 12:20 to 12:32: the last tick reads the window [12:02, 12:32)
+  const doc = await stored();
+  assert.equal(doc.inputs.at, at('12:32'));
+  const inWindow = await db.collection('swaps').find({ blockTime: { $gte: at('12:02'), $lt: at('12:32') } }).toArray();
+  const traders = inWindow.map((s) => s.trader.toLowerCase()).sort();
+  assert.deepEqual(traders, [traderA, OWNER_WALLET, DEV_WALLET, fee.address.toLowerCase()].sort(), 'all four swaps are in the window');
+  const bought = inWindow.find((s) => s.trader.toLowerCase() === traderA).quote;
+  assert.deepEqual([doc.inputs.v30, doc.inputs.n30, doc.inputs.sellers30, doc.inputs.ns30], [bought, 1, 0, -bought], 'the stranger\'s buy alone');
+});

@@ -213,3 +213,34 @@ test('the baseline gets ready from covered buckets: WARMUP until then, NORMAL ne
   assert.deepEqual([doc.baseline.ready, doc.baseline.samples, doc.baseline.base], [true, 14, 12]);
   assert.deepEqual([doc.inputs.v30, doc.inputs.n30, doc.inputs.i30], [6, 6, 1]);
 });
+
+// Final review, Important 2: the hard line "bot and owner volume never count as organic". The step
+// has no fail-open default: its caller names the trading wallet (null with none) and the wallets
+// organic flow leaves out (the tick: EXCLUDED_WALLETS, OWNER_ADDRESS and the fee wallet).
+test('the step is never built without the trading wallet and the wallets organic flow leaves out', () => {
+  const config = liveConfig(ENV);
+  const log = quietLog();
+  assert.throws(() => createModuleBStep({ db, config, log, tradingAddress: US }), /excluded/);
+  assert.throws(() => createModuleBStep({ db, config, log, tradingAddress: US, excluded: null }), /excluded/);
+  assert.throws(() => createModuleBStep({ db, config, log, tradingAddress: US, excluded: US }), /excluded/);
+  assert.throws(() => createModuleBStep({ db, config, log, excluded: [] }), /tradingAddress/);
+  assert.equal(typeof createModuleBStep({ db, config, log, tradingAddress: null, excluded: [] }), 'function', 'no trading wallet');
+});
+
+// The owner's wallets (config.excludedWallets: EXCLUDED_WALLETS and OWNER_ADDRESS) are left out
+// whatever list the step is given: stepper() gives it none.
+test('organic flow leaves out OWNER_ADDRESS, EXCLUDED_WALLETS and the trading wallet, even from a step given no list', async () => {
+  const OWN = '0x00000000000000000000000000000000000000e5';
+  const DEV = '0x00000000000000000000000000000000000000f6';
+  const { at } = await stepper({ ...ENV, OWNER_ADDRESS: OWN, EXCLUDED_WALLETS: DEV });
+  const sw = (n, trader, side, quote) => ({
+    txHash: `0x${n.toString(16).padStart(64, '0')}`, logIndex: 0, blockNumber: T0 + 1200 + n, blockTime: T0 + 1200 + n, trader, side, quote, ours: false,
+  });
+  // In the window of every evaluation from T0 + 31 min: a stranger's buy of 2 beside the owner's,
+  // the excluded wallet's and the trading wallet's (not marked ours) swaps.
+  const swaps = [sw(1, A, 'buy', 2), sw(2, OWN, 'buy', 5), sw(3, DEV, 'sell', 7), sw(4, US, 'buy', 11)];
+  for (const k of [0, 31, 32]) await at(T0 + k * 60, { swaps: swaps.filter((x) => x.blockTime <= T0 + k * 60) });
+  const doc = await stored();
+  assert.equal(doc.inputs.at, T0 + 32 * 60);
+  assert.deepEqual([doc.inputs.v30, doc.inputs.n30, doc.inputs.sellers30, doc.inputs.ns30], [2, 1, 0, -2], 'the stranger\'s buy alone');
+});

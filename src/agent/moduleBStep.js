@@ -38,7 +38,14 @@ function restoreMarket(stored, nowSec) {
   return { mode: 'sell_off', minute: Number.isInteger(stored.minute) ? stored.minute : lastMinute, episode, below: null, failed: false };
 }
 
-function createModuleBStep({ db, config, log, tradingAddress = null, excluded = [] }) {
+// Organic flow leaves out the trading wallet, the wallets `excluded` names (the tick's: the fee
+// wallet, EXCLUDED_WALLETS and OWNER_ADDRESS) and, whatever it names, the owner's
+// (config.excludedWallets). Neither has a default: a caller that leaves one out is refused (fail
+// closed), so the owner's or the fee wallet's volume never counts as organic by omission.
+function createModuleBStep({ db, config, log, tradingAddress, excluded: named }) {
+  if (tradingAddress === undefined) throw new TypeError('createModuleBStep: tradingAddress is required (null with no trading wallet)');
+  if (!Array.isArray(named)) throw new TypeError('createModuleBStep: excluded must list the wallets organic flow leaves out');
+  const excluded = Object.freeze([...new Set([...config.excludedWallets, ...named])]);
   const s = config.moduleB;
   const holdMs = s.holdMin * 60_000;
   const staleMs = s.staleRiskSec * 1000;
