@@ -116,10 +116,13 @@ function lossTrips({ pause = null, kill = null }, effects, nowMs) {
 }
 
 // A wait, block or error decision is written when it differs from the last one written, or every
-// REPEAT_MS. Its signature: the version, the outcome, the proposal and the checks that failed.
+// REPEAT_MS. Its signature: the version, the outcome, the proposal and the checks that failed, then
+// Module B's mode when the decision has one (V2.0 8.2: a new mode writes a new decision). Without
+// one it signs as before.
 function decisionSig(fields) {
   const failing = (fields.checks || []).filter((c) => !c.ok).map((c) => c.code).join(',');
-  return `${fields.versionId}:${fields.outcome}:${fields.proposal ? `${fields.proposal.action}:${fields.proposal.reason}` : ''}:${failing}:${fields.error || ''}`;
+  const mode = fields.moduleB ? `:${fields.moduleB.mode}` : '';
+  return `${fields.versionId}:${fields.outcome}:${fields.proposal ? `${fields.proposal.action}:${fields.proposal.reason}` : ''}:${failing}:${fields.error || ''}${mode}`;
 }
 
 module.exports = { REPEAT_MS, paperBalances, checkProposal, lossEffects, lossTrips, decisionSig };

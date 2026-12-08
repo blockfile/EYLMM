@@ -183,3 +183,12 @@ test('checkProposal hands Module B\'s actions to the state check; without them i
   assert.deepEqual([off.ok, off.detail], [true, 'calm']);
   assert.deepEqual(await stateCheck({ moduleB: null }), off);
 });
+
+test('decisionSig adds Module B\'s mode only when the decision has one: a new mode writes a new decision (Module B plan, Task 8)', () => {
+  const { decisionSig } = require('./checkContext');
+  const wait = { versionId: 'v1.0', outcome: 'wait', proposal: { action: 'wait', reason: 'no_move' } };
+  assert.equal(decisionSig(wait), 'v1.0:wait:wait:no_move::');
+  assert.equal(decisionSig({ ...wait, moduleB: null }), 'v1.0:wait:wait:no_move::');
+  assert.equal(decisionSig({ ...wait, moduleB: { mode: 'warmup', group: null, causes: [] } }), 'v1.0:wait:wait:no_move:::warmup');
+  assert.notEqual(decisionSig({ ...wait, moduleB: { mode: 'risk', group: 'stop', causes: ['restart'] } }), decisionSig({ ...wait, moduleB: { mode: 'warmup', group: null, causes: [] } }));
+});
