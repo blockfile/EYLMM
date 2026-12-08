@@ -163,6 +163,18 @@ test('desiredMode: EMERGENCY while killed; RISK while a cause holds and B_MODE_H
   assert.equal(want({ marketMode: 'risk' }), 'risk', 'not a market mode');
 });
 
+// Final review, Important 1: a confirmed resume clears the kill and the pauses in one write
+// (commands.js 'resume'), so EMERGENCY's exit must run RISK's tail as RISK's own exit does.
+test('desiredMode: after EMERGENCY, RISK until B_MODE_HOLD_MIN after the causes last cleared; a kill with no cause gets no extra hold (V2.0 8.9 rule 1)', () => {
+  const D = { killed: false, causes: [], prevMode: 'emergency', clearSinceMs: null, marketMode: 'normal', nowMs: 1_000_000, holdMs: 300_000 };
+  const want = (over) => desiredMode({ ...D, ...over });
+  assert.equal(want({ clearSinceMs: 1_000_000 }), 'risk', 'a cause cleared with the kill: the hold starts now');
+  assert.equal(want({ clearSinceMs: 1_000_000 - 299_999 }), 'risk', 'a cause cleared under B_MODE_HOLD_MIN before the kill');
+  assert.equal(want({ clearSinceMs: 1_000_000 - 300_000 }), 'normal', 'no cause for B_MODE_HOLD_MIN: the market\'s mode');
+  assert.equal(want({ clearSinceMs: null }), 'risk', 'no clear time known');
+  assert.equal(want({ killed: true, clearSinceMs: 1_000_000 }), 'emergency', 'still killed');
+});
+
 test('nextMode: a higher mode replaces at once, a lower one waits B_MODE_HOLD_MIN (14.1: NORMAL 2 minutes into LOW)', () => {
   const holdMs = 300_000;
   const low = { mode: 'low', sinceMs: 1_000_000 };

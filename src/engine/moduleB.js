@@ -83,12 +83,14 @@ function riskGroupOf(causes) {
 }
 
 // The mode the causes and the market ask for (V2.0 8.2, 8.9 rule 1): EMERGENCY while killed; RISK
-// while any cause holds, and until B_MODE_HOLD_MIN after the causes last cleared (clearSinceMs);
-// else the market's mode. No market mode, or one that is not a market mode, is RISK.
+// while any cause holds, and until B_MODE_HOLD_MIN after the causes last cleared (clearSinceMs),
+// after EMERGENCY too: a confirmed resume clears the kill and the pauses in one write. A kill with no
+// cause for B_MODE_HOLD_MIN gets no extra hold. Else the market's mode. No market mode, or one that
+// is not a market mode, is RISK.
 function desiredMode({ killed, causes, prevMode, clearSinceMs, marketMode, nowMs, holdMs }) {
   if (killed) return 'emergency';
   if (causes.length) return 'risk';
-  if (prevMode === 'risk' && !(Number.isFinite(clearSinceMs) && nowMs - clearSinceMs >= holdMs)) return 'risk';
+  if ((prevMode === 'risk' || prevMode === 'emergency') && !(Number.isFinite(clearSinceMs) && nowMs - clearSinceMs >= holdMs)) return 'risk';
   return MARKET_MODES.includes(marketMode) ? marketMode : 'risk';
 }
 

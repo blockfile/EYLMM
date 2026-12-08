@@ -164,6 +164,33 @@ test('the causes: anti-snipe, the market state, Claude\'s pause, a pause, the da
   assert.deepEqual([killed.mode, killed.group, killed.buyFactor, killed.sellFactor], ['emergency', null, 0, 0]);
 });
 
+// Final review, Important 1: the documented recovery path. A kill beside an operator's pause, then
+// one confirmed resume, which clears both in the same write (commands.js 'resume'). B_MODE_HOLD_MIN 1.
+const { planCommand, CONFIRM_KILL } = require('./commands');
+
+test('a kill and a pause cleared by one confirmed resume: RISK for B_MODE_HOLD_MIN from the resume, then the market\'s mode (V2.0 8.9 rule 1)', async () => {
+  const { config, at, log } = await stepper();
+  for (const k of [0, 31, 32, 33]) await at(T0 + k * 60);
+  const t = T0 + 33 * 60;
+  const apply = async (type, body, sec) => {
+    const plan = planCommand({ type, body, by: 'ab12cd34' }, { state: await getState(db, config), config, nowMs: sec * 1000 });
+    assert.ok(plan.patch, JSON.stringify(plan));
+    await patchState(db, plan.patch);
+  };
+  await apply('kill', { reason: 'drawdown' }, t + 1);
+  await apply('pause', { reason: 'failed transactions' }, t + 2);
+  const killed = (await at(t + 5)).moduleB;
+  assert.deepEqual([killed.mode, killed.causes], ['emergency', ['paused']]);
+  assert.equal((await at(t + 125)).moduleB.mode, 'emergency', 'killed and paused for 2 minutes');
+  await apply('resume', { confirm: CONFIRM_KILL }, t + 128);
+  const held = (await at(t + 130)).moduleB;
+  assert.deepEqual(plain(held), { mode: 'risk', group: 'stop', causes: [], buyFactor: 0, sellFactor: 0, tradeFromSec: T0 + 32 * 60 }, 'no cause since the resume: held');
+  assert.equal((await at(t + 189)).moduleB.mode, 'risk', '59 s with no cause');
+  const back = (await at(t + 190)).moduleB;
+  assert.deepEqual([back.mode, back.tradeFromSec], ['warmup', t + 240], 'B_MODE_HOLD_MIN with no cause; candles from the next minute start');
+  assert.deepEqual(log.lines.map((l) => l.message).slice(-3), ['module B: warmup -> emergency', 'module B: emergency -> risk (stop: holding)', 'module B: risk -> warmup']);
+});
+
 test('the baseline gets ready from covered buckets: WARMUP until then, NORMAL near the base, LOW after 30 minutes under 0.8 x base', async () => {
   const { at } = await stepper({ ...ENV, BASELINE_SKIP_H: '0', BASELINE_MIN_SAMPLES: '12', BASELINE_LOOKBACK_H: '24' });
   // A buy and a sell of 1 every 5 minutes: 12 a bucket. From minute 390 (T0 + 6.5 h) buys only.
