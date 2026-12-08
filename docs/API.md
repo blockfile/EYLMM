@@ -225,7 +225,7 @@ What the agent is doing and why.
   - `minute`: the end of the closed chain minute it scored (design V2.0's `t`): the minute before the pool read's block, while that block is at most 30 s behind the clock. With no fresh read for over 30 s (none, or a node stuck on an old head), it is the minute before the clock's, and it is not scored (`"no_score"`, `"stale_read"`).
   - `outcome`:
     - `"scored"`;
-    - `"no_score"`: a data gate failed. `reason` is `"stale_read"` (no pool read for over 30 s, or the read or its block is more than 30 s old) or `"swaps_behind"` (the stored swaps are not whole);
+    - `"no_score"`: a data gate failed. `reason` is `"stale_read"` (no pool read for over 30 s, or the read or its block is more than 30 s old), `"swaps_behind"` (the stored swaps are not whole) or `"backfill_running"` (the agent's own backfill of the token's older swaps is still running, so where the history starts, and so the token's age, is not known yet);
     - `"unknown"`: the computation failed, took over 20 s, or had more than 300,000 stored swaps to read. `reason` is `"error"`, `"timeout"` or `"too_many_swaps"`.
     The episode's clocks run whatever the outcome.
   - `verdict`: `"none"` with no episode. Otherwise the episode's state that minute: `"candidate"`, `"wait"`, `"severe"`, `"eligible"`, `"rejected"` or `"expired"`. `"eligible"` means both scores reached `mark` and nothing blocked it. Nothing is bought.
@@ -1077,7 +1077,7 @@ Module A's evaluations (`A_SCORES`; README, "Module A scores"), newest first and
 
 - `at`: when the agent computed it. `minute`: the end of the chain minute it scored (`t`). `mode`: the agent's mode then, `"paper"` or `"live"`.
 - `scoreVersion`: the version of the score tables (`"a1.0"`). The bands are constants in code, not settings: changing one makes a new version.
-- `outcome`, `reason`, `verdict`, `young` and `mark`: as in [`GET /api/status`](#get-apistatus) → `moduleA`. `ageH`: the hours since the coverage start, which is the oldest stored swap or, while the agent's own backfill is still running, its first read. A `"no_score"` or `"unknown"` minute has `null` scores, cost and sizes.
+- `outcome`, `reason`, `verdict`, `young` and `mark`: as in [`GET /api/status`](#get-apistatus) → `moduleA`. `ageH`: the hours since the coverage start, the oldest stored swap. While the agent's own backfill of the token's older swaps is still running, the start is a stand-in: the read of the first minute the agent evaluated, kept across restarts. No minute is scored on it: each is `"no_score"` with `"backfill_running"`. Once the backfill is done, the start is read again from the stored swaps, and scoring resumes. A `"no_score"` or `"unknown"` minute has `null` scores, cost and sizes.
 - `trigger`: the trigger check (V2.0 9.2). It is `null` when an episode was already open. It has:
   - `high` at `highAt`: the 24-hour high;
   - `close`: the last close;

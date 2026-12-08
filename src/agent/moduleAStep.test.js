@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { createModuleAStep, flagsOf } = require('./moduleAStep');
 const { getState, patchState } = require('../db/state');
 const { insertSwaps } = require('../db/swaps');
+const { setOwnBackfill } = require('../db/corpus');
 const { startMongo, clearDatabase } = require('../../test/helpers/mongo');
 const { liveConfig, quietLog } = require('../../test/helpers/liveWorld');
 const { spyDb, dbWithMethods, dbOverriding } = require('../../test/helpers/dbProxy');
@@ -294,6 +295,68 @@ test('a head up to 30 s behind the clock is fresh: the minute is still the block
   await at(T0 + 25, { head: T0 - 5 }); // the wall clock's minute would be M0
   await at(T0 + 85, { head: T0 + 55 }); // and here M0 + 1
   assert.deepEqual((await rows()).map((r) => [r.minute, r.outcome, r.reason]), [[M0 - 1, 'scored', null], [M0, 'scored', null]]);
+});
+
+// Final review F3: the coverage start while the own token's backfill runs (src/learn/corpus.js
+// backfillOwn) is a stand-in, marked provisional. No minute is scored on it (V2.0 9.3 fails closed:
+// the token's age and its older history are not known), and it is read again from the stored swaps
+// once the backfill is done. The backfill's swap is older than any the agent stored.
+const TOKEN = '0x7e57000000000000000000000000000000007e57';
+const POOL = Object.freeze({ token: TOKEN });
+const RUNNING = Object.freeze({ token: TOKEN, from: 1, until: 100, cursor: 50 });
+const OLDEST = T0 - 3 * 86400;
+
+test('a coverage start set while the own backfill runs is a provisional stand-in: no minute is scored on it and no stored swap is read; once the backfill is done the start is read again (final review F3; V2.0 9.3)', async () => {
+  await insertSwaps(db, [swapAt(T0 - 3590, 0.001)]);
+  await setOwnBackfill(db, RUNNING);
+  const spy = spyDb(db);
+  const { at } = await stepper({ dbh: spy.db, poolInfo: POOL });
+  await at(T0);
+  await at(T0 + 60);
+  assert.deepEqual((await rows()).map((r) => [r.minute, r.outcome, r.reason, r.health, r.timeframe]), [
+    [M0, 'no_score', 'backfill_running', null, null], [M0 + 1, 'no_score', 'backfill_running', null, null],
+  ]);
+  assert.deepEqual([(await stored()).coveredFrom, (await stored()).coverageProvisional, spy.readsOf('swaps').length], [T0 + 1, true, 0]);
+  await insertSwaps(db, [swapAt(OLDEST, 0.001)]);
+  await setOwnBackfill(db, { cursor: 100 });
+  await at(T0 + 120);
+  const last = (await rows()).at(-1);
+  assert.deepEqual([last.minute, last.outcome, last.ageSec], [M0 + 2, 'scored', T0 + 120 - OLDEST], 'the age runs from the backfill\'s oldest swap');
+  assert.equal(last.trigger.high, 0.001);
+  assert.deepEqual([(await stored()).coveredFrom, (await stored()).coverageProvisional], [OLDEST, false]);
+});
+
+test('a provisional start restored after a restart stays unscored while the backfill runs, and is read again once it is done (final review F3)', async () => {
+  await insertSwaps(db, [swapAt(OLDEST, 0.001), swapAt(T0 - 3590, 0.001)]);
+  await setOwnBackfill(db, RUNNING);
+  const { config, at } = await stepper({ poolInfo: POOL });
+  await getState(db, config);
+  await patchState(db, { moduleA: { lastMinute: M0 - 1, coveredFrom: T0 - 600, coverageProvisional: true, episodeCount: 0, episode: null, lastEnded: null } });
+  await at(T0);
+  assert.deepEqual([(await rows()).map((r) => r.reason), (await stored()).coveredFrom, (await stored()).coverageProvisional], [['backfill_running'], T0 - 600, true]);
+  await setOwnBackfill(db, { cursor: 100 });
+  await at(T0 + 60);
+  assert.deepEqual((await rows()).map((r) => [r.minute, r.outcome]), [[M0, 'no_score'], [M0 + 1, 'scored']]);
+  assert.deepEqual([(await stored()).coveredFrom, (await stored()).coverageProvisional], [OLDEST, false]);
+});
+
+test('a state.moduleA from before the provisional mark restores safely: its start counts as provisional until the backfill is known done (final review F3)', async () => {
+  const OLD = Object.freeze({ lastMinute: M0 - 1, coveredFrom: T0 - 600, episodeCount: 0, episode: null, lastEnded: null });
+  const restored = async (backfill) => {
+    await clearDatabase(db);
+    await insertSwaps(db, [swapAt(OLDEST, 0.001), swapAt(T0 - 3590, 0.001)]);
+    if (backfill) await setOwnBackfill(db, backfill);
+    const { config, at } = await stepper({ poolInfo: POOL });
+    await getState(db, config);
+    await patchState(db, { moduleA: OLD });
+    await at(T0);
+    const [r] = await rows();
+    return [r.outcome, r.reason, (await stored()).coveredFrom, (await stored()).coverageProvisional];
+  };
+  assert.deepEqual(await restored(RUNNING), ['no_score', 'backfill_running', T0 - 600, true], 'the backfill runs: kept, and not scored');
+  assert.deepEqual(await restored({ ...RUNNING, cursor: 100 }), ['scored', null, OLDEST, false], 'the backfill is done: read again');
+  assert.deepEqual(await restored(null), ['scored', null, OLDEST, false], 'no backfill');
+  assert.deepEqual(await restored({ ...RUNNING, token: '0x00000000000000000000000000000000000000f1' }), ['scored', null, OLDEST, false], 'another token\'s backfill');
 });
 
 test('with the lease lost it writes nothing; once closed it starts nothing', async () => {

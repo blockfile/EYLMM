@@ -67,6 +67,7 @@ function createModuleAStep({
   let lastMinute = null;
   let lastReadMs = null; // now() at the last tick that had a fresh read
   let coveredFrom = null;
+  let provisional = false; // coveredFrom is a stand-in, set while the own backfill runs
   let job = null;
   let cache = null; // { swaps, prevPrice, fromSec, key: { blockNumber, logIndex }, toSec }
   const writable = () => !closed && canWrite();
@@ -83,12 +84,21 @@ function createModuleAStep({
 
   // Where the stored swaps are whole from: the oldest stored swap, when the own token's backfill is
   // done or there is none for it (src/learn/corpus.js backfillOwn); else this read's next second.
-  async function coverageStart(read, poolInfo) {
+  // While the backfill runs, that start is a stand-in: it is kept, marked provisional, and read
+  // again once the backfill is done (final review F3). No minute is scored on a provisional start
+  // (compute), so the swap cache is only ever built on a final one.
+  async function settleCoverage(read, poolInfo) {
     const b = await ownBackfill(db);
     const mine = b && poolInfo && typeof b.token === 'string' && b.token === String(poolInfo.token || '').toLowerCase();
     const done = !mine || (known(Number(b.cursor)) && known(Number(b.until)) && Number(b.cursor) >= Number(b.until));
-    const first = done ? await firstSwapTime(db) : null;
-    return known(first) ? first : read.blockTime + 1;
+    if (!done) {
+      if (coveredFrom === null) coveredFrom = read.blockTime + 1;
+      provisional = true;
+      return;
+    }
+    const first = await firstSwapTime(db);
+    coveredFrom = known(first) ? first : read.blockTime + 1;
+    provisional = false;
   }
 
   const after = (x, k) => x.blockNumber > k.blockNumber || (x.blockNumber === k.blockNumber && x.logIndex > k.logIndex);
@@ -130,7 +140,10 @@ function createModuleAStep({
     const tapeComplete = Boolean(m && m.tape && m.tape.complete === true);
     const early = gateOf({ nowMs: clock(), readAt, read, tapeComplete });
     if (early) return unscored({ M, nowMs: clock(), mode, outcome: 'no_score', reason: early, stored, coveredFrom, settings: s }); // no swap is read
-    if (coveredFrom === null) coveredFrom = await coverageStart(read, input.poolInfo);
+    if (coveredFrom === null || provisional) await settleCoverage(read, input.poolInfo);
+    // A stand-in start can lift a score (a young token's re-normalised Timeframe, a high the 24 h
+    // window has not covered yet): no score until the backfill is done (V2.0 9.3, fails closed).
+    if (provisional) return unscored({ M, nowMs: clock(), mode, outcome: 'no_score', reason: 'backfill_running', stored, coveredFrom, settings: s }); // no swap is read
     const { swaps, prevPrice } = await swapsFor(read, m.tape, M);
     const nowMs = clock();
     const gate = gateOf({ nowMs, readAt, read, tapeComplete });
@@ -159,7 +172,7 @@ function createModuleAStep({
     if (!writable()) return;
     await patchState(db, {
       moduleA: {
-        lastMinute: row.minute, coveredFrom, episodeCount: stored.episodeCount, episode: stored.episode, lastEnded: stored.lastEnded,
+        lastMinute: row.minute, coveredFrom, coverageProvisional: provisional, episodeCount: stored.episodeCount, episode: stored.episode, lastEnded: stored.lastEnded,
         last: {
           id: saved.id, t: row.t, outcome: row.outcome, reason: row.reason, verdict: row.verdict, health: row.health ? row.health.total : null,
           timeframe: row.timeframe ? row.timeframe.total : null, mark: row.mark, young: row.young,
@@ -210,7 +223,10 @@ function createModuleAStep({
         const was = state && state.moduleA && typeof state.moduleA === 'object' ? state.moduleA : {};
         stored = restore(was);
         if (Number.isInteger(was.lastMinute)) lastMinute = was.lastMinute;
-        if (known(was.coveredFrom)) coveredFrom = was.coveredFrom;
+        if (known(was.coveredFrom)) {
+          coveredFrom = was.coveredFrom;
+          provisional = was.coverageProvisional !== false; // stored before the mark: provisional until the backfill is known done
+        }
       }
       const hasRead = Boolean(m && m.read && known(m.read.blockTime));
       const fresh = hasRead && at - m.read.blockTime * 1000 <= STALE_MS; // a stuck head is no fresh read (V2.0 7.5)

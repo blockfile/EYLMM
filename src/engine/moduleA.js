@@ -194,7 +194,7 @@ const CLOSE_MINUTES = 10080 + 61; // 7 days, and S1's close at t - 7 d up to 59 
 const MAX_SWAPS = 300_000; // about 30 swaps a minute for 7 days; the closes pass took 33 to 47 ms at this size
 const PASSES = Object.freeze(['closes', 'p_out', 'baseline', 'flows', 'since_high']);
 const OUTCOMES = Object.freeze(['scored', 'no_score', 'unknown']);
-const REASONS = Object.freeze(['stale_read', 'swaps_behind', 'timeout', 'error', 'too_many_swaps']);
+const REASONS = Object.freeze(['stale_read', 'swaps_behind', 'backfill_running', 'timeout', 'error', 'too_many_swaps']);
 const NO_FLAGS = Object.freeze({ paused: false, antiSnipe: false, manipulated: false }); // unread with the gates failing
 
 // The freshness and ingest gates (V2.0 7.5, 9.3): a reason, or null when they pass.

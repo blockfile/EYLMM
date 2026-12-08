@@ -270,7 +270,8 @@ Off by default, and watch-only. With `A_SCORES=true` the agent scores each close
   - The stored swaps of the last 7 days, rebuilt into 1-minute closes.
   - Organic flow is Module B's: every swap except those of the trading wallet, `EXCLUDED_WALLETS`, `OWNER_ADDRESS` and the fee wallet.
   - The prices the Timeframe Score reads leave out the lift from the trading wallet's buys.
-  - The history starts at the oldest stored swap. While the agent's own backfill is still running, it starts at the agent's first read. A Health window that reaches back before that is short: its metric scores 0, with the reason `short`. A Timeframe segment is scored on the minutes it has, and marked short.
+  - The history starts at the oldest stored swap. A Health window that reaches back before that is short: its metric scores 0, with the reason `short`. A Timeframe segment is scored on the minutes it has, and marked short.
+  - While the agent's own backfill of the token's older swaps is still running, where the history starts, and so the token's age, is not known. The agent's first read stands in, kept across restarts, and no minute is scored on it: each is recorded as `no_score` (`backfill_running`), and an episode's clocks keep running. Once the backfill is done, the start is read again from the stored swaps, and scoring resumes.
 - **The trigger** (V2.0 9.2). A candidate opens when all of these hold:
   - the last close is `A_TRIGGER_MIN_PCT` (30%) or more under the 24-hour high;
   - the token is at least `A_MIN_AGE_H` (24) hours old;

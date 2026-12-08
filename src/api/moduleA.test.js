@@ -198,7 +198,7 @@ test('docs/API.md documents Module A: the status field and example, the route wi
   assert.match(doc, /\| `module_a` \|/, 'the stream table lists module_a');
   assert.match(doc, /\| [^|\n]*`\/api\/module-a\/evaluations`[^|\n]* \| the item's `id`/, 'the cursor table');
   assert.equal(doc.split('\n- `moduleA`: ').length - 1, 1, 'the status field is described');
-  for (const s of ['A_SCORES', 'watch-only', '"too_young"', '"floor_miss"', '"s6_failed"', '"swaps_behind"', '"timeout"', '"too_many_swaps"', '"cap"', '`unchecked`']) {
+  for (const s of ['A_SCORES', 'watch-only', '"too_young"', '"floor_miss"', '"s6_failed"', '"swaps_behind"', '"backfill_running"', '"timeout"', '"too_many_swaps"', '"cap"', '`unchecked`']) {
     assert.ok(doc.includes(s), `docs/API.md says ${s}`);
   }
 });
