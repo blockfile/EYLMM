@@ -152,7 +152,7 @@ const SEGMENTS = Object.freeze([
 // unknown RTC counts none. Young (V2.0 9.7): S1 is dropped and the total is (S2 + ... + S6) × 100 ÷
 // 90; a segment with no covered minute scores 0 ('short'), and a partly covered one is scored and
 // marked short. Otherwise a segment with no covered minute, or a covered close that is unknown,
-// scores 0 ('missing'). With no covered S1 close, a young S2 reads L1 as the first known close, a
+// scores 0 ('missing'). With no known covered S1 close, a young S2 reads L1 as the first known close, a
 // stand-in for V2.0 9.4's opening price, and is marked short.
 const YOUNG_WEIGHT = SEGMENTS.filter((seg) => seg.key !== 's1').reduce((a, seg) => a + seg.weight, 0); // 90
 function timeframeScore({ pOut, firstMinute, M, hMinute, coverMinute, rtc, k, young }) {
@@ -161,9 +161,10 @@ function timeframeScore({ pOut, firstMinute, M, hMinute, coverMinute, rtc, k, yo
   const at = (j) => (covered(j) && known(pOut[j - firstMinute]) ? pOut[j - firstMinute] : null);
   const isHour = (j) => (j + 1) % 60 === 0;
   const hourAtOrBefore = (j) => j - ((j + 1) % 60);
-  const lowOver = (from, to) => {
+  const lowOver = (from, to, hourly = false) => {
     let low = null;
     for (let j = from; j <= to; j += 1) {
+      if (hourly && !isHour(j)) continue;
       const v = at(j);
       if (v !== null && (low === null || v < low)) low = v;
     }
@@ -210,8 +211,9 @@ function timeframeScore({ pOut, firstMinute, M, hMinute, coverMinute, rtc, k, yo
       rec.value = c24 / c7d - 1;
       rec.points = rec.value >= -0.2 - EPS ? 10 : rec.value >= -0.4 - EPS ? 5 : 0;
     } else if (seg.key === 's2') {
-      const standIn = segments.s1.low === null && young;
-      const l1 = segments.s1.low !== null ? segments.s1.low : standIn ? firstKnown() : null;
+      const s1Known = lowOver(M - SEGMENTS[0].from + 1, M - SEGMENTS[0].to, true);
+      const standIn = s1Known === null && young;
+      const l1 = s1Known !== null ? s1Known : standIn ? firstKnown() : null;
       if (l1 === null) { missing(); continue; }
       if (standIn) rec.short = true;
       rec.ref = l1;
@@ -221,11 +223,12 @@ function timeframeScore({ pOut, firstMinute, M, hMinute, coverMinute, rtc, k, yo
       if (hMinute === null || hMinute === undefined) { missing(); continue; }
       if (hi < hMinute) { // ends before the high: no data after it (V2.0 9.4)
         rec.points = seg.weight;
-        rec.held = true;
+        if (seg.key === 's5' || seg.key === 's6') rec.held = true;
         rec.value = rec.low;
         continue;
       }
       const contains = lo <= hMinute && hMinute <= hi;
+      if (contains) rec.low = lowOver(hMinute, hi); // its fall is the dump itself: never the minutes before the high (V2.0 9.4)
       const e = contains ? null : lowOver(hMinute, lo - 1);
       if (!contains && e === null) { missing(); continue; }
       const newLow = contains || !geq(rec.low, e);

@@ -108,9 +108,10 @@ test('young tokens (V2.0 9.7): S1 dropped, S2 to S6 × 100 ÷ 90: 77.8 and 88.9,
   assert.deepEqual([a.total.toFixed(1), a.segments.s1.dropped, a.segments.s1.reason, a.young], ['77.8', true, 'short', true]);
   assert.equal(a.total, (70 * 100) / 90, 'the unrounded value, as V2.0 9.7 compares it');
   assert.equal(score(...ROWS.high6to24hHeld, young).total.toFixed(1), '88.9');
-  // S1's covered hourly closes are unknown before minute M - 1500: no L1 from S1, so L1 is the first
-  // known close, a stand-in (V2.0 9.4 gives the opening price), and S2 is marked short.
-  const standIn = score(series(100, [[2000, 1500, null]]), 600, { young: true, coverMinute: M - 2000 });
+  // Every covered S1 hourly close (ago 2000 down to 1440) is unknown: S1 has no known close at all
+  // (spec point 8), so L1 is the first known close, a stand-in (V2.0 9.4 gives the opening price),
+  // and S2 is marked short.
+  const standIn = score(series(100, [[2000, 1440, null]]), 600, { young: true, coverMinute: M - 2000 });
   assert.deepEqual([standIn.segments.s1.low, standIn.segments.s2.points, standIn.segments.s2.ref, standIn.segments.s2.short], [null, 20, 100, true]);
 });
 
@@ -127,4 +128,46 @@ test('from A_FULL_AGE_DAYS on, a missing S1 scores 0 and nothing is re-normalize
   const r = score(...ROWS.high6to24hHeld, { coverMinute: M - 2880 });
   assert.deepEqual([r.segments.s1.points, r.segments.s1.reason, r.segments.s1.short, r.segments.s1.dropped], [0, 'missing', true, false]);
   assert.equal(r.total, 80);
+});
+
+test('a segment holding t_H measures its low from t_H on: pre-high minutes never make a bounce (V2.0 9.4, spec points 6 and 7)', () => {
+  const pump = series(100, [[359, 121, 80], one(120, 120), one(60, 90), [59, 0, 92]]);
+  const r = score(pump, 120);
+  assert.deepEqual(points(r), [0, 15, 15, 10], 'the pre-high base at 80 is not the low of S3: the post-high low 90 is the last close of S3, no bounce');
+  assert.equal(r.total, 70);
+  assert.deepEqual([r.segments.s3.low, r.segments.s3.value], [90, 90]);
+  const atEnd = score(series(100, [[359, 61, 80], one(60, 120), [59, 0, 110]]), 60);
+  assert.equal(atEnd.segments.s3.points, 0, 'a high in the last minute of S3 gives no bounce');
+  assert.deepEqual([atEnd.segments.s3.low, atEnd.segments.s3.value, atEnd.segments.s3.reason], [120, 120, 'band']);
+});
+
+test('held is a boolean only on s5 and s6, null on every other segment', () => {
+  const r = score(...ROWS.highUnder5);
+  assert.deepEqual(['s1', 's2', 's3', 's4'].map((x) => r.segments[x].held), [null, null, null, null]);
+  assert.deepEqual([r.segments.s5.held, r.segments.s6.held], [true, false], 'S5 ends before the high, so it is held; S6 holds the high');
+});
+
+test('S1 bands: -30% is 5 points, -50% is 0', () => {
+  assert.equal(score(series(100, [one(1450, 70)]), 600).segments.s1.points, 5);
+  assert.equal(score(series(100, [one(1450, 50)]), 600).segments.s1.points, 0);
+});
+
+test('S2 10-point band: L2 within 10% below L1', () => {
+  const r = score(series(100, [one(370, 95)]), 600);
+  assert.deepEqual([r.segments.s2.points, r.segments.s2.value, r.segments.s2.ref], [10, 95, 100]);
+});
+
+test('with no high, S3 to S6 are missing and S5 and S6 are not held', () => {
+  const r = timeframeScore({ pOut: series(100), firstMinute: FIRST, M, hMinute: null, coverMinute: FIRST, rtc: 0.07, k: 1, young: false });
+  assert.deepEqual(['s3', 's4', 's5', 's6'].map((x) => [r.segments[x].points, r.segments[x].reason]), Array(4).fill([0, 'missing']));
+  assert.deepEqual([r.s5Held, r.s6Held, r.segments.s5.held, r.segments.s6.held, r.segments.s3.held], [false, false, false, false, null]);
+  assert.equal(r.total, 30);
+});
+
+test('S1 with one known and one unknown covered close: S2 reads L1 from the known one (spec point 8)', () => {
+  const pOut = series(100, [one(2050, 80), one(1450, null)]);
+  for (const more of [{}, { young: true, coverMinute: FIRST }]) {
+    const r = score(pOut, 600, more);
+    assert.deepEqual([r.segments.s1.low, r.segments.s2.ref, r.segments.s2.points, r.segments.s2.short], [null, 80, 20, false], JSON.stringify(more));
+  }
 });
