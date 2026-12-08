@@ -1,0 +1,127 @@
+{
+  "name": "support-default",
+  "description": "Test data for a manipulation detector, on the local fork only (supportSim.js). Outside traders pump the price to about 3x the opening; the rolling 24 h high counts every swap, the bot's own too. The bot starts stopped. Ten quiet minutes after the pump it activates (A1, 'quiet') and runs a round trip; a dust buy stops nothing, and a small outside sell stops it. Ten quiet minutes later it activates again (A2, 'quiet'), and an outside buy lands during that round trip's hold: the bot stops, and the held round trip still sells at its hold end. Once the pump has left the 30-minute volume window, the outside volume is under 0.5 HYPE and the last outside swap is 5 minutes old: the bot activates on low volume (A3). A dump lands while A3's round trip holds: it stops the bot and opens E1, so that sell waits for E1's end (deferredBy). During each episode the bot activates again on a quiet pool but starts no round trip until the episode ends; the follower, the second recovery and the last buy stop it. E1 is followed by an outside buyer after three ladder buys ('followed'). After a recovery, ordinary two-sided trading by trader5 and trader6 (an outside buy-and-sell look-alike among it) gives false-alarm data. E2 gets only dust and a sell during its ladder ('max_buys', right after its tenth buy). With the episode budget lowered to 0.5 HYPE and every buy still 0.1 HYPE, E3 ends 'budget' right after its fifth buy. Recoveries in between lift the price back above the trigger level, so each dump opens a new episode. Times are chain time: the sim moves the fork's clock forward. A trade's wallet may be a list for a toDrawdownPct trade (each sells in turn as its tokens allow). Roles: pump, dump, follower, recovery, noise.",
+  "expect": {
+    "labels": ["organic", "quiet_round_trip", "dump_support_ladder"],
+    "endReasons": ["followed", "max_buys", "budget"],
+    "activateReasons": ["quiet", "low_volume"],
+    "stopSides": ["sell", "buy"],
+    "stopWhileHolding": true
+  },
+  "phases": [
+    { "name": "window-end", "note": "the anti-snipe fee falls to the pool fee; the bot never trades before", "waitFor": "window-end" },
+    {
+      "name": "pump",
+      "note": "outside buyers take the price to about 3x the opening",
+      "gapSec": 20,
+      "trades": [
+        { "wallet": "trader1", "side": "buy", "hype": 16, "role": "pump" },
+        { "wallet": "trader2", "side": "buy", "hype": 8, "role": "pump" },
+        { "wallet": "trader3", "side": "buy", "hype": 8, "role": "pump" }
+      ]
+    },
+    { "name": "quiet-1", "note": "no outside swap for 13 minutes: the bot activates on a quiet pool at about +10 minutes (A1) and runs a round trip", "quietMin": 13 },
+    {
+      "name": "stop-on-sell",
+      "note": "a dust buy, which is no outside swap and stops nothing, then a small outside sell, which stops A1",
+      "gapSec": 30,
+      "trades": [
+        { "wallet": "trader5", "side": "buy", "hype": 0.005, "role": "noise" },
+        { "wallet": "trader3", "side": "sell", "pct": 2, "role": "noise" }
+      ]
+    },
+    { "name": "quiet-1b", "note": "ten quiet minutes after the sell: A2 activates on a quiet pool and starts a round trip", "quietMin": 10.5 },
+    { "name": "hold-1", "note": "until A2's round trip holds its tokens", "waitFor": "round-trip-holding" },
+    {
+      "name": "stop-on-buy",
+      "note": "an outside buy during the hold stops A2; the held round trip still sells at its hold end",
+      "gapSec": 10,
+      "trades": [{ "wallet": "trader5", "side": "buy", "hype": 0.1, "role": "noise" }]
+    },
+    { "name": "low-volume", "note": "about 5.3 minutes on, the pump leaves the 30-minute window: the outside volume is under 0.5 HYPE and the last outside swap 5 minutes old, so A3 activates on low volume before the pool is 10 minutes quiet", "quietMin": 6 },
+    { "name": "hold", "note": "until A3's round trip holds its tokens, so the dump lands during its hold", "waitFor": "round-trip-holding" },
+    {
+      "name": "dump-1",
+      "note": "an outside dump to 40% below the high: it stops A3, and episode E1 opens and buys 0.1 HYPE; the held round trip's sell waits for E1's end",
+      "trades": [{ "wallet": ["trader1", "trader2", "trader3"], "side": "sell", "toDrawdownPct": 40, "role": "dump" }]
+    },
+    { "name": "ladder-1", "note": "nobody follows: ladder buys 2 and 3, five minutes apart; the bot activates underneath (A4) but starts no round trip during E1", "waitFor": "ladder-buys", "count": 3 },
+    {
+      "name": "follower",
+      "note": "an outside buyer follows a minute after the third ladder buy: E1 ends 'followed', A4 stops, and the held round trip sells (deferredBy E1)",
+      "gapSec": 60,
+      "trades": [{ "wallet": "trader4", "side": "buy", "hype": 0.5, "role": "follower" }]
+    },
+    {
+      "name": "recovery-1",
+      "note": "outside buying lifts the price to 25% below the high, above the trigger level: the ladder re-arms",
+      "gapSec": 120,
+      "trades": [{ "wallet": "trader4", "side": "buy", "toDrawdownPct": 25, "role": "recovery" }]
+    },
+    {
+      "name": "noise-1",
+      "note": "ordinary two-sided trading outside any episode, for false alarms",
+      "gapSec": 40,
+      "trades": [
+        { "wallet": "trader5", "side": "buy", "hype": 0.12, "role": "noise" },
+        { "wallet": "trader6", "side": "buy", "hype": 0.15, "role": "noise" },
+        { "wallet": "trader5", "side": "buy", "hype": 0.02, "role": "noise" }
+      ]
+    },
+    {
+      "name": "noise-1b",
+      "note": "trader6 sells all it bought two minutes before (an outside round trip, not the bot's); trader5 sells half",
+      "gapSec": 90,
+      "trades": [
+        { "wallet": "trader6", "side": "sell", "pct": 100, "role": "noise" },
+        { "wallet": "trader5", "side": "sell", "pct": 50, "role": "noise" }
+      ]
+    },
+    {
+      "name": "noise-1c",
+      "note": "more two-sided trading",
+      "gapSec": 25,
+      "trades": [
+        { "wallet": "trader6", "side": "buy", "hype": 0.3, "role": "noise" },
+        { "wallet": "trader5", "side": "buy", "hype": 0.08, "role": "noise" },
+        { "wallet": "trader6", "side": "sell", "pct": 60, "role": "noise" }
+      ]
+    },
+    {
+      "name": "dump-2",
+      "note": "a second dump, to 45% below the high: episode E2",
+      "gapSec": 120,
+      "trades": [{ "wallet": ["trader1", "trader2", "trader3", "trader4"], "side": "sell", "toDrawdownPct": 45, "role": "dump" }]
+    },
+    {
+      "name": "noise-2",
+      "note": "dust and a sell during the ladder: neither is a follower",
+      "gapSec": 90,
+      "trades": [
+        { "wallet": "trader5", "side": "buy", "hype": 0.005, "role": "noise" },
+        { "wallet": "trader3", "side": "sell", "pct": 10, "role": "noise" }
+      ]
+    },
+    { "name": "ladder-2", "note": "nobody follows: ten ladder buys, and E2 ends 'max_buys' right after the tenth; the bot activated during E2 (A5), so a round trip starts at its end", "waitFor": "episode-end" },
+    { "name": "smaller-budget", "note": "from here an episode may spend 0.5 HYPE, still 0.1 HYPE a buy", "set": { "SIM_LADDER_MAX_HYPE": "0.5" } },
+    {
+      "name": "recovery-2",
+      "note": "outside buying lifts the price back to 25% below the high: the ladder re-arms, and A5 stops while its round trip holds",
+      "gapSec": 60,
+      "trades": [{ "wallet": "trader5", "side": "buy", "toDrawdownPct": 25, "role": "recovery" }]
+    },
+    {
+      "name": "dump-3",
+      "note": "a third dump, to 45% below the high: episode E3",
+      "gapSec": 120,
+      "trades": [{ "wallet": ["trader1", "trader2", "trader3", "trader4", "trader5"], "side": "sell", "toDrawdownPct": 45, "role": "dump" }]
+    },
+    { "name": "ladder-3", "note": "five 0.1 HYPE buys; a sixth would pass 0.5 HYPE, so E3 ends 'budget' right after the fifth; the bot activated during E3 (A6), so a round trip starts at its end", "waitFor": "episode-end" },
+    { "name": "quiet-2", "note": "quiet again: A6's round trips until the run ends", "quietMin": 8 },
+    {
+      "name": "tail",
+      "note": "a last outside buy stops the bot",
+      "trades": [{ "wallet": "trader6", "side": "buy", "hype": 0.3, "role": "noise" }]
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "name": "support-window",
+  "description": "The rolling 24 h window on the chain, on the local fork only (supportSim.js --scenario scripts/fork-sim/scenario.support.window.json). Outside traders pump to a high H. A sell takes the price 20% below H: under the 35% trigger, no episode. Then 25 hours pass with no trade, so H leaves the window; the dip's close (0.8 H) is carried into every minute since and is the 24 h high now. A sell to 25% below that 24 h high is 40% below the old H, and opens no episode. A sell to 40% below the 24 h high opens E1, which ends 'followed' after two ladder buys. The bot never activates (SIM_QUIET_MIN and SIM_LOW_VOLUME_GAP_MIN outlast every quiet span), so there are no round trips and the bot's only trades are the ladder's.",
+  "settings": { "SIM_QUIET_MIN": "2000", "SIM_LOW_VOLUME_GAP_MIN": "1999" },
+  "expect": { "labels": ["organic", "dump_support_ladder"], "endReasons": ["followed"], "episodes": 1 },
+  "phases": [
+    { "name": "window-end", "note": "the anti-snipe fee falls to the pool fee", "waitFor": "window-end" },
+    {
+      "name": "pump",
+      "note": "outside buyers take the price to about 3x the opening: the high H",
+      "gapSec": 20,
+      "trades": [
+        { "wallet": "trader1", "side": "buy", "hype": 16, "role": "pump" },
+        { "wallet": "trader2", "side": "buy", "hype": 8, "role": "pump" },
+        { "wallet": "trader3", "side": "buy", "hype": 8, "role": "pump" }
+      ]
+    },
+    {
+      "name": "dip",
+      "note": "an outside sell to 20% below H: under the trigger, no episode",
+      "trades": [{ "wallet": ["trader1", "trader2", "trader3"], "side": "sell", "toDrawdownPct": 20, "role": "dump" }]
+    },
+    { "name": "a-day-later", "note": "25 hours with no trade: H leaves the 24 h window, and the dip's close is carried", "quietMin": 1500 },
+    {
+      "name": "old-high-dump",
+      "note": "to 25% below the 24 h high (0.8 H), which is 40% below the old H: no episode",
+      "trades": [{ "wallet": ["trader1", "trader2", "trader3"], "side": "sell", "toDrawdownPct": 25, "role": "dump" }]
+    },
+    {
+      "name": "in-window-dump",
+      "note": "to 40% below the 24 h high: E1 opens and buys 0.1 HYPE",
+      "gapSec": 120,
+      "trades": [{ "wallet": ["trader1", "trader2", "trader3"], "side": "sell", "toDrawdownPct": 40, "role": "dump" }]
+    },
+    { "name": "ladder", "note": "nobody follows: ladder buy 2, five minutes later", "waitFor": "ladder-buys", "count": 2 },
+    {
+      "name": "follower",
+      "note": "an outside buyer follows: E1 ends 'followed'",
+      "gapSec": 60,
+      "trades": [{ "wallet": "trader4", "side": "buy", "hype": 0.5, "role": "follower" }]
+    }
+  ]
+}
