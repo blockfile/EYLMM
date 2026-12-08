@@ -246,6 +246,9 @@ async function resolvePendingTrades({ ctx, db, poolInfo, onError = null }) {
       let note = null;
       if (!row || row.status === 'refused' || row.status === 'dropped') {
         fields = await revertedFields(ctx, { ...facts, hash: (row && row.hash) || t.txHash, receipt: null });
+        // Its hash is of bytes signed but never broadcast, which no explorer has: the public API serves
+        // a trade marked so with none (rehearsal E, 2026-12-08; src/api/serialize.js tradeView).
+        fields.notSent = true;
         if (!row) note = 'no ledger row for the swap: it never went out';
         else note = expiredUnsent(row) ? 'the swap expired unsent: it never ran and cost nothing' : `the swap was ${row.status}: it never ran and cost nothing`;
       } else if (row.status === 'mined' || row.status === 'reverted') {

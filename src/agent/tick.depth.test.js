@@ -9,7 +9,7 @@ const { ensureBaseline, insertCandidate, setVersionStatus } = require('../strate
 const { createAgent } = require('./tick');
 const { statusView } = require('../api/serialize');
 const { W, liveConfig, quietLog } = require('../../test/helpers/liveWorld');
-const { NOT_SEEDED, trading, OWNER, agentFor, dipAndTick, lock, setupDb } = require('../../test/helpers/agentHarness');
+const { NOT_SEEDED, trading, OWNER, traderA, agentFor, dipAndTick, lock, setupDb } = require('../../test/helpers/agentHarness');
 
 let db;
 setupDb((d) => { db = d; });
@@ -17,7 +17,9 @@ setupDb((d) => { db = d; });
 // Depth sizing (depth sizing spec 5.2, 5.3, 9). The fake pool's price impact is linear: a trade of q
 // quote moves it q / depthQuote, so a pool of depthQuote 1000 takes 7 quote at 70 bps. The paper
 // capital is 1000 at MAX_TRADE_PCT 5: today's probe and largest trade are 50, 500 bps on that pool,
-// past THIN_IMPACT_BPS and MAX_IMPACT_BPS (both 100). One probe per tick here (DEPTH_EVERY_TICKS 1).
+// past THIN_IMPACT_BPS and MAX_IMPACT_BPS (both 100). One probe per tick here (DEPTH_EVERY_TICKS 1),
+// but dipAndTick sets its dip with no swap behind it: the dip tick's read fails the swaps check, so
+// it takes no probe and reads the one before (rehearsal E, 2026-12-08).
 const ON = { SIZE_TO_DEPTH: 'true', DEPTH_EVERY_TICKS: '1' };
 const OFF = { DEPTH_EVERY_TICKS: '1' };
 const SMALL = { depthQuote: 1000 };
@@ -38,7 +40,7 @@ test('off: every probe is today\'s amount and no snapshot carries a probeQuote; 
   const a = await agentFor({ env: OFF, world: SMALL, readRpc: probing(probes) });
   await dipAndTick(a);
   await a.agent.tick();
-  assert.deepEqual(probes, [50, 50, 50, 50]);
+  assert.deepEqual(probes, [50, 50, 50], 'none on the dip tick');
   const snaps = await ownSnapshots();
   assert.ok(snaps.every((s) => !('probeQuote' in s)), 'no probeQuote is stored with the setting off');
   assert.ok(snaps.every((s) => s.rulesState === 'thin'));
@@ -55,7 +57,7 @@ test('on: the first probe is today\'s amount, the next is taken at the fitted am
   await a.agent.tick();
   // 50 moves this pool 500 bps; its 0.25x probe (12.5) 125 bps: past the 70 bps target, so the cap is
   // the straight line through the origin, 12.5 x 70 / 125 = 7.
-  assert.equal(probes.length, 4);
+  assert.equal(probes.length, 3, 'none on the dip tick');
   assert.equal(probes[0], 50);
   for (const p of probes.slice(1)) near(p, 7, 'the fitted probe');
   const snaps = await ownSnapshots();
@@ -79,7 +81,7 @@ test('on: the probe never goes under MIN_TRADE_QUOTE, and a pool where even that
   const a = await agentFor({ env: ON, world: { depthQuote: 50 }, readRpc: probing(probes) });
   await dipAndTick(a);
   await a.agent.tick();
-  assert.deepEqual(probes, [50, 1, 1, 1]);
+  assert.deepEqual(probes, [50, 1, 1], 'none on the dip tick');
   const snaps = await ownSnapshots();
   assert.ok(snaps.every((s) => s.rulesState === 'thin'), '1x at 1 still moves it 200 bps');
   const d = await lastDecision();
@@ -176,6 +178,67 @@ test('on: a probe that throws leaves the stored depth and its probeQuote the las
   assert.equal(snaps[1].depth, null, 'the failed probe stored no depth');
   assert.equal(snaps[1].probeQuote, null, 'and no amount');
   near(snaps[2].probeQuote, 7, 'the next good probe stores its own amount');
+});
+
+// Rehearsal E, 2026-12-08: on the fork, a probe went out on a tick whose pool read had failed the
+// swaps check, and its quotes and its mid came from states about 159 bps apart: the caps it gave
+// were about 3 times and a tenth of normal until the next probe. A probe is taken only from a read
+// that agrees with the stored swaps. Here a probe every 2 ticks (ticks 1, 3, 5).
+test('on: a scheduled probe tick whose read fails the swaps check takes no probe and keeps the last; the next scheduled tick whose read agrees probes', async () => {
+  const probes = [];
+  const a = await agentFor({ env: { ...ON, DEPTH_EVERY_TICKS: '2' }, world: SMALL, readRpc: probing(probes) });
+  await lock(a);
+  a.world.externalSwap({ trader: traderA, side: 'buy', quote: 1 }); // stored at the price the reads show
+  await a.agent.tick(); // tick 1: probes at today's 50
+  await ticks(a, 1); // tick 2: off the schedule
+  // The price moves with no swap behind it: tick 3's read shows a swap the log node did not return.
+  a.world.setMid(0.0009999);
+  await ticks(a, 1);
+  assert.ok(a.log.lines.some((l) => l.level === 'warn' && /^swaps behind the pool read at block \d+: its price is not the one the newest stored swap/.test(l.message)), 'the warning names the tick');
+  assert.deepEqual(probes, [50], 'no probe from a read that fails the swaps check');
+  assert.ok(!a.log.lines.some((l) => /probe/.test(l.message)), 'and no line of its own');
+  let snaps = await ownSnapshots();
+  assert.deepEqual([snaps[2].depth, snaps[2].probeQuote], [null, null], 'its snapshot stores no probe, as a tick off the schedule');
+  assert.equal(snaps[2].rulesState, 'thin', 'the rules still read the last probe: 1x at 50 moves this pool 500 bps');
+  const s = (await getState(db, a.config)).depthSizing;
+  assert.equal(s.probeQuote, 50, 'depth sizing still reads the last probe too');
+  near(s.buyCapQuote, 7, 'its buy cap');
+  near(s.sellCapQuote, 7, 'its sell cap');
+
+  // The swap that moved it is stored: the reads agree again. Tick 4 is off the schedule: no probe.
+  a.world.externalSwap({ trader: traderA, side: 'buy', quote: 1 });
+  await ticks(a, 1);
+  assert.deepEqual(probes, [50], 'the schedule is unchanged: no probe off it');
+  await ticks(a, 1); // tick 5: scheduled, and its read agrees
+  assert.equal(probes.length, 2);
+  near(probes[1], 7, 'sized from the probe it kept');
+  snaps = await ownSnapshots();
+  near(snaps[4].probeQuote, 7, 'stored with its amount');
+  assert.ok(snaps[4].depth, 'and its depth');
+});
+
+// A fresh database has no stored swap to check a read against. A read whose price is still this
+// run's first probes (nothing it disagrees with); one whose price has moved shows the pool's first
+// swaps left out, and takes no probe until the swap that moved it is stored (review of rehearsal E,
+// 2026-12-08). One probe per tick here.
+test('on a fresh database: a read at this run\'s first price probes; one whose price moved with no swap stored takes none until that swap is', async () => {
+  const probes = [];
+  const a = await agentFor({ env: ON, world: SMALL, readRpc: probing(probes) });
+  await lock(a);
+  await a.agent.tick(); // tick 1: no swap stored, this run's first read
+  await ticks(a, 1); // tick 2: the same price
+  assert.equal(probes.length, 2, 'both probe');
+  // The price moves with no swap stored: the log node left out the pool's first swaps.
+  a.world.setMid(0.0009999);
+  await ticks(a, 2); // ticks 3 and 4
+  assert.ok(a.log.lines.some((l) => l.level === 'warn' && /^swaps behind the pool read at block \d+: its price moved, and no swap that moved it is stored yet/.test(l.message)), 'the warning names the tick');
+  assert.equal(probes.length, 2, 'no probe from a read whose price moved with no swap stored');
+  const snaps = await ownSnapshots();
+  assert.deepEqual([snaps[2].depth, snaps[2].probeQuote, snaps[3].depth, snaps[3].probeQuote], [null, null, null, null], 'their snapshots store none');
+  // The swap that moved it is stored: the reads agree, and the next tick probes.
+  a.world.externalSwap({ trader: traderA, side: 'buy', quote: 1 });
+  await ticks(a, 1);
+  assert.equal(probes.length, 3);
 });
 
 test('on, with no usable cap (MAX_IMPACT_BPS 0 leaves no target): the dip waits no_depth, where off it would be refused by price_impact', async () => {
@@ -308,14 +371,18 @@ test('on: the decision document records the cap it applied, the shadow\'s the sa
   assert.ok(waits.length > 0 && waits.every((w) => w.proposal.reason === 'inside_band' && !('depthCapQuote' in w)));
 });
 
-test('on: a pool_too_thin wait records the cap; a no_depth wait has none to record', async () => {
+test('on: a pool_too_thin wait records the cap', async () => {
   const a = await agentFor({ env: ON, world: { depthQuote: 50 } });
   await dipAndTick(a);
   await a.agent.tick();
   const thin = await lastDecision();
   assert.equal(thin.proposal.reason, 'pool_too_thin');
   near(thin.depthCapQuote, 0.35, 'what the probe at 1 says the pool takes at 70 bps');
+});
 
+// Its own test, on a database of its own: an agent after another on the same one would read its
+// fresh fake chain as a node behind the swaps the first stored, and take no probe (rehearsal E).
+test('on: a no_depth wait has none to record', async () => {
   const b = await agentFor({ env: { SIZE_TO_DEPTH: 'true' } });
   await patchState(db, { 'limits.maxImpactBps': 0 });
   await dipAndTick(b);

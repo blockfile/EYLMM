@@ -366,7 +366,7 @@ What you should see:
      - `no_move`: the candles did not fall or rise 0.5%.
      - `no_outside_selling`, `no_outside_buying`: other traders did not net sell or buy. The owner wallet never counts.
      - `flow_too_small`: their net flow was under 0.5 HYPE.
-     - `owner_move`: the owner wallet traded the other way during the candles the bot would answer (it sold into the fall, or bought into the rise). The bot never trades against the owner. It waits until a new run of candles starts without his trade.
+     - `owner_move`: the owner wallet traded the other way during the candles the bot would answer (it sold into the fall, or bought into the rise). The bot never trades against the owner, but waits only while those candles (up to the last 3 of a fall, the last 2 of a rise) include his trade.
      - `swaps_behind`: the stored swaps stop short of the block just read, so an owner trade may be missing. The bot waits a tick. It clears on its own; if it shows for minutes, the read RPC is failing (see the log).
      - `counter_traders_only`, `own_move`, `recovered`, `reversing`, `inventory_full`, `no_tokens`, `above_last_sell`, `below_last_buy`, `traded_this_candle`, `jitter_delay`, `below_min_trade`, `state_<state>`.
    - **Blocks** (outcome `blocked`), with the check and its detail. For example:
@@ -492,7 +492,7 @@ So before the owner uses that wallet by hand (any send or swap, or the fee chang
 
 **Lowering the fee.** Lowering the fee from 3% to the tier's floor (1.3%), and locking it, is the owner's own manual action. He sends it from the owner wallet, with the steps above. ELYMM never sends it: its send allowlist refuses `lowerTotalFee`, `lockFee` and `updateRecipient`.
 
-**A buy or sale by hand.** The bot never trades against the owner wallet. After the owner buys, it makes no sale until the run of candles that holds his buy is over; after he sells, no buy until the same holds for his sale. That is at most about 3 minutes after a buy and 4 after a sale. The decisions show `owner_move`.
+**A buy or sale by hand.** The bot never trades against the owner wallet, but holds back only while the candles it would answer include his trade: the last 2 green candles for a sale, up to 3 red for a buy. So it may sell within about 3 minutes of his buy while the rise goes on, sized by others' buying alone; after his sale, it may buy within about 4 minutes. The decisions show `owner_move`.
 
 **A send that will not settle.** If the log repeats `send … is still unsettled: … No live trade or burn goes until it settles`, an earlier send from that wallet never reached the chain, and nothing trades or burns until it settles. The line names the wallet and the nonce. Two ways out, each only on the owner's OK:
 - start the agent again with that wallet's key loaded and its switch on (for the owner wallet: `LIVE_FUNDING_ALLOWED=true` in `.env` and fee claims on); the agent then sends it again;

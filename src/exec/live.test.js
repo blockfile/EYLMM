@@ -12,6 +12,7 @@ const { createSendsRepo } = require('../db/sends');
 const { tradeStats } = require('../db/trades');
 const { opposite_side_gap: oppositeSideGap } = require('../risk/checks');
 const { liveSwap, resolvePendingTrades, settleStuckTrade, BarredError, STUCK_AFTER } = require('./live');
+const { tradeView } = require('../api/serialize');
 const { startMongo } = require('../../test/helpers/mongo');
 const { fakeClock } = require('../../test/helpers/clock');
 const { riskCtx } = require('../../test/helpers/riskCtx');
@@ -485,6 +486,86 @@ test('a reverted row whose receipt reads null is booked reverted, gas 0, on its 
     assert.equal((await db.collection('trades').findOne({ id: 9062 })).status, 'reverted');
   } finally {
     await db.collection('trades').deleteMany({ id: 9062 });
+  }
+});
+
+// Rehearsal E, 2026-12-08: the website links each trade's txHash to the explorer. A live trade whose
+// swap never went out kept the hash of bytes signed but never broadcast (trade 8, a sell killed
+// between its approval and its swap, was served "reverted" with a hash no explorer has). It is
+// booked notSent, and the public API serves it with no hash (tradeView: GET /api/trades and the
+// trade event). Nothing else it books changes.
+test('a live trade whose swap never went out (no ledger row, refused, dropped, expired unsent) is booked notSent, and the API serves it with no hash', async () => {
+  const { world, poolInfo, ctx } = setup();
+  const cases = [
+    { id: 9101, row: null, note: 'no ledger row for the swap: it never went out' },
+    { id: 9102, row: { status: 'refused' }, note: 'the swap was refused: it never ran and cost nothing' },
+    { id: 9103, row: { status: 'dropped' }, note: 'the swap was dropped: it never ran and cost nothing' },
+    { id: 9104, row: { status: 'dropped', note: 'expired unsent: past its signed deadline' }, note: 'the swap expired unsent: it never ran and cost nothing' },
+  ];
+  try {
+    for (const c of cases) {
+      c.decisionId = (nextDecision += 1);
+      c.hash = `0x${c.id.toString(16).padStart(64, '0')}`;
+      if (c.row) await ctx.repo.recordSend({ ...swapKey(c.decisionId), ...c.row, hash: c.hash, nonce: 4, dryRun: false, from: trading.address });
+      await db.collection('trades').insertOne({ id: c.id, mode: 'live', decisionId: c.decisionId, side: 'sell', status: 'pending', amountInRaw: '5', expectedOutRaw: '4', minOutRaw: '3', impactBps: 1, txHash: c.hash, at: new Date() });
+    }
+    const done = await resolvePendingTrades({ ctx, db, poolInfo });
+    for (const c of cases) {
+      const d = done.find((x) => x.trade.id === c.id);
+      assert.deepEqual([d.outcome, d.note, d.trade.status, d.trade.amountOutRaw, d.trade.gasWei, d.trade.notSent], ['live_reverted', c.note, 'reverted', '0', '0', true], `trade ${c.id}`);
+      const stored = await db.collection('trades').findOne({ id: c.id });
+      assert.deepEqual([stored.notSent, stored.bookNote, stored.txHash], [true, c.note, c.hash], 'the record keeps its hash; only the public view leaves it out');
+      const v = tradeView(stored, poolInfo);
+      assert.deepEqual([v.status, v.txHash, v.notSent], ['reverted', null, true], `trade ${c.id} as the API serves it`);
+    }
+    assert.equal(world.sent.length, 0);
+  } finally {
+    await db.collection('trades').deleteMany({ id: { $in: cases.map((c) => c.id) } });
+  }
+});
+
+test('a swap that ran is never booked notSent: filled, mined and reverted, and reverted with no receipt in 10 reads each keep their hash where the API serves it', async () => {
+  const served = (t, poolInfo) => { const v = tradeView(t, poolInfo); return [v.txHash, v.notSent]; };
+  const ids = [9111, 9112, 9113];
+  try {
+    // Filled: held, then landed and settled.
+    let { world, config, poolInfo, ctx } = setup();
+    world.setHype(trading.address, 10n * E18);
+    world.state.next = { hold: true };
+    let decisionId = (nextDecision += 1);
+    const held = await liveSwap({ ctx, db, poolInfo, proposal: proposal(world, 'buy', E18), decisionId, config });
+    await db.collection('trades').insertOne({ ...held, id: 9111 });
+    world.land(held.txHash);
+    await settleSend(ctx, await ctx.repo.findSend(swapKey(decisionId)));
+    let done = (await resolvePendingTrades({ ctx, db, poolInfo })).find((d) => d.trade.id === 9111);
+    assert.deepEqual([done.trade.status, 'notSent' in done.trade], ['filled', false]);
+    assert.deepEqual(served(await db.collection('trades').findOne({ id: 9111 }), poolInfo), [held.txHash, false]);
+
+    // Mined and reverted, its receipt read a tick later.
+    ({ world, config, poolInfo, ctx } = setup());
+    world.setHype(trading.address, 10n * E18);
+    world.state.next = { revert: true };
+    decisionId = (nextDecision += 1);
+    const blind = afterTheSend(ctx, (m) => (m === 'eth_getTransactionReceipt' ? null : undefined));
+    const reverted = await liveSwap({ ctx, db, poolInfo, proposal: proposal(world, 'buy', E18), decisionId, config });
+    await db.collection('trades').insertOne({ ...reverted, id: 9112 });
+    blind.on = false;
+    done = (await resolvePendingTrades({ ctx, db, poolInfo })).find((d) => d.trade.id === 9112);
+    assert.deepEqual([done.trade.status, 'notSent' in done.trade], ['reverted', false]);
+    assert.deepEqual(served(await db.collection('trades').findOne({ id: 9112 }), poolInfo), [world.sent[0].hash, false]);
+
+    // Reverted by its ledger row, with no receipt in 10 reads: it ran.
+    ({ poolInfo, ctx } = setup());
+    decisionId = (nextDecision += 1);
+    const hash = '0x' + 'ae'.repeat(32);
+    await ctx.repo.recordSend({ ...swapKey(decisionId), status: 'reverted', hash, nonce: 8, dryRun: false, from: trading.address });
+    await db.collection('trades').insertOne({ id: 9113, mode: 'live', decisionId, side: 'sell', status: 'pending', amountInRaw: '5', expectedOutRaw: '4', minOutRaw: '3', impactBps: 1, txHash: hash, resolveAttempts: STUCK_AFTER - 1, at: new Date() });
+    done = (await resolvePendingTrades({ ctx, db, poolInfo })).find((d) => d.trade.id === 9113);
+    assert.match(done.note, /no receipt in 10 reads/);
+    assert.equal('notSent' in done.trade, false);
+    assert.deepEqual(served(await db.collection('trades').findOne({ id: 9113 }), poolInfo), [hash, false]);
+  } finally {
+    await db.collection('trades').deleteMany({ id: { $in: ids } });
   }
 });
 

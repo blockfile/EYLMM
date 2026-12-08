@@ -636,8 +636,11 @@ test('M2: a swap mined in a block whose receipt never reads is handed to the stu
 // between. The next tick's step 2 gives such a decision the pending trade liveSwap would have
 // returned, and books it from the swap's receipt, before any new trade.
 test('a live fill whose trade write failed is adopted by the next tick: booked once, its decision finished, and a sell then waits for an outside trade after it', async () => {
+  // The rise below comes with no swap (nobody else trades), so every read after it fails the swaps
+  // check and takes no depth probe (rehearsal E, 2026-12-08). A probe every 60 ticks keeps the first
+  // one fresh for 15 min (3 x 60 ticks of 5 s), past this test's 11.
   const a = await agentFor({
-    env: { LIVE_SWAPS_ALLOWED: 'true' }, switches: { swaps: true, funding: false },
+    env: { LIVE_SWAPS_ALLOWED: 'true', DEPTH_EVERY_TICKS: '60' }, switches: { swaps: true, funding: false },
     agentDb: dbFailing(db, 'trades', 'insertOne', 1, 'trades write failed'),
   });
   a.world.setHype(trading.address, 1000n * E18);

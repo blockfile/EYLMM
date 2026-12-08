@@ -176,6 +176,22 @@ test('GET /api/trades: fills by mode (the current mode by default)', async () =>
   assert.equal((await get('/api/trades?mode=moon')).status, 400);
 });
 
+// Rehearsal E, 2026-12-08: a live trade whose swap never went out is served with no hash (the
+// website links txHash to the explorer) and notSent; the paper fill keeps notSent false.
+test('GET /api/trades: a live trade whose swap never went out is served with txHash null and notSent; any other trade has notSent false', async () => {
+  await db.collection('trades').insertOne({
+    id: 9008, mode: 'live', decisionId: 9008, side: 'sell', status: 'reverted', amountInRaw: '5', amountOutRaw: '0', quoteRaw: '0', tokenRaw: '0', gasWei: '0',
+    txHash: hash(9), notSent: true, booked: true, bookNote: 'the swap expired unsent: it never ran and cost nothing', at: new Date(NOW - 1000),
+  });
+  try {
+    const [t] = (await get('/api/trades?mode=live')).body.items;
+    assert.deepEqual([t.id, t.status, t.txHash, t.notSent], [9008, 'reverted', null, true]);
+    assert.equal((await get('/api/trades')).body.items[0].notSent, false);
+  } finally {
+    await db.collection('trades').deleteMany({ id: 9008 });
+  }
+});
+
 test('GET /api/pnl and /api/pnl/daily: the portfolio valued at the latest snapshot, and daily rows', async () => {
   const r = await get('/api/pnl?mode=paper');
   assert.equal(r.status, 200);

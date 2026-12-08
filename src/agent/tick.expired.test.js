@@ -158,6 +158,9 @@ test('killed between a live sell\'s approval and its swap: the next process take
   a.clock.advance(5000);
   await a.agent.tick();
   a.clock.advance(5000);
+  // The rise comes with a swap, as on chain: the next process's reads then agree with the stored
+  // swaps, and it probes depth (rehearsal E, 2026-12-08).
+  a.world.externalSwap({ trader: traderA, side: 'buy', quote: 1 });
   a.world.setMid(0.00102);
   const last = a.agent.tick();
   await Promise.race([dead, last.then(() => { throw new Error('the tick ended before its swap went out'); })]);

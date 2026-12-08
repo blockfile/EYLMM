@@ -64,6 +64,20 @@ test('a new client gets the events after it connects, framed id / event / data, 
   assert.deepEqual(s.data.command, { id: 3, type: 'pause', status: 'applied', result: { paused: true } });
 });
 
+// Rehearsal E, 2026-12-08: the trade event serves a live trade whose swap never went out as
+// GET /api/trades does: no hash, notSent.
+test('a trade event for a live trade whose swap never went out has txHash null and notSent', async () => {
+  const o = opened();
+  const reading = readSse(`${server.base}/stream`, { until: (frames) => named(frames).length >= 1, onOpen: o.open });
+  await o.p;
+  const seq = await emitEvent(db, 'trade', {
+    id: 8, mode: 'live', decisionId: 8, side: 'sell', status: 'reverted', amountInRaw: '5', amountOutRaw: '0', gasWei: '0',
+    txHash: `0x${'9c'.repeat(32)}`, notSent: true, booked: true, at: new Date(NOW),
+  });
+  const [t] = named((await reading).frames);
+  assert.deepEqual([t.id, t.event, t.data.status, t.data.txHash, t.data.notSent], [String(seq), 'trade', 'reverted', null, true]);
+});
+
 test('Last-Event-ID resumes after that seq, in order; ?lastEventId= does the same', async () => {
   const a = await emitEvent(db, 'tick', snapshot(1000));
   const b = await emitEvent(db, 'intel', { id: 1, at: new Date(NOW), model: 'claude-opus-5-5', trigger: 'schedule', state: 'calm', confidence: 0.8, reasons: [], risk_flags: [], suggest: null, error: null, costUsd: 0.01, latencyMs: 900 });

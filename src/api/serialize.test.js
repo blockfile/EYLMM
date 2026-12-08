@@ -77,6 +77,35 @@ test('tradeView shows who settled a trade the operator settled (settledBy), neve
   assert.equal(tradeView(base, POOL).settledBy, null);
 });
 
+// Rehearsal E, 2026-12-08: the website links txHash to the explorer, and a live trade whose swap
+// never went out was served with the hash of bytes never broadcast. resolvePendingTrades books such
+// a trade notSent; it is served with no hash. Any other trade keeps its hash, notSent false.
+const HASH = `0x${'9c'.repeat(32)}`;
+const NEVER_SENT = {
+  id: 8, mode: 'live', side: 'sell', status: 'reverted', amountInRaw: '5', amountOutRaw: '0', gasWei: '0', txHash: HASH,
+  notSent: true, bookNote: 'the swap expired unsent: it never ran and cost nothing', at: new Date(NOW),
+};
+const hashOf = (t) => { const v = tradeView(t, POOL); return [v.txHash, v.notSent]; };
+
+test('tradeView serves a live trade whose swap never went out with no hash, notSent; a filled, a reverted and a paper trade as before, notSent false', () => {
+  const v = tradeView(NEVER_SENT, POOL);
+  assert.deepEqual([v.status, v.txHash, v.notSent, v.gasWei], ['reverted', null, true, '0']);
+  const { notSent: _n, bookNote: _b, ...ran } = NEVER_SENT;
+  assert.deepEqual(hashOf({ ...ran, status: 'filled', amountOutRaw: '4' }), [HASH, false]);
+  assert.deepEqual(hashOf(ran), [HASH, false], 'mined and reverted');
+  assert.deepEqual(hashOf({ ...ran, mode: 'paper', txHash: null }), [null, false]);
+});
+
+test('tradeView fails safe: a trade stored before notSent, or one whose flag or status does not fit, is served as before, with its hash', () => {
+  const { notSent: _n, ...legacy } = NEVER_SENT;
+  assert.deepEqual(hashOf({ ...legacy, bookNote: 'no ledger row for the swap: it never went out' }), [HASH, false], 'stored before notSent: no note is read');
+  assert.deepEqual(hashOf({ ...NEVER_SENT, notSent: 'true' }), [HASH, false]);
+  assert.deepEqual(hashOf({ ...NEVER_SENT, notSent: 1 }), [HASH, false]);
+  assert.deepEqual(hashOf({ ...NEVER_SENT, status: 'filled' }), [HASH, false], 'a fill ran');
+  assert.deepEqual(hashOf({ ...NEVER_SENT, status: 'pending' }), [HASH, false]);
+  assert.deepEqual(hashOf({ ...NEVER_SENT, mode: 'shadow' }), [HASH, false]);
+});
+
 test('limitsView never publishes a stored limit past the environment: values are re-clamped for display, missing ones filled', () => {
   const config = liveConfig({ HARD_MAX_TRADE_PCT: '6', MAX_TRADE_QUOTE: '50' });
   const { maxDrawdownPct, ...stored } = config.limits;

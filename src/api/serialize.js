@@ -284,6 +284,11 @@ function decisionView(d, pool) {
 function tradeView(t, pool) {
   const side = t.side;
   const qd = dec(pool, 'quoteDecimals');
+  // A live trade whose swap never went out, as resolvePendingTrades books it (rehearsal E,
+  // 2026-12-08): its hash is of bytes never broadcast, which no explorer has, so none is served.
+  // Only that flag on a reverted live trade says so: a trade stored before it, or one it does not
+  // fit, is served with its hash and notSent false.
+  const notSent = t.notSent === true && t.mode === 'live' && t.status === 'reverted';
   return {
     id: t.id,
     mode: t.mode,
@@ -294,7 +299,8 @@ function tradeView(t, pool) {
     at: iso(t.at),
     blockNumber: t.blockNumber ?? null,
     blockTime: t.blockTime ?? null,
-    txHash: t.txHash ?? null,
+    txHash: notSent ? null : (t.txHash ?? null),
+    notSent,
     amountIn: human(t.amountInRaw, inDecimals(side, pool)),
     amountInRaw: str(t.amountInRaw),
     amountOut: human(t.amountOutRaw, outDecimals(side, pool)),

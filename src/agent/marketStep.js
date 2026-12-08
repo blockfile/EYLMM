@@ -196,6 +196,7 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     // outside flow for a trade, and no swap's price to check: the price of this run's first such
     // read stands in for it. A read whose price moved from it shows the pool's first swaps left out,
     // and the cursor stays; so it does on that first read, which has nothing to compare.
+    let unchecked = false; // no swap stored yet, and the read's price is still this run's first: nothing it disagrees with
     if (complete) {
       const last = await lastSwapUpTo(db, read.blockNumber);
       if (!last) {
@@ -205,6 +206,7 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
           if (bareMid === null) bareMid = String(read.sqrtPriceX96);
           else short = `its price moved, and no swap that moved it is stored yet: the swaps from block ${fromBlock} on are read again`;
         }
+        unchecked = short === null;
       } else if (last.sqrtPriceX96 !== String(read.sqrtPriceX96)) {
         complete = false;
         cursor = Math.min(cursor, last.blockNumber);
@@ -216,9 +218,17 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     // 5. Depth every DEPTH_EVERY_TICKS, probed at the largest trade the limits allow. With
     // SIZE_TO_DEPTH on, at the size the last probe says the pool takes at the target, within that
     // and never under MIN_TRADE_QUOTE (depth sizing spec 5.2); today's amount until there is a cap.
+    // Only from a read that agrees with the stored swaps (rehearsal E, 2026-12-08): on the fork, a
+    // probe pinned to the block of a read that failed the check above read another block's state,
+    // and the caps it gave were about 3 times and a tenth of normal. Such a tick takes no probe and
+    // keeps the last, as a tick off the schedule does (the warning above names it); the next
+    // scheduled tick whose read agrees probes. A last probe goes stale only after depthMaxAgeSec.
+    // With no swap stored yet (a fresh database), a read still at this run's first price probes
+    // (`unchecked`): nothing stored disagrees with it, a fresh start has no last probe to keep, and
+    // probeDepth still refuses quotes that beat its mid. One whose price moved takes none.
     let probed = null;
     let probedQuote = null;
-    if ((ticks - 1) % config.depthEveryTicks === 0) {
+    if ((complete || unchecked) && (ticks - 1) % config.depthEveryTicks === 0) {
       const capital = lastCapital ?? Number(config.paper.startQuote);
       let probeQuote = (capital * limits.maxTradePct) / 100;
       if (limits.maxTradeQuote !== null && limits.maxTradeQuote !== undefined) probeQuote = Math.min(probeQuote, limits.maxTradeQuote);
