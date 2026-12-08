@@ -1097,7 +1097,7 @@ Module A's evaluations (`A_SCORES`; README, "Module A scores"), newest first and
   - `ceiling`: `A_CEILING_PCT` of capital, at most `A_CEILING_MAX_QUOTE`;
   - `position`;
   - `n1` and `n2`: the first two tranches;
-  - `W`: what an exit would sell (`n1` alone when severe);
+  - `W`: what an exit would sell (`n1` alone when the episode is severe, from the minute it turns severe, its trigger's included);
   - `qPlan`.
   Nothing is bought at these sizes.
 - `ownShare`: our own wallets' share of all sells since the high, or `null` when there have been no sells. Our own are the trading wallet, `EXCLUDED_WALLETS` (which always holds `OWNER_ADDRESS`) and the fee wallet. A sell with no trader counts in the total only.

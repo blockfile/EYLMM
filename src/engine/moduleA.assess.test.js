@@ -127,6 +127,39 @@ test('a 30% fall in the last minute opens a candidate that its first evaluation 
   assert.deepEqual([waiting.verdict, waiting.blocks, waiting.unchecked], ['wait', ['s6_failed'], []]);
 });
 
+// Final review F4: a 55% fall in the last minute from a 24 h high of 1 (Dmax over A_SEVERE_PCT, 50%).
+// One green minute, M - 101 (0.99 to 1, organic net buying 24), gives F = 1 an hour, and 13 more
+// buyers in the last 6 h give H4 its 10 points. H1 is 20 points at W = N1 (5 h to exit) and 12 at
+// W = N1 + N2 (10 h), so Health is 65 or 57: either side of the 60-point floor.
+function severeInput(over = {}) {
+  const base = input({ price: (ago) => (ago === 0 ? 0.45 : ago <= 101 ? 1 : 0.99), read: { ...READ, mid: 0.45 }, ...over });
+  const extra = [{ txHash: '0x9e', blockNumber: M - 101, logIndex: 1, blockTime: (M - 101) * 60 + 40, trader: A, side: 'buy', quote: 23, ours: false, priceAfter: 1 }];
+  for (let ago = 200; ago <= 212; ago += 1) {
+    const trader = `0x${(0xc0 + ago - 200).toString(16).padStart(40, '0')}`;
+    extra.push({ txHash: `0xc${ago}`, blockNumber: M - ago, logIndex: 1, blockTime: (M - ago) * 60 + 40, trader, side: 'buy', quote: 1, ours: false, priceAfter: 0.99 });
+  }
+  return { ...base, swaps: [...base.swaps, ...extra].sort((x, y) => x.blockNumber - y.blockNumber || x.logIndex - y.logIndex) };
+}
+
+test('a trigger with Dmax over A_SEVERE_PCT sizes W as N1 in its own minute, so it takes the severe route, not a floor miss (spec point 10; V2.0 9.2, 9.8)', () => {
+  const { row, next } = assess(severeInput());
+  assert.deepEqual([row.trigger.opened, row.trigger.dmax > 0.5, row.episode.severe], [true, true, true]);
+  assert.deepEqual([row.sizing.n1, row.sizing.W], [2.5, 2.5], 'a severe episode never buys tranche 2');
+  assert.deepEqual([row.health.metrics.h1.value, row.health.metrics.h1.points, row.health.total, row.timeframe.total], [5, 20, 65, 90]);
+  assert.deepEqual([row.verdict, row.change], ['severe', { from: 'candidate', to: 'severe', reason: null }]);
+  assert.equal(next.episode.severeSec, T);
+});
+
+test('an open episode whose Dmax first crosses A_SEVERE_PCT sizes W as N1 in that minute: SEVERE, not a floor miss (spec point 10; V2.0 9.2, 9.8)', () => {
+  const episode = { // waiting, its high frozen at the trigger
+    id: 1, state: 'wait', triggerSec: (M - 9) * 60, triggerMinute: M - 10, high: 1, highMinute: M - 400, low: 0.69, d: 0.31, dmax: 0.31, severe: false, severeSec: null,
+    approved: false, eligibleSec: null, endedSec: null, endReason: null,
+  };
+  const { row, next } = assess(severeInput({ stored: { episodeCount: 1, episode, lastEnded: null } }));
+  assert.deepEqual([row.trigger, row.episode.dmax > 0.5, row.sizing.W, row.health.total, row.timeframe.total], [null, true, 2.5, 65, 80]);
+  assert.deepEqual([row.verdict, row.change, next.episode.severeSec], ['severe', { from: 'wait', to: 'severe', reason: null }, T]);
+});
+
 test('the cost is bounded per pass: 7 days at 20 swaps a minute is five passes, none near a second; past MAX_SWAPS no pass runs', () => {
   const swaps = [];
   for (let ago = CLOSE_MINUTES - 1; ago >= 0; ago -= 1) {

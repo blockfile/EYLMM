@@ -185,6 +185,16 @@ function stepEpisode({ stored, T, M, closes, firstMinute, coverMinute, gatesOk, 
   };
 }
 
+// Whether the minute leaves its episode severe (V2.0 9.2), before the scores exist: stepEpisode
+// decides the trigger, the clocks and the severe flag before it reads a score, so a run with none
+// gives the flag the scored run will set. The planned sizes need it in the same minute (Module A
+// plan, spec point 10: W is N1 when severe; final review F4).
+const NO_SCORES = Object.freeze({ health: Object.freeze({ total: 0 }), timeframe: Object.freeze({ total: 0, s5Held: false, s6Held: false }) });
+function severeAfter(step) {
+  const r = stepEpisode({ ...step, scores: NO_SCORES });
+  return Boolean(r.episode && r.episode.severe);
+}
+
 // The per-minute row (Module A plan, Task 6; V2.0 9.6: "Every evaluation writes one decision
 // record"). One evaluation of minute M, in five passes. Each pass is one linear walk over the swaps
 // or the closes, and assessSteps yields after each, so the step (Task 8) hands the event loop back
@@ -269,15 +279,16 @@ function* assessSteps(a) {
   const sells = ref ? sellsOf({ swaps: sinceHigh, from: spreadFrom, to: T, ourAddress, excluded }) : null;
   yield 'since_high';
   const young = isYoung(ageSec, s);
-  const sizing = plannedSizes({ capitalQuote, settings: s, minTradeQuote: Number(config.engine.minTradeQuote), severe: Boolean(stored.episode && stored.episode.severe) });
+  const ownShare = sells && sells.all > 0 ? sells.own / sells.all : null;
+  const step = { stored, T, M, closes, firstMinute, coverMinute, gatesOk: true, mid: read.mid, ownShare, flags, ageSec, settings: s };
+  const sizing = plannedSizes({ capitalQuote, settings: s, minTradeQuote: Number(config.engine.minTradeQuote), severe: severeAfter(step) });
   const cost = costFloor({ totalFee: read.totalFee, blockNumber: read.blockNumber, probe, qPlan: sizing.qPlan, k: s.costFloorK, maxImpactBps });
   const health = healthScore(healthInputs({
     T, coveredFrom, W: sizing.W, F, exitSliceFlowPct: s.exitSliceFlowPct, removable, flow6h, flow1h, baseline, floorQuote: config.moduleB.baselineFloorQuote,
     i30: wi ? wi.i30 : null, sigma: rmsOf(closes.slice(-61)), spread, spreadFrom,
   }));
   const timeframe = timeframeScore({ pOut, firstMinute, M, hMinute: ref ? ref.minute : null, coverMinute, rtc: cost.rtc, k: s.costFloorK, young });
-  const ownShare = sells && sells.all > 0 ? sells.own / sells.all : null;
-  const r = stepEpisode({ stored, T, M, closes, firstMinute, coverMinute, gatesOk: true, scores: { health, timeframe }, mid: read.mid, ownShare, flags, ageSec, settings: s });
+  const r = stepEpisode({ ...step, scores: { health, timeframe } });
   return {
     row: rowOf({
       M, nowMs, mode, outcome: 'scored', ageSec, young: r.young, mark: r.mark, trigger: r.trigger, episode: r.episode, change: r.change, health, timeframe, cost, sizing,
