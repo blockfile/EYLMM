@@ -134,4 +134,120 @@ function plannedSizes({ capitalQuote, settings: s, minTradeQuote, severe }) {
   return { capitalQuote, ceiling, position, n1, n2, W: severe ? n1 : n1 + n2, qPlan: Math.max(n1, known(minTradeQuote) ? minTradeQuote : 0) };
 }
 
-module.exports = { SCORE_VERSION, EPS, geq, WHY, HEALTH, healthScore, exitHours, healthInputs, costFloor, plannedSizes };
+// The six disjoint segments (V2.0 9.4): segment k holds minutes M - from + 1 to M - to. S1 and S2
+// read hourly closes (minutes j with (j + 1) mod 60 = 0); S3 to S6 every 1-min close.
+const SEGMENTS = Object.freeze([
+  { key: 's1', from: 10080, to: 1440, weight: 10, hourly: true },
+  { key: 's2', from: 1440, to: 360, weight: 20, hourly: true },
+  { key: 's3', from: 360, to: 60, weight: 20 },
+  { key: 's4', from: 60, to: 15, weight: 25 },
+  { key: 's5', from: 15, to: 5, weight: 15 },
+  { key: 's6', from: 5, to: 0, weight: 10 },
+].map(Object.freeze));
+
+// The Timeframe Score (V2.0 9.4) on p_out (`pOut`, index j is minute firstMinute + j). Minutes before
+// `coverMinute` are not covered. hMinute is t_H, or null with no high. A segment that contains t_H is
+// a new low; one that ends before t_H scores full points. E for S3 to S6 is the lowest p_out from
+// t_H to the minute before the segment. A bounce or a higher low must clear k × RTC (V2.0 9.5); an
+// unknown RTC counts none. Young (V2.0 9.7): S1 is dropped and the total is (S2 + ... + S6) × 100 ÷
+// 90; a segment with no covered minute scores 0 ('short'), and a partly covered one is scored and
+// marked short. Otherwise a segment with no covered minute, or a covered close that is unknown,
+// scores 0 ('missing'). With no covered S1 close, a young S2 reads L1 as the first known close, a
+// stand-in for V2.0 9.4's opening price, and is marked short.
+const YOUNG_WEIGHT = SEGMENTS.filter((seg) => seg.key !== 's1').reduce((a, seg) => a + seg.weight, 0); // 90
+function timeframeScore({ pOut, firstMinute, M, hMinute, coverMinute, rtc, k, young }) {
+  const n = Array.isArray(pOut) ? pOut.length : 0;
+  const covered = (j) => j >= coverMinute && j >= firstMinute && j - firstMinute < n;
+  const at = (j) => (covered(j) && known(pOut[j - firstMinute]) ? pOut[j - firstMinute] : null);
+  const isHour = (j) => (j + 1) % 60 === 0;
+  const hourAtOrBefore = (j) => j - ((j + 1) % 60);
+  const lowOver = (from, to) => {
+    let low = null;
+    for (let j = from; j <= to; j += 1) {
+      const v = at(j);
+      if (v !== null && (low === null || v < low)) low = v;
+    }
+    return low;
+  };
+  const firstKnown = () => {
+    for (let j = Math.max(firstMinute, coverMinute); j <= M; j += 1) if (at(j) !== null) return at(j);
+    return null;
+  };
+  const bounce = known(rtc) ? 1 + k * rtc : null;
+  const segments = {};
+  for (const seg of SEGMENTS) {
+    const lo = M - seg.from + 1;
+    const hi = M - seg.to;
+    const minutes = [];
+    for (let j = lo; j <= hi; j += 1) if (!seg.hourly || isHour(j)) minutes.push(j);
+    const cov = minutes.filter(covered);
+    const vals = cov.map(at);
+    const rec = {
+      points: 0, weight: seg.weight, reason: null, short: cov.length < minutes.length, dropped: false, held: null,
+      low: vals.length && vals.every((v) => v !== null) ? Math.min(...vals) : null, ref: null, value: null,
+    };
+    segments[seg.key] = rec;
+    const missing = () => {
+      rec.reason = 'missing';
+      if (seg.key === 's5' || seg.key === 's6') rec.held = false;
+    };
+    if (young && seg.key === 's1') {
+      rec.dropped = true;
+      rec.reason = 'short';
+      continue;
+    }
+    if (young && !cov.length) {
+      missing();
+      rec.reason = 'short';
+      continue;
+    }
+    if (rec.low === null) { missing(); continue; }
+    if (seg.key === 's1') {
+      const c24 = at(hourAtOrBefore(M - 1440));
+      const c7d = at(hourAtOrBefore(M - 10080));
+      if (c24 === null || c7d === null) { missing(); continue; }
+      rec.ref = c7d;
+      rec.value = c24 / c7d - 1;
+      rec.points = rec.value >= -0.2 - EPS ? 10 : rec.value >= -0.4 - EPS ? 5 : 0;
+    } else if (seg.key === 's2') {
+      const standIn = segments.s1.low === null && young;
+      const l1 = segments.s1.low !== null ? segments.s1.low : standIn ? firstKnown() : null;
+      if (l1 === null) { missing(); continue; }
+      if (standIn) rec.short = true;
+      rec.ref = l1;
+      rec.value = rec.low;
+      rec.points = geq(rec.low, l1) ? 20 : geq(rec.low, 0.9 * l1) ? 10 : 0;
+    } else {
+      if (hMinute === null || hMinute === undefined) { missing(); continue; }
+      if (hi < hMinute) { // ends before the high: no data after it (V2.0 9.4)
+        rec.points = seg.weight;
+        rec.held = true;
+        rec.value = rec.low;
+        continue;
+      }
+      const contains = lo <= hMinute && hMinute <= hi;
+      const e = contains ? null : lowOver(hMinute, lo - 1);
+      if (!contains && e === null) { missing(); continue; }
+      const newLow = contains || !geq(rec.low, e);
+      rec.ref = e;
+      if (seg.key === 's3') {
+        const last = at(hi);
+        rec.value = last;
+        rec.points = !newLow ? 20 : bounce !== null && last !== null && geq(last, rec.low * bounce) ? 10 : 0;
+      } else if (seg.key === 's4') {
+        rec.value = rec.low;
+        rec.points = newLow ? 0 : bounce !== null && geq(rec.low, e * bounce) ? 25 : 15;
+      } else {
+        rec.value = rec.low;
+        rec.held = !newLow;
+        rec.points = rec.held ? seg.weight : 0;
+      }
+    }
+    if (!rec.points) rec.reason = 'band';
+  }
+  const sum = Object.values(segments).reduce((a, r) => a + r.points, 0); // a dropped S1 has 0 points
+  const total = young ? (sum * 100) / YOUNG_WEIGHT : sum;
+  return { total, young: Boolean(young), s5Held: segments.s5.held === true, s6Held: segments.s6.held === true, segments };
+}
+
+module.exports = { SCORE_VERSION, EPS, geq, WHY, HEALTH, SEGMENTS, healthScore, exitHours, healthInputs, costFloor, plannedSizes, timeframeScore };
