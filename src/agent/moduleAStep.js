@@ -66,7 +66,7 @@ function createModuleAStep({
   let closed = false;
   let stored = restore(null); // { episodeCount, episode, lastEnded }
   let lastMinute = null;
-  let lastReadMs = null; // now() at the last tick that had a fresh read
+  let lastReadMs = null; // the block time of the last fresh read (now() at the first tick, before any)
   let coveredFrom = null;
   let provisional = false; // coveredFrom is a stand-in: the own backfill runs
   let basis = null; // the own backfill at the last settle: 'none', 'running' or 'done'; null before one
@@ -226,9 +226,11 @@ function createModuleAStep({
   // Starts the evaluation of the minute that just closed, when it is new and the slot is free.
   // Never throws; never waits. A read is fresh when its block is at most STALE_MS behind the clock;
   // a fresh read names the minute by its block. A tick with no fresh read (none, or a node stuck on
-  // an old head) starts the wall-clock minute once the last fresh read is over STALE_MS old: the
-  // read, if any, is handed on, the gate records the minute as no_score (stale_read), and the
-  // episode clocks run (V2.0 9.2 "Clocks").
+  // an old head) starts the wall-clock minute once the last fresh read's block is over STALE_MS
+  // old: the read, if any, is handed on, the gate records the minute as no_score (stale_read), and
+  // the episode clocks run (V2.0 9.2 "Clocks"). The grace runs from the head's own time, not from
+  // the tick that read it, so a head that stops gets the grace a node that stops answering gets,
+  // and a head that stops late in a minute still has that minute recorded (final review G1).
   function maybeRun({ nowMs, m, state, mode, poolInfo }) {
     if (!s.on || closed) return { job: null };
     try {
@@ -247,7 +249,7 @@ function createModuleAStep({
       }
       const hasRead = Boolean(m && m.read && known(m.read.blockTime));
       const fresh = hasRead && at - m.read.blockTime * 1000 <= STALE_MS; // a stuck head is no fresh read (V2.0 7.5)
-      if (fresh) lastReadMs = at;
+      if (fresh) lastReadMs = m.read.blockTime * 1000;
       else if (at - lastReadMs <= STALE_MS) return { job: null };
       const M = fresh ? Math.floor(m.read.blockTime / 60) - 1 : Math.floor(at / 60_000) - 1;
       if (lastMinute !== null && M <= lastMinute) return { job: null };

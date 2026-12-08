@@ -271,7 +271,9 @@ test('no read for over 30 s: each wall-clock minute is recorded as no_score, so 
 
 // Final review F1: a node that answers with an old head. Each tick reads fresh, but its block stays
 // at T0 - 5. Once the block is over 30 s behind, the read is not fresh: the wall-clock minute is
-// recorded, its gate says stale_read, and the clocks run (V2.0 9.2 "Clocks").
+// recorded, its gate says stale_read, and the clocks run (V2.0 9.2 "Clocks"). The grace runs from
+// the head's own time (final review G1): the wall clock takes over 30 s after the block, at T0 + 25
+// still fresh, at T0 + 30 the minute M0, which the head had not closed.
 test('a head stuck 30 s and more behind the clock: each wall-clock minute is recorded as no_score (stale_read), so a waiting episode expires on time (V2.0 9.2, 9.6)', async () => {
   const triggerSec = T0 + 60 - 6 * 3600; // the minute M0 + 1 ends 6 h after it
   const episode = {
@@ -281,12 +283,65 @@ test('a head stuck 30 s and more behind the clock: each wall-clock minute is rec
   const { config, kick, at } = await stepper({ env: { ...ENV, A_FLOOR_MISS_WAIT: 'true' } });
   await getState(db, config);
   await patchState(db, { moduleA: { lastMinute: M0 - 1, coveredFrom: T0 - 7 * 3600, episodeCount: 2, episode, lastEnded: null } });
-  for (let s = T0; s <= T0 + 55; s += 5) assert.deepEqual(await kick(s, { head: T0 - 5 }), { job: null }, `${s - T0} s: the block minute is recorded, then the last fresh read is 30 s old or less`);
+  for (let s = T0; s <= T0 + 25; s += 5) assert.deepEqual(await kick(s, { head: T0 - 5 }), { job: null }, `${s - T0} s: the block's minute is recorded, and the head is 30 s behind or less`);
+  assert.ok((await at(T0 + 30, { head: T0 - 5 })).job, '30 s: the head is 35 s behind, so the clock\'s minute M0 starts');
+  for (let s = T0 + 35; s <= T0 + 55; s += 5) assert.deepEqual(await kick(s, { head: T0 - 5 }), { job: null }, `${s - T0} s: the clock's minute is recorded`);
   for (let s = T0 + 60; s <= T0 + 600; s += 5) await at(s, { head: T0 - 5 });
   const got = await rows();
-  assert.deepEqual(got.map((r) => [r.minute, r.outcome, r.reason]), Array.from({ length: 10 }, (_, i) => [M0 + 1 + i, 'no_score', 'stale_read']));
-  assert.deepEqual([got[0].verdict, got[0].change], ['expired', { from: 'wait', to: 'expired', reason: 'window_over' }], 'on time: the minute that ends 6 h after the trigger');
+  assert.deepEqual(got.map((r) => [r.minute, r.outcome, r.reason]), Array.from({ length: 11 }, (_, i) => [M0 + i, 'no_score', 'stale_read']));
+  assert.deepEqual([got[0].verdict, got[0].change], ['wait', null], 'the minute M0 is recorded, not skipped');
+  assert.deepEqual([got[1].verdict, got[1].change], ['expired', { from: 'wait', to: 'expired', reason: 'window_over' }], 'on time: the minute that ends 6 h after the trigger');
   assert.deepEqual([(await stored()).episode, (await stored()).lastEnded.endedSec, (await stored()).lastMinute], [null, T0 + 60, M0 + 10]);
+});
+
+// Final review G1 (F1's ruling: the stuck-head path is no worse than the no-read path). A node
+// whose head freezes at T0 - 5, 5 s before the minute M0 closes, gets the same 30 s of grace,
+// counted from the head's own block time, as a node that stops answering after its read at T0 - 5.
+// Both record M0 at T0 + 30, so an episode due to expire at T0 expires at T0, not a minute late.
+test('a head stuck at T0 - 5 gets the grace no read after T0 - 5 gets: the minute M0 is recorded and an episode due at T0 expires on time (final review G1; V2.0 9.2, 9.6)', async () => {
+  const triggerSec = T0 - 6 * 3600; // the minute M0 ends 6 h after it
+  const episode = {
+    id: 2, state: 'wait', triggerSec, triggerMinute: triggerSec / 60 - 1, high: 0.0015, highMinute: triggerSec / 60 - 30, low: 0.001, d: 0.33, dmax: 0.33,
+    severe: false, severeSec: null, approved: false, eligibleSec: null, endedSec: null, endReason: null,
+  };
+  const run = async (stuck) => {
+    await clearDatabase(db);
+    const { config, at } = await stepper({ env: { ...ENV, A_FLOOR_MISS_WAIT: 'true' } });
+    await getState(db, config);
+    await patchState(db, { moduleA: { lastMinute: M0 - 1, coveredFrom: T0 - 7 * 3600, episodeCount: 2, episode, lastEnded: null } });
+    const started = [];
+    for (let s = T0 - 10; s <= T0 + 180; s += 5) {
+      const after = stuck ? { head: T0 - 5 } : { noRead: true };
+      if ((await at(s, s <= T0 - 5 ? {} : after)).job) started.push(s - T0);
+    }
+    const got = await rows();
+    return {
+      started, rows: got.map((r) => [r.minute - M0, r.outcome, r.reason, r.verdict]), change: got[0].change, endedSec: (await stored()).lastEnded.endedSec,
+    };
+  };
+  const none = await run(false);
+  const stuck = await run(true);
+  assert.deepEqual(stuck.started, [30, 60, 120, 180], 'the clock takes over 30 s after the head\'s block, at T0 + 30');
+  assert.deepEqual(stuck.rows.map((r) => r[0]), [0, 1, 2, 3], 'M0 is recorded, not skipped');
+  assert.deepEqual([stuck.rows[0], stuck.change], [[0, 'no_score', 'stale_read', 'expired'], { from: 'wait', to: 'expired', reason: 'window_over' }]);
+  assert.equal(stuck.endedSec, T0, 'on time: the minute that ends 6 h after the trigger');
+  assert.deepEqual(stuck, none, 'the stuck head is no worse than no read');
+});
+
+// Final review G1: with the grace counted from the head's time, a fresh tick and a stale one can
+// name different minutes. A head whose lag alternates around 30 s hands the minute to the block's
+// path on one tick and to the clock's on the next: each minute is still recorded once, in order.
+test('a head whose lag alternates around 30 s: each minute is recorded once, in order, none skipped (final review G1)', async () => {
+  for (const [fresh, stale] of [[29, 31], [20, 40], [1, 59]]) {
+    await clearDatabase(db);
+    await insertSwaps(db, [swapAt(T0 - 3590, 0.001)]);
+    const { at } = await stepper({ monotonic: () => 0 });
+    for (let s = T0; s <= T0 + 600; s += 5) await at(s, { head: s - ((s - T0) % 10 === 0 ? fresh : stale) });
+    const minutes = (await rows()).map((r) => r.minute);
+    const first = minutes[0];
+    assert.deepEqual(minutes, Array.from({ length: minutes.length }, (_, i) => first + i), `lag ${fresh} s / ${stale} s: once each, in order, none skipped`);
+    assert.ok(first <= M0 && minutes.at(-1) >= M0 + 8, `lag ${fresh} s / ${stale} s: the 10 minutes are covered`);
+  }
 });
 
 test('a head up to 30 s behind the clock is fresh: the minute is still the block\'s, and it is scored as before (Module A plan, spec point 3)', async () => {
