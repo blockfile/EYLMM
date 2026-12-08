@@ -223,7 +223,8 @@ async function runStep(ctx, { cycleId, leg, step, kind = 'trade', cap, build }) 
     return { hash: r.hash, receipt: r.receipt || null, dryRun: Boolean(r.dryRun), resumed: false };
   } catch (err) {
     if (err instanceof SendError && !err.maybeSent) {
-      await ctx.repo.recordSend({ ...key, status: 'refused', hash: err.hash || null, dryRun: ctx.dryRun, error: err.message, from: ctx.wallet.address });
+      // The nonce its bytes were signed at, when they were (none for a refusal before signing).
+      await ctx.repo.recordSend({ ...key, status: 'refused', hash: err.hash || null, nonce: err.nonce, dryRun: ctx.dryRun, error: err.message, from: ctx.wallet.address });
       throw err;
     }
     throw unfinished(err);

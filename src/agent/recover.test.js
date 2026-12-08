@@ -299,3 +299,34 @@ test('a held send from a wallet with no key here, whose nonce is still unused, i
   assert.match(line.message, /a start with that wallet's key and its switch on sends it again/);
   assert.equal(s.world.attempts.length, 0, 'nothing signed or sent for it');
 });
+
+// Final checks review 2026-12-08: a cycle recovery abandons, with the claim's share stranded in the
+// fee wallet, gets the log line a cycle that fails at once gets (README): the step it stopped at, and why.
+test('a funding cycle recovery abandons is logged as failed at the step it stopped at, with why', async () => {
+  const s = setup();
+  const repo = createSendsRepo(db);
+  const signed = (nonce, to) => fee.signTransaction({ type: 2, chainId: 99901, nonce, to, value: 1n, data: '0x', gasLimit: 21000n, maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 0n });
+  await insertFunding(db, { id: 21, mode: 'recipient' });
+  // The claim landed at nonce 0. The to-trading was signed at 1 and never reached the chain (the send
+  // RPC hung up every time), and the owner's own send by hand then took nonce 1.
+  const claimRaw = await signed(0, W.owner);
+  await s.world.rpc.call('eth_sendRawTransaction', [claimRaw]);
+  await repo.recordSend({ cycleId: 'funding:21', leg: 'funding', step: 'claim', status: 'mined', hash: keccak256(claimRaw), nonce: 0, dryRun: false, from: fee.address });
+  const transferRaw = await signed(1, trading.address);
+  await repo.recordSend({ cycleId: 'funding:21', leg: 'funding', step: 'to-trading', status: 'signed', raw: transferRaw, hash: keccak256(transferRaw), nonce: 1, dryRun: false, from: fee.address });
+  await updateFunding(db, 21, {
+    steps: [{ name: 'claim', hash: keccak256(claimRaw), status: 'mined' }, { name: 'to-trading', hash: keccak256(transferRaw), status: 'held' }],
+    error: 'socket hang up (a send may still land; it is settled on a later tick)',
+  });
+  await s.world.rpc.call('eth_sendRawTransaction', [await signed(1, W.stranger)]);
+  const log = quietLog();
+  const ctxs = { trading: s.ctx(trading), fee: s.ctx(fee) };
+  assert.deepEqual((await recover({ db, ctxs, log, now: s.clock.now })).abandoned, [], 'suspected dropped first');
+  s.clock.advance(60_000);
+  assert.deepEqual((await recover({ db, ctxs, log, now: s.clock.now })).abandoned, [21]);
+  const lines = log.lines.filter((l) => /^funding cycle 21 /.test(l.message));
+  assert.equal(lines.length, 1, JSON.stringify(lines));
+  assert.equal(lines[0].level, 'warn');
+  assert.match(lines[0].message, /^funding cycle 21 failed at its to-trading step: socket hang up \(a send may still land; it is settled on a later tick\); interrupted before it finished; abandoned once its sends were settled\./);
+  assert.equal(s.world.attempts.filter((x) => x.tx.to === trading.address).length, 0, 'nothing was sent to the trading wallet');
+});

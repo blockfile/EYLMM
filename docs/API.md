@@ -314,6 +314,7 @@ The latest tick's view of the pool. It answers `503 no_data` before the first ti
   - `uniqueTraders`, `topTraderShare`: how many wallets traded, and the largest one's share of the volume.
   - `ourShare`, `ourVolQuote`: ELYMM's own volume and its share.
   - `poolVolQuote`: the total volume.
+  - `outsideTrades`, `outsideBuyVolQuote`, `outsideSellVolQuote`, `outsideVolQuote`: the same figures for outside swaps only, those whose trader is known and is neither ELYMM's trading wallet nor one of the owner's wallets (`EXCLUDED_WALLETS`, `OWNER_ADDRESS` among them, and the fee wallet). They are `null`, never a count with the owner's swaps in it, if the agent's list of the owner's wallets is not a valid list. A snapshot stored before they existed has none. The rules and Claude do not read them.
   - `points` and `gapSec`: how many prices the window holds, and its longest stretch, in seconds, without one (counted from the last price before the window when there is one). The rules read a 15-minute or 1-hour window with fewer than 3 prices, or a stretch over half the window, as `unknown` (as they do a 1× depth probe missing or older than three probe intervals, at least 5 minutes).
   - `returns`: how many one-minute returns between adjacent minutes `volatility` is measured on. The rules read a 15-minute window with fewer than 2 as `unknown`: its volatility is not measurable (a fresh start, for its first 2 or 3 minutes).
 - `state`: the rules' state (`rules`), the state acted on (`effective`), whether Claude made it more careful (`source` is `"claude"` or `"rules"`), and why (`reasons`).
@@ -358,7 +359,7 @@ The latest tick's view of the pool. It answers `503 no_data` before the first ti
 
 ### `GET /api/swaps?limit=&before=`
 
-The pool's swaps, everyone's, newest first. ELYMM's own are flagged with `ours: true`. Paged by `cursor`.
+The pool's swaps, everyone's, newest first. ELYMM's own are flagged with `ours: true`, and the owner's with `owner: true`. Paged by `cursor`.
 
 ```json
 {
@@ -373,6 +374,7 @@ The pool's swaps, everyone's, newest first. ELYMM's own are flagged with `ours: 
       "side": "buy",
       "trader": "t_5c965f2198",
       "ours": true,
+      "owner": false,
       "quote": "41.306111111111111111",
       "quoteRaw": "41306111111111111111",
       "token": "41936.425014203082236311",
@@ -391,6 +393,7 @@ The pool's swaps, everyone's, newest first. ELYMM's own are flagged with `ours: 
       "side": "buy",
       "trader": "t_ab3b6b9455",
       "ours": false,
+      "owner": false,
       "quote": "149.7",
       "quoteRaw": "149700000000000000000",
       "token": "149700.0",
@@ -405,6 +408,7 @@ The pool's swaps, everyone's, newest first. ELYMM's own are flagged with `ours: 
 ```
 
 - `side`: `"buy"` spends the quote for the token, and `"sell"` the opposite.
+- `owner`: the swap's trader is one of the owner's wallets: `EXCLUDED_WALLETS` (`OWNER_ADDRESS` among them), or the fee wallet the agent named at its last start (it names one only when it loads the fee key: `FUNDING_MODE=recipient` with `LIVE_FUNDING_ALLOWED=true`). Like `ours`, it says whose a swap is without giving the address.
 - `quote` and `token`: what the pool itself swapped. Montra's hook fee (`fee`, in the quote) is outside them: a buyer paid `quote + fee`, and a seller received `quote − fee`.
 - `priceAfter`: the pool price after the swap.
 - `fee`: `null` when it could not be paired with the swap.
@@ -848,7 +852,7 @@ Automatic funding cycles, newest first, paged by `id`. A cycle claims the token'
   - `"empty"`: nothing came in;
   - `"failed"`: see `error`. This includes a send that was mined and reverted (it moved nothing but its gas), and a cycle abandoned once its sends were settled.
 - `claimed`: what came in.
-- `toTrading`: what reached the trading wallet. In splitter mode, that is the collect. On a `"failed"` cycle, `toTrading` and `toOwner` are what the transfers that landed moved, `"0"` for one that did not (final review I1): in recipient mode, `claimed − toTrading − toOwner` is what stayed in the fee wallet, to move by hand. With `OWNER_ADDRESS` the fee wallet there is no `to-owner` transfer: `toOwner` is then the owner's share once the claim landed (it never leaves the fee wallet), on a stopped cycle as on a `"done"` one. A claim held when its cycle stopped and mined later leaves `claimed` `null` (recovery does not read the amount): its `claim` step reads `"mined"`, the whole claim is in the fee wallet, and its `CreatorFeesClaimed` event on the explorer (the step's `hash`) gives the amount.
+- `toTrading`: what reached the trading wallet. In splitter mode, that is the collect. On a `"failed"` cycle, `toTrading` and `toOwner` are what the transfers that landed moved, `"0"` for one that did not (final review I1): in recipient mode, `claimed − toTrading − toOwner` is what stayed in the fee wallet, to move by hand. Move it only with fee claims off, as `docs/launch-token-runbook.md`, "The owner wallet by hand", says (fee claims off and the command read back, the send by hand, fee claims on); ELYMM reads the fee wallet's nonce from the chain again at the start of each cycle, so the send by hand does not hold up the next cycle. When `error` says the RPC refused a nonce, look the failed step's `hash` up on the explorer first: its bytes were looked for on the chain for only 5 s, and an RPC that passed them on twice can still land them. With `OWNER_ADDRESS` the fee wallet there is no `to-owner` transfer: `toOwner` is then the owner's share once the claim landed (it never leaves the fee wallet), on a stopped cycle as on a `"done"` one. A claim held when its cycle stopped and mined later leaves `claimed` `null` (recovery does not read the amount): its `claim` step reads `"mined"`, the whole claim is in the fee wallet, and its `CreatorFeesClaimed` event on the explorer (the step's `hash`) gives the amount.
 - `toOwner`: what went to the owner, as the owner's share or because it was over the trading wallet's cap. In splitter mode it may exceed `claimed`: the sweep returns the trading wallet's whole excess over the cap, not only this cycle's collect. The trading wallet keeps back what it needs to go on trading (its gas reserve when the quote is HYPE, one gas top-up's worth otherwise); when that leaves nothing to return, `toOwner` is `"0"` and `error` says why, on a cycle that is otherwise `"done"`.
 - `steps`: each send, in order, with its Elysium transaction hash. The step names are:
   - `distribute`, `collect` and `holders` in splitter mode;

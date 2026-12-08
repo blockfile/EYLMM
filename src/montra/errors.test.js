@@ -68,7 +68,7 @@ test('a send refusal whose data is revert bytes (facts 5.1, "carries no code") i
   assert.equal(r.revert.name, 'PoolNotInitialized');
 });
 
-test('a malformed nonce is never turned into a usable next nonce', () => {
+test('a malformed nonce is never turned into a usable next nonce: the account\'s nonce is read again instead', () => {
   for (const data of [
     { montra: 'nonce-low', next: 'abc' },
     { montra: 'nonce-high', next: 1.5 },
@@ -76,9 +76,62 @@ test('a malformed nonce is never turned into a usable next nonce', () => {
     { montra: 'nonce-blocked', next: '-1' },
   ]) {
     const r = explainRefusal(refusal(data));
-    assert.equal(r.action, 'permanent', JSON.stringify(data));
+    assert.equal(r.action, 'reread-nonce', JSON.stringify(data));
     assert.match(r.message, /without a usable next nonce/);
     assert.equal(r.next, undefined);
+  }
+});
+
+// Rehearsal 2026-12-08: anvil refused a claim signed at a nonce the owner had used by hand with
+// -32003 "Transaction rejected: nonce too low", which was read as "sending switched off".
+const ADDR = '0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A';
+
+test('a nonce refusal is re-signed only at the sequencer\'s own next nonce: -32000 with geth\'s "state: N", as Montra passes it on', () => {
+  for (const message of [`nonce too low: address ${ADDR}, tx: 18 state: 19`, `nonce too high: address ${ADDR}, tx: 20 state: 19`]) {
+    const r = explainRefusal(new RpcError({ code: -32000, message }));
+    assert.deepEqual({ action: r.action, next: r.next }, { action: 'use-next', next: 19 }, message);
+  }
+});
+
+test('any other nonce refusal under -32000 or -32003 (anvil\'s, another wording, another code\'s next nonce) is never re-signed, never \'off\' or \'permanent\': the nonce is read again', () => {
+  for (const [code, message, want] of [
+    [-32003, 'Transaction rejected: nonce too low', 'nonce-low'],
+    [-32003, 'Transaction rejected: Nonce too high', 'nonce-high'],
+    [-32003, 'nonce too high', 'nonce-high'],
+    [-32003, `nonce too low: address ${ADDR}, tx: 18 state: 19`, 'nonce-low'],
+    [-32003, `Transaction rejected: nonce too high: address ${ADDR}, tx: 20 state: 19`, 'nonce-high'],
+    [-32003, 'nonce too low: next nonce 19, tx nonce 18', 'nonce-low'],
+    [-32000, 'nonce too low', 'nonce-low'],
+    [-32000, 'nonce too low: next nonce 19, tx nonce 18', 'nonce-low'],
+  ]) {
+    const r = explainRefusal(new RpcError({ code, message }));
+    assert.deepEqual({ action: r.action, code: r.code, next: r.next }, { action: 'reread-nonce', code: want, next: undefined }, `${code} ${message}`);
+    assert.match(r.message, /without a usable next nonce/);
+  }
+});
+
+test('a nonce refusal under any other code may have been sent: unknown, as before, never re-signed or refused', () => {
+  for (const [code, message] of [
+    [-32603, `nonce too low: address ${ADDR}, tx: 1 state: 2`],
+    [-32603, 'nonce too low'],
+    [-32603, 'Nonce too low'],
+    [-32005, 'nonce too low: next nonce 2, tx nonce 1'],
+    [-32000, 'Transaction rejected: nonce too low'], // anvil's words under geth's code: neither's answer
+  ]) {
+    assert.equal(explainRefusal(new RpcError({ code, message })).action, 'unknown', `${code} ${message}`);
+  }
+});
+
+test('anvil\'s other refusals (-32003, "Transaction rejected: " and the sequencer\'s words) are read as the sequencer\'s, never "sending switched off"', () => {
+  const funds = explainRefusal(new RpcError({ code: -32003, message: 'Transaction rejected: Insufficient funds for gas * price + value' }));
+  assert.deepEqual({ action: funds.action, code: funds.code }, { action: 'funds', code: 'funds' });
+  const gas = explainRefusal(new RpcError({ code: -32003, message: 'Transaction rejected: intrinsic gas too low' }));
+  assert.deepEqual({ action: gas.action, code: gas.code }, { action: 'permanent', code: 'gas-low' });
+  const fee = explainRefusal(new RpcError({ code: -32003, message: 'Transaction rejected: max fee per gas less than block base fee' }));
+  assert.deepEqual({ action: fee.action, code: fee.code }, { action: 'permanent', code: 'fee-low' });
+  // Any other -32003 with no data.montra is still Montra's "sending switched off".
+  for (const message of ['sending is switched off', 'Transaction rejected: something else']) {
+    assert.equal(explainRefusal(new RpcError({ code: -32003, message })).action, 'off', message);
   }
 });
 
@@ -137,7 +190,7 @@ test('the sequencer\'s own refusals (-32000, no data.montra) are read by their m
   const high = explainRefusal(sequencer('nonce too high: address 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A, tx: 9 state: 7'));
   assert.deepEqual({ action: high.action, code: high.code, next: high.next }, { action: 'use-next', code: 'nonce-high', next: 7 });
   const bare = explainRefusal(sequencer('nonce too low'));
-  assert.equal(bare.action, 'permanent');
+  assert.equal(bare.action, 'reread-nonce');
   assert.match(bare.message, /without a usable next nonce/);
   assert.equal(bare.next, undefined);
   const fee = explainRefusal(sequencer('max fee per gas less than block base fee: address 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A, maxFeePerGas: 1000000000, baseFee: 1500000000'));

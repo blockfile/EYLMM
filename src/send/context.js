@@ -42,6 +42,9 @@ function createSendContext({ config, wallet = null, repo = null, dryRun, allowli
     repo,
     dryRun,
     now,
+    // The wallet's next send reads its nonce from the chain again, for a wallet also used outside
+    // ELYMM (funding/claim.js: the fee wallet, at the start of each cycle).
+    forgetNonce() { if (wallet) nonces.forget(wallet.address); },
     async addresses() {
       if (!cached) cached = await loadAddresses(readRpc, config.registry);
       return cached;

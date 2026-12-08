@@ -3,7 +3,8 @@
 // what was sent. Every method is a fakeRpc handler, so nothing reaches the network.
 //
 // A send is checked the way Montra checks one (docs 2160-2240) as far as these tests need:
-// - a nonce out of turn is refused nonce-low / nonce-high with `next`;
+// - a nonce out of turn is refused nonce-low / nonce-high with `next`, or with the RpcError
+//   `nonceRefusal(tx, next)` returns (a node's own words: anvil's, geth's);
 // - a swapExactIn past its deadline is refused with the Expired revert (Montra runs every
 //   send once before posting it, docs 2162);
 // - `onSend(rec)` may throw any other refusal (an RpcError) before the transaction is taken.
@@ -21,7 +22,7 @@ function swapDeadline(tx) {
   try { return BigInt(ROUTER.decodeFunctionData('swapExactIn', tx.data)[0].deadline); } catch { return null; }
 }
 
-function fakeChain({ now, baseFee = 500_000_000n, contracts = {}, onSend, extra = {} } = {}) {
+function fakeChain({ now, baseFee = 500_000_000n, contracts = {}, onSend, nonceRefusal = null, extra = {} } = {}) {
   const nonces = new Map(); // checksummed address -> next nonce, counting taken sends ('pending')
   const mined = new Map(); // checksummed address -> next nonce, counting landed sends ('latest')
   const landedAt = []; // { number, from, count }: from block `number` on, `from`'s latest count is `count`
@@ -71,7 +72,10 @@ function fakeChain({ now, baseFee = 500_000_000n, contracts = {}, onSend, extra 
       const rec = { at: now(), hash: keccak256(raw), raw, tx, from: getAddress(tx.from) };
       attempts.push(rec);
       const next = nonces.get(rec.from) || 0;
-      if (tx.nonce !== next) throw new RpcError({ code: -32000, message: 'nonce out of turn', data: { montra: tx.nonce < next ? 'nonce-low' : 'nonce-high', next } });
+      if (tx.nonce !== next) {
+        if (nonceRefusal) throw nonceRefusal(tx, next);
+        throw new RpcError({ code: -32000, message: 'nonce out of turn', data: { montra: tx.nonce < next ? 'nonce-low' : 'nonce-high', next } });
+      }
       const deadline = swapDeadline(tx);
       if (deadline !== null && BigInt(ts()) > deadline) throw new RpcError({ code: 3, message: 'execution reverted', data: ALL_ERRORS.encodeErrorResult('Expired', [deadline]) });
       const out = onSend ? onSend(rec) : null;

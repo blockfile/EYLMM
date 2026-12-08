@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { computeMetrics, volatilityOf, WINDOWS } = require('./metrics');
+const { computeMetrics, volatilityOf, WINDOWS, withOutsideFlow } = require('./metrics');
 
 const NOW = 1_800_000_000;
 const A = '0x00000000000000000000000000000000000000a1';
@@ -35,6 +35,23 @@ test('unique traders, the top trader share and our share', () => {
   close(m.w5m.topTraderShare, 0.5);
   close(m.w5m.ourShare, 0.4);
   assert.equal(m.w5m.ourVolQuote, 40);
+});
+
+test('withOutsideFlow adds each window\'s outside flow: no swap of ours, of an excluded wallet or of an unknown trader', () => {
+  const OWNER = '0x00000000000000000000000000000000000000d4';
+  const swaps = [
+    swap(10, 'buy', 30, A), swap(20, 'sell', 10, B), swap(30, 'buy', 20, US, { ours: true }), swap(40, 'sell', 7, US),
+    swap(50, 'buy', 50, OWNER.replace('d4', 'D4')), swap(60, 'sell', 3, null), swap(600, 'sell', 5, B), swap(90000, 'buy', 99, A),
+  ];
+  const metrics = computeMetrics({ swaps, snapshots: [], nowSec: NOW, ourAddress: US });
+  const m = withOutsideFlow(metrics, { swaps, nowSec: NOW, ourAddress: US, excluded: [OWNER] });
+  assert.deepEqual(m.w5m, { ...metrics.w5m, outsideTrades: 2, outsideBuyVolQuote: 30, outsideSellVolQuote: 10, outsideVolQuote: 40 });
+  assert.deepEqual(m.w15m, { ...metrics.w15m, outsideTrades: 3, outsideBuyVolQuote: 30, outsideSellVolQuote: 15, outsideVolQuote: 45 });
+  assert.equal(m.w5m.poolVolQuote, 120, 'the window\'s own figures are as before');
+  assert.equal(m.w24h.outsideTrades, 3);
+  assert.equal(metrics.w5m.outsideTrades, undefined, 'the metrics the rules and Claude read are not changed');
+  const unknown = withOutsideFlow(metrics, { swaps, nowSec: NOW, ourAddress: US, excluded: 'not a list' });
+  assert.deepEqual([unknown.w5m.outsideTrades, unknown.w5m.outsideVolQuote], [null, null], 'a malformed list is unknown, never the owner counted as outside');
 });
 
 test('our share also matches the trading address, whatever its case', () => {

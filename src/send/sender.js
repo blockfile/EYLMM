@@ -159,7 +159,7 @@ function createSender({ rpc, feeRpc = rpc, scheduler, receipts, nonces, chainId 
           continue; // nothing after the bounded wait: resend the identical bytes
         }
         case 'never-resend': {
-          if (!maybeSent) throw new SendError(r.message, { action: r.action, code: r.code, hash });
+          if (!maybeSent) throw new SendError(r.message, { action: r.action, code: r.code, hash, nonce });
           // A transaction at this nonce is pending, and it is probably ours.
           const found = await settled();
           if (found) return finish({ address, persist, ...found });
@@ -167,8 +167,9 @@ function createSender({ rpc, feeRpc = rpc, scheduler, receipts, nonces, chainId 
         }
         case 'use-next':
         case 'resign-next':
-        case 'raise-fee': {
-          if (!resign) throw new SendError(r.message, { action: r.action, code: r.code, hash });
+        case 'raise-fee':
+        case 'reread-nonce': {
+          if (!resign) throw new SendError(r.message, { action: r.action, code: r.code, hash, nonce });
           if (maybeSent) {
             // Never sign different bytes after a maybe-sent attempt on one
             // negative read: the earlier bytes may be what the node now calls
@@ -177,25 +178,36 @@ function createSender({ rpc, feeRpc = rpc, scheduler, receipts, nonces, chainId 
             if (found) return finish({ address, persist, ...found });
             throw unconfirmed(address, { hash, nonce }, 'An earlier send may have landed and no receipt appeared in time; not signing a second transaction.');
           }
-          if ((r.action === 'use-next' || r.action === 'resign-next') && r.next > nonce) {
+          const higher = (r.action === 'use-next' || r.action === 'resign-next') && r.next > nonce;
+          if (higher || (r.action === 'reread-nonce' && r.code !== 'nonce-high')) {
             // A higher next nonce can mean these very bytes were taken: an RPC that passed them on
             // again after a timeout (a provider failing over) gets "nonce too low" for our own
             // nonce. So look for a receipt first, with a short wait, and sign at the higher nonce
             // only when none shows. The same for the legacy `nonce-blocked` (resign-next: final
-            // review M3), which an RPC still sending `data.montra` codes may answer.
+            // review M3), which an RPC still sending `data.montra` codes may answer, and for a
+            // nonce refusal that names no next nonce to sign at (only "too high" can never be ours).
             const found = (await landed()) || (await confirmWait(nonceCheckWaitMs));
             if (found) return finish({ address, persist, ...found });
+          }
+          if (r.action === 'reread-nonce') {
+            // No receipt showed for the bytes tried, so they are taken as not sent (README: their
+            // hash is worth a look before anything is sent by hand in their place). The tracker is
+            // out of line with the account (it was used outside ELYMM: the fee wallet is the owner's
+            // own), and the refusal names no next nonce to sign at (errors.js): the next send reads
+            // the account's count again.
+            nonces.forget(address);
+            throw new SendError(`The RPC refused nonce ${nonce} (${r.code}) without a usable next nonce: nothing was sent, and the account's nonce is read again from the chain for its next send.`, { action: r.action, code: r.code, hash, nonce });
           }
           ({ raw, hash, nonce } = await resign(r));
           await persist({ status: 'signed', raw, hash, nonce });
           continue;
         }
         default:
-          throw new SendError(r.message, { action: r.action, code: r.code, revert: r.revert, hash });
+          throw new SendError(r.message, { action: r.action, code: r.code, revert: r.revert, hash, nonce });
       }
     }
     if (maybeSent) throw unconfirmed(address, { hash, nonce }, `Gave up after ${maxAttempts} attempts; the transaction may still land.`);
-    throw new SendError(`Gave up after ${maxAttempts} attempts.`, { action: 'exhausted', hash });
+    throw new SendError(`Gave up after ${maxAttempts} attempts.`, { action: 'exhausted', hash, nonce });
     } catch (err) {
       if (err instanceof SendError && maybeSent) err.maybeSent = true;
       throw err;

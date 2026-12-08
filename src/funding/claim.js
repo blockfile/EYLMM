@@ -37,9 +37,11 @@ const RECIPIENT_RISK = 'FUNDING_MODE=recipient: the fee wallet key on this serve
 async function checkFundingSetup({ rpc, poolInfo, config, tradingAddress, feeAddress }) {
   const mode = config.funding.mode;
   if (mode === 'off') return { warnings: [], tradingShareBps: null };
+  // With no fee wallet (on paper its key is not loaded) there is nothing to compare the recipient
+  // with: say so before reading it, so a read that fails is never mistaken for that (tick.js).
+  if (mode === 'recipient' && !feeAddress) throw new Error('FUNDING_MODE=recipient needs the fee wallet (FEE_KEYSTORE or FEE_PRIVATE_KEY)');
   const [recipient] = await callView(rpc, { to: poolInfo.hook, iface: HOOK, fn: 'recipientOf', args: [poolInfo.poolId] });
   if (mode === 'recipient') {
-    if (!feeAddress) throw new Error('FUNDING_MODE=recipient needs the fee wallet (FEE_KEYSTORE or FEE_PRIVATE_KEY)');
     if (!sameAddress(recipient, feeAddress)) throw new Error(`FUNDING_MODE=recipient: the pool's fee recipient is ${recipient}, not the fee wallet ${feeAddress}`);
     return { warnings: [RECIPIENT_RISK], tradingShareBps: null };
   }
@@ -203,6 +205,11 @@ async function recipientCycle({ ctxTrading, ctxFee, poolInfo, config, step, reco
   // the trading wallet, so its capital is the same either way, and a read that fails then fails the
   // cycle before anything is claimed (rather than leave the claimed amount in the fee wallet).
   const room = rawOfNumber(config.funding.aiMaxCapitalQuote, poolInfo.quoteDecimals) - (await capitalRaw(ctxTrading, poolInfo, trading)).capital;
+  // The fee wallet may be used by hand too (at the launch of 2026-12-08 it is the owner's own), so the
+  // claim reads its nonce from the chain again rather than trust this process's count. Safe: the tick
+  // starts a cycle only once every earlier send is settled (recovery, sendsBlocked) and no cycle is
+  // running, so no send of ours from this wallet is in flight. The trading wallet's count is its own.
+  ctxFee.forgetNonce();
   const claim = await step(ctxFee, 'claim', 'trade', 300_000n, async () => ({ to: poolInfo.hook, data: HOOK.encodeFunctionData('claim', [poolInfo.poolId, fee]), value: 0n }));
   const claimed = claim && claim.receipt ? claimedAmount(claim.receipt, { hook: poolInfo.hook, poolId: poolInfo.poolId, to: fee }) : 0n;
   if (claimed === 0n) return { claimedRaw: 0n, toTradingRaw: 0n, toOwnerRaw: 0n };
@@ -408,4 +415,13 @@ async function runFunding({ ctxTrading, ctxFee = null, db, poolInfo, config, fun
   return doc;
 }
 
-module.exports = { runFunding, fundingDue, checkFundingSetup, claimedAmount, collectedAmount, bookFunding, bookLandedFunding, landedPatch, landedRecord, RECIPIENT_RISK };
+// The agent log's line for a cycle that failed: the cycle, the step it stopped at (the first that did
+// not land; none when it failed before any send, or after they all landed), and why.
+function fundingFailure(doc) {
+  const steps = doc.steps || [];
+  const stopped = steps.find((x) => x.status !== 'mined');
+  const at = stopped ? `at its ${stopped.name} step` : steps.length ? `after its ${steps[steps.length - 1].name} step` : 'before any send';
+  return `funding cycle ${doc.id} failed ${at}: ${doc.error}`;
+}
+
+module.exports = { runFunding, fundingDue, checkFundingSetup, claimedAmount, collectedAmount, bookFunding, bookLandedFunding, landedPatch, landedRecord, fundingFailure, RECIPIENT_RISK };

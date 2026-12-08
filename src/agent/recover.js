@@ -3,7 +3,7 @@ const { settleSend, observeSend } = require('../send/steps');
 const { createSendsRepo } = require('../db/sends');
 const { runningFunding, updateFunding } = require('../db/funding');
 const { emitEvent } = require('../db/events');
-const { bookLandedFunding, landedRecord } = require('../funding/claim');
+const { bookLandedFunding, landedRecord, fundingFailure } = require('../funding/claim');
 const { swapLogged, STUCK_AFTER } = require('../exec/live');
 const { emitStatus } = require('./commands');
 
@@ -79,7 +79,8 @@ async function recover({ db, ctxs = {}, log, mayResend = () => false, poolInfo =
     const doc = await updateFunding(db, f.id, { status: 'failed', error: f.error ? `${f.error}; ${ABANDONED}` : ABANDONED, ...(await landedRecord({ doc: f, repo })) });
     await emitEvent(db, 'funding', doc);
     abandoned.push(f.id);
-    log.warn(`funding cycle ${f.id} ${ABANDONED}`);
+    // The line a cycle that fails at once gets (tick.js): the step it stopped at, and why.
+    log.warn(fundingFailure(doc));
   }
   return { settled, unsettled: left.length, abandoned };
 }

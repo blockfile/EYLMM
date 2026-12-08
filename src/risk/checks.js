@@ -150,7 +150,10 @@ function trade_size(ctx) {
   const capQuote = ctx.limits.maxTradeQuote;
   if (capQuote === undefined) return fail(code, 'MAX_TRADE_QUOTE unknown');
   if (capQuote !== null && !(amount <= num(capQuote))) return fail(code, `${amount} > MAX_TRADE_QUOTE ${capQuote}`);
-  return pass(code, `${amount} of max ${(capital * pct) / 100}`);
+  // The text names the cap that applies; the two checks above are the enforcement.
+  const pctMax = (capital * pct) / 100;
+  if (capQuote !== null && num(capQuote) < pctMax) return pass(code, `${amount} of max ${num(capQuote)} (MAX_TRADE_QUOTE)`);
+  return pass(code, `${amount} of max ${pctMax}`);
 }
 
 function price_impact(ctx) {

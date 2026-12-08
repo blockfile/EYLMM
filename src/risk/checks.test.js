@@ -108,6 +108,14 @@ test('trade_size: MAX_TRADE_QUOTE caps below the percentage; no capital blocks',
   blocked(C.trade_size(riskCtx({ proposal: { amountInQuote: 3 }, limits: { maxTradeQuote: 2 } })), 'trade_size');
   blocked(C.trade_size(riskCtx({ capitalQuote: 0 })), 'trade_size');
 });
+test('trade_size: a pass names the cap that applies, MAX_TRADE_QUOTE when it is the lower', () => {
+  const detail = (limits) => C.trade_size(riskCtx({ proposal: { amountInQuote: 1 }, limits })).detail;
+  assert.equal(detail({ maxTradeQuote: null }), '1 of max 5');
+  assert.equal(detail({ maxTradeQuote: 2 }), '1 of max 2 (MAX_TRADE_QUOTE)');
+  assert.equal(detail({ maxTradeQuote: '2' }), '1 of max 2 (MAX_TRADE_QUOTE)');
+  assert.equal(detail({ maxTradeQuote: 5 }), '1 of max 5');
+  assert.equal(detail({ maxTradeQuote: 50 }), '1 of max 5');
+});
 
 // price_impact
 test('price_impact: 100 bps passes, 100.01 blocks, unknown blocks', () => {

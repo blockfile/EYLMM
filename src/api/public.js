@@ -94,6 +94,10 @@ function publicRouter({ db, config, now = Date.now, log = null }) {
     return { state, pool: state && state.info ? state.info.pool : null };
   };
   const currentMode = (state) => modeOf({ config, state: state || {}, tradingAddress: state && state.info ? state.info.tradingAddress : null });
+  // The owner's wallets, as the agent leaves them out of outside flow: EXCLUDED_WALLETS (OWNER_ADDRESS
+  // among them) and the fee wallet the agent named at its start (state.info.feeAddress).
+  const ownerWallets = (state) => new Set([...config.excludedWallets, state && state.info ? state.info.feeAddress : null]
+    .filter((a) => typeof a === 'string' && a).map((a) => a.toLowerCase()));
 
   get('/health', wrap(async (req, res) => {
     const state = await readState(db);
@@ -131,9 +135,10 @@ function publicRouter({ db, config, now = Date.now, log = null }) {
 
   get('/swaps', wrap(async (req, res) => {
     const { limit, before } = pageArgs(req.query, 'swap');
-    const { pool } = await context();
+    const { state, pool } = await context();
     const rows = await swapsPage(db, { limit, before });
-    res.json(page(rows.map((s) => swapView(s, pool)), limit, (s) => s.cursor));
+    const owners = ownerWallets(state);
+    res.json(page(rows.map((s) => swapView(s, pool, owners)), limit, (s) => s.cursor));
   }));
 
   get('/anomalies', wrap(async (req, res) => {

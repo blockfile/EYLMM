@@ -1,8 +1,9 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Wallet } = require('ethers');
+const { Wallet, Transaction, getAddress } = require('ethers');
 const { ERC20, HOLDERS, HOOK, SPLITTER, TOKEN } = require('../montra/abi');
+const { buildHypeTransfer } = require('../montra/trade');
 const { RpcError } = require('../rpc/client');
 const { createSendContext } = require('../send/context');
 const { buildAllowlist, guardAllowlist } = require('../send/allowlist');
@@ -16,6 +17,7 @@ const { BarredError } = require('../exec/live');
 const { startMongo } = require('../../test/helpers/mongo');
 const { fakeClock } = require('../../test/helpers/clock');
 const { dbFailing } = require('../../test/helpers/dbProxy');
+const { overlayRpc } = require('../../test/helpers/fakeRpc');
 const { W, TRADING_KEY, FEE_KEY, liveWorld, liveConfig, quietLog } = require('../../test/helpers/liveWorld');
 
 const trading = new Wallet(TRADING_KEY);
@@ -557,4 +559,117 @@ test('L35: landedPatch: each step as its ledger row settled it, steps the record
   assert.deepEqual(landedPatch(splitter, [row('distribute', 'mined', '0xd'), row('collect', 'mined', '0xk')]), {
     steps: [{ name: 'distribute', hash: '0xd', status: 'mined' }, { name: 'collect', hash: '0xk', status: 'mined' }], claimedRaw: '2', toTradingRaw: '2', toOwnerRaw: '0',
   });
+});
+
+// ---- The launch of 2026-12-08: the fee wallet is the owner's own, used by hand between cycles ----
+const OWNER_IS_FEE_ENV = { ...RECIPIENT_ENV, FUNDING_AI_PCT: '80', OWNER_ADDRESS: fee.address };
+const countReads = (world, who) => world.rpc.calls.filter((c) => c.method === 'eth_getTransactionCount' && c.params[1] === 'pending' && getAddress(c.params[0]) === who).length;
+
+test('recipient mode: each cycle reads the fee wallet\'s nonce from the chain again, and never the trading wallet\'s', async () => {
+  const s = setup({ env: OWNER_IS_FEE_ENV, world: { recipient: fee.address, claimable: 10n * E18 } });
+  s.world.setHype(trading.address, 100n * E18);
+  // The trading wallet's count, seeded by a send of its own (plain HYPE to OWNER_ADDRESS is allowed).
+  const tradingSend = () => s.ctxTrading.sender.send({ wallet: trading, tx: { ...buildHypeTransfer({ to: fee.address, amount: 1n }), gasLimit: 21000n } });
+  await tradingSend();
+  await runFunding({ ctxTrading: s.ctxTrading, ctxFee: s.ctxFee, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+  // The owner sends from the fee wallet by hand: nonce 2, after the claim (0) and the bot's share (1).
+  const raw = await fee.signTransaction({ type: 2, chainId: 99901, nonce: 2, to: W.stranger, value: 1n, data: '0x', gasLimit: 21000n, maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 0n });
+  s.world.handlers.eth_sendRawTransaction([raw]);
+  s.world.state.claimable = 10n * E18;
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, ctxFee: s.ctxFee, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+  assert.equal(doc.status, 'done');
+  assert.deepEqual(s.world.sent.filter((x) => x.tx.to === W.hook).map((x) => x.tx.nonce), [0, 3]);
+  assert.equal(s.world.attempts.length, s.world.sent.length, 'the second claim was signed at the chain\'s next nonce at once');
+  assert.equal(countReads(s.world, fee.address), 2, 'once per cycle');
+  await tradingSend();
+  assert.equal(countReads(s.world, trading.address), 1, 'the trading wallet\'s count is kept through the cycles');
+  assert.deepEqual(s.world.sent.filter((x) => x.from === trading.address).map((x) => x.tx.nonce), [0, 1]);
+});
+
+test('recipient mode: a to-trading the RPC took and then answered \'Transaction rejected: nonce too low\' is settled from its receipt: never signed again, the bot paid once', async () => {
+  const s = setup({ env: OWNER_IS_FEE_ENV, world: { recipient: fee.address, claimable: 10n * E18 } });
+  // The fee wallet's send RPC passes the to-trading on, then answers as if a retry of it was refused.
+  let answered = false;
+  const sendRpc = overlayRpc(s.world.rpc, {
+    eth_sendRawTransaction: async (params, next) => {
+      const out = await next();
+      if (!answered && getAddress(Transaction.from(params[0]).to) === trading.address) {
+        answered = true;
+        throw new RpcError({ code: -32003, message: 'Transaction rejected: nonce too low' });
+      }
+      return out;
+    },
+  });
+  const allowlist = buildAllowlist({ poolInfo: s.poolInfo, tradingAddress: trading.address, feeAddress: fee.address, ownerAddress: s.config.ownerAddress });
+  const ctxFee = createSendContext({ config: s.config, wallet: fee, repo: createSendsRepo(db), dryRun: false, allowlist, read: s.world.rpc, sendRpc, now: s.clock.now, sleep: s.clock.sleep });
+  const fundingId = (nextId += 1);
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, ctxFee, db, poolInfo: s.poolInfo, config: s.config, fundingId });
+  assert.equal(answered, true);
+  assert.equal(doc.status, 'done');
+  assert.deepEqual(doc.steps.map((x) => [x.name, x.status]), [['claim', 'mined'], ['to-trading', 'mined']]);
+  assert.equal(s.world.attempts.filter((x) => x.tx.to === trading.address).length, 1, 'one set of bytes, never signed again');
+  assert.equal(s.world.balanceOf(s.world.quoteAddr, trading.address), 8n * E18);
+  assert.equal((await ledgerRow(fundingId, 'to-trading')).status, 'mined');
+  assert.equal((await getPortfolio(db, 'live')).fundingQuote, 8, 'booked once');
+});
+
+// Final checks review 2026-12-08: the fee wallet's send RPC takes the to-trading's bytes (it passed
+// them on, then failed over), then answers `answer(nonce)`. The bytes land only after the sender's
+// 5 s receipt check: `took` holds their hash, for the test to land them.
+function feeCtxTakingThenAnswering(s, answer) {
+  const took = [];
+  const sendRpc = overlayRpc(s.world.rpc, {
+    eth_sendRawTransaction: async (params, next) => {
+      const tx = Transaction.from(params[0]);
+      if (took.length || getAddress(tx.to) !== trading.address) return next();
+      s.world.state.next = { hold: true }; // taken; its receipt is still to come
+      await next();
+      took.push(tx.hash);
+      throw answer(tx.nonce);
+    },
+  });
+  const allowlist = buildAllowlist({ poolInfo: s.poolInfo, tradingAddress: trading.address, feeAddress: fee.address, ownerAddress: s.config.ownerAddress });
+  const ctxFee = createSendContext({ config: s.config, wallet: fee, repo: createSendsRepo(db), dryRun: false, allowlist, read: s.world.rpc, sendRpc, now: s.clock.now, sleep: s.clock.sleep });
+  return { ctxFee, took };
+}
+
+test('recipient mode: a to-trading the RPC took and then answered a next nonce in words not the sequencer\'s own (-32603, -32003), landing after the 5 s check, is never signed again: the bot is paid once', async () => {
+  for (const code of [-32603, -32003]) {
+    await db.collection('funding').deleteMany({});
+    await db.collection('sends').deleteMany({});
+    const s = setup({ env: OWNER_IS_FEE_ENV, world: { recipient: fee.address, claimable: 10n * E18 } });
+    const { ctxFee, took } = feeCtxTakingThenAnswering(s, (nonce) => new RpcError({ code, message: `nonce too low: address ${fee.address}, tx: ${nonce} state: ${nonce + 1}` }));
+    await runFunding({ ctxTrading: s.ctxTrading, ctxFee, db, poolInfo: s.poolInfo, config: s.config, fundingId: (nextId += 1) });
+    assert.equal(took.length, 1, String(code));
+    s.world.land(took[0]);
+    assert.equal(s.world.attempts.filter((x) => x.tx.to === trading.address).length, 1, `${code}: one set of bytes, never signed at the next nonce`);
+    assert.equal(s.world.balanceOf(s.world.quoteAddr, trading.address), 8n * E18, `${code}: the bot is paid once`);
+  }
+});
+
+test('recipient mode: a to-trading the RPC took and then answered a bare \'nonce too low\' under another code is held as maybe sent, never refused, and booked once from its receipt', async () => {
+  const s = setup({ env: OWNER_IS_FEE_ENV, world: { recipient: fee.address, claimable: 10n * E18 } });
+  const { ctxFee, took } = feeCtxTakingThenAnswering(s, () => new RpcError({ code: -32603, message: 'nonce too low' }));
+  const fundingId = (nextId += 1);
+  const doc = await runFunding({ ctxTrading: s.ctxTrading, ctxFee, db, poolInfo: s.poolInfo, config: s.config, fundingId });
+  assert.equal(doc.status, 'running', 'it may still land');
+  assert.deepEqual(doc.steps.map((x) => [x.name, x.status]), [['claim', 'mined'], ['to-trading', 'held']]);
+  assert.equal((await ledgerRow(fundingId, 'to-trading')).status, 'signed', 'never recorded refused');
+  s.world.land(took[0]);
+  const r = await recover({ db, ctxs: { trading: s.ctxTrading, fee: ctxFee }, log: quietLog(), poolInfo: s.poolInfo, now: s.clock.now });
+  assert.deepEqual(r.abandoned, [fundingId]);
+  assert.equal((await ledgerRow(fundingId, 'to-trading')).status, 'mined');
+  assert.equal(s.world.attempts.filter((x) => x.tx.to === trading.address).length, 1, 'one set of bytes');
+  assert.equal(s.world.balanceOf(s.world.quoteAddr, trading.address), 8n * E18, 'the bot is paid once');
+  assert.equal((await getPortfolio(db, 'live')).fundingQuote, 8, 'and it is booked once');
+});
+
+// Final checks review 2026-12-08: on a paper start the fee key is not loaded, and the recipient read
+// has nothing to be compared with. The missing fee wallet is named before anything is read, so a
+// failing read is never hidden behind the start's "the fee key is not loaded" warning.
+test('checkFundingSetup in recipient mode with no fee wallet names it before any read', async () => {
+  const s = setup({ env: RECIPIENT_ENV, world: { recipient: fee.address } });
+  const rpc = overlayRpc(s.world.rpc, { eth_call: async () => { throw new RpcError({ code: 502, message: 'HTTP 502 from RPC' }); } });
+  await assert.rejects(checkFundingSetup({ rpc, poolInfo: s.poolInfo, config: s.config, tradingAddress: trading.address, feeAddress: null }), /^Error: FUNDING_MODE=recipient needs the fee wallet \(FEE_KEYSTORE or FEE_PRIVATE_KEY\)$/);
+  assert.equal(rpc.calls.length, 0, 'nothing was read');
 });

@@ -177,6 +177,17 @@ test('a refusal before broadcast is recorded refused and rethrown', async () => 
   assert.match(r.error, /scope/);
 });
 
+// Rehearsal 2026-12-08: a claim refused at the nonce the owner had just used by hand was recorded
+// with nonce null.
+test('a send refused at a known nonce is recorded refused with that nonce', async () => {
+  const { ctx, repo } = setup({ onSend: () => { throw new RpcError({ code: -32003, message: 'Transaction rejected: nonce too low' }); } });
+  await assert.rejects(distributeStep(ctx, 'funding:24'), (e) => e.action === 'reread-nonce' && !e.maybeSent);
+  const r = await row(repo, 'funding:24');
+  assert.equal(r.status, 'refused');
+  assert.equal(r.nonce, 0);
+  assert.match(r.error, /nonce 0 .*nothing was sent/);
+});
+
 // ---- held bytes whose nonce another transaction took: suspected first, dropped 60 s later ----
 
 test('held bytes whose nonce another transaction took are suspect first, dropped only 60 s later, then built fresh once', async () => {

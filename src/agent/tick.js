@@ -19,7 +19,7 @@ const { depthSizingOf } = require('../engine/depthSize');
 const { buildProposal } = require('../engine/propose');
 const { paperFill } = require('../exec/paper');
 const { liveSwap, BarredError } = require('../exec/live');
-const { runFunding, fundingDue, checkFundingSetup } = require('../funding/claim');
+const { runFunding, fundingDue, checkFundingSetup, fundingFailure } = require('../funding/claim');
 const { topUpGas, gasRouteFor } = require('../funding/gas');
 const { nextSeq } = require('../db/counters');
 const { acquireLock, renewLock, releaseLock, LOCK_ID } = require('../db/lock');
@@ -108,7 +108,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   const { clampStoredLimits, applyEffects, lossLimits, rebaseline } = createLimitEffects({ db, config, log, now });
   const { setPool: setBookingPool, adoptOrphans, finishPendingTrades, finishUnbooked, recordStep12, settleHook } = createPendingTrades({ db, config, log, now, ctxs });
   const { setPool: setMarketPool, seedHistory, market } = createMarketStep({
-    config, db, readRpc, anthropicClient, now, log, tradingAddress, rebaseline, lossLimits,
+    config, db, readRpc, anthropicClient, now, log, tradingAddress, rebaseline, lossLimits, excluded: excludedWallets,
   });
   // Support mode (supportStep.js): its start and its end, on each tick's valuation.
   const supportStep = createSupportStep({ db, config, log });
@@ -157,7 +157,10 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
         rebateShare = config.funding.mode === 'recipient' ? config.funding.aiPct / 100 : setup.tradingShareBps / 10000;
       } catch (err) {
         if (config.live.fundingAllowed) throw err;
-        log.warn(`funding setup: ${err.message}; no self-rebate is booked`);
+        // With live fee claims off, wallets.js loads no fee key on purpose, so recipient mode has no
+        // fee wallet to check: say that, not a missing key (rehearsal 2026-12-08). Anything else as before.
+        if (config.funding.mode === 'recipient' && !feeAddress) log.warn('funding setup: live fee claims are off in the environment (LIVE_FUNDING_ALLOWED=false), so the fee key is not loaded; no self-rebate is booked until they are on');
+        else log.warn(`funding setup: ${err.message}; no self-rebate is booked`);
       }
     }
     const gasRoute = tradingAddress ? await gasRouteFor({ rpc: readRpc, poolInfo: info, config }) : null;
@@ -178,8 +181,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     if (!v1Check.ok) throw new Error(`the stored baseline v1.0 is invalid: ${v1Check.errors.join('; ')}; no good strategy version to run`);
     // state.learnRanges: these ranges, for the learner to predict what this agent refuses (stage 2
     // parked item 4). Written at every start: the learner's LEARN_RANGE_* may differ from these.
+    // `feeAddress` (null with no fee key loaded): the server marks its swaps as the owner's (GET /api/swaps).
     await patchState(db, {
-      info: { version: VERSION, tradingAddress, pool: publicPool(info) }, learnRanges: learnRangesOf(v1Ranges),
+      info: { version: VERSION, tradingAddress, feeAddress, pool: publicPool(info) }, learnRanges: learnRangesOf(v1Ranges),
       ...(state.strategy ? {} : { strategy: strategyStateOf(state) }),
     });
     await reconcileVersions(strategyStateOf(state).activeId);
@@ -368,7 +372,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
         if (stopping) return moved;
         moved = true;
         try {
-          await runFunding({ ctxTrading: ctxs.trading, ctxFee: ctxs.fee, db, poolInfo, config, fundingId: await nextSeq(db, 'funding') });
+          const doc = await runFunding({ ctxTrading: ctxs.trading, ctxFee: ctxs.fee, db, poolInfo, config, fundingId: await nextSeq(db, 'funding') });
+          // A failed cycle is in the funding record only: the log says so once too (rehearsal 2026-12-08).
+          if (doc && doc.status === 'failed') log.warn(fundingFailure(doc));
         } catch (err) {
           if (isBarred(err)) await setBarred(err, nowMs);
           else log.warn(`funding failed: ${err.message}`);

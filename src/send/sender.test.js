@@ -17,7 +17,7 @@ function setup({ sendHandler, receipt = { status: '0x1' }, dryRun = false, count
   const sleeps = [];
   const rpc = fakeRpc({
     eth_getBlockByNumber: () => ({ baseFeePerGas: '0x1dcd6500' }),
-    eth_getTransactionCount: () => count,
+    eth_getTransactionCount: () => (typeof count === 'function' ? count() : count),
     eth_sendRawTransaction: (params) => { sent.push(params[0]); return sendHandler ? sendHandler(params[0], sent.length) : keccak256(params[0]); },
     eth_getTransactionReceipt: ([h]) => (lookup ? lookup(h) : { transactionHash: h, ...receipt }),
   });
@@ -546,4 +546,132 @@ test('M3: nonce-blocked with no receipt in the 5 s check re-signs at next', asyn
   assert.equal(sent.length, 2);
   assert.equal(Transaction.from(sent[1]).nonce, 1);
   assert.equal(out.nonce, 1);
+});
+
+// Rehearsal 2026-12-08: the fee wallet is the owner's own, and a send he made by hand took the nonce
+// the tracker held. Anvil answered the claim signed there -32003 "Transaction rejected: nonce too
+// low", with no next nonce.
+const ANVIL_LOW = () => new RpcError({ code: -32003, message: 'Transaction rejected: nonce too low' });
+const pendingReads = (rpc) => rpc.calls.filter((c) => c.method === 'eth_getTransactionCount' && c.params[1] === 'pending').length;
+
+test('a first send refused \'Transaction rejected: nonce too low\' with no next nonce looks for its receipt, then is not sent: the next send reads the chain\'s count', async () => {
+  let count = '0x0';
+  const waits = [];
+  // The refused bytes never get a receipt; the next send's do.
+  const receipts = { wait: async (h, opts) => {
+    waits.push(opts && opts.timeoutMs);
+    if (h === keccak256(s.sent[0])) throw new Error(`no receipt for ${h}`);
+    return { transactionHash: h, status: '0x1' };
+  } };
+  const s = setup({ count: () => count, lookup: () => null, receipts, sendHandler: (raw, n) => { if (n === 1) throw ANVIL_LOW(); return keccak256(raw); } });
+  await assert.rejects(s.sender.send({ wallet: s.wallet, tx: { to: TO, gasLimit: 21000n } }), (e) => e instanceof SendError && e.action === 'reread-nonce' && e.code === 'nonce-low' && e.maybeSent === false && e.nonce === 0 && e.hash === keccak256(s.sent[0]) && /nothing was sent/.test(e.message));
+  assert.equal(waits[0], 5_000, 'its receipt was looked for first, for at most 5 s');
+  count = '0x3'; // the owner's own sends took 0, 1 and 2
+  const out = await s.sender.send({ wallet: s.wallet, tx: { to: TO, gasLimit: 21000n } });
+  assert.equal(Transaction.from(s.sent[1]).nonce, 3);
+  assert.equal(out.nonce, 3);
+  assert.equal(pendingReads(s.rpc), 2, 'the count was read again');
+});
+
+test('a first send refused \'nonce too high\' with no next nonce is not sent, with no receipt check: the next send reads the chain\'s count', async () => {
+  let count = '0x5';
+  let waited = 0;
+  // Only the refused bytes' receipt is counted: the next send's own wait is not a check.
+  const receipts = { wait: async (h) => {
+    if (h !== keccak256(s.sent[0])) return { transactionHash: h, status: '0x1' };
+    waited += 1;
+    throw new Error('no receipt');
+  } };
+  const s = setup({ count: () => count, lookup: () => null, receipts, sendHandler: (raw, n) => { if (n === 1) throw new RpcError({ code: -32003, message: 'nonce too high' }); return keccak256(raw); } });
+  await assert.rejects(s.sender.send({ wallet: s.wallet, tx: { to: TO, gasLimit: 21000n } }), (e) => e instanceof SendError && e.action === 'reread-nonce' && e.code === 'nonce-high' && e.maybeSent === false && e.nonce === 5);
+  assert.equal(waited, 0, 'bytes at a nonce too high can never have been taken');
+  count = '0x2';
+  const out = await s.sender.send({ wallet: s.wallet, tx: { to: TO, gasLimit: 21000n } });
+  assert.equal(out.nonce, 2);
+  assert.equal(pendingReads(s.rpc), 2);
+});
+
+test('bytes the RPC took and then answered \'Transaction rejected: nonce too low\' (passed on twice) are finished from their receipt: never refused, never signed again', async () => {
+  const { sender, sent, wallet, rpc } = setup({ sendHandler: () => { throw ANVIL_LOW(); } });
+  const out = await sender.send({ wallet, tx: { to: TO, gasLimit: 21000n } });
+  assert.equal(sent.length, 1);
+  assert.equal(out.nonce, 0);
+  assert.equal(out.hash, keccak256(sent[0]));
+  assert.ok(out.receipt);
+  assert.equal(pendingReads(rpc), 1, 'the counter is kept: these bytes took the nonce');
+});
+
+test('after a maybe-sent attempt, \'Transaction rejected: nonce too low\' finishes the first bytes from their receipt: a transfer that landed is never signed again at a new nonce', async () => {
+  const s = setup({
+    lookup: (h) => (s.sent.length >= 2 ? { transactionHash: h, status: '0x1' } : null),
+    sendHandler: (raw, n) => { if (n === 1) throw new Error('timeout'); throw ANVIL_LOW(); },
+  });
+  const out = await s.sender.send({ wallet: s.wallet, tx: { to: TO, value: 7n, gasLimit: 21000n } });
+  assert.equal(new Set(s.sent).size, 1, 'one set of bytes, sent twice');
+  assert.equal(out.hash, keccak256(s.sent[0]));
+  assert.equal(out.nonce, 0);
+  assert.ok(out.receipt);
+});
+
+test('after a maybe-sent attempt, \'Transaction rejected: nonce too low\' with no receipt in the wait is held unconfirmed, never signed again', async () => {
+  const s = setup({ lookup: () => null, receipts: waitAfter(Infinity), sendHandler: (raw, n) => { if (n === 1) throw new Error('timeout'); throw ANVIL_LOW(); } });
+  await assert.rejects(s.sender.send({ wallet: s.wallet, tx: { to: TO, gasLimit: 21000n } }), (e) => e instanceof SendError && e.action === 'unconfirmed' && e.maybeSent === true && e.hash === keccak256(s.sent[0]) && e.nonce === 0);
+  assert.equal(new Set(s.sent).size, 1);
+});
+
+test('a resend refused \'Transaction rejected: nonce too low\' is never signed again, and stays maybe sent', async () => {
+  const { sender, sent, wallet } = setup({ sendHandler: () => { throw ANVIL_LOW(); }, lookup: () => null });
+  await assert.rejects(sender.resend({ address: wallet.address, raw: '0x02', hash: '0xh', nonce: 4 }), (e) => e instanceof SendError && e.action === 'reread-nonce' && e.maybeSent === true && e.nonce === 4);
+  assert.equal(sent.length, 1);
+});
+
+test('a refusal after signing carries the nonce its bytes were signed at', async () => {
+  for (const err of [refuse({ montra: 'gas-low' }), new RpcError({ code: -32003, message: 'sending is switched off' })]) {
+    const { sender, wallet } = setup({ count: '0x9', sendHandler: () => { throw err; } });
+    await assert.rejects(sender.send({ wallet, tx: { to: TO, gasLimit: 21000n } }), (e) => e instanceof SendError && e.maybeSent === false && e.nonce === 9, err.message);
+  }
+});
+
+// Bytes an RPC took (it passed them on, then failed over) and then answered with a next nonce in
+// words that are not the sequencer's own as Montra passes them on (-32000, geth's "state: N"): their
+// receipt shows only after the 5 s check. Signing at that next nonce would pay twice.
+test('a first send answered a next nonce under another code or wording, its receipt later than the 5 s check, is never signed a second time', async () => {
+  for (const err of [
+    new RpcError({ code: -32603, message: 'nonce too low: address 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A, tx: 0 state: 1' }),
+    new RpcError({ code: -32003, message: 'nonce too low: address 0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A, tx: 0 state: 1' }),
+    new RpcError({ code: -32000, message: 'nonce too low: next nonce 1, tx nonce 0' }),
+  ]) {
+    const s = setup({ lookup: () => null, receipts: waitAfter(Infinity), sendHandler: () => { throw err; } });
+    await assert.rejects(s.sender.send({ wallet: s.wallet, tx: { to: TO, value: 8n, gasLimit: 21000n } }), (e) => e instanceof SendError && e.nonce === 0, `${err.code} ${err.message}`);
+    assert.equal(new Set(s.sent).size, 1, `${err.code} ${err.message}: one set of bytes`);
+    assert.equal(Transaction.from(s.sent[0]).nonce, 0);
+  }
+});
+
+// Final checks review 2026-12-08: Montra's legacy nonce-blocked with no usable `next` gets the same
+// 5 s receipt check as a too-low refusal: these may be our own bytes, taken.
+test('a first send refused nonce-blocked with no next, whose bytes the RPC took, is finished from their receipt: never refused', async () => {
+  const { sender, sent, wallet } = setup({ sendHandler: () => { throw refuse({ montra: 'nonce-blocked' }); } });
+  const out = await sender.send({ wallet, tx: { to: TO, gasLimit: 21000n } });
+  assert.equal(sent.length, 1);
+  assert.equal(out.nonce, 0);
+  assert.equal(out.hash, keccak256(sent[0]));
+  assert.ok(out.receipt);
+});
+
+test('a first send refused nonce-blocked with no next and no receipt in the 5 s check is not sent: the next send reads the chain\'s count', async () => {
+  let count = '0x0';
+  const waits = [];
+  const receipts = { wait: async (h, opts) => {
+    waits.push(opts && opts.timeoutMs);
+    if (h === keccak256(s.sent[0])) throw new Error(`no receipt for ${h}`);
+    return { transactionHash: h, status: '0x1' };
+  } };
+  const s = setup({ count: () => count, lookup: () => null, receipts, sendHandler: (raw, n) => { if (n === 1) throw refuse({ montra: 'nonce-blocked' }); return keccak256(raw); } });
+  await assert.rejects(s.sender.send({ wallet: s.wallet, tx: { to: TO, gasLimit: 21000n } }), (e) => e instanceof SendError && e.action === 'reread-nonce' && e.code === 'nonce-blocked' && e.maybeSent === false && e.nonce === 0);
+  assert.equal(waits[0], 5_000, 'its receipt was looked for first, for at most 5 s');
+  count = '0x4';
+  const out = await s.sender.send({ wallet: s.wallet, tx: { to: TO, gasLimit: 21000n } });
+  assert.equal(out.nonce, 4);
+  assert.equal(pendingReads(s.rpc), 2, 'the count was read again');
 });

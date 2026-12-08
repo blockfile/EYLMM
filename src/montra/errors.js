@@ -38,22 +38,39 @@ function usableNonce(v) {
   return n !== undefined && n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : undefined;
 }
 
+// A nonce refusal that names no next nonce the sender may sign at: unless it is "too high", the sender
+// looks for a receipt of the bytes it tried (they may be its own, taken); then it refuses the send, and
+// reads the account's nonce from the chain again for its next one (sender.js). Never 'permanent': the
+// account may be used outside ELYMM (the fee wallet is the owner's own), and only a re-read gets past that.
 const NO_NONCE = (code) => ({
-  action: 'permanent',
+  action: 'reread-nonce',
   code,
-  message: `The RPC refused the nonce (${code}) without a usable next nonce; check the account before retrying.`,
+  message: `The RPC refused the nonce (${code}) without a usable next nonce; the account's nonce is read again from the chain for its next send.`,
 });
 
-// The sequencer's own refusals, passed on in its words (docs 2026-12-03 2507): geth's messages, the five
-// Montra's site reads the same way for a wallet on another RPC, plus "already known". Each says the
-// sequencer did not take the bytes ("already known": it has them). Read only for code -32000, with no
-// data.montra, and only at the start of the message, so an answer that quotes one stays unknown.
+// A refusal that says the nonce is too low or too high (rehearsal 2026-12-08: anvil answered -32003
+// "Transaction rejected: nonce too low"). Read only where the sequencer's other refusals are (below:
+// -32000, and anvil's -32003). Signed again only at the sequencer's own next nonce, as Montra passes it
+// on: -32000 with geth's "state: N" (Elysium is Nitro: "nonce too low: address 0x…, tx: 18 state: 19").
+// Any other next nonce (-32003's, another wording's: "next nonce 19, tx nonce 18") is never signed at:
+// it may answer bytes an RPC already passed on, whose receipt shows only after the sender's check.
+const NONCE_REFUSAL = /^nonce too (low|high)\b/i;
+function nonceRefusal(m, msg, rpcCode) {
+  const code = `nonce-${m[1].toLowerCase()}`;
+  const next = rpcCode === -32000 ? usableNonce((/\bstate:\s*(\d+)/i.exec(msg) || [])[1]) : undefined;
+  return next === undefined ? NO_NONCE(code) : { action: 'use-next', code, next, message: `The sequencer refused the nonce (${code}); re-signing at ${next}.` };
+}
+
+// Anvil (a rehearsal on an anvil fork) refuses with -32003 and "Transaction rejected: " before the
+// node's words; Montra's own -32003 with no data.montra is "sending switched off" (below).
+const ANVIL_REJECTED = /^transaction rejected:\s*/i;
+
+// The sequencer's other refusals, passed on in its words (docs 2026-12-03 2507): geth's messages, the
+// ones Montra's site reads the same way for a wallet on another RPC, plus "already known". Each says the
+// sequencer did not take the bytes ("already known": it has them). Read only for code -32000, or anvil's
+// -32003 after its "Transaction rejected: ", with no data.montra, and only at the start of the message,
+// so an answer that quotes one stays unknown, as does one under any other code: it may have been sent.
 const SEQUENCER = [
-  [/^nonce too (low|high)\b/i, (m, msg) => {
-    const code = `nonce-${m[1].toLowerCase()}`;
-    const next = usableNonce((/\bstate:\s*(\d+)/i.exec(msg) || [])[1]);
-    return next === undefined ? NO_NONCE(code) : { action: 'use-next', code, next, message: `The sequencer refused the nonce (${code}); re-signing at ${next}.` };
-  }],
   [/^max fee per gas less than block base fee\b/i, (m, msg) => {
     const base = parseUint((/\bbaseFee:\s*(\d+)/i.exec(msg) || [])[1]);
     // Twice the base fee: the sender's own rule (send/fees.js feeFieldsFromBase).
@@ -165,10 +182,15 @@ function explainRefusalUnsafe(err) {
     default:
       if (PERMANENT.has(code)) return { action: 'permanent', code, message: `Montra refused this transaction permanently (${code}).` };
   }
-  if (code === undefined && err && err.code === -32000) {
+  // The sequencer's refusals (-32000) and anvil's (-32003), before the bare -32003 below: a refusal in
+  // the node's own words is never "sending switched off".
+  if (code === undefined && err && (err.code === -32000 || err.code === -32003)) {
+    const words = err.code === -32003 ? said.replace(ANVIL_REJECTED, '') : said;
+    const nonce = NONCE_REFUSAL.exec(words);
+    if (nonce) return nonceRefusal(nonce, words, err.code);
     for (const [re, read] of SEQUENCER) {
-      const m = re.exec(said);
-      if (m) return read(m, said);
+      const m = re.exec(words);
+      if (m) return read(m, words);
     }
   }
   const revert = decodeRevert(data);

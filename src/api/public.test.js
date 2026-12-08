@@ -7,6 +7,7 @@ const { listen, request } = require('../../test/helpers/http');
 const { seedApi, NOW, TRADING, STRANGER, hash, snapshot } = require('../../test/helpers/apiSeed');
 const { liveConfig, TRADING_KEY } = require('../../test/helpers/liveWorld');
 const { shortHash } = require('../market/price');
+const { patchState } = require('../db/state');
 
 let mongo;
 let db;
@@ -104,6 +105,23 @@ test('GET /api/swaps: newest first, ours flagged, traders as short hashes, never
   assert.ok(!all.text.toLowerCase().includes(STRANGER.slice(2).toLowerCase()));
   assert.ok(!all.text.toLowerCase().includes(TRADING.slice(2).toLowerCase()));
   assert.equal((await get('/api/swaps?before=12')).status, 400);
+});
+
+test('GET /api/swaps: the owner\'s swaps are marked owner, from EXCLUDED_WALLETS (OWNER_ADDRESS among them) and the fee wallet the agent names', async () => {
+  const marks = async (base) => Object.fromEntries((await request(base, '/api/swaps')).body.items.map((s) => [s.trader, s.owner]));
+  assert.deepEqual(await marks(server.base), { [shortHash(STRANGER)]: false, [shortHash(TRADING)]: false }, 'no owner wallet known: none is marked');
+  const srv = await listen(createApp({ db, config: liveConfig({ CORS_ORIGINS: 'https://app.example', EXCLUDED_WALLETS: STRANGER }), now: () => NOW }));
+  try {
+    assert.deepEqual(await marks(srv.base), { [shortHash(STRANGER)]: true, [shortHash(TRADING)]: false });
+  } finally {
+    await srv.close();
+  }
+  await patchState(db, { 'info.feeAddress': STRANGER });
+  try {
+    assert.deepEqual(await marks(server.base), { [shortHash(STRANGER)]: true, [shortHash(TRADING)]: false }, 'the fee wallet\'s swaps are the owner\'s too');
+  } finally {
+    await patchState(db, { 'info.feeAddress': null });
+  }
 });
 
 test('GET /api/anomalies: live and recent, with addresses in keys and evidence hashed', async () => {

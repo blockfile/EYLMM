@@ -2,7 +2,7 @@
 const { readPool, readBalances, quoteExactInAt } = require('../market/pool');
 const { probeDepth } = require('../market/depth');
 const { ingestSwaps } = require('../market/ingest');
-const { computeMetrics, keepSince } = require('../market/metrics');
+const { computeMetrics, withOutsideFlow, keepSince } = require('../market/metrics');
 const { detectAnomalies } = require('../market/anomalies');
 const { toRaw } = require('../market/price');
 const { classifyByRules, depthMaxAgeSec } = require('../intel/rules');
@@ -39,8 +39,9 @@ const { strip } = require('./strip');
 const engineFor = (engine, view) => ({ ...engine, refHalflifeMin: view.refHalflifeMin, edgeBps: view.edgeBps, targetTokenPct: view.targetTokenPct });
 
 // One per agent. init() seeds the history (seedHistory) and gives it the pool (setPool); tick()
-// passes its tick count to market(). → the functions tick.js calls.
-function createMarketStep({ config, db, readRpc, anthropicClient, now, log, tradingAddress, rebaseline, lossLimits }) {
+// passes its tick count to market(). → the functions tick.js calls. `excluded`: the owner's wallets
+// and the fee wallet (tick.js excludedWallets), left out of the stored snapshot's outside flow.
+function createMarketStep({ config, db, readRpc, anthropicClient, now, log, tradingAddress, rebaseline, lossLimits, excluded = config.excludedWallets }) {
   const intel = createIntel({ client: anthropicClient, db, config, now, log });
   let poolInfo = null;
   let reread = new Set(); // the swaps (txHash:logIndex) of the block the cursor stopped short of (M12)
@@ -343,12 +344,14 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     // 10. The snapshot and the tick event. `effective` and `valuation` are kept for the API. With
     // SIZE_TO_DEPTH on, the depth probe is stored with the 1x amount it was taken at (`probeQuote`,
     // null on a tick that did not probe), so a restart does not lose it (depth sizing spec 5.2).
+    // Its metrics add each window's outside flow, for the API only: the rules and Claude read
+    // `metrics` above, which is unchanged.
     const snapshot = {
       at: new Date(nowMs), blockNumber: read.blockNumber, blockTime: read.blockTime, mid: read.mid,
       ref: ref ? ref.value : null, d: ref && ref.value > 0 ? (read.mid - ref.value) / ref.value : null,
       totalFee: read.totalFee, buyFee: read.buyFee, earlyBuyFeeUntil: read.earlyBuyFeeUntil, tick: read.tick,
       activeLiquidity: String(read.activeLiquidity), depth: probed, ...(sizeToDepth ? { probeQuote: probedQuote } : {}),
-      metrics, rulesState: rules.state, effectiveState: effective.state,
+      metrics: withOutsideFlow(metrics, { swaps, nowSec, ourAddress: tradingAddress, excluded }), rulesState: rules.state, effectiveState: effective.state,
       effective: { source: effective.source, reasons: effective.reasons, suggest: effective.suggest, intelId: effective.intelId },
       valuation: { mode, ...val, liquidationQuoteRaw: String(liquidationQuoteRaw) },
     };

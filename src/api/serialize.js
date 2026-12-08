@@ -206,7 +206,8 @@ function historyPoint(p) {
   return { at: iso(p.at), mid: num(p.mid), ref: num(p.ref), d: num(p.d), state: p.effectiveState ?? null };
 }
 
-function swapView(s, pool) {
+// `owners`: the owner's wallets, lowercased (ownerWallets in public.js); its swaps say `owner: true`.
+function swapView(s, pool, owners = null) {
   return {
     cursor: `${s.blockNumber}:${s.logIndex}`,
     txHash: s.txHash,
@@ -217,6 +218,7 @@ function swapView(s, pool) {
     side: s.side,
     trader: s.trader ? shortHash(s.trader) : null,
     ours: Boolean(s.ours),
+    owner: Boolean(owners && typeof s.trader === 'string' && owners.has(s.trader.toLowerCase())),
     quote: human(s.quoteRaw, dec(pool, 'quoteDecimals')),
     quoteRaw: str(s.quoteRaw),
     token: human(s.tokenRaw, dec(pool, 'tokenDecimals')),

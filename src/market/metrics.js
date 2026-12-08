@@ -1,6 +1,8 @@
 'use strict';
 
 // Market metrics over trailing windows of block time (spec section 3). Pure.
+const { addressSet } = require('./outside');
+
 const WINDOWS = Object.freeze({ w5m: 300, w15m: 900, w1h: 3600, w24h: 86400 });
 
 function isOurs(swap, ourAddress) {
@@ -102,6 +104,36 @@ function computeMetrics({ swaps = [], snapshots = [], nowSec, ourAddress = null 
   return out;
 }
 
+// `metrics` with each window's outside flow added, for the public API (GET /api/market): the swaps
+// whose trader is known and is neither us nor one of `excluded` (the owner's wallets and the fee
+// wallet), who src/market/outside.js says is outside. Unlike its OUTSIDE_TRADES_BETWEEN count, every
+// such swap counts here, whatever its size. A new object: the metrics the rules and Claude read are
+// left as they are. A list that is not one gives null figures (unknown), so the owner's swaps are
+// never shown as outside.
+function withOutsideFlow(metrics, { swaps = [], nowSec, ourAddress = null, excluded = [] }) {
+  const ex = addressSet(excluded);
+  const out = {};
+  for (const [name, w] of Object.entries(metrics)) {
+    const fromSec = nowSec - WINDOWS[name];
+    let outsideTrades = 0;
+    let outsideBuyVolQuote = 0;
+    let outsideSellVolQuote = 0;
+    for (const s of ex ? swaps : []) {
+      if (s.blockTime < fromSec || s.blockTime > nowSec) continue;
+      const who = typeof s.trader === 'string' ? s.trader.toLowerCase() : '';
+      if (!who || isOurs(s, ourAddress) || ex.has(who)) continue;
+      outsideTrades += 1;
+      const q = Math.abs(Number(s.quote) || 0);
+      if (s.side === 'buy') outsideBuyVolQuote += q;
+      else if (s.side === 'sell') outsideSellVolQuote += q;
+    }
+    out[name] = ex
+      ? { ...w, outsideTrades, outsideBuyVolQuote, outsideSellVolQuote, outsideVolQuote: outsideBuyVolQuote + outsideSellVolQuote }
+      : { ...w, outsideTrades: null, outsideBuyVolQuote: null, outsideSellVolQuote: null, outsideVolQuote: null };
+  }
+  return out;
+}
+
 // The points from `cutoffSec` on, sorted, plus the last one before it: the price a window's gap is
 // counted from (longestGap). Used to trim the history a caller keeps.
 function keepSince(points, cutoffSec) {
@@ -111,4 +143,4 @@ function keepSince(points, cutoffSec) {
   return sorted.slice(Math.max(0, i - 1));
 }
 
-module.exports = { computeMetrics, volatilityOf, keepSince, WINDOWS };
+module.exports = { computeMetrics, withOutsideFlow, volatilityOf, keepSince, WINDOWS };

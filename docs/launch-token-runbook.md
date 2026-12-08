@@ -357,7 +357,7 @@ curl -s "$API/api/burns?mode=paper&limit=5"
 
 What you should see:
 1. **The start line in the log.** `ELYMM agent for 0x…: swaps paper only, funding off, Claude claude-opus-5-5`. Without an Anthropic key, it ends `off (rules only)`, and the warning `no ANTHROPIC_API_KEY: the market is read by rules only` follows.
-2. **A warning, expected on paper.** `funding setup: FUNDING_MODE=recipient needs the fee wallet (FEE_KEYSTORE or FEE_PRIVATE_KEY); no self-rebate is booked`. Paper reads no key. The line stays until live fee claims are on (step 10).
+2. **A warning, expected on paper.** `funding setup: live fee claims are off in the environment (LIVE_FUNDING_ALLOWED=false), so the fee key is not loaded; no self-rebate is booked until they are on`. Paper reads no key. The line stays until live fee claims are on (step 10).
 3. **Health and status.** `/api/health` shows `agentAlive: true`. `/api/status` shows `mode: "paper"`.
 4. **The first minutes: candles forming.** The waits read `no_candle` until the first 1-minute candle closes. They read `state_unknown` for about 3 minutes, until the market state can be read. Nothing trades in an unknown state.
 5. **The anti-snipe window,** on the new token only. For the window Montra sets at launch, any dip-buy is blocked by the `anti_snipe` check. Its detail says the window is open (`anti-snipe window open until …`). Sales are never blocked by it. The bot holds no token yet, though, so sales wait with `no_tokens`.
@@ -458,7 +458,7 @@ curl -s -X PUT -H "x-api-key: $OP_KEY" -H "content-type: application/json" -d '{
       - `claimed` is what the owner wallet claimed;
       - `toTrading` is what it sent the bot: 80%, or less when the bot is near `AI_MAX_CAPITAL_QUOTE`;
       - `toOwner` is the rest. It stays in the owner wallet, so there is no `to-owner` step: that wallet is `OWNER_ADDRESS` itself.
-    - A cycle `failed` with `claimed` set left what it did not send in the owner wallet (README, "Going live", recipient). Nothing is lost. The owner may send the bot its share by hand, as the next section says.
+    - A cycle `failed` with `claimed` set left what it did not send in the owner wallet (README, "Going live", recipient). Nothing is lost. The log has one line for it: `funding cycle <id> failed at its <step> step: <why>`. The owner may send the bot its share by hand, as the next section says. When `<why>` says the RPC refused a nonce, first look up that step's `hash` on the explorer: the bot looked for it on the chain for only 5 seconds, and it may have landed after all.
 
 ## The owner wallet by hand
 
@@ -481,21 +481,22 @@ So before the owner uses that wallet by hand (any send or swap, or the fee chang
 
    It must not be `running`: a send of it may still land. Ask again until it is not. From then on, the bot sends nothing from the owner wallet;
 3. tells the owner to go ahead. The owner sends his transactions, and waits until they are mined;
-4. restarts the agent, so that it reads the wallet's nonce again, and waits for its start line:
-
-   ```bash
-   pm2 restart elymm-launch-agent
-   pm2 logs elymm-launch-agent --nostream --lines 20
-   ```
-
-5. turns fee claims back on:
+4. turns fee claims back on, and reads the command back:
 
    ```bash
    curl -s -X POST -H "x-api-key: $OP_KEY" -H "content-type: application/json" -d '{"funding":true}' "$API/api/operator/live"
    curl -s -H "x-api-key: $OP_KEY" "$API/api/operator/commands?limit=1"
    ```
 
+   The command must read `applied`. No restart is needed: each fee cycle reads the owner wallet's nonce from the chain again before its claim.
+
 **Lowering the fee.** Lowering the fee from 3% to the tier's floor (1.3%), and locking it, is the owner's own manual action. He sends it from the owner wallet, with the steps above. ELYMM never sends it: its send allowlist refuses `lowerTotalFee`, `lockFee` and `updateRecipient`.
+
+**A buy or sale by hand.** The bot never trades against the owner wallet. After the owner buys, it makes no sale until the run of candles that holds his buy is over; after he sells, no buy until the same holds for his sale. That is at most about 3 minutes after a buy and 4 after a sale. The decisions show `owner_move`.
+
+**A send that will not settle.** If the log repeats `send … is still unsettled: … No live trade or burn goes until it settles`, an earlier send from that wallet never reached the chain, and nothing trades or burns until it settles. The line names the wallet and the nonce. Two ways out, each only on the owner's OK:
+- start the agent again with that wallet's key loaded and its switch on (for the owner wallet: `LIVE_FUNDING_ALLOWED=true` in `.env` and fee claims on); the agent then sends it again;
+- or the owner sends any transaction from that wallet at that nonce, for example 0 HYPE to itself. About a minute after it lands, the agent records the stuck send as dropped (it never ran), and trading goes on.
 
 **The other instance uses the same key.** The owner wallet's key is that instance's `TRADING_PRIVATE_KEY`. Its processes are stopped at the launch (step 8). Its sends would clash with the claims in the same way, so tell the operator before it is started again.
 

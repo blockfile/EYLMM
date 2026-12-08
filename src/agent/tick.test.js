@@ -13,10 +13,36 @@ const { dbFailing, dbOverriding } = require('../../test/helpers/dbProxy');
 const { LockLostError, createAgent } = require('./tick');
 const { fakeAnthropic, okReply, CALM_READ } = require('../../test/helpers/fakeAnthropic');
 const { W, quietLog } = require('../../test/helpers/liveWorld');
-const { NOT_SEEDED, trading, fee, E18, OWNER, traderA, agentFor, dipAndTick, sendCalls, lock, ADDRESS, FUND_ENV, FUND_WORLD, unbroadcast, setupDb, waitForIntel } = require('../../test/helpers/agentHarness');
+const { NOT_SEEDED, trading, fee, E18, OWNER, traderA, traderB, agentFor, dipAndTick, sendCalls, lock, ADDRESS, FUND_ENV, FUND_WORLD, unbroadcast, setupDb, waitForIntel } = require('../../test/helpers/agentHarness');
 
 let db;
 setupDb((d) => { db = d; });
+
+test('the stored snapshot holds each window\'s outside flow: the owner\'s and the fee wallet\'s swaps are not outside', async () => {
+  const a = await agentFor({ env: { EXCLUDED_WALLETS: traderB }, withFee: true });
+  await lock(a);
+  a.world.externalSwap({ trader: traderA, side: 'buy', quote: 150 });
+  a.world.externalSwap({ trader: traderB, side: 'buy', quote: 40 });
+  a.world.externalSwap({ trader: fee.address, side: 'buy', quote: 25 });
+  await a.agent.tick();
+  // A swap's quote is the Swap event's, net of the hook's fee: read back as stored.
+  const quoteOf = new Map((await db.collection('swaps').find().toArray()).map((s) => [s.trader.toLowerCase(), s.quote]));
+  const w = (await db.collection('snapshots').findOne(NOT_SEEDED, { sort: { at: -1 } })).metrics.w5m;
+  assert.equal(w.trades, 3);
+  assert.ok(Math.abs(w.poolVolQuote - [...quoteOf.values()].reduce((x, y) => x + y, 0)) < 1e-9, `pool volume ${w.poolVolQuote}`);
+  assert.deepEqual([w.outsideTrades, w.outsideBuyVolQuote, w.outsideSellVolQuote, w.outsideVolQuote], [1, quoteOf.get(traderA), 0, quoteOf.get(traderA)]);
+});
+
+test('the agent names its fee wallet in state.info at its start, for the API\'s owner marks; null with none loaded', async () => {
+  const none = await agentFor();
+  await lock(none);
+  await none.agent.tick();
+  assert.equal((await getState(db, none.config)).info.feeAddress, null);
+  const withFee = await agentFor({ withFee: true });
+  await lock(withFee);
+  await withFee.agent.tick();
+  assert.equal((await getState(db, withFee.config)).info.feeAddress, fee.address);
+});
 
 test('ticks on the fake chain reach a paper fill, and with the live switches off nothing is ever sent', async () => {
   const a = await agentFor();

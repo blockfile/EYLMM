@@ -1,8 +1,11 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { getAddress, toQuantity } = require('ethers');
 const { HOOK, LENS, SPLITTER } = require('../montra/abi');
 const { buildHypeTransfer } = require('../montra/trade');
+const { RpcError } = require('../rpc/client');
+const { createSendsRepo } = require('../db/sends');
 const { runStep } = require('../send/steps');
 const { getState, patchState } = require('../db/state');
 const { getPortfolio } = require('../db/portfolio');
@@ -369,4 +372,147 @@ test('M-2: while the recipient read a resume asked for fails, nothing is sent or
   assert.equal((await swapRow('trade:14')).status, 'mined');
   assert.equal(await db.collection('trades').countDocuments({ mode: 'live', status: 'filled' }), 1, 'and it trades');
   assert.equal((await getState(db, a.config)).kill, null);
+});
+
+// ---- The launch of 2026-12-08: the fee wallet is the owner's own, and he uses it by hand ----
+// The owner wallet is the token's creator, its one fee recipient, OWNER_ADDRESS and in
+// EXCLUDED_WALLETS, and ELYMM claims with its key. In the rehearsal on an anvil fork, a send he made
+// by hand took the nonce ELYMM's counter held, and every later claim was signed at that nonce and
+// refused until the agent was restarted.
+const OWNER_FEE_ENV = { LIVE_FUNDING_ALLOWED: 'true', FUNDING_MODE: 'recipient', FUNDING_AI_PCT: '80', OWNER_ADDRESS: fee.address, EXCLUDED_WALLETS: fee.address, AI_MAX_CAPITAL_QUOTE: '1000000' };
+// A nonce out of turn in each node's words: anvil names no next nonce; geth (Elysium's sequencer) does.
+const NONCE_ANSWERS = {
+  anvil: (tx, next) => new RpcError({ code: -32003, message: `Transaction rejected: nonce too ${tx.nonce < next ? 'low' : 'high'}` }),
+  geth: (tx, next) => new RpcError({ code: -32000, message: `nonce too ${tx.nonce < next ? 'low' : 'high'}: address ${tx.from}, tx: ${tx.nonce} state: ${next}` }),
+};
+const ownerWorld = (style, extra = {}) => ({ recipient: fee.address, claimable: 10n * E18, nonceRefusal: NONCE_ANSWERS[style], ...extra });
+// A send the owner makes by hand from the fee wallet, outside ELYMM: 0.01 HYPE at its next nonce.
+async function byHand(world) {
+  const nonce = world.nonces.get(fee.address) || 0;
+  const raw = await fee.signTransaction({ type: 2, chainId: 99901, nonce, to: W.stranger, value: 10n ** 16n, data: '0x', gasLimit: 21000n, maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 0n });
+  world.handlers.eth_sendRawTransaction([raw]);
+  return nonce;
+}
+// The next scheduled cycle, FUNDING_EVERY_MIN (60) on, with new fees to claim.
+async function nextCycle(a) {
+  a.world.state.claimable = 10n * E18;
+  a.clock.advance(60 * 60_000);
+  await lock(a);
+  await a.agent.tick();
+}
+const claimNonces = (world) => world.sent.filter((x) => x.tx.to === W.hook).map((x) => x.tx.nonce);
+const feeCountReads = (world) => world.rpc.calls.filter((c) => c.method === 'eth_getTransactionCount' && c.params[1] === 'pending' && getAddress(c.params[0]) === fee.address).length;
+const cycles = () => db.collection('funding').find().sort({ id: 1 }).toArray();
+const fundingWarnings = (a) => a.log.lines.filter((l) => l.level === 'warn' && /^funding cycle /.test(l.message));
+
+for (const style of ['anvil', 'geth']) {
+  test(`launch rehearsal (${style}'s answers): after the owner's sends by hand from the fee wallet, each next cycle claims at the chain's next nonce, with no restart and no refusal`, async () => {
+    const a = await agentFor({ env: OWNER_FEE_ENV, world: ownerWorld(style), switches: { swaps: false, funding: true }, withFee: true });
+    a.world.setHype(trading.address, 1000n * E18);
+    await lock(a);
+    await a.agent.tick(); // the claim at 0, the bot's 80% at 1
+    assert.equal(await byHand(a.world), 2, 'the owner sends 0.01 HYPE');
+    await nextCycle(a); // 3 and 4
+    await nextCycle(a); // 5 and 6
+    assert.equal(await byHand(a.world), 7, 'the owner lowers the fee');
+    assert.equal(await byHand(a.world), 8, 'and again');
+    await nextCycle(a); // 9 and 10
+    assert.deepEqual((await cycles()).map((f) => f.status), ['done', 'done', 'done', 'done']);
+    assert.deepEqual(claimNonces(a.world), [0, 3, 5, 9]);
+    assert.equal(a.world.attempts.length, a.world.sent.length, 'no send was refused');
+    assert.equal(a.world.balanceOf(a.world.quoteAddr, trading.address), 1000n * E18 + 4n * 8n * E18, 'the bot got 80% of each claim, once');
+    assert.deepEqual(fundingWarnings(a), []);
+  });
+
+  test(`a send by hand from the fee wallet between a claim and its transfer (${style}'s answer): the transfer is never sent twice, and the next cycle claims at the chain's next nonce`, async () => {
+    let world = null;
+    let raced = false;
+    // The owner's send lands while the bot's transfer is being built: after the claim, before the transfer.
+    const estimateGas = async ([p]) => {
+      if (!raced && world && p.to && getAddress(p.to) === trading.address) {
+        raced = true;
+        await byHand(world);
+      }
+      return toQuantity(60_000n);
+    };
+    const a = await agentFor({ env: OWNER_FEE_ENV, world: ownerWorld(style, { estimateGas }), switches: { swaps: false, funding: true }, withFee: true });
+    world = a.world;
+    a.world.setHype(trading.address, 1000n * E18);
+    await lock(a);
+    await a.agent.tick();
+    const [first] = await cycles();
+    const transfer = await createSendsRepo(db).findSend({ cycleId: 'funding:1', leg: 'funding', step: 'to-trading' });
+    if (style === 'anvil') {
+      // No next nonce in the answer: nothing was sent, and the cycle says so, once, in the log.
+      assert.equal(first.status, 'failed');
+      assert.deepEqual(first.steps.map((x) => [x.name, x.status]), [['claim', 'mined'], ['to-trading', 'failed']]);
+      assert.equal(transfer.status, 'refused');
+      assert.equal(transfer.nonce, 1, 'the refused row records the nonce its bytes were signed at');
+      const warned = fundingWarnings(a);
+      assert.equal(warned.length, 1);
+      assert.match(warned[0].message, /^funding cycle 1 failed at its to-trading step: The RPC refused nonce 1 \(nonce-low\).*nothing was sent/);
+      assert.equal(a.world.balanceOf(a.world.quoteAddr, trading.address), 1000n * E18, 'the bot\'s 80% stayed in the fee wallet');
+    } else {
+      // The next nonce in the answer: signed again there, after a look for the first bytes' receipt.
+      assert.equal(first.status, 'done');
+      assert.equal(transfer.status, 'mined');
+      assert.deepEqual(fundingWarnings(a), []);
+      assert.equal(a.world.balanceOf(a.world.quoteAddr, trading.address), 1000n * E18 + 8n * E18);
+    }
+    const transfers = a.world.sent.filter((x) => x.tx.to === trading.address);
+    assert.ok(transfers.length <= 1, 'one transfer at most reached the chain');
+    await nextCycle(a);
+    const second = (await cycles())[1];
+    assert.equal(second.status, 'done');
+    assert.equal(claimNonces(a.world)[1], style === 'anvil' ? 2 : 3, 'the chain\'s next nonce, with no restart');
+  });
+}
+
+test('while a fee-wallet send may still land, no cycle starts and the fee wallet\'s nonce is not read again; once it settles, the next cycle reads it', async () => {
+  const a = await agentFor({ env: OWNER_FEE_ENV, world: ownerWorld('anvil'), switches: { swaps: false, funding: true }, withFee: true });
+  a.world.setHype(trading.address, 1000n * E18);
+  a.world.state.next = { hold: true }; // the claim is taken, and its receipt is still to come
+  await lock(a);
+  await a.agent.tick();
+  assert.equal((await cycles())[0].status, 'running', 'the claim may still land');
+  assert.equal(feeCountReads(a.world), 1);
+  const held = a.world.sent[0].hash;
+  await nextCycle(a);
+  assert.equal((await cycles()).length, 1, 'no cycle starts behind it');
+  assert.equal(a.world.sent.length, 1, 'nothing new was signed');
+  assert.equal(feeCountReads(a.world), 1, 'and the fee wallet\'s nonce was not read again while its claim may land');
+  a.world.land(held);
+  a.clock.advance(5000);
+  await lock(a);
+  await a.agent.tick();
+  const [first, second] = await cycles();
+  assert.equal(first.status, 'failed', 'abandoned once its claim settled');
+  assert.equal(second.status, 'done');
+  assert.equal(feeCountReads(a.world), 2, 'the new cycle read the fee wallet\'s nonce again');
+  assert.deepEqual(claimNonces(a.world), [0, 1]);
+});
+
+// The start's funding warning (rehearsal 2026-12-08): on paper the fee key is not loaded on purpose.
+const setupWarnings = (a) => a.log.lines.filter((l) => l.level === 'warn' && /^funding setup: /.test(l.message)).map((l) => l.message);
+
+test('recipient mode with live fee claims off in the environment: the start says plainly that the fee key is not loaded on purpose', async () => {
+  const a = await agentFor({ env: { FUNDING_MODE: 'recipient' }, world: { recipient: fee.address } });
+  await lock(a);
+  await a.agent.tick();
+  assert.deepEqual(setupWarnings(a), ['funding setup: live fee claims are off in the environment (LIVE_FUNDING_ALLOWED=false), so the fee key is not loaded; no self-rebate is booked until they are on']);
+});
+
+test('a funding setup that does not check out is as loud as before: a refused start with live fee claims on, its own reason on paper', async () => {
+  const live = { LIVE_FUNDING_ALLOWED: 'true', FUNDING_MODE: 'recipient', AI_MAX_CAPITAL_QUOTE: '1000000', OWNER_ADDRESS: W.owner };
+  const noKey = await agentFor({ env: live, world: { recipient: fee.address } });
+  await lock(noKey);
+  await assert.rejects(noKey.agent.tick(), /FUNDING_MODE=recipient needs the fee wallet \(FEE_KEYSTORE or FEE_PRIVATE_KEY\)/);
+  const notRecipient = await agentFor({ env: live, world: { recipient: W.owner }, withFee: true });
+  await lock(notRecipient);
+  await assert.rejects(notRecipient.agent.tick(), /the pool's fee recipient is .*, not the fee wallet/);
+  const paper = await agentFor({ env: { FUNDING_MODE: 'recipient' }, world: { recipient: W.owner }, withFee: true });
+  await lock(paper);
+  await paper.agent.tick();
+  const [warned] = setupWarnings(paper);
+  assert.match(warned, /^funding setup: FUNDING_MODE=recipient: the pool's fee recipient is .*, not the fee wallet .*; no self-rebate is booked$/);
 });

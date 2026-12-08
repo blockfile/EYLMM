@@ -79,6 +79,7 @@ const logOf = (address, iface, name, args) => ({ address, ...iface.encodeEventLo
 //         quoteDecimals, recipient (the hook's fee recipient), claimable, baseFee,
 //         split: { recipients: [address], shares: [bps] }, routeOut(amountIn) (HYPE out of the gas route),
 //         onSend(rec, state) (may throw a refusal or return { receipt: false }),
+//         nonceRefusal(tx, next) (the RpcError a nonce out of turn gets: fakeChain's),
 //         estimateGas(params) (eth_estimateGas: a hex string, or throw; left out, fakeChain answers 60000),
 //         code ({ [checksummed address]: bytecode } for eth_getCode; any other address has none),
 //         creator (the token's creator(), the dev wallet: W.creator unless given; null makes the read revert),
@@ -396,6 +397,7 @@ function liveWorld(opts = {}) {
     now,
     baseFee,
     contracts,
+    nonceRefusal: opts.nonceRefusal || null,
     onSend: (rec) => {
       const next = s.next;
       s.next = null;
