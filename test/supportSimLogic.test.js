@@ -165,3 +165,40 @@ test('the support sim\'s pure modules load nothing but each other, config.js, sr
     assert.deepEqual(loadIn([http]).builtins.filter((b) => !ALLOWED_BUILTINS.includes(b)), ['http']);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
+
+// ---- Task 3: the rolling 24 h high ----
+
+const DAY = 24 * 3600;
+const pt = (time, price) => ({ time, price });
+
+test('minute closes: the last swap of each minute is its close; a minute with no swap carries the close before it', () => {
+  const points = [pt(10, 1), pt(50, 2), pt(130, 5), pt(170, 4)];
+  assert.deepEqual(L.minuteCloses(points, 0, 4), [
+    { minute: 0, close: 2 }, { minute: 1, close: 2 }, { minute: 2, close: 4 }, { minute: 3, close: 4 }, { minute: 4, close: 4 },
+  ]);
+  // Before the first swap there is no close at all.
+  assert.deepEqual(L.minuteCloses([pt(130, 5)], 0, 2), [{ minute: 2, close: 5 }]);
+});
+
+test('rolling high: the highest 1-minute close of the window, not the highest swap inside a minute', () => {
+  const points = [pt(60, 1), pt(130, 3.2), pt(150, 3), pt(200, 2)];
+  assert.deepEqual(L.rollingHigh(points, 300, DAY), { high: 3, minute: 2, minuteTime: 120 });
+  assert.equal(L.rollingHigh([], 300, DAY), null);
+  // A swap after `now` is not seen yet.
+  assert.equal(L.rollingHigh([pt(60, 1), pt(400, 9)], 300, DAY).high, 1);
+});
+
+test('rolling high: the window is the last 1440 one-minute closes, the current one included; a minute leaves it 24 h after the minute began, to the second', () => {
+  const points = [pt(30, 10), pt(90, 4)];
+  assert.equal(L.rollingHigh(points, DAY - 1, DAY).high, 10);
+  assert.equal(L.rollingHigh(points, DAY, DAY).high, 4);
+});
+
+test('rolling high: the close carried in from before the window counts (the last swap 25 h ago sets every minute since)', () => {
+  assert.deepEqual(L.rollingHigh([pt(0, 5)], 25 * 3600, DAY), { high: 5, minute: 61, minuteTime: 3660 });
+});
+
+test('rolling high: a pump and a dump in the same minute leave no high (the dump must come a minute later)', () => {
+  assert.equal(L.rollingHigh([pt(60, 1), pt(600, 3), pt(610, 1.8)], 615, DAY).high, 1.8);
+  assert.equal(L.rollingHigh([pt(60, 1), pt(600, 3), pt(660, 1.8)], 665, DAY).high, 3);
+});

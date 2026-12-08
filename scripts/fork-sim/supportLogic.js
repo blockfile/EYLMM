@@ -83,4 +83,35 @@ function readSettings(env = {}) {
   return Object.freeze(s);
 }
 
-module.exports = { SETTINGS, LABELS, MINUTE, readSettings, simEnvOf, toWei };
+// ---- The rolling high (Task 3) ----
+
+// The close of each minute from `fromMinute` to `toMinute` (minute = floor(time / 60)): the price after
+// the last swap before the minute's end. A minute with no swap carries the close before it; a minute
+// before the first swap has none. points: [{ time, price }], in chain order. → [{ minute, close }].
+function minuteCloses(points, fromMinute, toMinute) {
+  const out = [];
+  let i = 0;
+  let close = null;
+  for (let m = fromMinute; m <= toMinute; m += 1) {
+    const end = (m + 1) * MINUTE;
+    while (i < points.length && points[i].time < end) { close = points[i].price; i += 1; }
+    if (close !== null) out.push({ minute: m, close });
+  }
+  return out;
+}
+
+// The highest 1-minute close of the last `windowSec` at chain time `now`, rolling: the minutes from
+// floor((now - windowSec) / 60) + 1 to floor(now / 60), that is the minutes that began less than
+// windowSec before now (the last 1440 closes at 24 h). The minute now runs in is included: its close so
+// far is the current price. A minute leaves the window windowSec after it began. Swaps after `now`
+// are not seen. → { high, minute, minuteTime } or null.
+function rollingHigh(points, now, windowSec) {
+  const seen = points.filter((p) => p.time <= now);
+  let best = null;
+  for (const c of minuteCloses(seen, Math.floor((now - windowSec) / MINUTE) + 1, Math.floor(now / MINUTE))) {
+    if (best === null || c.close > best.close) best = c;
+  }
+  return best && { high: best.close, minute: best.minute, minuteTime: best.minute * MINUTE };
+}
+
+module.exports = { SETTINGS, LABELS, MINUTE, readSettings, simEnvOf, toWei, minuteCloses, rollingHigh };
