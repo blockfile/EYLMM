@@ -103,7 +103,7 @@ test('settings: toWei counts HYPE to the micro-HYPE', () => {
 // them, and npm test must never start a fork (scripts/fork-sim/README.md). So what they may load is a
 // list: each other, config.js (constants and fs helpers), ELYMM's seeded random, and packages. Any
 // other file (safety.js, montra.js, elymmGuard.js, which replaces fetch, src/rpc, ...) fails here.
-const PURE = ['scripts/fork-sim/supportLogic.js', 'scripts/fork-sim/supportScenario.js', 'scripts/fork-sim/supportKey.js'];
+const PURE = ['scripts/fork-sim/supportLogic.js', 'scripts/fork-sim/supportScenario.js', 'scripts/fork-sim/supportKey.js', 'scripts/fork-sim/supportRun.js'];
 const ALLOWED = ['scripts/fork-sim/config.js', 'src/learn/random.js'];
 
 // What a pure module may require of Node itself. A network-capable built-in (http, https, http2, net,
