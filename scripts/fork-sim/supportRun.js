@@ -12,7 +12,13 @@
 //   swap({ who, side, amountInRaw, label }) → fill   { tx, block, time, side, address, hypeRaw, tokensRaw,
 //                                                      poolQuoteRaw, feeRaw, approveTx: { tx, block, time } | null }
 //                                                    a reverted transaction throws; err.sent = { approveTx,
-//                                                      failedTx: { what: 'approve'|'swap', tx, block, time } | null }
+//                                                      failedTx: { what: 'approve'|'swap', tx, block, time } | null,
+//                                                      minedSwap?: { tx, block, time | null, fill | null } }
+//                                                    every failure after anything was mined names it in err.sent:
+//                                                    an approval that went through, a transaction the chain
+//                                                    reverted, and a swap that mined and succeeded but whose
+//                                                    later reads failed (minedSwap: time and fill null when
+//                                                    they could not be read). A time may be null.
 //   tokenBalance(address) → bigint
 //   antiSnipeEndsAt() → unix time
 // }
@@ -65,18 +71,29 @@ async function record(run, { label, id = null, step, role, wallet, fill, priceBe
 }
 
 // A swap sent. When the chain reverts it, what it did mine goes into the key before the run stops: the
-// approval that went through, and the failed transaction (err.sent; supportChain.js and the in-memory
-// pool both set it).
+// approval that went through, the failed transaction, and a swap that mined and succeeded (minedSwap,
+// keyed like a swap whose price read failed: priceAfter null, priceAfterError the error's message; its
+// fill is zeros with fillUnreadable when even the receipt could not be read). A null time is kept null
+// (timeIso null). err.sent is set by supportChain.js and the in-memory pool.
 async function sendSwap(run, args, meta) {
   try {
     return await run.chain.swap(args);
   } catch (err) {
     const sent = err.sent || {};
     const address = args.who.address;
-    if (sent.approveTx) run.writer.append(K.approveRecord({ label: meta.label, id: meta.id, role: meta.role, wallet: meta.wallet, address, ...sent.approveTx }));
+    const noIso = (rec, time) => (time === null || time === undefined ? { ...rec, timeIso: null } : rec);
+    if (sent.approveTx) run.writer.append(noIso(K.approveRecord({ label: meta.label, id: meta.id, role: meta.role, wallet: meta.wallet, address, ...sent.approveTx }), sent.approveTx.time));
     if (sent.failedTx) {
-      const rec = run.writer.append(K.failedRecord({ ...meta, address, ...sent.failedTx, error: err.message }));
+      const rec = run.writer.append(noIso(K.failedRecord({ ...meta, address, ...sent.failedTx, error: err.message }), sent.failedTx.time));
       run.log(`support: #${rec.seq} FAILED ${rec.wallet} ${rec.what} ${rec.tx}, block ${rec.block}: ${rec.error}`);
+    }
+    if (sent.minedSwap) {
+      const m = sent.minedSwap;
+      const fill = m.fill || { tx: m.tx, block: m.block, time: m.time, side: args.side, address, hypeRaw: 0n, tokensRaw: 0n, poolQuoteRaw: 0n, feeRaw: null };
+      const base = K.swapRecord({ label: meta.label, id: meta.id, step: meta.step, role: meta.role, wallet: meta.wallet, fill: { ...fill, tx: m.tx, block: m.block, time: m.time, address },
+        priceBefore: meta.priceBefore === undefined ? null : meta.priceBefore, priceAfter: null, outsideMinHype: run.settings.outsideMinHype, bots: run.bots, trigger: meta.trigger || null });
+      const rec = run.writer.append({ ...noIso(base, m.time), priceAfterError: err.message, ...(m.fill ? {} : { fillUnreadable: true }) });
+      run.log(describe(rec));
     }
     throw err;
   }
@@ -85,7 +102,7 @@ async function sendSwap(run, args, meta) {
 async function botAct(run, a, before) {
   if (a.side === 'buy' && before.buyFee > before.totalFee) throw new Error(`the anti-snipe fee is on (${before.buyFee} pips): the bot never buys inside the window`);
   const fill = await sendSwap(run, { who: run.wallets.bot, side: a.side, amountInRaw: a.side === 'buy' ? a.hypeWei : a.tokensRaw, label: `bot ${a.id} ${a.step}` },
-    { label: a.label, id: a.id, step: a.step, role: 'bot', wallet: 'bot' });
+    { label: a.label, id: a.id, step: a.step, role: 'bot', wallet: 'bot', priceBefore: before.price, trigger: a.trigger });
   await record(run, { label: a.label, id: a.id, step: a.step, role: 'bot', wallet: 'bot', fill, priceBefore: before.price, trigger: a.trigger });
   run.state = L.recordFill(run.state, a, fill);
 }
@@ -143,7 +160,7 @@ async function advanceUntil(run, done, what) {
 async function organicSwap(run, who, side, amountInRaw, role, trigger) {
   const before = await run.chain.poolAt();
   const fill = await sendSwap(run, { who, side, amountInRaw, label: `${who.name} ${role} ${side}` },
-    { label: L.LABELS.organic, id: null, step: role, role, wallet: who.name });
+    { label: L.LABELS.organic, id: null, step: role, role, wallet: who.name, priceBefore: before.price, trigger });
   return record(run, { label: L.LABELS.organic, step: role, role, wallet: who.name, fill, priceBefore: before.price, trigger });
 }
 

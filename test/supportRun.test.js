@@ -23,7 +23,7 @@ function walletsOf() {
 // accounts.js BALANCES.
 const START_HYPE = { owner: 25, fee: 2, bot: 20, trader: 100 };
 
-async function runOn(scenario, { env = {}, tickSec = 0, firstBuy = true, revertSell = 0, failPriceAfterSell = false } = {}) {
+async function runOn(scenario, { env = {}, tickSec = 0, firstBuy = true, revertSell = 0, failPriceAfterSell = false, minedSwapThenFail = false } = {}) {
   const wallets = walletsOf();
   const fake = fakeSupportChain({ tickSec, revertSell, hype: Object.fromEntries(wallets.list.map((w) => [w.address, START_HYPE[w.name.startsWith('trader') ? 'trader' : w.name]])) });
   const launchFill = firstBuy ? fake.launch(wallets.byName('owner')) : null;
@@ -37,6 +37,18 @@ async function runOn(scenario, { env = {}, tickSec = 0, firstBuy = true, revertS
       chain = { ...fake.chain,
         async swap(args) { const f = await fake.chain.swap(args); if (args.side === 'sell' && failBlock === null) failBlock = f.block; return f; },
         async poolAt(at) { if (at !== undefined && at === failBlock) { failBlock = -1; throw new Error('upstream read failed'); } return fake.chain.poolAt(at); } };
+    }
+    if (minedSwapThenFail) {
+      // The chain mined the swap and it succeeded, then a later read failed: err.sent.minedSwap names it.
+      let done = false;
+      chain = { ...chain, async swap(args) {
+        const f = await fake.chain.swap(args);
+        if (args.side !== 'sell' || done) return f;
+        done = true;
+        const err = new Error('block time read failed');
+        err.sent = { approveTx: f.approveTx, failedTx: null, minedSwap: { tx: f.tx, block: f.block, time: null, fill: f } };
+        throw err;
+      } };
     }
     const out = await runSupport({ chain, wallets, scenario, env, writer, launchFill });
     const head = await fake.chain.head();
@@ -210,4 +222,17 @@ test('a swap the chain reverts stops the run, and goes into the key with the app
   assert.ok(lastApprove && lastApprove.block < lastSwap.block);
   const fc = K.checkKey({ records: f.records, summary: f.summary, chainSwaps: f.fake.swaps }).filter((c) => !c.ok);
   assert.deepEqual(fc.map((c) => c.name), ['the run completed']);
+  // A swap that mined and succeeded, whose later read failed (err.sent.minedSwap, time null): keyed once, with its approval; the key
+  // reports the run as not completed and no swap as missing.
+  const m = await runOn(s, { minedSwapThenFail: true });
+  assert.equal(m.out.error.message, 'block time read failed');
+  const mined = m.records.filter((x) => x.kind === 'swap' && x.step === 'noise' && x.side === 'sell');
+  assert.equal(mined.length, 1);
+  assert.deepEqual([mined[0].priceAfter, mined[0].priceAfterError, mined[0].time === m.fake.swaps.at(-1).time, mined[0].tx === m.fake.swaps.at(-1).tx], [null, 'block time read failed', false, true]);
+  assert.equal(mined[0].time, null);
+  assert.equal(mined[0].timeIso, null);
+  assert.ok(m.records.filter((x) => x.kind === 'approve').length >= 1);
+  const mc = K.checkKey({ records: m.records, summary: m.summary, chainSwaps: m.fake.swaps }).filter((c) => !c.ok);
+  // The unread time differs from the chain's (the key says null), and nothing else is wrong: the swap is neither missing nor doubled.
+  assert.deepEqual(mc.map((c) => c.name), ['the run completed', 'trader (tx.from), side, block, time and pool-side HYPE match the chain']);
 });
