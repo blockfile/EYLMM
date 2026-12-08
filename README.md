@@ -271,11 +271,11 @@ Off by default, and watch-only. With `A_SCORES=true` the agent scores each close
   - Organic flow is Module B's: every swap except those of the trading wallet, `EXCLUDED_WALLETS`, `OWNER_ADDRESS` and the fee wallet.
   - The prices the Timeframe Score reads leave out the lift from the trading wallet's buys.
   - The history starts at the oldest stored swap. A Health window that reaches back before that is short: its metric scores 0, with the reason `short`. A Timeframe segment is scored on the minutes it has, and marked short.
-  - The learner backfills the token's older swaps, from its launch, once its launch scan has found the launch: that can be after the agent's first minutes. Module A reads how far the backfill has got each minute:
+  - The learner backfills the token's older swaps, from its launch, once its launch scan has found the launch: that can be after the agent's first minutes. Module A reads how far the backfill has got on each minute that passes the early gate (a fresh read and whole stored swaps; a minute recorded as `stale_read` or `swaps_behind` reads nothing):
     - Before the backfill starts, or with no learner, the history starts at the oldest swap the agent stored, and minutes are scored on that. Until a backfill starts, a token can read younger than it is.
     - While it runs, where the history starts, and so the token's age, is not known. The start the agent had stands in (with none yet, the second after the block of that minute's pool read), kept across restarts. No minute is scored on it: each is recorded as `no_score` (`backfill_running`), and an episode's clocks keep running.
     - Once it is done, where the history starts and the last 7 days of swaps are read again from the database, and scoring resumes. The same holds when the backfill started and finished between two minutes, or while the agent was stopped.
-    - A start stored by a build from before the stand-in mark counts as a stand-in until the backfill is known done.
+    - A start stored by a build from before the stand-in mark is treated like a stand-in: while the own backfill runs, it is kept and no minute is scored on it; otherwise (the backfill is done, there is none, or it is another token's), it is read again from the stored swaps and the minute is scored on that.
 - **The trigger** (V2.0 9.2). A candidate opens when all of these hold:
   - the last close is `A_TRIGGER_MIN_PCT` (30%) or more under the 24-hour high;
   - the token is at least `A_MIN_AGE_H` (24) hours old;

@@ -87,8 +87,8 @@ function createModuleAStep({
   // Where the stored swaps are whole from: the oldest stored swap, when the own token's backfill
   // (src/learn/corpus.js backfillOwn) is absent, for another token, or done; with none stored, this
   // read's next second. The learner, a separate process, makes the backfill's job only once its
-  // launch scan finds the launch, maybe after this step's first minutes, so the job is read every
-  // minute, one findOne by _id (final review F3):
+  // launch scan finds the launch, maybe after this step's first minutes, so the job is read on
+  // every minute that passes the early gate, one findOne by _id (final review F3):
   // - while it runs, the start is a stand-in (the one there was, else this read's next second),
   //   marked provisional, and the swap cache is dropped: older swaps are being added. No minute is
   //   scored on a provisional start (compute), so no cache is built while it runs.
@@ -243,7 +243,7 @@ function createModuleAStep({
         if (Number.isInteger(was.lastMinute)) lastMinute = was.lastMinute;
         if (known(was.coveredFrom)) {
           coveredFrom = was.coveredFrom;
-          provisional = was.coverageProvisional !== false; // stored before the mark: provisional until the backfill is known done
+          provisional = was.coverageProvisional !== false; // stored before the mark: a stand-in, kept while the backfill runs, else read again
           // basis stays null: a final start is read again if the backfill is done (it may have run while the agent was stopped)
         }
       }
