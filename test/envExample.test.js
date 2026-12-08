@@ -145,3 +145,9 @@ test('.env.example lists the Module A settings, the scores off and the ceiling b
   const text = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
   for (const name of MODULE_A_NAMES) assert.match(text, new RegExp(`^# .*\\n${name}=`, 'm'), `${name} has a comment line above it`);
 });
+
+test('the README names every Module A setting, its route and its event, and says the scores are watch-only (Module A plan, Task 11)', () => {
+  for (const name of MODULE_A_NAMES) assert.ok(mentioned(readme, name), `${name} is missing from the README`);
+  for (const s of ['## Module A scores', 'watch-only', '/api/module-a/evaluations', '`module_a`']) assert.ok(readme.includes(s), `the README says ${s}`);
+  assert.ok(!readme.includes('**Not in this build.** Module A. '), 'Module B\'s section no longer says Module A is missing');
+});

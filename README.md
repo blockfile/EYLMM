@@ -252,7 +252,67 @@ When several match, the one highest in the table wins. S1 is broad selling: net 
 - **The candles the modes read.** Each minute closes at its last price, from the agent's reads or the stored swaps, and a minute with neither closes at the close before it. So after a restart the swaps refilled for the downtime show its red candles and its high, though the agent made no read then.
 - **The owner's two choices.** Design V2.0 buys in LOW at half size and sells into HIGH. The defaults here do neither: `B_LOW_SHARE_SCALE_PCT=0` and `B_HIGH_SELLS=false`, in WARMUP too while the market under it reads LOW or HIGH. Set `50` and `true` for V2.0. SELL-OFF trades nothing either way.
 - **What you see.** `GET /api/status` → `moduleB` (the mode, its causes, since when, the trade-from time, the baseline and the last inputs). A `status` event with `reason` `"module_b"` on each change. Each decision's `moduleB`. A log line on each change, such as `module B: risk -> warmup`.
-- **Not in this build.** Module A. The ledger and Module B's own capital, band and caps: the global limits and `AI_MAX_CAPITAL_QUOTE` stand in. Alerts. The launch time from the registries: the agent's first read with `B_MODES=true` stands in. That makes WARMUP longer, and WARMUP never trades more than HIGH or LOW would.
+- **Not in this build.** Module A's buying (its scores are watch-only: "Module A scores", below). The ledger and Module B's own capital, band and caps: the global limits and `AI_MAX_CAPITAL_QUOTE` stand in. Alerts. The launch time from the registries: the agent's first read with `B_MODES=true` stands in. That makes WARMUP longer, and WARMUP never trades more than HIGH or LOW would.
+
+## Module A scores
+
+Off by default, and watch-only. With `A_SCORES=true` the agent scores each closed chain minute as design V2.0, section 9, says (`docs/superpowers/specs/2026-12-08-module-a-b-design.md`), and records the result. Module A sends nothing, makes no paper or live trade, and changes no candle or Module B decision. `A_SCORES=true` needs `A_CEILING_MAX_QUOTE` (design V2.0's `A_CEILING_MAX_HYPE`; the pilot value is 10).
+
+- **When it runs.**
+  - Once per closed chain minute, on its own. The tick starts it last and never waits for it.
+  - It makes no RPC call. It reads the stored swaps and the pool read the tick already made.
+  - The work is five short passes, and the job hands the event loop back after each one, so a tick waits at most one pass (about 30 ms on 200,000 swaps).
+  - One minute runs at a time, with at most 20 seconds to compute and 20 to record. A minute that closes while one is still in flight, its record included, is skipped, with one log line.
+  - A minute that fails, runs out of time or has more than 300,000 stored swaps to read is recorded as `unknown`, with the reason `error`, `timeout` or `too_many_swaps` and a log line. The tick goes on as before.
+  - With no pool read for more than 30 seconds, each minute is still recorded, as `no_score` (`stale_read`), so an episode's clocks keep running.
+  - Stopping the agent waits at most 45 seconds for the minute in flight. An agent that has lost its lease writes nothing more.
+- **Its inputs.**
+  - The stored swaps of the last 7 days, rebuilt into 1-minute closes.
+  - Organic flow is Module B's: every swap except those of the trading wallet, `EXCLUDED_WALLETS`, `OWNER_ADDRESS` and the fee wallet.
+  - The prices the Timeframe Score reads leave out the lift from the trading wallet's buys.
+  - The history starts at the oldest stored swap. While the agent's own backfill is still running, it starts at the agent's first read. A Health window that reaches back before that is short: its metric scores 0, with the reason `short`. A Timeframe segment is scored on the minutes it has, and marked short.
+- **The trigger** (V2.0 9.2). A candidate opens when all of these hold:
+  - the last close is `A_TRIGGER_MIN_PCT` (30%) or more under the 24-hour high;
+  - the token is at least `A_MIN_AGE_H` (24) hours old;
+  - our own sells since the high are at most `A_OWN_SELL_MAX_PCT` (10%) of all sells. Our own are the trading wallet, `EXCLUDED_WALLETS` (which always holds `OWNER_ADDRESS`) and the fee wallet;
+  - no pause is on (Claude's aside);
+  - the last episode is far enough behind: a close `A_REENTRY_NEW_LOW_PCT` (10%) under its low, or `A_REENTRY_COOLDOWN_H` (6) hours since it ended.
+
+  The candidate is severe when the deepest fall since the high is above `A_SEVERE_PCT` (50%).
+- **The episode.** Each minute after the trigger, the episode becomes one of these:
+  - REJECTED on a manipulation veto, or on a floor miss: Health under `A_HEALTH_WAIT_MIN` (60), or Timeframe under `A_TIMEFRAME_WAIT_MIN` (65). With `A_FLOOR_MISS_WAIT=true` a floor miss waits instead.
+  - SEVERE until the owner approves it, which this build cannot do. So a severe episode is rejected `A_SEVERE_APPROVAL_MIN` (120) minutes after it is flagged.
+  - ELIGIBLE when both scores reach the pass mark, S5 and S6 hold, the price is still a dip, and nothing blocks it. The pass mark is `A_SCORE_PASS` (80), or `A_YOUNG_PASS` (85) while the token is young.
+  - WAIT otherwise.
+  - EXPIRED `A_CANDIDATE_MAX_H` (6) hours after the trigger.
+
+  A pause (except Claude's) holds the state, and the clocks keep running. ELIGIBLE buys nothing here: the record lists the checks a buy would also need (`unchecked`).
+- **The scores.**
+  - Health (V2.0 9.3) has 11 metrics and 100 points. Its bands are constants in code (score version `a1.0`), not settings.
+  - A missing, stale or too-thin input scores 0. A share needs at least `METRIC_MIN_SWAPS` (3) swaps in its window.
+  - H1's exit time assumes selling into `A_EXIT_SLICE_FLOW_PCT` (50%) of outside buying.
+  - H9, H10 and H11 need Montra-wide data this build does not read, so they always score 0. The best Health here is 91.
+  - Timeframe (V2.0 9.4) has six segments over 7 days, with version 1.0's weights.
+  - A bounce counts only above the cost floor (V2.0 9.5): `A_COST_FLOOR_K` (1) times the round-trip cost. That cost is two pool fees plus a buy's impact. The impact is the depth probe's, and never above `MAX_IMPACT_BPS`, the most a buy may cost (V2.0 9.8).
+  - Under `A_FULL_AGE_DAYS` (7) days the token is young. S1 drops out, and the other five segments' 90 points scale to 100. A segment with no data scores 0.
+- **The planned sizes.** H1 and the cost floor read the sizes a buy would have:
+  - the ceiling, `A_CEILING_PCT` (25%) of capital and at most `A_CEILING_MAX_QUOTE`;
+  - the position, `A_POSITION_CEILING_PCT` (100%) of the ceiling;
+  - the tranches, `A_TRANCHE1_PCT` and `A_TRANCHE2_PCT` (25% each).
+
+  Nothing is bought at these sizes.
+- **Volume is never a goal.** Flow is something Module A reads, never something it aims for.
+- **What you see.**
+  - `GET /api/status` → `moduleA`: the last minute and the open episode.
+  - `GET /api/module-a/evaluations`: one row per minute, newest first, about 1,440 a day, kept.
+  - A `module_a` event per row.
+  - A log line on each episode change, such as `module A: episode 3 candidate -> wait`.
+
+  docs/API.md has every field.
+- **Not in this build.**
+  - Buying, on paper or live: tranches, exits, Module B's gate on Module A, lots, the ledger and reservations, and the owner's approval of a severe episode.
+  - Montra-wide data (H9 to H11), and alerts.
+  - The launch time from the registries: the coverage start stands in.
 
 ## Support mode
 

@@ -132,6 +132,7 @@ test('filled in, the template loads with the owner\'s launch settings', () => {
   assert.equal(c.outsideSwapMinQuote, 0.015);
   like(c.intel, { canHalt: true, canShrink: true });
   like(c.moduleB, { on: false, lowShareScalePct: 0, highSells: false }, 'Module B\'s modes off, with the owner\'s two defaults');
+  like(c.moduleA, { on: false, ceilingMaxQuote: 10, minAgeH: 24 }, 'Module A\'s scores off, with the pilot ceiling ready');
 });
 
 test('Module B\'s modes are in the template, off: one edit turns them on, and the owner\'s two choices can be set to design V2.0\'s', () => {
@@ -139,6 +140,10 @@ test('Module B\'s modes are in the template, off: one edit turns them on, and th
   const v2 = loadConfig(edited({ B_MODES: 'true', B_LOW_SHARE_SCALE_PCT: '50', B_HIGH_SELLS: 'true' }));
   like(v2.moduleB, { on: true, lowShareScalePct: 50, highSells: true }, 'design V2.0');
   assert.equal(v2.candle.heavyTokenPct, 60, 'LOW sells at 60% of the wallet in token, V2.0\'s band edge');
+});
+
+test('Module A\'s scores are in the template, off: one edit turns them on, with the pilot ceiling and V2.0\'s ages', () => {
+  like(loadConfig(edited({ A_SCORES: 'true' })).moduleA, { on: true, ceilingMaxQuote: 10, minAgeH: 24, fullAgeDays: 7 }, 'on, watch-only');
 });
 
 test('the runbook\'s go-live edits load: live swaps with live burns, then live funding, each key read as the agent reads it', () => {
