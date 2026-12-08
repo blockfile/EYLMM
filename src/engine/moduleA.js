@@ -1,7 +1,9 @@
 'use strict';
-const { known } = require('./moduleBMetrics');
-const { highOf, lowOf } = require('./moduleAMetrics');
-const { EPS } = require('./moduleAScores');
+const { known, windowInputs, baselineOf } = require('./moduleBMetrics');
+const {
+  A_WINDOWS, highOf, lowOf, sliceFrom, closesOf, maskBefore, ownLifts, pOutOf, flowOf, sellerSpread, greenFlowPerHour, rmsOf, sellsOf,
+} = require('./moduleAMetrics');
+const { EPS, SCORE_VERSION, healthScore, healthInputs, costFloor, plannedSizes, timeframeScore } = require('./moduleAScores');
 
 // Module A's trigger and episode (Module A plan, Task 5; V2.0 9.2, 9.6, 9.7). Pure. Watch-only: an
 // ELIGIBLE episode buys nothing in this build, so no state past ELIGIBLE exists and no fill, lot or
@@ -183,6 +185,117 @@ function stepEpisode({ stored, T, M, closes, firstMinute, coverMinute, gatesOk, 
   };
 }
 
+// The per-minute row (Module A plan, Task 6; V2.0 9.6: "Every evaluation writes one decision
+// record"). One evaluation of minute M, in five passes. Each pass is one linear walk over the swaps
+// or the closes, and assessSteps yields after each, so the step (Task 8) hands the event loop back
+// to the tick between them: the tick waits at most one pass. Above MAX_SWAPS no pass runs.
+const STALE_MS = 30_000; // the data gate (V2.0 7.5): a read, or the head block, older than this
+const CLOSE_MINUTES = 10080 + 61; // 7 days, and S1's close at t - 7 d up to 59 minutes before it
+const MAX_SWAPS = 300_000; // about 30 swaps a minute for 7 days; the closes pass took 33 to 47 ms at this size
+const PASSES = Object.freeze(['closes', 'p_out', 'baseline', 'flows', 'since_high']);
+const OUTCOMES = Object.freeze(['scored', 'no_score', 'unknown']);
+const REASONS = Object.freeze(['stale_read', 'swaps_behind', 'timeout', 'error', 'too_many_swaps']);
+const NO_FLAGS = Object.freeze({ paused: false, antiSnipe: false, manipulated: false }); // unread with the gates failing
+
+// The freshness and ingest gates (V2.0 7.5, 9.3): a reason, or null when they pass.
+function gateOf({ nowMs, readAt, read, tapeComplete }) {
+  if (!(known(readAt) && nowMs - readAt <= STALE_MS)) return 'stale_read';
+  if (!(read && known(read.blockTime) && nowMs - read.blockTime * 1000 <= STALE_MS)) return 'stale_read';
+  if (tapeComplete !== true) return 'swaps_behind';
+  return null;
+}
+
+// A record, its keys always in this order. An ELIGIBLE verdict names what this build did not check.
+function rowOf(f) {
+  return {
+    at: new Date(f.nowMs), minute: f.M, t: (f.M + 1) * 60, mode: f.mode ?? null, scoreVersion: SCORE_VERSION, outcome: f.outcome, reason: f.reason ?? null,
+    ageSec: known(f.ageSec) ? f.ageSec : null, young: typeof f.young === 'boolean' ? f.young : null, mark: known(f.mark) ? f.mark : null,
+    trigger: f.trigger ?? null, episode: f.episode ?? null, change: f.change ?? null, health: f.health ?? null, timeframe: f.timeframe ?? null,
+    cost: f.cost ?? null, sizing: f.sizing ?? null, ownShare: known(f.ownShare) ? f.ownShare : null, blocks: f.blocks || [], vetoes: f.vetoes || [],
+    verdict: f.verdict, unchecked: f.verdict === 'eligible' ? [...UNCHECKED] : [],
+  };
+}
+
+// A minute with no score: a data gate failed (no_score), or the computation failed, ran out of time
+// or had too many swaps (unknown). The state holds, but the 6 h and 120 min clocks run (V2.0 9.6).
+function unscored({ M, nowMs, mode, outcome, reason, stored, coveredFrom, settings }) {
+  const T = (M + 1) * 60;
+  const ageSec = known(coveredFrom) ? T - coveredFrom : null;
+  const r = stepEpisode({
+    stored, T, M, closes: [], firstMinute: M, coverMinute: M + 1, gatesOk: false, scores: null, mid: null, ownShare: null, flags: NO_FLAGS, ageSec, settings,
+  });
+  return { row: rowOf({ M, nowMs, mode, outcome, reason, ageSec, young: r.young, mark: r.mark, episode: r.episode, change: r.change, verdict: r.verdict }), next: r.next };
+}
+
+// One closed minute M (V2.0 9.2-9.7), pass by pass: the closes (masked before coverage); t_H and
+// p_out; the volume baseline; the last day's flows (I30, 6 h, 1 h, F); the flows since t_H. Then the
+// sizes and the cost floor, both scores, our share of the sells since t_H, and the episode.
+function* assessSteps(a) {
+  const {
+    M, nowMs, read, readAt, tapeComplete, probe, capitalQuote, removable, swaps, prevPrice, coveredFrom, flags, mode, stored, config, ourAddress, excluded, maxImpactBps,
+  } = a;
+  const s = config.moduleA;
+  const T = (M + 1) * 60;
+  const ageSec = known(coveredFrom) ? T - coveredFrom : null;
+  const gate = gateOf({ nowMs, readAt, read, tapeComplete });
+  if (gate) return unscored({ M, nowMs, mode, outcome: 'no_score', reason: gate, stored, coveredFrom, settings: s });
+  if (Array.isArray(swaps) && swaps.length > MAX_SWAPS) return unscored({ M, nowMs, mode, outcome: 'unknown', reason: 'too_many_swaps', stored, coveredFrom, settings: s });
+  const firstMinute = M - CLOSE_MINUTES + 1;
+  const coverMinute = known(coveredFrom) ? Math.ceil(coveredFrom / 60) : M + 1;
+  const raw = closesOf({ swaps, prevPrice, firstMinute, count: CLOSE_MINUTES });
+  const closes = maskBefore(raw, firstMinute, coverMinute);
+  yield 'closes';
+  const ref = highRef({ episode: stored.episode, closes, firstMinute, coverMinute, M });
+  const pOut = pOutOf({ closes, firstMinute, hMinute: ref ? ref.minute : null, lifts: ownLifts({ swaps, prevPrice, ourAddress }) });
+  yield 'p_out';
+  const baseline = baselineOf({ swaps, nowSec: T, coveredFrom, coveredTo: read.blockTime, launchSec: coveredFrom, ourAddress, excluded, settings: config.moduleB });
+  yield 'baseline';
+  const minSwapQuote = config.outsideSwapMinQuote;
+  const day = sliceFrom(swaps, T - A_WINDOWS.w24h);
+  // I30 reads only the 30-minute window: its swaps, and the close of the minute before it as the
+  // price it opens at, which is what windowInputs finds when it is given every swap.
+  const before = raw[M - A_WINDOWS.w30m / 60 - firstMinute];
+  const wi = windowInputs({
+    swaps: sliceFrom(day, T - A_WINDOWS.w30m), points: known(before) ? [{ blockTime: T - A_WINDOWS.w30m - 1, mid: before }] : [], nowSec: T, ourAddress, excluded,
+    minSwapQuote, metricMinSwaps: config.moduleB.metricMinSwaps,
+  });
+  const flow6h = flowOf({ swaps: day, from: T - A_WINDOWS.w6h, to: T, ourAddress, excluded, minSwapQuote });
+  const flow1h = flowOf({ swaps: sliceFrom(day, T - A_WINDOWS.w1h), from: T - A_WINDOWS.w1h, to: T, ourAddress, excluded, minSwapQuote });
+  const F = greenFlowPerHour({ swaps: day, closes, firstMinute, M, ourAddress, excluded });
+  yield 'flows';
+  const spreadFrom = ref ? (ref.minute + 1) * 60 : null;
+  const sinceHigh = ref ? sliceFrom(swaps, spreadFrom) : null;
+  const spread = ref ? sellerSpread(flowOf({ swaps: sinceHigh, from: spreadFrom, to: T, ourAddress, excluded, minSwapQuote }), T, config.moduleB.metricMinSwaps) : null;
+  const sells = ref ? sellsOf({ swaps: sinceHigh, from: spreadFrom, to: T, ourAddress, excluded }) : null;
+  yield 'since_high';
+  const young = isYoung(ageSec, s);
+  const sizing = plannedSizes({ capitalQuote, settings: s, minTradeQuote: Number(config.engine.minTradeQuote), severe: Boolean(stored.episode && stored.episode.severe) });
+  const cost = costFloor({ totalFee: read.totalFee, blockNumber: read.blockNumber, probe, qPlan: sizing.qPlan, k: s.costFloorK, maxImpactBps });
+  const health = healthScore(healthInputs({
+    T, coveredFrom, W: sizing.W, F, exitSliceFlowPct: s.exitSliceFlowPct, removable, flow6h, flow1h, baseline, floorQuote: config.moduleB.baselineFloorQuote,
+    i30: wi ? wi.i30 : null, sigma: rmsOf(closes.slice(-61)), spread, spreadFrom,
+  }));
+  const timeframe = timeframeScore({ pOut, firstMinute, M, hMinute: ref ? ref.minute : null, coverMinute, rtc: cost.rtc, k: s.costFloorK, young });
+  const ownShare = sells && sells.all > 0 ? sells.own / sells.all : null;
+  const r = stepEpisode({ stored, T, M, closes, firstMinute, coverMinute, gatesOk: true, scores: { health, timeframe }, mid: read.mid, ownShare, flags, ageSec, settings: s });
+  return {
+    row: rowOf({
+      M, nowMs, mode, outcome: 'scored', ageSec, young: r.young, mark: r.mark, trigger: r.trigger, episode: r.episode, change: r.change, health, timeframe, cost, sizing,
+      ownShare, blocks: r.blocks, vetoes: r.vetoes, verdict: r.verdict,
+    }),
+    next: r.next,
+  };
+}
+
+// assessSteps run to its end at once (the pure tests; the step runs it pass by pass).
+function assess(a) {
+  const it = assessSteps(a);
+  let r = it.next();
+  while (!r.done) r = it.next();
+  return r.value;
+}
+
 module.exports = {
-  STATES, ENDED, VERDICTS, TRIGGER_REASONS, BLOCKS, VETOES, END_REASONS, UNCHECKED, HIGH_WINDOW_MIN, restore, highRef, stepEpisode,
+  STATES, ENDED, VERDICTS, TRIGGER_REASONS, BLOCKS, VETOES, END_REASONS, UNCHECKED, HIGH_WINDOW_MIN, STALE_MS, CLOSE_MINUTES, MAX_SWAPS, PASSES, OUTCOMES, REASONS,
+  restore, highRef, stepEpisode, gateOf, rowOf, unscored, assessSteps, assess,
 };
