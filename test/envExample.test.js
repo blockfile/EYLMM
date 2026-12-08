@@ -125,3 +125,8 @@ test('.env.example lists the Module B settings, the modes off and the owner\'s t
   const text = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
   for (const name of MODULE_B_NAMES) assert.match(text, new RegExp(`^# .*\\n${name}=`, 'm'), `${name} has a comment line above it`);
 });
+
+test('the README names every Module B setting and the waits a mode gives (Module B plan, Task 10)', () => {
+  for (const name of MODULE_B_NAMES) assert.ok(mentioned(readme, name), `${name} is missing from the README`);
+  for (const wait of ['buys_off', 'sells_off', 'missed_candles']) assert.ok(readme.includes(`\`${wait}\``), `the wait ${wait} is missing from the README`);
+});
