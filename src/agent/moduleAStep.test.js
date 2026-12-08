@@ -344,6 +344,21 @@ test('a head whose lag alternates around 30 s: each minute is recorded once, in 
   }
 });
 
+// Final review H1: load-balanced RPC backends can answer with heads out of order. A fresh head
+// older than one already seen does not move the grace back: it runs from the newest fresh head.
+// Each tick's head is 2 s behind, but at :00 a backend answers 29 s behind (still fresh) and the
+// read at :05 fails. The newest head is then 12 s old, so the tick waits, and the next fresh read
+// scores the minute: none is recorded stale_read.
+test('a fresh head older than the newest seen does not move the grace back: a missed read after it records no minute as stale_read (final review H1)', async () => {
+  await insertSwaps(db, [swapAt(T0 - 3590, 0.001)]);
+  const { at } = await stepper({ monotonic: () => 0 });
+  for (let s = T0 - 10; s <= T0 + 600; s += 5) {
+    const sec = (s - T0) % 60;
+    await at(s, sec === 5 ? { noRead: true } : { head: s - (sec === 0 ? 29 : 2) });
+  }
+  assert.deepEqual((await rows()).map((r) => [r.minute, r.outcome, r.reason]), Array.from({ length: 11 }, (_, i) => [M0 - 1 + i, 'scored', null]));
+});
+
 test('a head up to 30 s behind the clock is fresh: the minute is still the block\'s, and it is scored as before (Module A plan, spec point 3)', async () => {
   await insertSwaps(db, [swapAt(T0 - 3590, 0.001)]);
   const { at } = await stepper({ monotonic: () => 0 });
