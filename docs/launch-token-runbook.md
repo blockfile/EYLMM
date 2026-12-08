@@ -176,8 +176,8 @@ console.log(JSON.stringify({
   funding: { mode: c.funding.mode, aiPct: c.funding.aiPct, everyMin: c.funding.everyMin, aiMaxCapitalQuote: c.funding.aiMaxCapitalQuote },
   strategy: c.strategyMode, candle: c.candle, quietBuys: c.quiet.enabled, unwind: c.unwind.enabled,
   outsideTradesBetween: c.outsideTradesBetween, outsideSwapMinQuote: c.outsideSwapMinQuote,
-  minTradeQuote: c.engine.minTradeQuote, limits: c.limits, ceilings: c.ceilings,
-  intel: { canHalt: c.intel.canHalt, canShrink: c.intel.canShrink },
+  minTradeQuote: c.engine.minTradeQuote, depthSizing: c.depthSizing, limits: c.limits, ceilings: c.ceilings,
+  intel: { canHalt: c.intel.canHalt, canShrink: c.intel.canShrink, maxPauseMin: c.intel.maxPauseMin },
 }, null, 1));
 // Both keys, read the way the agent reads them once every live switch is on. In memory only: nothing is written or sent.
 const { trading, fee } = loadWallets(loadConfig({ ...env, LIVE_SWAPS_ALLOWED: 'true', LIVE_FUNDING_ALLOWED: 'true' }));
@@ -412,6 +412,7 @@ curl -s -X PUT -H "x-api-key: $OP_KEY" -H "content-type: application/json" -d '{
 9. **Live swaps and live burns, together.** Before you start:
    - the bot wallet holds its whole budget (step 5), with every transfer landed: step 7's last line shows it;
    - step 7 printed `ok` twice;
+   - `/api/status` shows `depthSizing` with `on: true`, `targetBps: 70`, and numbers in `probeQuote`, `buyCapQuote` and `sellCapQuote`. The recent decisions wait for market reasons, not `no_depth`. Trades are then capped at what the pool takes. Without it, a trade the capital asks for is refused whole by `price_impact` on a thin pool;
    - `curl -s "$API/api/status"` shows `"paused":false` and `"killed":false`. A pause or a kill holds across the switch to live. A paper loss can leave one: a `daily_loss` pause, or the agent's own kill for drawdown. If `paused` is true, `pauses` says why. Tell the owner, and clear it only on his OK:
 
      ```bash
