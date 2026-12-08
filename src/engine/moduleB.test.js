@@ -135,3 +135,115 @@ test('a SELL-OFF episode starts at the minute S1 or S2 first holds; each new low
   assert.equal(late.episode.low, 50, 'every close after the last one read counts, the minutes a failed read skipped too');
   assert.equal(late.episode.lastMinute, k0 + 5);
 });
+
+// ---- The hold, RISK, the trade-from time and the actions (Module B plan, Task 5) ----
+const { CAUSES, riskGroupOf, desiredMode, nextMode, tradeFromOf, actionsOf } = require('./moduleB');
+
+test('RISK\'s group: Stop for any Stop cause, Reduce-only only when every cause is one; none without a cause (V2.0 8.2)', () => {
+  assert.equal(CAUSES.length, 10);
+  assert.ok(Object.isFrozen(CAUSES));
+  assert.equal(riskGroupOf([]), null);
+  assert.equal(riskGroupOf(null), null);
+  assert.equal(riskGroupOf(['daily_loss']), 'reduce_only');
+  assert.equal(riskGroupOf(['paused', 'daily_loss']), 'stop', 'Stop wins');
+  for (const c of CAUSES.filter((x) => x !== 'daily_loss')) assert.equal(riskGroupOf([c]), 'stop', c);
+  assert.equal(riskGroupOf(['something new']), 'stop', 'an unknown cause stops');
+});
+
+test('desiredMode: EMERGENCY while killed; RISK while a cause holds and B_MODE_HOLD_MIN after the last; else the market\'s', () => {
+  const D = { killed: false, causes: [], prevMode: 'normal', clearSinceMs: null, marketMode: 'normal', nowMs: 1_000_000, holdMs: 300_000 };
+  const want = (over) => desiredMode({ ...D, ...over });
+  assert.equal(want({ killed: true, causes: ['paused'] }), 'emergency');
+  assert.equal(want({ causes: ['anti_snipe'] }), 'risk');
+  assert.equal(want({ prevMode: 'risk', clearSinceMs: 1_000_000 - 299_999 }), 'risk');
+  assert.equal(want({ prevMode: 'risk', clearSinceMs: 1_000_000 - 300_000 }), 'normal');
+  assert.equal(want({ prevMode: 'risk', clearSinceMs: null }), 'risk', 'no clear time known');
+  assert.equal(want({ marketMode: 'low' }), 'low');
+  assert.equal(want({ marketMode: null }), 'risk', 'no market mode yet');
+  assert.equal(want({ marketMode: 'risk' }), 'risk', 'not a market mode');
+});
+
+test('nextMode: a higher mode replaces at once, a lower one waits B_MODE_HOLD_MIN (14.1: NORMAL 2 minutes into LOW)', () => {
+  const holdMs = 300_000;
+  const low = { mode: 'low', sinceMs: 1_000_000 };
+  assert.deepEqual(nextMode({ prev: low, desired: 'normal', nowMs: 1_120_000, holdMs }), low, 'still LOW after 2 minutes');
+  assert.deepEqual(nextMode({ prev: low, desired: 'normal', nowMs: 1_300_000, holdMs }), { mode: 'normal', sinceMs: 1_300_000 });
+  assert.deepEqual(nextMode({ prev: low, desired: 'risk', nowMs: 1_000_001, holdMs }), { mode: 'risk', sinceMs: 1_000_001 }, 'RISK at once');
+  assert.deepEqual(nextMode({ prev: low, desired: 'low', nowMs: 2_000_000, holdMs }), low, 'the same mode keeps its start');
+  assert.deepEqual(nextMode({ prev: null, desired: 'risk', nowMs: 5, holdMs }), { mode: 'risk', sinceMs: 5 });
+  assert.deepEqual(nextMode({ prev: { mode: 'bogus', sinceMs: 1 }, desired: 'warmup', nowMs: 5, holdMs }), { mode: 'warmup', sinceMs: 5 });
+  assert.deepEqual(nextMode({ prev: low, desired: 'bogus', nowMs: 1_000_001, holdMs }), { mode: 'risk', sinceMs: 1_000_001 }, 'an unknown mode is RISK');
+});
+
+test('tradeFromOf: the next minute start after EMERGENCY, RISK or SELL-OFF ends; it never moves back (V2.0 8.9 rule 3)', () => {
+  const t = 1_800_000_000; // a minute start
+  assert.equal(tradeFromOf({ from: 'risk', to: 'warmup', nowSec: t, tradeFromSec: null }), t);
+  assert.equal(tradeFromOf({ from: 'sell_off', to: 'normal', nowSec: t + 5, tradeFromSec: null }), t + 60);
+  assert.equal(tradeFromOf({ from: 'emergency', to: 'low', nowSec: t + 59, tradeFromSec: t - 600 }), t + 60);
+  assert.equal(tradeFromOf({ from: 'risk', to: 'normal', nowSec: t + 5, tradeFromSec: t + 120 }), t + 120);
+  assert.equal(tradeFromOf({ from: 'risk', to: 'sell_off', nowSec: t, tradeFromSec: null }), null, 'into another stop mode');
+  assert.equal(tradeFromOf({ from: 'normal', to: 'low', nowSec: t, tradeFromSec: t - 60 }), t - 60);
+  assert.equal(tradeFromOf({ from: null, to: 'risk', nowSec: t, tradeFromSec: null }), null);
+});
+
+test('16.6: paused at 14:19 and resumed at 15:25: RISK until 15:30, then NORMAL, on candles from 15:30 only', () => {
+  // A tick at each minute's start; the market says NORMAL throughout.
+  const holdMs = 5 * 60_000;
+  let cur = { mode: 'normal', sinceMs: at('14:00') * 60_000 };
+  let clearSinceMs = at('14:00') * 60_000;
+  let tradeFromSec = null;
+  const seen = new Map();
+  for (let k = at('14:18'); k <= at('15:31'); k += 1) {
+    const nowMs = k * 60_000;
+    const causes = k >= at('14:19') && k < at('15:25') ? ['paused'] : [];
+    clearSinceMs = causes.length ? null : clearSinceMs ?? nowMs;
+    const desired = desiredMode({ killed: false, causes, prevMode: cur.mode, clearSinceMs, marketMode: 'normal', nowMs, holdMs });
+    const next = nextMode({ prev: cur, desired, nowMs, holdMs });
+    tradeFromSec = tradeFromOf({ from: cur.mode, to: next.mode, nowSec: nowMs / 1000, tradeFromSec });
+    cur = next;
+    seen.set(k, cur.mode);
+  }
+  assert.deepEqual(['14:18', '14:19', '15:29', '15:30'].map((x) => seen.get(at(x))), ['normal', 'risk', 'risk', 'normal']);
+  assert.equal(tradeFromSec, at('15:30') * 60, 'a trade needs candles from 15:30 on: the first at 15:31 or later');
+});
+
+test('actionsOf, the owner\'s defaults: no LOW buys, no HIGH trades, nothing in SELL-OFF, RISK Stop or EMERGENCY (V2.0 8.3)', () => {
+  const act = (mode, group = null, extra = {}) => actionsOf({ mode, group, settings: SB, ...extra });
+  assert.deepEqual(act('normal'), { buyFactor: 1, sellFactor: 1 });
+  assert.deepEqual(act('warmup', null, { below: null }), { buyFactor: 0.5, sellFactor: 0.5 });
+  // WARMUP never trades more than the mode under it (Module B plan, "Spec points" 14).
+  assert.deepEqual(act('warmup', null, { below: 'low' }), { buyFactor: 0, sellFactor: 0 }, 'LOW under it: no buys, and no sells under the heavy edge');
+  assert.deepEqual(act('warmup', null, { below: 'low', heavyTokenPct: 60, tokenValueShare: 0.7 }), { buyFactor: 0, sellFactor: 0.5 }, 'at the heavy edge: sells at half size');
+  assert.deepEqual(act('warmup', null, { below: 'high' }), { buyFactor: 0, sellFactor: 0 }, 'HIGH under it: no trade');
+  assert.deepEqual(act('warmup'), { buyFactor: 0, sellFactor: 0 }, 'nothing known under it: off');
+  assert.deepEqual(act('warmup', null, { below: 'normal' }), { buyFactor: 0, sellFactor: 0 }, 'not one of the three: off');
+  assert.deepEqual(act('high'), { buyFactor: 0, sellFactor: 0 });
+  assert.deepEqual(act('low'), { buyFactor: 0, sellFactor: 0 });
+  assert.deepEqual(act('low', null, { heavyTokenPct: 60, tokenValueShare: 0.7 }), { buyFactor: 0, sellFactor: 1 }, 'LOW sells at the heavy edge');
+  assert.deepEqual(act('sell_off'), { buyFactor: 0, sellFactor: 0 });
+  assert.deepEqual(act('risk', 'stop'), { buyFactor: 0, sellFactor: 0 });
+  assert.deepEqual(act('risk', 'reduce_only'), { buyFactor: 0, sellFactor: 1 });
+  assert.deepEqual(act('risk'), { buyFactor: 0, sellFactor: 0 }, 'RISK with no group known stops');
+  assert.deepEqual(act('emergency'), { buyFactor: 0, sellFactor: 0 });
+  assert.deepEqual(act('nonsense'), { buyFactor: 0, sellFactor: 0 });
+});
+
+test('actionsOf, V2.0\'s values: LOW buys at B_LOW_SHARE_SCALE_PCT and sells only at the heavy edge; HIGH sells with B_HIGH_SELLS', () => {
+  const V2 = { ...SB, lowShareScalePct: 50, highSells: true };
+  const low = (heavyTokenPct, tokenValueShare) => actionsOf({ mode: 'low', settings: V2, heavyTokenPct, tokenValueShare });
+  assert.deepEqual(low(60, 0.59), { buyFactor: 0.5, sellFactor: 0 });
+  assert.deepEqual(low(60, 0.6), { buyFactor: 0.5, sellFactor: 1 });
+  assert.deepEqual(low(100, 1), { buyFactor: 0.5, sellFactor: 0 }, 'CANDLE_HEAVY_TOKEN_PCT 100: never');
+  assert.deepEqual(low(60, NaN), { buyFactor: 0.5, sellFactor: 0 });
+  assert.deepEqual(low(60, null), { buyFactor: 0.5, sellFactor: 0 });
+  assert.deepEqual(actionsOf({ mode: 'high', settings: V2 }), { buyFactor: 0, sellFactor: 1 });
+  assert.deepEqual(actionsOf({ mode: 'sell_off', settings: V2 }), { buyFactor: 0, sellFactor: 0 }, 'SELL-OFF never trades');
+  const warm = (below, extra = {}) => actionsOf({ mode: 'warmup', settings: V2, below, ...extra });
+  assert.deepEqual(warm(null), { buyFactor: 0.5, sellFactor: 0.5 });
+  assert.deepEqual(warm('low'), { buyFactor: 0.5, sellFactor: 0 }, 'LOW under it: buys at 50%, sells only at the heavy edge');
+  assert.deepEqual(warm('low', { heavyTokenPct: 60, tokenValueShare: 0.6 }), { buyFactor: 0.5, sellFactor: 0.5 });
+  assert.deepEqual(warm('high'), { buyFactor: 0, sellFactor: 0.5 }, 'HIGH under it: sells at half size, never buys');
+  assert.deepEqual(actionsOf({ mode: 'warmup', settings: { ...V2, lowShareScalePct: 20 }, below: 'low' }), { buyFactor: 0.2, sellFactor: 0 });
+  assert.deepEqual(actionsOf({ mode: 'warmup', settings: { ...SB, warmupScalePct: 250 }, below: null }), { buyFactor: 1, sellFactor: 1 }, 'never above 1');
+  assert.deepEqual(actionsOf({ mode: 'warmup', settings: { ...SB, warmupScalePct: 'x' }, below: null }), { buyFactor: 0, sellFactor: 0 });
+});

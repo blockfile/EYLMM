@@ -66,4 +66,80 @@ function marketModeOf({ inputs, base, baselineReady, ageSec, l1, episode = null,
   return { mode: 'normal', episode: null, below };
 }
 
-module.exports = { MODES, MARKET_MODES, STOP_MODES, marketModeOf };
+// The RISK causes this slice sees (V2.0 8.2's RISK table; Module B plan, "Spec points" 10), in the
+// order they are shown. daily_loss is the only Reduce-only one; every other cause is Stop.
+const CAUSES = Object.freeze([
+  'restart', 'stale_data', 'swaps_behind', 'window_incomplete', 'anti_snipe', 'paused', 'daily_loss', 'claude_pause',
+  'state_manipulated', 'state_unknown',
+]);
+const REDUCE_ONLY = Object.freeze(['daily_loss']);
+const RISK_GROUPS = Object.freeze(['stop', 'reduce_only']);
+
+// RISK's group (V2.0 8.2): Reduce-only when every cause is a Reduce-only one; Stop when any is not
+// ("When causes of both groups apply, Stop wins"); null with no cause.
+function riskGroupOf(causes) {
+  if (!Array.isArray(causes) || causes.length === 0) return null;
+  return causes.every((c) => REDUCE_ONLY.includes(c)) ? 'reduce_only' : 'stop';
+}
+
+// The mode the causes and the market ask for (V2.0 8.2, 8.9 rule 1): EMERGENCY while killed; RISK
+// while any cause holds, and until B_MODE_HOLD_MIN after the causes last cleared (clearSinceMs);
+// else the market's mode. No market mode, or one that is not a market mode, is RISK.
+function desiredMode({ killed, causes, prevMode, clearSinceMs, marketMode, nowMs, holdMs }) {
+  if (killed) return 'emergency';
+  if (causes.length) return 'risk';
+  if (prevMode === 'risk' && !(Number.isFinite(clearSinceMs) && nowMs - clearSinceMs >= holdMs)) return 'risk';
+  return MARKET_MODES.includes(marketMode) ? marketMode : 'risk';
+}
+
+// The hold (V2.0 8.2): a mode is held at least B_MODE_HOLD_MIN before a lower-priority mode replaces
+// it; a higher-priority mode replaces it at once. A desired mode that is not a mode is RISK.
+function nextMode({ prev, desired, nowMs, holdMs }) {
+  const want = MODES.includes(desired) ? desired : 'risk';
+  if (!prev || !MODES.includes(prev.mode) || !Number.isFinite(prev.sinceMs)) return { mode: want, sinceMs: nowMs };
+  if (want === prev.mode) return prev;
+  if (MODES.indexOf(want) < MODES.indexOf(prev.mode)) return { mode: want, sinceMs: nowMs };
+  return nowMs - prev.sinceMs >= holdMs ? { mode: want, sinceMs: nowMs } : prev;
+}
+
+// V2.0 8.9 rule 3: when EMERGENCY, RISK or SELL-OFF ends, a trade needs a run of candles that all
+// started at or after the next minute start, ceil(nowSec / 60) * 60, so all closed after the mode
+// ended. It never moves back. → seconds, or tradeFromSec as it was.
+function tradeFromOf({ from, to, nowSec, tradeFromSec = null }) {
+  if (from === to || !STOP_MODES.includes(from) || STOP_MODES.includes(to)) return tradeFromSec;
+  const end = Math.ceil(nowSec / 60) * 60;
+  return Number.isFinite(tradeFromSec) ? Math.max(tradeFromSec, end) : end;
+}
+
+// A percentage as a factor from 0 to 1; anything that is not a number is 0 (off).
+const pctOf = (x) => (known(x) ? Math.min(1, Math.max(0, x / 100)) : 0);
+
+// The actions by mode (V2.0 8.3, with the owner's choice): the factor on each side's size, from 0
+// (off) to 1. LOW sells only with the wallet's token share at or above CANDLE_HEAVY_TOKEN_PCT, which
+// stands in for V2.0's B_BAND_MAX_PCT (its 100 never sells in LOW). WARMUP trades at
+// B_WARMUP_SCALE_PCT, and never more on a side than the mode under it (`below`, marketModeOf's)
+// allows, so the owner's stops hold in WARMUP too (Module B plan, "Spec points" 14). A `below` that
+// is not 'high', 'low' or null is off. An unknown mode is off.
+function actionsOf({ mode, group = null, settings: s, heavyTokenPct = 100, tokenValueShare = null, below }) {
+  switch (mode) {
+    case 'normal': return { buyFactor: 1, sellFactor: 1 };
+    case 'warmup': {
+      const w = pctOf(s.warmupScalePct);
+      if (below === null) return { buyFactor: w, sellFactor: w };
+      if (below !== 'high' && below !== 'low') return { buyFactor: 0, sellFactor: 0 };
+      const under = actionsOf({ mode: below, group, settings: s, heavyTokenPct, tokenValueShare });
+      return { buyFactor: Math.min(w, under.buyFactor), sellFactor: Math.min(w, under.sellFactor) };
+    }
+    case 'high': return { buyFactor: 0, sellFactor: s.highSells === true ? 1 : 0 };
+    case 'low': {
+      const heavy = known(heavyTokenPct) && heavyTokenPct < 100 && known(tokenValueShare) && tokenValueShare >= heavyTokenPct / 100;
+      return { buyFactor: pctOf(s.lowShareScalePct), sellFactor: heavy ? 1 : 0 };
+    }
+    case 'risk': return group === 'reduce_only' ? { buyFactor: 0, sellFactor: 1 } : { buyFactor: 0, sellFactor: 0 };
+    default: return { buyFactor: 0, sellFactor: 0 };
+  }
+}
+
+module.exports = {
+  MODES, MARKET_MODES, STOP_MODES, CAUSES, REDUCE_ONLY, RISK_GROUPS, marketModeOf, riskGroupOf, desiredMode, nextMode, tradeFromOf, actionsOf,
+};
