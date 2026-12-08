@@ -112,3 +112,51 @@ test('v30History: V30 at each of the last minutes, oldest first; the last is win
   assert.deepEqual(h, [6, 4, 3.5]);
   assert.equal(h[2], inputs(swaps).v30);
 });
+
+// ---- The volume baseline (Module B plan, Task 3; V2.0 7.4) ----
+const { baselineOf } = require('./moduleBMetrics');
+
+const H = 3600;
+const T0 = T; // a :00 bucket start
+const BL = { baselineLookbackH: 72, baselineSkipH: 6, baselineMinSamples: 24, baselineFloorQuote: 1 };
+// One organic buy in the middle of each of `count` buckets from T0 + fromH hours; bucket k's is v(k).
+const bucketSwaps = (fromH, count, v, trader = A) => Array.from({ length: count }, (_, k) => sw(0, 'buy', v(k), trader, { blockTime: T0 + fromH * H + k * 1800 + 900 }));
+// The token launched (and the agent first read the pool with B_MODES=true) at T0; it is now T0 + 18 h.
+const baseline = (over = {}) => baselineOf({
+  swaps: [], nowSec: T0 + 18 * H, coveredFrom: T0, coveredTo: T0 + 18 * H, launchSec: T0, ourAddress: US, excluded: [OWNER], settings: BL, ...over,
+});
+
+test('baselineOf: the median and MAD of the closed buckets after the skip, never under the floor; the owner never counts', () => {
+  const swaps = bucketSwaps(6, 24, (k) => k + 1);
+  assert.deepEqual(baseline({ swaps }), { ready: true, samples: 24, median: 12.5, mad: 6, base: 12.5, bucketEnd: T0 + 18 * H });
+  const early = baseline({ swaps: [...swaps, ...bucketSwaps(0, 12, () => 100)] });
+  assert.deepEqual([early.samples, early.median], [24, 12.5], 'the first BASELINE_SKIP_H hours never count');
+  const quiet = baseline({ swaps: bucketSwaps(6, 24, () => 0.25) });
+  assert.deepEqual([quiet.ready, quiet.median, quiet.base], [true, 0.25, 1], 'never under BASELINE_FLOOR_QUOTE');
+  assert.equal(baseline({ swaps: [...swaps, ...bucketSwaps(6, 24, () => 1000, OWNER)] }).median, 12.5);
+  assert.equal(baseline({ swaps: [...swaps, ...bucketSwaps(6, 24, () => 1000, US)] }).median, 12.5);
+});
+
+test('baselineOf: not ready under BASELINE_MIN_SAMPLES, with the floor as the base; unknown inputs give no sample', () => {
+  assert.deepEqual(
+    baseline({ nowSec: T0 + 17.5 * H, coveredTo: T0 + 17.5 * H }),
+    { ready: false, samples: 23, median: 0, mad: 0, base: 1, bucketEnd: T0 + 17.5 * H },
+  );
+  assert.deepEqual(baseline(), { ready: true, samples: 24, median: 0, mad: 0, base: 1, bucketEnd: T0 + 18 * H }, 'a covered bucket with no organic swap is a 0');
+  for (const over of [{ swaps: 'x' }, { excluded: 'x' }, { coveredFrom: null }, { coveredTo: NaN }, { launchSec: undefined }]) {
+    assert.deepEqual(baseline(over), { ready: false, samples: 0, median: null, mad: null, base: 1, bucketEnd: T0 + 18 * H }, Object.keys(over)[0]);
+  }
+});
+
+test('baselineOf: only fully covered buckets inside the lookback; a bucket not fully covered is skipped, never a 0', () => {
+  const swaps = [];
+  for (let k = 0; k < 200; k += 1) {
+    swaps.push(sw(0, 'buy', 1, A, { blockTime: T0 + k * 1800 + 60 }), sw(0, 'sell', 1, B, { blockTime: T0 + k * 1800 + 120 }));
+  }
+  const at = (over) => baseline({ swaps, nowSec: T0 + 100 * H, coveredTo: T0 + 100 * H, ...over });
+  const all = at();
+  assert.deepEqual([all.samples, all.median, all.base], [144, 2, 2], 'the buckets ending in the last 72 h');
+  assert.equal(at({ coveredFrom: T0 + 99 * H }).samples, 2);
+  assert.equal(at({ coveredFrom: T0 + 99 * H + 1 }).samples, 1, 'covered from its second second on: not covered');
+  assert.equal(at({ coveredTo: T0 + 99 * H + 50 * 60 }).samples, 143, 'covered to 10 minutes before its end: not covered');
+});

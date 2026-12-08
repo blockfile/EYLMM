@@ -140,4 +140,44 @@ function v30History({ swaps, nowSec, minutes, ourAddress = null, excluded = [] }
   return out;
 }
 
-module.exports = { windowInputs, v30History, known, WINDOW_SEC, BUCKET_SEC };
+// The volume baseline (V2.0 7.4). A sample is the organic volume of one closed 30-minute bucket
+// (from :00 or :30 UTC) that is fully covered (coveredFrom <= start and end <= coveredTo), starts
+// at least BASELINE_SKIP_H after `launchSec` and ends inside the last BASELINE_LOOKBACK_H. A
+// covered bucket with no organic swap is a 0; a bucket not fully covered is skipped, never a 0.
+// → { ready, samples, median, mad, base, bucketEnd }: ready with BASELINE_MIN_SAMPLES samples;
+// base = max(median, BASELINE_FLOOR_QUOTE) when ready, else the floor; bucketEnd is the end of the
+// last closed bucket (the baseline only changes when it does). Unknown inputs give no sample.
+function baselineOf({ swaps, nowSec, coveredFrom, coveredTo, launchSec, ourAddress = null, excluded = [], settings }) {
+  const floor = settings.baselineFloorQuote;
+  const bucketEnd = Math.floor(nowSec / BUCKET_SEC) * BUCKET_SEC;
+  const organic = organicFilter({ ourAddress, excluded });
+  if (!organic || !Array.isArray(swaps) || !known(coveredFrom) || !known(coveredTo) || !known(launchSec)) {
+    return { ready: false, samples: 0, median: null, mad: null, base: floor, bucketEnd };
+  }
+  const volumes = new Map(); // bucket start -> organic volume
+  for (const s of swaps) {
+    if (!s || typeof s.blockTime !== 'number' || !isSide(s) || !organic(s)) continue;
+    const start = Math.floor(s.blockTime / BUCKET_SEC) * BUCKET_SEC;
+    volumes.set(start, (volumes.get(start) || 0) + quoteOf(s));
+  }
+  const oldestEnd = nowSec - settings.baselineLookbackH * 3600;
+  const firstStart = launchSec + settings.baselineSkipH * 3600;
+  const samples = [];
+  for (let start = bucketEnd - BUCKET_SEC; start + BUCKET_SEC > oldestEnd && start >= firstStart && start >= coveredFrom; start -= BUCKET_SEC) {
+    if (start + BUCKET_SEC <= coveredTo) samples.push(volumes.get(start) || 0);
+  }
+  const median = medianOf(samples);
+  const mad = median === null ? null : medianOf(samples.map((v) => Math.abs(v - median)));
+  const ready = samples.length >= settings.baselineMinSamples;
+  return { ready, samples: samples.length, median, mad, base: ready ? Math.max(median, floor) : floor, bucketEnd };
+}
+
+// The median of a list of numbers; null for an empty list.
+function medianOf(values) {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+module.exports = { windowInputs, v30History, baselineOf, medianOf, known, WINDOW_SEC, BUCKET_SEC };
