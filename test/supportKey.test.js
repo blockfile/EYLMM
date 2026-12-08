@@ -171,3 +171,154 @@ test('the writer: each record on its own JSONL line at once, numbered; then the 
     fs.rmSync(empty, { recursive: true, force: true });
   }
 });
+
+// ---- Task 9: the key against the chain ----
+
+// What readSwapLogs would read for the fixture's swaps, each with its block's time.
+const chainOf = (records) => records.filter((r) => r.kind === 'swap').map((w) => ({ block: w.block, tx: w.tx, trader: w.address, side: w.side, quoteRaw: parseEther(w.poolQuoteHype), time: w.time }));
+const failed = (records, chain = chainOf(records), run = RUN) => K.checkKey({ records, summary: K.summarize({ records, run }), chainSwaps: chain }).filter((c) => !c.ok).map((c) => c.name);
+
+test('checkKey passes a key that matches its chain: 12 integrity checks, and no coverage check when the scenario expects nothing', () => {
+  const records = fixtureRecords();
+  const results = K.checkKey({ records, summary: K.summarize({ records, run: RUN }), chainSwaps: chainOf(records) });
+  assert.equal(results.length, 12);
+  assert.deepEqual(results.filter((c) => !c.ok), []);
+});
+
+test('checkKey catches a swap the key misses or holds twice, a swap the chain lacks, and a wrong trader, side, block, time or amount', () => {
+  const records = fixtureRecords();
+  const chain = chainOf(records);
+  const ONCE = 'every swap on chain in the run\'s blocks has exactly one key record';
+  const SAME = 'trader (tx.from), side, block, time and pool-side HYPE match the chain';
+  assert.deepEqual(failed(records, [...chain, { ...chain[1], tx: txOf(9999) }]), [ONCE]);
+  assert.deepEqual(failed(records.filter((r) => r.step !== 'noise'), chain), [ONCE]);
+  assert.deepEqual(failed(records, chain.filter((c) => c.block !== 800)), ['every swap in the key is on chain']);
+  assert.deepEqual(failed([...records, records.find((r) => r.step === 'noise')]), [ONCE]);
+  for (const wrong of [{ trader: BOT }, { side: 'sell' }, { block: 801 }, { time: 1801 }, { quoteRaw: 1n }]) {
+    assert.deepEqual(failed(records, chain.map((c) => (c.block === 800 ? { ...c, ...wrong } : c))), [SAME], JSON.stringify(wrong, (k, v) => (typeof v === 'bigint' ? String(v) : v)));
+  }
+});
+
+test('checkKey catches a round trip that sold another amount, too early or not at all, and one inside an episode', () => {
+  const TRIP = 'each quiet round trip sold exactly the tokens its buy got, after its hold, from the bot wallet';
+  const STOPS = 'every stop names the first outside swap after its activation, as the key has it, and the round trip holding then, and every activation met by an outside swap stopped';
+  const INSIDE = 'no quiet round-trip swap lands inside an open ladder episode';
+  const isSell1 = (r) => r.id === 'RT1' && r.step === 'quiet_sell';
+  const withSell = (change) => fixtureRecords().map((r) => (isSell1(r) ? { ...r, ...change } : r));
+  assert.deepEqual(failed(withSell({ tokensIn: '555.4' })), [TRIP]);
+  assert.deepEqual(failed(withSell({ time: 1099 })), [TRIP]);
+  // RT1 never sold, so it still held at A1's stop, which says nothing held.
+  const noSell = fixtureRecords().filter((r) => !isSell1(r));
+  assert.deepEqual(failed(noSell), [TRIP, STOPS]);
+  const late = withSell({ time: 1300 });
+  assert.deepEqual(failed(late, chainOf(late)), [INSIDE]);
+});
+
+test('checkKey catches an episode left open or opened above its level, the ladder\'s rules broken, a buy past the stop, and a run that did not complete', () => {
+  const OPEN = 'every episode opened at or below its trigger level, and ended';
+  const LADDER = 'ladder buys are SIM_FOLLOW_WAIT_MIN apart, and the only outside buy inside an episode is the follower that ended it';
+  const STOP = 'no ladder buy at or past the deepest-drop stop (SIM_LADDER_STOP_BELOW_PCT, when it is on)';
+  assert.deepEqual(failed(fixtureRecords().filter((r) => !(r.event === 'episode_end' && r.id === 'E2'))), [OPEN]);
+  assert.deepEqual(failed(fixtureRecords().map((r) => (r.event === 'episode_open' && r.id === 'E1' ? { ...r, price: 2 } : r))), [OPEN]);
+  const early = fixtureRecords().map((r) => (r.step === 'ladder_buy_2' ? { ...r, time: 1300 } : r));
+  assert.deepEqual(failed(early, chainOf(early)), [LADDER]);
+  const crowd = fixtureRecords().map((r) => (r.step === 'noise' ? { ...r, outsideBuy: true } : r));
+  assert.deepEqual(failed(crowd), [LADDER]);
+  const atStop = (drawdownPct) => fixtureRecords().map((r) => (r.step === 'ladder_buy_2' ? { ...r, trigger: { ...r.trigger, drawdownPct, stopBelowPct: 50 } } : r));
+  assert.deepEqual(failed(atStop(50)), [STOP]);
+  assert.deepEqual(failed(atStop(49.9)), []);
+  assert.deepEqual(failed(fixtureRecords(), chainOf(fixtureRecords()), { ...RUN, complete: false, error: 'boom' }), ['the run completed']);
+});
+
+test('the coverage checks run only for what the scenario expects: an organic-only key checks out, a missing label, end reason or episode does not', () => {
+  const LABELS_X = 'the run has swaps of every label the scenario expects';
+  const ENDS_X = 'the ladder episodes ended with every reason the scenario expects';
+  const COUNT_X = 'the run opened as many ladder episodes as the scenario expects';
+  // False-alarm data: organic trades only, no expect.
+  const organicOnly = fixtureRecords().filter((r) => r.label === 'organic');
+  assert.deepEqual(failed(organicOnly), []);
+  const run = { ...RUN, expect: { labels: ['organic', 'quiet_round_trip', 'dump_support_ladder'], endReasons: ['followed', 'max_buys'], episodes: 2 } };
+  const records = fixtureRecords();
+  assert.equal(K.checkKey({ records, summary: K.summarize({ records, run }), chainSwaps: chainOf(records) }).length, 15);
+  assert.deepEqual(failed(records, undefined, run), []);
+  const swapEnd = (reason) => fixtureRecords().map((r) => (r.event === 'episode_end' && r.id === 'E2' ? { ...r, reason } : r));
+  assert.deepEqual(failed(swapEnd('recovered'), undefined, run), [ENDS_X]);
+  assert.deepEqual(failed(organicOnly, undefined, run), [LABELS_X, ENDS_X, COUNT_X]);
+});
+
+test('checkKey catches a round trip outside its activation\'s span, a stop that names another swap or none or describes it wrongly, and an activation the swaps or the run\'s settings do not bear out', () => {
+  const SPAN = 'every quiet round trip\'s buy lies inside an active span of its own activation, which ends at the first outside swap after it (its sell may come after the stop, and says so)';
+  const STOPS = 'every stop names the first outside swap after its activation, as the key has it, and the round trip holding then, and every activation met by an outside swap stopped';
+  const ACTS = 'every activation came while the bot was stopped, under the run\'s settings, and its reason and values agree with the key\'s swaps';
+  const change = (match, f) => fixtureRecords().map((r) => (match(r) ? f(r) : r));
+  const trigger = (id, step, t) => change((r) => r.id === id && r.step === step, (r) => ({ ...r, trigger: { ...r.trigger, ...t } }));
+  const reseq = (list) => list.map(({ seq, ...r }, i) => ({ seq: i + 1, ...r }));
+  // RT2's buy came after A1's stop, and A2's before RT1's buy; RT2's sell, after the recovery that stopped A2, says it came before.
+  assert.deepEqual(failed(trigger('RT2', 'quiet_buy', { activationId: 'A1' })), [SPAN]);
+  assert.deepEqual(failed(trigger('RT1', 'quiet_buy', { activationId: 'A2' })), [SPAN]);
+  assert.deepEqual(failed(trigger('RT2', 'quiet_sell', { afterStop: false })), [SPAN]);
+  // RT2 bought after the recovery, the outside swap that stops A2, though A2's stop record comes later: the
+  // span ends at the swap, not at the record.
+  const lateBuy = fixtureRecords().map(({ seq, ...r }) => r);
+  const buy2 = lateBuy.splice(lateBuy.findIndex((r) => r.id === 'RT2' && r.step === 'quiet_buy'), 1)[0];
+  lateBuy.splice(lateBuy.findIndex((r) => r.step === 'recovery') + 1, 0, { ...buy2, block: 601, time: 1601, trigger: { ...buy2.trigger, holdSec: 60 } });
+  Object.assign(lateBuy.find((r) => r.id === 'RT2' && r.step === 'quiet_sell'), { block: 690, time: 1690 });
+  Object.assign(lateBuy.find((r) => r.event === 'quiet_stop' && r.id === 'A2'), { holding: null });
+  const lateKey = reseq(lateBuy);
+  assert.deepEqual(failed(lateKey, chainOf(lateKey)), [SPAN]);
+  // A1's stop names the follower, not the dump; A2 met the recovery and has no stop (and RT2's sell, after
+  // the recovery, says the bot had not stopped).
+  assert.deepEqual(failed(change((r) => r.event === 'quiet_stop' && r.id === 'A1', (r) => ({ ...r, stoppedBy: { ...r.stoppedBy, tx: txOf(500) } }))), [STOPS]);
+  assert.deepEqual(failed(fixtureRecords().filter((r) => !(r.event === 'quiet_stop' && r.id === 'A2'))), [STOPS]);
+  const unstopped = trigger('RT2', 'quiet_sell', { afterStop: false }).filter((r) => !(r.event === 'quiet_stop' && r.id === 'A2'));
+  assert.deepEqual(failed(unstopped), [SPAN, STOPS]);
+  // A1's stop names the dump, but with another wallet, size, block or time than the key's record of it.
+  for (const wrong of [{ wallet: 'trader9' }, { hype: 99 }, { block: 1 }, { time: 1 }]) {
+    assert.deepEqual(failed(change((r) => r.event === 'quiet_stop' && r.id === 'A1', (r) => ({ ...r, stoppedBy: { ...r.stoppedBy, ...wrong } }))), [STOPS], JSON.stringify(wrong));
+  }
+  // The round trip holding at a stop: none at A1's (RT1 had sold), RT2 at A2's.
+  assert.deepEqual(failed(change((r) => r.event === 'quiet_stop' && r.id === 'A1', (r) => ({ ...r, holding: 'RT2' }))), [STOPS]);
+  assert.deepEqual(failed(change((r) => r.event === 'quiet_stop' && r.id === 'A2', (r) => ({ ...r, holding: null }))), [STOPS]);
+  // With no stop, A1 was still active when A2 came.
+  assert.deepEqual(failed(fixtureRecords().filter((r) => !(r.event === 'quiet_stop' && r.id === 'A1'))), [STOPS, ACTS]);
+  // A2 was 5 s quiet, under SIM_QUIET_MIN (6 s): 'quiet' is wrong. A1's volume left out the launch, and its last outside swap is the pump.
+  assert.deepEqual(failed(change((r) => r.event === 'quiet_activate' && r.id === 'A2', (r) => ({ ...r, reason: 'quiet' }))), [ACTS]);
+  assert.deepEqual(failed(change((r) => r.event === 'quiet_activate' && r.id === 'A1', (r) => ({ ...r, outsideVolumeHype: 9.7 }))), [ACTS]);
+  assert.deepEqual(failed(change((r) => r.event === 'quiet_activate' && r.id === 'A1', (r) => ({ ...r, lastOutsideSwapTx: txOf(1) }))), [ACTS]);
+  // A bigger follower: 0.6 HYPE in A2's window is not low volume, so A2 had no reason to activate.
+  const bigFollower = change((r) => r.step === 'follower', (r) => ({ ...r, poolQuoteHype: '0.6' }));
+  assert.deepEqual(failed(bigFollower, chainOf(bigFollower)), [ACTS]);
+  // A1 says it decided under SIM_QUIET_MIN 3 s; the run's was 6 s. Its reason would be the same.
+  assert.deepEqual(failed(change((r) => r.event === 'quiet_activate' && r.id === 'A1', (r) => ({ ...r, quietMinSetting: 0.05 }))), [ACTS]);
+  // A set before A2 (SIM_LOW_VOLUME_HYPE 0.6): A2 must have decided under it.
+  const withSet = (lowVolumeHype) => {
+    const list = fixtureRecords().map(({ seq, ...r }) => (r.event === 'quiet_activate' && r.id === 'A2' ? { ...r, lowVolumeHype } : r));
+    list.splice(list.findIndex((r) => r.event === 'quiet_activate' && r.id === 'A2'), 0, K.settingsRecord({ time: 1502, block: 502, changes: { SIM_LOW_VOLUME_HYPE: '0.6' } }));
+    return reseq(list);
+  };
+  assert.deepEqual(failed(withSet(0.6)), []);
+  assert.deepEqual(failed(withSet(0.5)), [ACTS]);
+  // A fractional SIM_QUIET_MIN (4.15 min is 249.00000000000003 s) never fails a correct key: the activation at
+  // 1249 is on time, in the sum form supportLogic uses.
+  const frac = { ...RUN, settings: { ...RUN.settings, quietMin: 4.15 } };
+  const fracKey = [{ seq: 1, ...ev(249, { event: 'quiet_activate', label: 'quiet_round_trip', id: 'A1', reason: 'quiet', quietSince: 1000, quietForMin: 249 / 60, lastOutsideSwapTx: null, outsideVolumeHype: 0, ...QS, quietMinSetting: 4.15 }) }];
+  assert.deepEqual(failed(fracKey, [], frac), []);
+});
+
+test('the switch\'s coverage checks run only for what the scenario expects: both reasons, both sides, a stop during a hold', () => {
+  const TRIP = 'each quiet round trip sold exactly the tokens its buy got, after its hold, from the bot wallet';
+  const REASONS_X = 'the bot activated for every reason the scenario expects';
+  const SIDES_X = 'an outside swap of every side the scenario expects stopped the bot';
+  const HOLD_X = 'a stop landed while a quiet round trip held its tokens, and that round trip sold after it';
+  const run = { ...RUN, expect: { activateReasons: ['quiet', 'low_volume'], stopSides: ['sell', 'buy'], stopWhileHolding: true } };
+  const records = fixtureRecords();
+  assert.equal(K.checkKey({ records, summary: K.summarize({ records, run }), chainSwaps: chainOf(records) }).length, 15);
+  assert.deepEqual(failed(records, undefined, run), []);
+  // stopWhileHolding: false checks nothing.
+  const noHold = { ...RUN, expect: { stopWhileHolding: false } };
+  assert.equal(K.checkKey({ records, summary: K.summarize({ records, run: noHold }), chainSwaps: chainOf(records) }).length, 12);
+  // Without A2: no low-volume activation, no stop by a buy, no stop during a hold.
+  assert.deepEqual(failed(records.filter((r) => r.id !== 'A2' && r.id !== 'RT2'), undefined, run), [REASONS_X, SIDES_X, HOLD_X]);
+  // RT2 never sold: the stop came during its hold, but no sell after it.
+  assert.deepEqual(failed(records.filter((r) => !(r.id === 'RT2' && r.step === 'quiet_sell')), undefined, run), [TRIP, HOLD_X]);
+});

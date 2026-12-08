@@ -12,7 +12,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { formatEther, parseEther } = require('ethers');
 const { OUT_DIR } = require('./config');
-const { LABELS, isOutsideSwap, isOutsideBuy } = require('./supportLogic');
+const { SETTINGS, LABELS, readSettings, isOutsideSwap, isOutsideBuy } = require('./supportLogic');
 
 const KEY_FILES = Object.freeze({ key: 'support-key.jsonl', csv: 'support-key.csv', summary: 'support-summary.json', check: 'support-check.json' });
 
@@ -175,4 +175,177 @@ function readKey({ dir = OUT_DIR } = {}) {
   return { records, summary: JSON.parse(fs.readFileSync(at(KEY_FILES.summary), 'utf8')) };
 }
 
-module.exports = { KEY_FILES, CSV_COLUMNS, swapRecord, approveRecord, failedRecord, eventRecord, settingsRecord, csvOf, summarize, createKeyWriter, readKey };
+// ---- The key against the chain (Task 9) ----
+
+// Every check of supportCheck.js, as { name, ok, detail }. chainSwaps: readback.js readSwapLogs' swaps
+// for the summary's blocks ({ block, tx, trader (tx.from), side, quoteRaw }), each with its block's time.
+// The integrity checks run on every run, and pass when there is nothing of their kind (a scenario of
+// organic trades only checks out). The coverage checks run only for what summary.expect (the
+// scenario's `expect`) names.
+function checkKey({ records, summary, chainSwaps }) {
+  const results = [];
+  const check = (name, ok, detail) => results.push({ name, ok: Boolean(ok), detail });
+  const swaps = records.filter((r) => r.kind === 'swap');
+  const lower = (h) => String(h).toLowerCase();
+  const keyed = new Map();
+  for (const w of swaps) keyed.set(lower(w.tx), [...(keyed.get(lower(w.tx)) || []), w]);
+  const onChain = new Set(chainSwaps.map((c) => lower(c.tx)));
+  const few = (list) => list.slice(0, 5).join(', ');
+
+  check('the run completed', summary.complete === true, summary.error || 'complete');
+  const notOnce = chainSwaps.filter((c) => (keyed.get(lower(c.tx)) || []).length !== 1).map((c) => c.tx);
+  check('every swap on chain in the run\'s blocks has exactly one key record', notOnce.length === 0, notOnce.length ? `${notOnce.length}: ${few(notOnce)}` : `${chainSwaps.length} swaps`);
+  const missing = swaps.filter((w) => !onChain.has(lower(w.tx))).map((w) => w.tx);
+  check('every swap in the key is on chain', missing.length === 0, missing.length ? `${missing.length}: ${few(missing)}` : `${swaps.length} swaps`);
+  const differ = chainSwaps.filter((c) => {
+    const [w] = keyed.get(lower(c.tx)) || [];
+    return w && (w.address !== lower(c.trader) || w.side !== c.side || w.block !== c.block || w.time !== c.time || w.poolQuoteHype !== formatEther(c.quoteRaw));
+  }).map((c) => c.tx);
+  check('trader (tx.from), side, block, time and pool-side HYPE match the chain', differ.length === 0, differ.length ? few(differ) : 'all match');
+
+  const badOpen = summary.episodes.filter((e) => !(e.priceAtOpen <= e.triggerLevel) || e.endReason === null).map((e) => e.id);
+  check('every episode opened at or below its trigger level, and ended', badOpen.length === 0, badOpen.length ? badOpen : `${summary.episodes.length} episodes`);
+
+  const byTx = new Map(swaps.map((w) => [lower(w.tx), w]));
+  const bots = (summary.bots || []).map(lower);
+  const badTrips = summary.roundTrips.filter((rt) => {
+    const buy = byTx.get(lower(rt.buyTx));
+    const sell = rt.sellTx ? byTx.get(lower(rt.sellTx)) : null;
+    return !sell || sell.tokensIn !== buy.tokensOut || sell.time - buy.time < buy.trigger.holdSec || sell.address !== buy.address || !bots.includes(buy.address);
+  }).map((rt) => rt.id);
+  check('each quiet round trip sold exactly the tokens its buy got, after its hold, from the bot wallet', badTrips.length === 0,
+    badTrips.length ? badTrips : `${summary.roundTrips.length} round trips`);
+
+  const spans = summary.episodes.map((e) => ({ id: e.id, from: e.openedAt, to: e.endedAt === null ? Infinity : e.endedAt }));
+  const inside = swaps.filter((w) => w.label === LABELS.quiet && spans.some((sp) => w.time > sp.from && w.time < sp.to)).map((w) => `${w.id} ${w.step}`);
+  check('no quiet round-trip swap lands inside an open ladder episode', inside.length === 0, inside.length ? inside : 'none');
+
+  const badLadders = [];
+  for (const e of summary.episodes) {
+    const buys = swaps.filter((w) => w.label === LABELS.ladder && w.id === e.id);
+    for (let i = 1; i < buys.length; i += 1) {
+      if (buys[i].time < buys[i - 1].time + buys[i].trigger.followWaitMin * 60) badLadders.push(`${e.id}: ${buys[i].step} came early`);
+    }
+    const outside = swaps.filter((w) => w.outsideBuy && w.time > e.openedAt && w.time <= (e.endedAt === null ? Infinity : e.endedAt)).map((w) => w.tx);
+    const want = e.endReason === 'followed' ? [e.followerTx] : [];
+    if (JSON.stringify(outside) !== JSON.stringify(want)) badLadders.push(`${e.id}: outside buys inside ${JSON.stringify(outside)}, expected ${JSON.stringify(want)}`);
+  }
+  check('ladder buys are SIM_FOLLOW_WAIT_MIN apart, and the only outside buy inside an episode is the follower that ended it', badLadders.length === 0, badLadders.length ? badLadders : 'all episodes');
+
+  const pastStop = swaps.filter((w) => w.label === LABELS.ladder && w.trigger && w.trigger.stopBelowPct > 0 && w.trigger.drawdownPct >= w.trigger.stopBelowPct).map((w) => `${w.id} ${w.step}`);
+  check('no ladder buy at or past the deepest-drop stop (SIM_LADDER_STOP_BELOW_PCT, when it is on)', pastStop.length === 0, pastStop.length ? pastStop : 'none');
+
+  // Behaviour 1's switch, from its records in the order things happened (seq). The owner's stop is the
+  // first outside swap after the activation: the span, afterStop and holding are read from that swap,
+  // and the stop record must name it.
+  const acts = records.filter((r) => r.kind === 'event' && r.event === 'quiet_activate');
+  const stops = records.filter((r) => r.kind === 'event' && r.event === 'quiet_stop');
+  const stopOf = (id) => stops.find((e) => e.id === id) || null;
+  const quietSwaps = swaps.filter((w) => w.label === LABELS.quiet);
+  const near = (x, y) => Math.abs(Number(x) - Number(y)) <= 1e-9;
+  // An outside swap for an activation: not the bot's, and at least its SIM_OUTSIDE_MIN_HYPE pool-side.
+  const outsideFor = (a) => (w) => !bots.includes(w.address) && Number(w.poolQuoteHype) >= a.outsideMinHype;
+  const stopSwapOf = (a) => swaps.find((w) => w.block > a.block && outsideFor(a)(w)) || null;
+  const badSpans = [];
+  for (const buy of quietSwaps.filter((w) => w.step === 'quiet_buy')) {
+    const id = buy.trigger ? buy.trigger.activationId : null;
+    const a = acts.find((e) => e.id === id) || null;
+    const st = stopOf(id);
+    // The span ends at the first outside swap after the activation, whatever the stop record says.
+    const end = a ? stopSwapOf(a) : null;
+    if (!a || !(a.seq < buy.seq) || (st && !(buy.seq < st.seq)) || (end && !(buy.seq < end.seq))) badSpans.push(`${buy.id} buy, ${id}`);
+    const sell = quietSwaps.find((w) => w.id === buy.id && w.step === 'quiet_sell');
+    if (sell && (!sell.trigger || sell.trigger.activationId !== id || sell.trigger.afterStop !== Boolean(end && end.seq < sell.seq))) badSpans.push(`${buy.id} sell, ${id}`);
+  }
+  check('every quiet round trip\'s buy lies inside an active span of its own activation, which ends at the first outside swap after it (its sell may come after the stop, and says so)', badSpans.length === 0,
+    badSpans.length ? badSpans : `${acts.length} activations`);
+
+  const badStops = stops.filter((e) => !acts.some((a) => a.id === e.id)).map((e) => `${e.id}: a stop with no activation`);
+  for (const a of acts) {
+    const first = stopSwapOf(a);
+    const st = stopOf(a.id);
+    if (!first) {
+      if (st) badStops.push(`${a.id}: stopped, with no outside swap after it`);
+    } else if (!st) {
+      badStops.push(`${a.id}: ${first.tx} did not stop it`);
+    } else {
+      const by = st.stoppedBy || {};
+      if (lower(by.tx) !== lower(first.tx) || by.side !== first.side || lower(by.address) !== first.address || !(st.seq > first.seq)) badStops.push(`${a.id}: stopped by ${by.tx}, the first outside swap after it is ${first.tx}`);
+      else if (by.wallet !== first.wallet || !near(by.hype, first.poolQuoteHype) || by.block !== first.block || by.time !== first.time) badStops.push(`${a.id}: stoppedBy does not describe ${first.tx} as the key has it`);
+      // The round trip holding then: bought before the stopping swap, and not sold before it.
+      const held = quietSwaps.filter((w) => w.step === 'quiet_buy' && w.seq < first.seq).map((b) => b.id)
+        .find((rt) => !quietSwaps.some((w) => w.id === rt && w.step === 'quiet_sell' && w.seq < first.seq)) || null;
+      if ((st.holding || null) !== held) badStops.push(`${a.id}: holding ${st.holding}, the key says ${held}`);
+    }
+  }
+  check('every stop names the first outside swap after its activation, as the key has it, and the round trip holding then, and every activation met by an outside swap stopped', badStops.length === 0,
+    badStops.length ? badStops : `${stops.length} stops`);
+
+  // The settings in force at a record: the run's at its start (summary.settings, readSettings' keys), then
+  // each settings_changed record before it, read as the run read them.
+  const nameOf = Object.fromEntries(SETTINGS.map(([name, key]) => [key, name]));
+  const settingsAt = (seq) => {
+    const env = {};
+    for (const [key, v] of Object.entries(summary.settings || {})) if (nameOf[key]) env[nameOf[key]] = v;
+    for (const r of records) if (r.kind === 'event' && r.event === 'settings_changed' && r.seq < seq) Object.assign(env, r.changes);
+    return readSettings(env);
+  };
+  // Each activation's values again, from the swaps before it (supportLogic's activationCheck): the quiet
+  // clock from the last outside swap (the sim's start when none came yet), the volume of the window up
+  // to it, and the reason they give, under the settings it records, which must be the run's then.
+  const badActs = [];
+  acts.forEach((a, i) => {
+    const prev = i > 0 ? stopOf(acts[i - 1].id) : null;
+    if (i > 0 && !(prev && prev.seq < a.seq)) badActs.push(`${a.id}: came while ${acts[i - 1].id} was active`);
+    const run = settingsAt(a.seq);
+    const used = [a.quietMinSetting, a.lowVolumeWindowMin, a.lowVolumeHype, a.lowVolumeGapMin, a.outsideMinHype];
+    const want = [run.quietMin, run.lowVolumeWindowMin, run.lowVolumeHype, run.lowVolumeGapMin, run.outsideMinHype];
+    if (!used.every((v, k) => near(v, want[k]))) badActs.push(`${a.id}: decided under ${JSON.stringify(used)}; the run's settings then were ${JSON.stringify(want)}`);
+    const outside = outsideFor(a);
+    const before = swaps.filter((w) => w.seq < a.seq && outside(w));
+    let last = null;
+    for (const w of before) if (last === null || w.block > last.block) last = w;
+    const since = last ? last.time : summary.startAt;
+    const quietSec = a.time - since;
+    const volume = before.filter((w) => w.time + a.lowVolumeWindowMin * 60 > a.time && w.time <= a.time).reduce((x, w) => x + Number(w.poolQuoteHype), 0);
+    let reason = null;
+    if (a.time >= since + a.quietMinSetting * 60) reason = 'quiet';
+    else if (a.time >= since + a.lowVolumeGapMin * 60 && volume < a.lowVolumeHype) reason = 'low_volume';
+    if (a.reason !== reason || a.quietSince !== since || !near(a.quietForMin, quietSec / 60) || !near(a.outsideVolumeHype, volume) || lower(a.lastOutsideSwapTx) !== lower(last ? last.tx : null)) {
+      badActs.push(`${a.id}: the key says ${a.reason}, ${a.quietForMin} min quiet, ${a.outsideVolumeHype} HYPE; the swaps say ${reason}, ${quietSec / 60} min, ${volume} HYPE`);
+    }
+  });
+  check('every activation came while the bot was stopped, under the run\'s settings, and its reason and values agree with the key\'s swaps', badActs.length === 0,
+    badActs.length ? badActs : `${acts.length} activations`);
+
+  const expect = summary.expect || null;
+  if (expect && expect.labels) {
+    const absent = expect.labels.filter((l) => !(summary.counts.byLabel[l] > 0));
+    check('the run has swaps of every label the scenario expects', absent.length === 0, absent.length ? `none of ${absent.join(', ')}` : summary.counts.byLabel);
+  }
+  if (expect && expect.endReasons) {
+    const reasons = summary.episodes.map((e) => e.endReason);
+    const absent = expect.endReasons.filter((r) => !reasons.includes(r));
+    check('the ladder episodes ended with every reason the scenario expects', absent.length === 0, absent.length ? `no episode ended ${absent.join(', ')}; ended: ${JSON.stringify(reasons)}` : reasons);
+  }
+  if (expect && expect.episodes !== undefined) {
+    check('the run opened as many ladder episodes as the scenario expects', summary.episodes.length === expect.episodes, `${summary.episodes.length} opened, ${expect.episodes} expected`);
+  }
+  if (expect && expect.activateReasons) {
+    const reasons = acts.map((a) => a.reason);
+    const absent = expect.activateReasons.filter((r) => !reasons.includes(r));
+    check('the bot activated for every reason the scenario expects', absent.length === 0, absent.length ? `no activation for ${absent.join(', ')}; activations: ${JSON.stringify(reasons)}` : reasons);
+  }
+  if (expect && expect.stopSides) {
+    const sides = stops.map((e) => (e.stoppedBy ? e.stoppedBy.side : null));
+    const absent = expect.stopSides.filter((x) => !sides.includes(x));
+    check('an outside swap of every side the scenario expects stopped the bot', absent.length === 0, absent.length ? `no stop by an outside ${absent.join(', ')}; stops: ${JSON.stringify(sides)}` : sides);
+  }
+  if (expect && expect.stopWhileHolding === true) {
+    const held = stops.filter((e) => e.holding && quietSwaps.some((w) => w.id === e.holding && w.step === 'quiet_sell' && w.seq > e.seq)).map((e) => `${e.id} stopped while ${e.holding} held`);
+    check('a stop landed while a quiet round trip held its tokens, and that round trip sold after it', held.length > 0, held.length ? held : 'no stop during a hold');
+  }
+  return results;
+}
+
+module.exports = { KEY_FILES, CSV_COLUMNS, swapRecord, approveRecord, failedRecord, eventRecord, settingsRecord, csvOf, summarize, createKeyWriter, readKey, checkKey };
