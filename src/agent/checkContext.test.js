@@ -169,3 +169,17 @@ test('checkProposal counts outside transactions, not Swap logs: with OUTSIDE_TRA
   const open = (await checksFor('sell', { config: two })).opposite_side_gap;
   assert.deepEqual([open.ok, open.detail], [true, 'last buy 600 s ago, 2 outside trades since']);
 });
+
+test('checkProposal hands Module B\'s actions to the state check; without them it checks as before (Module B plan, Task 6)', async () => {
+  const c = riskCtx({ proposal: { action: 'buy' } });
+  const stateCheck = async (extra) => (await checkProposal({
+    db, config: GUARDS, poolInfo: { quoteDecimals: 18, quoteIsNative: true }, mode: 'paper', read: c.poolRead, readAt: NOW_MS, now: () => NOW_MS,
+    proposal: c.proposal, limits: c.limits, state: c.state, effective: c.effective, capitalQuote: c.capitalQuote,
+    portfolio: { peakCapitalQuote: 100, dayStartCapitalQuote: 100 }, balances: c.balances, stateTable: undefined, ourAddress: US, ...extra,
+  })).results.find((r) => r.code === 'state');
+  const low = await stateCheck({ moduleB: { mode: 'low', group: null, causes: [], buyFactor: 0, sellFactor: 0, tradeFromSec: null } });
+  assert.deepEqual([low.ok, low.detail], [false, 'buys are off (module B low)']);
+  const off = await stateCheck({});
+  assert.deepEqual([off.ok, off.detail], [true, 'calm']);
+  assert.deepEqual(await stateCheck({ moduleB: null }), off);
+});

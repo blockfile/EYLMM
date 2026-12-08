@@ -2,6 +2,7 @@
 const { activePauses } = require('../db/state');
 const { rowFor } = require('../engine/states');
 const { priceMoveBps } = require('../market/price');
+const { MODES } = require('../engine/moduleB');
 
 // Spec 5.2. One pure function per check. Each fails closed: a missing or malformed input blocks.
 const ORDER = Object.freeze([
@@ -297,6 +298,15 @@ function state(ctx) {
   const suggest = eff.suggest || {};
   if (ctx.proposal.action === 'buy' && !(row.allowBuys && suggest.allow_buys !== false)) return fail(code, `buys are off (${s})`);
   if (ctx.proposal.action === 'sell' && !(row.allowSells && suggest.allow_sells !== false)) return fail(code, `sells are off (${s})`);
+  // Module B (V2.0 8.3): the side must be on in the mode the decision was made in. decideCandle has
+  // already waited buys_off or sells_off; this only adds a way to fail. Absent with the modes off.
+  const b = ctx.moduleB;
+  if (b !== undefined && b !== null) {
+    const isBuy = ctx.proposal.action === 'buy';
+    const f = isBuy ? b.buyFactor : b.sellFactor;
+    const named = MODES.includes(b.mode) ? b.mode : 'unknown';
+    if (!(typeof f === 'number' && f > 0)) return fail(code, `${isBuy ? 'buys' : 'sells'} are off (module B ${named})`);
+  }
   return pass(code, s);
 }
 

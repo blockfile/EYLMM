@@ -284,3 +284,58 @@ test('swaps_behind: while the owner\'s trades cannot all be known (null: the sto
   waits(decide({ candles: [candle(100, 99.7, { outSell: 50 })], mid: 99.7, ownerTrades: null }), 'no_move');
   waits(decide({ candles: minutesFrom([candle(100, 100), candle(100, 98)], 98), ownerTrades: null }), 'no_outside_selling');
 });
+
+// ---- Module B's actions (Module B plan, Task 6; V2.0 8.3, 8.9 rule 3) ----
+const B = (over = {}) => ({ mode: 'normal', group: null, causes: [], buyFactor: 1, sellFactor: 1, tradeFromSec: null, ...over });
+
+test('Module B: a side its mode has off waits buys_off or sells_off, after every other wait', () => {
+  waits(decide({ moduleB: B({ mode: 'low', buyFactor: 0, sellFactor: 0 }) }), 'buys_off');
+  waits(decide({ candles: RISE, mid: 102, moduleB: B({ mode: 'high', buyFactor: 0, sellFactor: 0 }) }), 'sells_off');
+  assert.equal(decide({ candles: RISE, mid: 102, moduleB: B({ mode: 'high', buyFactor: 0, sellFactor: 1 }) }).action, 'sell', 'HIGH with B_HIGH_SELLS');
+  waits(decide({ moduleB: B({ mode: 'risk', group: 'stop', causes: ['paused'], buyFactor: 0, sellFactor: 0 }) }), 'buys_off');
+  waits(decide({ moduleB: B({ buyFactor: NaN }) }), 'buys_off');
+  // A wait the strategy makes without the modes comes first.
+  const off = B({ mode: 'low', buyFactor: 0 });
+  waits(decide({ candles: [candle(100, 99.7, { outSell: 50 })], mid: 99.7, moduleB: off }), 'no_move');
+  waits(decide({ ownTrades: [{ side: 'buy', time: NOW - 5, quote: 1, price: 98 }], moduleB: off }), 'traded_this_candle');
+  waits(decide({ capitalQuote: 30, limits: { maxTradePct: 1, maxTradeQuote: null }, moduleB: off }), 'below_min_trade');
+});
+
+test('Module B: a factor under 1 shrinks the size once, after every cap, and the reason says so; 1 changes nothing', () => {
+  const warm = B({ mode: 'warmup', buyFactor: 0.5, sellFactor: 0.5 });
+  const bought = decide({ moduleB: warm });
+  assert.deepEqual([bought.action, bought.sizeQuote], ['buy', 40], 'half of the 80 it buys without the modes');
+  assert.match(bought.reason, /^2 red candles fell 2\.00% on outside selling: buying 50% of it \(warmup: 50% size\)$/);
+  assert.deepEqual(bought.full, { sizeQuote: 80, reason: '2 red candles fell 2.00% on outside selling: buying 50% of it' }, 'the trade it shrank, for the tick to check first');
+  const sold = decide({ candles: RISE, mid: 102, moduleB: warm });
+  assert.deepEqual([sold.action, sold.sizeQuote], ['sell', 10], 'half of the 20 it sells without the modes');
+  assert.match(sold.reason, /: selling 25% of the last candle's \(warmup: 50% size\)$/);
+  assert.deepEqual(decide({ moduleB: B() }), decide(), 'NORMAL: exactly as without the modes');
+  assert.deepEqual(decide({ moduleB: B({ buyFactor: 7 }) }), decide(), 'never above 1');
+  assert.equal(decide({ moduleB: B({ mode: 'low', buyFactor: 0.5 }) }).sizeQuote, 40);
+  assert.equal(decide({ capitalQuote: 30 }).sizeQuote, 1.5, 'without the modes: 5% of 30');
+  waits(decide({ capitalQuote: 30, moduleB: warm }), 'below_min_trade');
+});
+
+test('Module B: after EMERGENCY, RISK or SELL-OFF, a run that started before tradeFromSec waits missed_candles (V2.0 8.9 rule 3)', () => {
+  // FALL_AT: candle 97 flat, 98 and 99 red. RISE_AT: 98 and 99 green.
+  assert.deepEqual(decide({ candles: FALL_AT, moduleB: B({ tradeFromSec: 98 * 60 }) }), decide({ candles: FALL_AT }), 'the run starts at 98');
+  waits(decide({ candles: FALL_AT, moduleB: B({ tradeFromSec: 98 * 60 + 1 }) }), 'missed_candles');
+  waits(decide({ candles: RISE_AT, mid: 102, moduleB: B({ tradeFromSec: 99 * 60 }) }), 'missed_candles');
+  const fresh = minutesFrom([candle(100, 100), candle(100, 98, { outSell: 100 })], 98);
+  const r = decide({ candles: fresh, moduleB: B({ tradeFromSec: 99 * 60 }) });
+  assert.deepEqual([r.action, r.sizeQuote], ['buy', 50], 'a run of candle 99 alone');
+  waits(decide({ candles: FALL_AT, moduleB: B({ tradeFromSec: undefined }) }), 'missed_candles');
+  waits(decide({ candles: [{ ...candle(100, 99, { outSell: 100 }), minute: undefined }], moduleB: B({ tradeFromSec: 0 }) }), 'missed_candles');
+});
+
+test('Module B, the 14.1 row: a red run with 0.4 of organic net selling waits flow_too_small (V2.0\'s below_min_flow); 0.5 trades', () => {
+  // B_MODES=true needs CANDLE_MIN_FLOW_QUOTE above 0 (Task 1); 0.5 is V2.0's B_MIN_FLOW_HYPE.
+  const settings = { ...SETTINGS, minFlowQuote: 0.5 };
+  const run = (outSell) => [candle(100, 100), candle(100, 98, { outSell })];
+  const engine = { minTradeQuote: '0.05' };
+  for (const b of [B(), B({ mode: 'warmup', buyFactor: 0.5, sellFactor: 0.5 })]) {
+    waits(decide({ candles: run(0.4), settings, engine, moduleB: b }), 'flow_too_small');
+    assert.equal(decide({ candles: run(0.5), settings, engine, moduleB: b }).action, 'buy', b.mode);
+  }
+});

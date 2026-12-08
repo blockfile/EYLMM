@@ -63,10 +63,11 @@ async function lastOfSide({ db, mode, side, last, ourAddress }) {
 // trading against us (null where none are known), and `excluded` (config.excludedWallets, the
 // owner's, plus any other wallet the agent knows is its own: the fee wallet) are left out of the
 // pool volume and of the outside swaps opposite_side_gap needs. Live, opposite_side_gap counts
-// from the trading wallet's own last swap of the other side too (lastOfSide). → runChecks' result.
+// from the trading wallet's own last swap of the other side too (lastOfSide). `moduleB` is Module B's
+// actions for this tick (null with B_MODES off): the `state` check reads it. → runChecks' result.
 async function checkProposal({
   db, config, poolInfo, mode, versionId = null, read, readAt, now, proposal, limits, state, effective, capitalQuote, portfolio, balances, stateTable, support = null,
-  ourAddress = null, counters = null, excluded = config.excludedWallets,
+  ourAddress = null, counters = null, excluded = config.excludedWallets, moduleB = null,
 }) {
   const side = support ? { impactSide: proposal.action } : {};
   const stats = await tradeStats(db, { mode, versionId, blockTimeNow: read.blockTime, quoteDecimals: poolInfo.quoteDecimals, ...side });
@@ -86,6 +87,7 @@ async function checkProposal({
     quietBuy: Boolean(config.quiet && config.quiet.enabled) && isQuietReason(proposal.reason),
     unwindSell: Boolean(config.unwind && config.unwind.enabled) && isUnwindReason(proposal.reason),
     ...(support ? { support, sideMove60mBps: stats.sideMove60mBps } : {}),
+    ...(moduleB ? { moduleB } : {}),
   });
 }
 

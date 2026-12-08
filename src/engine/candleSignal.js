@@ -26,11 +26,21 @@ const { ownVwap, MINUTE } = require('./candles');
 //   jitter       jitterFor's { delaySec, size } for the minute nowSec is in
 //   settings     config.candle
 //   strategy     the active version's view: targetTokenPct is not used here, sizeScale and table are
+//   moduleB      Module B's actions for this tick (src/agent/moduleBStep.js; V2.0 8.3, 8.9 rule 3), or
+//                null with B_MODES off, and then nothing below changes. After every other wait, a side
+//                it has off waits buys_off or sells_off, a run that started before its tradeFromSec
+//                waits missed_candles, and a factor under 1 shrinks the size once, after every cap
+//                (the answer's `full` is then the trade before it: { sizeQuote, reason })
 // The table is read with support mode's trending_down row (half size, buys allowed): holding a
 // falling chart is what this strategy is for. manipulated and unknown still never trade.
 
 const sum = (list, f) => list.reduce((a, c) => a + f(c), 0);
 const pct = (x) => `${(x * 100).toFixed(2)}%`;
+// Module B's factor on a side (V2.0 8.3): never above 1; anything that is not a number is 0 (off).
+const sideFactor = (b, action) => {
+  const f = action === 'buy' ? b.buyFactor : b.sellFactor;
+  return typeof f === 'number' && Number.isFinite(f) ? Math.min(1, Math.max(0, f)) : 0;
+};
 
 // The unbroken run of candles at the end of the list that all go one way (`red`: close < open),
 // at most `max` long, oldest first. Empty when the last candle is a gap or goes the other way.
@@ -44,7 +54,7 @@ function trailingRun(candles, red, max) {
   return run;
 }
 
-function decideCandle({ candles, mid, nowSec, ownTrades = [], ownerTrades, jitter, settings, capitalQuote, tokenValueShare, effective, engine, limits, strategy, depthCap = null }) {
+function decideCandle({ candles, mid, nowSec, ownTrades = [], ownerTrades, jitter, settings, capitalQuote, tokenValueShare, effective, engine, limits, strategy, depthCap = null, moduleB = null }) {
   // Without the owner's trades it cannot tell whether a move was his: no decision (fail closed).
   if (ownerTrades !== null && !Array.isArray(ownerTrades)) throw new Error('decideCandle: ownerTrades must be a list');
   const state = effective && effective.state ? effective.state : 'unknown';
@@ -154,13 +164,31 @@ function decideCandle({ candles, mid, nowSec, ownTrades = [], ownerTrades, jitte
   // CANDLE_BUY_FULL_SIZE: a dip-buy is not shrunk by the state row (volatile, thin, trending_*), so a
   // big dump gets a buy the chart shows. A row of 0 already returned above; sells keep the row.
   const stateMult = action === 'buy' && settings.buyFullSize === true ? 1 : row.sizeMult;
-  const sizeQuote = Math.min(maxTrade, flow) * stateMult * suggest.size_mult * sizeScale * shrink;
+  const fullQuote = Math.min(maxTrade, flow) * stateMult * suggest.size_mult * sizeScale * shrink;
+  if (!(fullQuote >= Number(engine.minTradeQuote))) return withCap(no('below_min_trade'));
+  // Module B (V2.0 8.3, 8.9 rule 3), after every wait above, so it only ever takes a trade away or
+  // shrinks it. A side its mode has off waits buys_off or sells_off, as the state table's does. A run
+  // that started before tradeFromSec (when EMERGENCY, RISK or SELL-OFF ended) waits missed_candles:
+  // a missed candle is never traded late. A factor under 1 shrinks the size once, after every cap.
+  // With moduleB null, bFactor is 1 and the size is fullQuote.
+  const bFactor = moduleB ? sideFactor(moduleB, action) : 1;
+  if (!(bFactor > 0)) return withCap(no(action === 'buy' ? 'buys_off' : 'sells_off'));
+  const trigger = action === 'buy' ? reds : greens; // the run the trade answers
+  if (moduleB && moduleB.tradeFromSec !== null && !(trigger[0].minute * MINUTE >= moduleB.tradeFromSec)) return withCap(no('missed_candles'));
+  const sizeQuote = fullQuote * bFactor;
   if (!(sizeQuote >= Number(engine.minTradeQuote))) return withCap(no('below_min_trade'));
 
   const n = action === 'buy' ? reds.length : greens.length;
   const reason = action === 'buy'
     ? `${n} red candle${n > 1 ? 's' : ''} fell ${pct(drop)} on outside selling: buying ${settings.buySharePct}% of it`
     : `${n} green candle${n > 1 ? 's' : ''} rose ${pct(rise)} on outside buying: selling ${sellPct}% of the last candle's${heavy ? ' (inventory heavy)' : ''}`;
+  // A trade Module B shrank says so, " (warmup: 50% size)", and carries the size and reason it had
+  // before the factor: the tick checks that full trade first, so a check that refuses it refuses
+  // the smaller one too (Module B plan, "Spec points" 24).
+  if (bFactor < 1) {
+    const scaled = `${reason} (${moduleB.mode}: ${Math.round(bFactor * 100)}% size)`;
+    return withCap({ action, reason: scaled, d, t, sizeQuote, state, full: { sizeQuote: fullQuote, reason } });
+  }
   return withCap({ action, reason, d, t, sizeQuote, state });
 }
 

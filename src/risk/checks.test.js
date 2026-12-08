@@ -437,3 +437,21 @@ test('opposite_side_gap: an unknown or malformed outside count, or OUTSIDE_TRADE
     assert.equal(r.detail, 'OUTSIDE_TRADES_BETWEEN unknown', String(v));
   }
 });
+
+// state, with Module B (Module B plan, Task 6; V2.0 8.3)
+test('state: a side Module B\'s mode has off blocks, naming the mode; without moduleB nothing changes', () => {
+  const B = (mode, buyFactor, sellFactor) => ({ mode, group: null, causes: [], buyFactor, sellFactor, tradeFromSec: null });
+  const low = C.state(riskCtx({ moduleB: B('low', 0, 0) }));
+  blocked(low, 'state');
+  assert.equal(low.detail, 'buys are off (module B low)');
+  ok(C.state(riskCtx({ moduleB: B('warmup', 0.5, 0.5) })), 'state');
+  ok(C.state(riskCtx({ proposal: sell(), moduleB: B('high', 0, 1) })), 'state');
+  const high = C.state(riskCtx({ proposal: sell(), moduleB: B('high', 0, 0) }));
+  assert.equal(high.detail, 'sells are off (module B high)');
+  for (const f of [NaN, '1', null, undefined, -1, 0]) blocked(C.state(riskCtx({ moduleB: B('normal', f, 1) })), 'state');
+  assert.equal(C.state(riskCtx({ moduleB: B('nonsense', 0, 0) })).detail, 'buys are off (module B unknown)');
+  assert.equal(C.state(riskCtx({ moduleB: 'x' })).detail, 'buys are off (module B unknown)');
+  assert.deepEqual(C.state(riskCtx({ moduleB: null })), C.state(riskCtx()));
+  assert.deepEqual(C.state(riskCtx({ moduleB: undefined })), C.state(riskCtx()));
+  assert.equal(C.state(riskCtx({ moduleB: B('normal', 1, 1), effective: { state: 'manipulated' } })).detail, 'state manipulated', 'the existing tests come first');
+});
