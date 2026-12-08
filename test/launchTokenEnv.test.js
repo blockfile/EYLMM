@@ -120,8 +120,10 @@ test('filled in, the template loads with the owner\'s launch settings', () => {
   // Depth sizing on (the owner, 2026-12-08): on this thin pool a trade the capital asks for would be
   // refused whole by price_impact; sized to the pool, it moves the price about 70 bps.
   assert.deepEqual({ ...c.depthSizing }, { on: true, targetPct: 70 }, 'trades sized to the pool');
+  // The owner asked for more trades an hour (2026-12-08): the bot's own trades may move the price
+  // 600 bps in 60 minutes, not 300. About 12 depth-sized trades an hour instead of about 6.
   assert.deepEqual({ ...c.limits }, {
-    maxTradePct: 20, maxTradeQuote: 1, maxImpactBps: 100, maxWindowMoveBps: 300, maxVolumeSharePct: 20, maxNetBuyPct24h: 20,
+    maxTradePct: 20, maxTradeQuote: 1, maxImpactBps: 100, maxWindowMoveBps: 600, maxVolumeSharePct: 20, maxNetBuyPct24h: 20,
     oppositeSideGapSec: 300, minTradeGapSec: 60, maxTradesPerHour: 20, maxDailyLossPct: 5, maxDrawdownPct: 15,
   });
   assert.deepEqual({ ...c.ceilings }, {
