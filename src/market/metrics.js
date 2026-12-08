@@ -111,27 +111,39 @@ function computeMetrics({ swaps = [], snapshots = [], nowSec, ourAddress = null 
 // left as they are. A list that is not one gives null figures (unknown), so the owner's swaps are
 // never shown as outside.
 function withOutsideFlow(metrics, { swaps = [], nowSec, ourAddress = null, excluded = [] }) {
-  const ex = addressSet(excluded);
+  const organic = organicFilter({ ourAddress, excluded });
   const out = {};
   for (const [name, w] of Object.entries(metrics)) {
     const fromSec = nowSec - WINDOWS[name];
     let outsideTrades = 0;
     let outsideBuyVolQuote = 0;
     let outsideSellVolQuote = 0;
-    for (const s of ex ? swaps : []) {
+    for (const s of organic ? swaps : []) {
       if (s.blockTime < fromSec || s.blockTime > nowSec) continue;
-      const who = typeof s.trader === 'string' ? s.trader.toLowerCase() : '';
-      if (!who || isOurs(s, ourAddress) || ex.has(who)) continue;
+      if (!organic(s)) continue;
       outsideTrades += 1;
       const q = Math.abs(Number(s.quote) || 0);
       if (s.side === 'buy') outsideBuyVolQuote += q;
       else if (s.side === 'sell') outsideSellVolQuote += q;
     }
-    out[name] = ex
+    out[name] = organic
       ? { ...w, outsideTrades, outsideBuyVolQuote, outsideSellVolQuote, outsideVolQuote: outsideBuyVolQuote + outsideSellVolQuote }
       : { ...w, outsideTrades: null, outsideBuyVolQuote: null, outsideSellVolQuote: null, outsideVolQuote: null };
   }
   return out;
+}
+
+// Organic flow (Module B, V2.0 7.1): a swap whose trader is known and is neither us (`ours`, or
+// `ourAddress`) nor one of `excluded` (the owner's wallets and the fee wallet), who src/market/outside.js
+// says is outside. → a predicate on a swap, or null when `excluded` is not a list of addresses: then
+// nothing can be called organic (unknown), and the caller fails closed.
+function organicFilter({ ourAddress = null, excluded = [] } = {}) {
+  const ex = addressSet(excluded);
+  if (!ex) return null;
+  return (s) => {
+    const who = typeof s.trader === 'string' ? s.trader.toLowerCase() : '';
+    return Boolean(who) && !isOurs(s, ourAddress) && !ex.has(who);
+  };
 }
 
 // The points from `cutoffSec` on, sorted, plus the last one before it: the price a window's gap is
@@ -143,4 +155,4 @@ function keepSince(points, cutoffSec) {
   return sorted.slice(Math.max(0, i - 1));
 }
 
-module.exports = { computeMetrics, withOutsideFlow, volatilityOf, keepSince, WINDOWS };
+module.exports = { computeMetrics, withOutsideFlow, organicFilter, volatilityOf, keepSince, WINDOWS };
