@@ -9,6 +9,7 @@ const { intelView } = require('../db/intel');
 const { strategyStateOf, BASELINE_ID } = require('../strategy/versions');
 const { readSupport, floorQuote, budgetLeftQuote } = require('../engine/support');
 const { outstandingRaw, BurnInvariantError } = require('../burn/math');
+const { MODES, CAUSES, RISK_GROUPS } = require('../engine/moduleB');
 
 // What the API shows (spec 8): amounts as decimal strings in token units plus `*Raw` integer
 // strings, times as ISO 8601 UTC, traders as short hashes, never a key, signed bytes or a full
@@ -122,6 +123,46 @@ function depthSizingView(config, stored) {
   return { on: true, targetBps: num(s.targetBps), probeQuote: num(s.probeQuote), buyCapQuote: num(s.buyCapQuote), sellCapQuote: num(s.sellCapQuote) };
 }
 
+// Module B's modes (Module B plan; V2.0 8.2), in GET /api/status, the status event and each decision.
+// Always there in the status. `on` is this deployment's B_MODES (this server's .env, which must be
+// the agent's); while it is off every other field is null, whatever a run with it on left in the
+// state. While it is on, what the agent stored at its last change (state.moduleB). A value this view
+// does not know shows as null, and a cause it does not know is left out: only enum values and
+// numbers are shown.
+const MODULE_B_OFF = Object.freeze({ on: false, mode: null, group: null, causes: null, since: null, tradeFrom: null, baseline: null, inputs: null });
+const plainObject = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
+// A time as ISO 8601, or null when it is not one (iso() throws on an invalid date).
+function isoOf(d) {
+  if (d === null || d === undefined) return null;
+  const t = new Date(d).getTime();
+  return Number.isFinite(t) ? new Date(t).toISOString() : null;
+}
+const secIso = (sec) => (typeof sec === 'number' && Number.isFinite(sec) ? isoOf(sec * 1000) : null);
+const causesView = (c) => (Array.isArray(c) ? CAUSES.filter((x) => c.includes(x)) : []);
+// The mode, and in RISK its group; the causes in CAUSES' order.
+function modeView(b) {
+  const mode = MODES.includes(b.mode) ? b.mode : null;
+  return { mode, group: mode === 'risk' && RISK_GROUPS.includes(b.group) ? b.group : null, causes: causesView(b.causes) };
+}
+function moduleBView(config, stored) {
+  if (!(config && config.moduleB && config.moduleB.on === true)) return { ...MODULE_B_OFF };
+  const s = plainObject(stored) ? stored : {};
+  const b = plainObject(s.baseline) ? s.baseline : null;
+  const i = plainObject(s.inputs) ? s.inputs : null;
+  return {
+    on: true,
+    ...modeView(s),
+    since: isoOf(s.since),
+    tradeFrom: secIso(s.tradeFromSec),
+    baseline: b ? { ready: b.ready === true, samples: num(b.samples), median: num(b.median), mad: num(b.mad), base: num(b.base) } : null,
+    inputs: i ? {
+      at: secIso(i.at), v30: num(i.v30), ns30: num(i.ns30), i30: num(i.i30), n30: num(i.n30), sellers30: num(i.sellers30), runs30: num(i.runs30), hi30: num(i.hi30), p: num(i.p),
+    } : null,
+  };
+}
+// A decision's mode, or null on one made with B_MODES off (it has no such field).
+const decisionModuleB = (b) => (plainObject(b) ? modeView(b) : null);
+
 function statusView({ config, state, effectiveState = null, nowMs }) {
   const s = state || {};
   const info = s.info || {};
@@ -156,6 +197,7 @@ function statusView({ config, state, effectiveState = null, nowMs }) {
     kill: s.kill ? { reason: safeError(s.kill.reason), at: iso(s.kill.at), by: s.kill.by === 'agent' ? 'agent' : 'operator' } : null,
     support: supportView(s.support),
     depthSizing: depthSizingView(config, s.depthSizing),
+    moduleB: moduleBView(config, s.moduleB),
     token: config.token,
     pool: pool ? {
       poolId: pool.poolId, hook: pool.hook, quote: pool.quote, quoteIsNative: pool.quoteIsNative,
@@ -276,6 +318,7 @@ function decisionView(d, pool) {
     error: safeError(d.error ?? null),
     tradeId: d.tradeId ?? null,
     effective: d.effective ? { state: d.effective.state, source: d.effective.source, reasons: reasonsView(d.effective.reasons) } : null,
+    moduleB: decisionModuleB(d.moduleB),
     proposal: d.proposal ? proposalView(d.proposal, pool) : null,
     checks: (d.checks || []).map((c) => ({ ok: Boolean(c.ok), code: c.code, detail: safeDeep(toJson(c.detail ?? null)) })),
   };

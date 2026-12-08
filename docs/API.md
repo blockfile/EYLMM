@@ -152,6 +152,7 @@ What the agent is doing and why.
   "kill": null,
   "support": {"on": true, "since": "2026-12-01T09:00:00.000Z", "budgetPct": 10, "startQuote": 1000, "floorQuote": 875, "budgetLeftQuote": 75, "feesInQuote": 40, "offAt": null, "offReason": null},
   "depthSizing": {"on": true, "targetBps": 70, "probeQuote": 7, "buyCapQuote": 7, "sellCapQuote": 6.5},
+  "moduleB": {"on": true, "mode": "warmup", "group": null, "causes": [], "since": "2026-12-01T11:36:00.000Z", "tradeFrom": "2026-12-01T11:36:00.000Z", "baseline": {"ready": false, "samples": 0, "median": null, "mad": null, "base": 1}, "inputs": {"at": "2026-12-01T11:59:00.000Z", "v30": 3.2, "ns30": 0.4, "i30": -0.125, "n30": 7, "sellers30": 2, "runs30": 1, "hi30": 0.00101, "p": 0.000985}},
   "token": "0x7e57000000000000000000000000000000007e57",
   "pool": {
     "poolId": "0x6f1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091",
@@ -210,6 +211,14 @@ What the agent is doing and why.
   - `targetBps`: the target impact: `DEPTH_TARGET_PCT` percent of the smaller of the effective `maxImpactBps` limit and the active version's `thinImpactBps`.
   - `probeQuote`: the 1x amount, in quote units, of the depth probe the caps come from. Once the probes are fitted it is about the smaller cap, never under `MIN_TRADE_QUOTE`.
   - `buyCapQuote` and `sellCapQuote`: the largest buy and sell, in quote units, that the probe says the pool takes at `targetBps`. A trade is never larger; the capital's own limits (`maxTradePct`, `maxTradeQuote`) can make it smaller. `null` when the probe is missing, older than three probe intervals (at least 5 minutes), or could not read that side: a trade on that side then waits `no_depth`.
+- `moduleB`: Module B's modes (`B_MODES`, candle strategy only; README, "Module B modes"). It is always there. With the setting off, `on` is `false` and every other field is `null`. With it on, the values are the agent's at its last change, and each is `null` until the agent has one:
+  - `mode`: one of `"emergency"`, `"risk"`, `"sell_off"`, `"warmup"`, `"high"`, `"low"`, `"normal"`. The README says what each one trades.
+  - `since`: when this mode began.
+  - `group`: in `"risk"` only, `"stop"` (no trade) or `"reduce_only"` (sells only); else `null`.
+  - `causes`: the RISK causes at the agent's last change, in this order: `"restart"`, `"stale_data"`, `"swaps_behind"`, `"window_incomplete"`, `"anti_snipe"`, `"paused"`, `"daily_loss"`, `"claude_pause"`, `"state_manipulated"`, `"state_unknown"`. While RISK holds for `B_MODE_HOLD_MIN` after the last cause cleared, it is `[]`.
+  - `tradeFrom`: after EMERGENCY, RISK or SELL-OFF ends, a trade needs candles that began at or after this time. `null` until one of them has ended.
+  - `baseline`: the organic volume of a usual 30 minutes: whether it is `ready`, its valid `samples`, their `median` and `mad`, and the `base` the modes compare with (`BASELINE_FLOOR_QUOTE` until it is ready).
+  - `inputs`: the last minute read, in quote units, from organic swaps only: `at` (the minute's end), `v30` (volume over the last 30 minutes), `ns30` (net selling), `i30` (imbalance, `null` under `METRIC_MIN_SWAPS` transactions), `n30` (transactions of at least `OUTSIDE_SWAP_MIN_QUOTE`), `sellers30` (net sellers), `runs30` (red runs), `hi30` (the highest 1-minute close) and `p` (the last close).
 - `token`, `pool`, `quoteSymbol`: the token and its Montra pool. `pool` is `null` until the agent has run once.
 - `tradingWallet`: ELYMM's own trading wallet. It is `null` when no trading key is loaded (paper only).
 - `effectiveState`: the market state the agent is acting on. See [Market states](#market-states).
@@ -557,6 +566,7 @@ What the agent decided, newest first, paged by `id`. `mode` (`paper`, `live` or 
       "error": null,
       "tradeId": 1,
       "effective": {"state": "calm", "source": "rules", "reasons": ["no rule fired"]},
+      "moduleB": null,
       "proposal": {
         "action": "buy",
         "reason": "d -1.49% beyond t 0.90%, skew -0.50",
@@ -606,6 +616,7 @@ What the agent decided, newest first, paged by `id`. `mode` (`paper`, `live` or 
       "error": null,
       "tradeId": null,
       "effective": {"state": "calm", "source": "rules", "reasons": ["no rule fired"]},
+      "moduleB": null,
       "proposal": {
         "action": "wait",
         "reason": "inside_band",
@@ -646,11 +657,12 @@ What the agent decided, newest first, paged by `id`. `mode` (`paper`, `live` or 
   - `minOut` is the least the trade may receive: below it, the trade reverts;
   - `impactBps` is the price impact beyond the fee;
   - `d` and `t` are the deviation and the threshold it crossed;
-  - `reason`: for a buy or a sell, a sentence such as `"d -1.49% beyond t 0.90%, skew -0.50"`. In support mode a buy or a sell carries the suffix `, support mode`. For a wait, one of `inside_band`, `no_price`, `no_capital`, `buys_off`, `sells_off`, `below_min_trade`, `no_tokens`, `state_manipulated`, `state_unknown`, `pool_too_thin` or `no_depth`. The last two come only with `SIZE_TO_DEPTH=true`: `pool_too_thin` when the pool's depth cap for the trade's side is itself under `MIN_TRADE_QUOTE` (a capital or `MAX_TRADE_QUOTE` that puts the trade under the minimum is `below_min_trade`, as with the setting off), and `no_depth` when there is no usable depth cap for the trade's side (see [`GET /api/status`](#get-apistatus), `depthSizing`).
+  - `reason`: for a buy or a sell, a sentence such as `"d -1.49% beyond t 0.90%, skew -0.50"`. In support mode a buy or a sell carries the suffix `, support mode`. With `B_MODES=true` (the candle strategy, whose own waits the README lists), a buy or a sell that Module B's mode makes smaller carries the suffix ` (<mode>: <n>% size)`, such as ` (warmup: 50% size)`. Such a trade is first checked at its full size: a check that refuses that size is the decision, `blocked` at the full size and without the suffix, and nothing trades. A side the mode does not trade waits `buys_off` or `sells_off`, the waits the state table or Claude's `allow_buys`/`allow_sells` also give: the decision's `moduleB` shows the mode, and `effective` the state and Claude's suggestion. A trade whose candles began before EMERGENCY, RISK or SELL-OFF last ended waits `missed_candles`. For a wait, one of `inside_band`, `no_price`, `no_capital`, `buys_off`, `sells_off`, `below_min_trade`, `no_tokens`, `state_manipulated`, `state_unknown`, `pool_too_thin` or `no_depth`. The last two come only with `SIZE_TO_DEPTH=true`: `pool_too_thin` when the pool's depth cap for the trade's side is itself under `MIN_TRADE_QUOTE` (a capital or `MAX_TRADE_QUOTE` that puts the trade under the minimum is `below_min_trade`, as with the setting off), and `no_depth` when there is no usable depth cap for the trade's side (see [`GET /api/status`](#get-apistatus), `depthSizing`).
 - `checks`: every risk check, in order, with `ok` and a `detail`. See [Risk checks](#risk-checks).
 - `tradeId`: the trade this decision made, if any.
 - `depthCapQuote`: with `SIZE_TO_DEPTH=true`, every decision sized under a depth cap, the agent's or the shadow's, keeps the cap it used for its side in its stored document, in quote units: a buy, a sell, a block, and a wait at or after the sizing (`pool_too_thin` included). A wait decided before the size (`inside_band`, `state_unknown`, `no_depth` and the like) has none. This answer does not show it, so a decision's shape is the same with the setting on or off; read it from the database's `decisions` collection, and the current caps from `GET /api/status` → `depthSizing`.
 - `versionId`: the strategy version that made the decision (for a shadow decision, the version on trial). `null` on a decision from before versions existed.
+- `moduleB`: with `B_MODES=true`, the Module B mode the decision was made in, such as `{"mode": "warmup", "group": null, "causes": []}`: the fields of [`GET /api/status`](#get-apistatus) → `moduleB` that have the same names. `null` on a decision made with it off.
 
 A wait or a block that repeats unchanged is written again at most every 5 minutes.
 
@@ -1603,6 +1615,7 @@ In a `status` event:
   - `"limits_corrupt"`: at start, a stored limit was not a valid number. It is left as it is, and the agent pauses trading (`pauses` → `"limits_corrupt"`) until a `PUT /api/operator/limits` sets it;
   - `"recipient_is_trading"`: the pool's fee recipient became the trading wallet, and the agent killed itself;
   - `"support"`: support mode's start was fixed at a valuation, or it turned itself off (`support.offReason` says why). The agent sends the `support` event just before this status. An operator's `on: false` or `kill` shows as the command instead, with no `reason`;
+  - `"module_b"`: Module B's mode or its RISK group changed, the agent's first one after a start included (`moduleB` shows the new one);
   - `"trade_stuck"`: a pending live trade's fill could not be read after 10 tries (the matching `trade` event has `stuck: true`);
   - `"send_stuck"`: a send the node returns in a block, 10 times, but never with its receipt, that the agent cannot settle by itself (a funding send, or a swap whose `Swap` log is not there either). Nothing new is sent until it settles; it settles by its receipt once the read RPC (`READ_RPC_URL`, or `MONTRA_RPC_URL` when that is blank: the agent's log names it) points at a node that returns it. Sent once per send.
 
@@ -1636,6 +1649,7 @@ Examples of `data`, one per type:
   "killed": false,
   "kill": null,
   "depthSizing": {"on": false, "targetBps": null, "probeQuote": null, "buyCapQuote": null, "sellCapQuote": null},
+  "moduleB": {"on": false, "mode": null, "group": null, "causes": null, "since": null, "tradeFrom": null, "baseline": null, "inputs": null},
   "token": "0x7e57000000000000000000000000000000007e57",
   "pool": {
     "poolId": "0x6f1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091",
@@ -1754,6 +1768,7 @@ Examples of `data`, one per type:
   "error": null,
   "tradeId": 1,
   "effective": {"state": "calm", "source": "rules", "reasons": ["no rule fired"]},
+  "moduleB": null,
   "proposal": {
     "action": "buy",
     "reason": "d -1.49% beyond t 0.90%, skew -0.50",
