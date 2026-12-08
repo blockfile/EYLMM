@@ -202,3 +202,195 @@ test('rolling high: a pump and a dump in the same minute leave no high (the dump
   assert.equal(L.rollingHigh([pt(60, 1), pt(600, 3), pt(610, 1.8)], 615, DAY).high, 1.8);
   assert.equal(L.rollingHigh([pt(60, 1), pt(600, 3), pt(660, 1.8)], 665, DAY).high, 3);
 });
+
+// ---- Task 4: outside swaps, the bot's switch and quiet round trips ----
+
+const BOT = '0x00000000000000000000000000000000000000b0';
+const TRADER = '0x00000000000000000000000000000000000000a1';
+const OWNER = '0x00000000000000000000000000000000000000c0';
+const S = L.readSettings({});
+// A swap in block `time` (the fork makes one block a second). hype: the pool-side HYPE.
+const sw = (time, price, { trader = TRADER, side = 'buy', hype = 1 } = {}) => ({
+  block: time, time, price, trader, side, poolQuoteHype: hype, tx: `0x${time.toString(16).padStart(64, '0')}`,
+});
+const ctx = (now, price, swaps, settings = S) => ({ now, block: now, price, swaps, settings });
+const fill = (time, { hypeRaw = 0n, tokensRaw = 0n } = {}) => ({ tx: `0xf${time}`, block: time, time, hypeRaw, tokensRaw });
+// What decide() returned, past its state: [events, action].
+const outcome = (r) => [r.events, r.action];
+
+test('outside swaps: a buy or a sell of at least SIM_OUTSIDE_MIN_HYPE (pool side) by any wallet but the bot\'s, the owner\'s too; an outside buy is one that buys', () => {
+  const o = { bots: [BOT], outsideMinHype: 0.015 };
+  assert.equal(L.isOutsideSwap(sw(1, 1, { hype: 0.015 }), o), true);
+  assert.equal(L.isOutsideSwap(sw(1, 1, { side: 'sell', hype: 0.015 }), o), true);
+  assert.equal(L.isOutsideSwap(sw(1, 1, { hype: 0.0149 }), o), false);
+  assert.equal(L.isOutsideSwap(sw(1, 1, { side: 'sell', hype: 0.0149 }), o), false);
+  assert.equal(L.isOutsideSwap(sw(1, 1, { trader: BOT, hype: 5 }), o), false);
+  assert.equal(L.isOutsideSwap(sw(1, 1, { trader: `0x${BOT.slice(2).toUpperCase()}`, side: 'sell', hype: 5 }), o), false);
+  assert.equal(L.isOutsideSwap(sw(1, 1, { trader: OWNER, hype: 1 }), o), true);
+  assert.equal(L.isOutsideBuy(sw(1, 1, { hype: 0.015 }), o), true);
+  assert.equal(L.isOutsideBuy(sw(1, 1, { side: 'sell', hype: 5 }), o), false);
+  assert.equal(L.isOutsideBuy(sw(1, 1, { trader: BOT, hype: 5 }), o), false);
+});
+
+test('the quiet clock: the last outside swap, a buy or a sell, even one before the sim\'s start, or the sim\'s start when there is none; the bot\'s swaps and dust never reset it', () => {
+  const st = L.newState({ startAt: 500, bots: [BOT] });
+  assert.equal(L.quietSince(st, [], S).since, 500);
+  assert.equal(L.quietSince(st, [sw(100, 1)], S).since, 100);
+  assert.equal(L.quietSince(st, [sw(100, 1, { trader: BOT }), sw(200, 1, { hype: 0.01 })], S).since, 500, 'no outside swap yet: the sim\'s start');
+  const swaps = [sw(1000, 1), sw(1100, 1.1, { side: 'sell' }), sw(1200, 1.1, { trader: BOT }), sw(1300, 1, { hype: 0.01 }), sw(1400, 1, { side: 'sell', hype: 0.01 })];
+  const q = L.quietSince(st, swaps, S);
+  assert.equal(q.since, 1100);
+  assert.equal(q.lastOutsideSwap.tx, swaps[1].tx);
+});
+
+test('the outside volume: the pool-side HYPE of the outside swaps, buys and sells, in the last SIM_LOW_VOLUME_WINDOW_MIN; a swap leaves the window that long after it, to the second', () => {
+  const st = L.newState({ startAt: 0, bots: [BOT] });
+  const swaps = [sw(100, 1, { hype: 0.25 }), sw(200, 1, { side: 'sell', hype: 0.125 }), sw(300, 1, { trader: BOT, hype: 2 }), sw(400, 1, { hype: 0.01 })];
+  assert.equal(L.outsideVolume(st, swaps, 400, S), 0.375, 'the bot\'s swap and the dust are not outside volume');
+  assert.equal(L.outsideVolume(st, swaps, 100 + 1800 - 1, S), 0.375);
+  assert.equal(L.outsideVolume(st, swaps, 100 + 1800, S), 0.125);
+  assert.equal(L.outsideVolume(st, swaps, 200 + 1800, S), 0);
+  assert.equal(L.outsideVolume(st, swaps, 150, S), 0.25, 'a swap after now is not seen');
+});
+
+test('quiet: the bot starts STOPPED; SIM_QUIET_MIN after the last outside swap it activates (\'quiet\', with the values that decided it) and buys at once; after the hold it sells exactly what the buy got; the next one SIM_QUIET_EVERY_MIN after the last one\'s buy', () => {
+  const swaps = [sw(1000, 1)];
+  let st = L.newState({ startAt: 0, bots: [BOT] });
+  assert.equal(st.active, null);
+  assert.equal(L.nextEventAt(st, { swaps, settings: S }), 1600);
+  assert.deepEqual(outcome(L.decide(st, ctx(1599, 1, swaps))), [[], null]);
+  const r = L.decide(st, ctx(1600, 1, swaps));
+  const [act] = r.events;
+  assert.deepEqual(
+    { event: act.event, label: act.label, id: act.id, reason: act.reason, quietSince: act.quietSince, quietForMin: act.quietForMin, lastOutsideSwapTx: act.lastOutsideSwapTx, outsideVolumeHype: act.outsideVolumeHype },
+    { event: 'quiet_activate', label: 'quiet_round_trip', id: 'A1', reason: 'quiet', quietSince: 1000, quietForMin: 10, lastOutsideSwapTx: swaps[0].tx, outsideVolumeHype: 1 },
+  );
+  assert.deepEqual([act.quietMinSetting, act.lowVolumeWindowMin, act.lowVolumeHype, act.lowVolumeGapMin, act.outsideMinHype], [10, 30, 0.5, 5, 0.015]);
+  assert.equal(act.h24Tx, swaps[0].tx, 'the view names the swap whose close is the high');
+  const draw = L.drawRoundTrip(S.seed, 'RT1', S);
+  assert.deepEqual(
+    { label: r.action.label, id: r.action.id, step: r.action.step, side: r.action.side, hypeWei: r.action.hypeWei, holdSec: r.action.holdSec, activationId: r.action.trigger.activationId },
+    { label: 'quiet_round_trip', id: 'RT1', step: 'quiet_buy', side: 'buy', hypeWei: draw.buyWei, holdSec: draw.holdSec, activationId: 'A1' },
+  );
+  st = L.recordFill(r.state, r.action, fill(1601, { hypeRaw: draw.buyWei, tokensRaw: 123456789n }));
+  swaps.push(sw(1601, 1.01, { trader: BOT, hype: 0.1 }));
+  const due = 1601 + draw.holdSec;
+  assert.equal(L.nextEventAt(st, { swaps, settings: S }), due);
+  assert.equal(L.decide(st, ctx(due - 1, 1.01, swaps)).action, null);
+  const sell = L.decide(st, ctx(due, 1.01, swaps)).action;
+  assert.deepEqual({ id: sell.id, step: sell.step, side: sell.side, tokensRaw: sell.tokensRaw }, { id: 'RT1', step: 'quiet_sell', side: 'sell', tokensRaw: 123456789n });
+  assert.deepEqual([sell.trigger.heldSec, sell.trigger.activationId, sell.trigger.afterStop], [draw.holdSec, 'A1', false]);
+  st = L.recordFill(st, sell, fill(due + 1, { hypeRaw: 1n, tokensRaw: 123456789n }));
+  swaps.push(sw(due + 1, 1, { trader: BOT, side: 'sell', hype: 0.09 }));
+  assert.equal(st.roundTrip, null);
+  // Still active: the next one SIM_QUIET_EVERY_MIN after the last one's buy, in the same activation.
+  assert.equal(L.nextEventAt(st, { swaps, settings: S }), 1601 + 300);
+  const next = L.decide(st, ctx(1901, 1, swaps));
+  assert.deepEqual([next.events, next.action.id, next.action.trigger.activationId], [[], 'RT2', 'A1']);
+});
+
+test('low volume: under SIM_LOW_VOLUME_HYPE of outside swaps in the window and SIM_LOW_VOLUME_GAP_MIN since the last one, the bot activates (\'low_volume\') before SIM_QUIET_MIN; not before the gap, nor while a bigger swap is in the window; \'quiet\' when both hold', () => {
+  const st = L.newState({ startAt: 0, bots: [BOT] });
+  // Small outside trades: 0.25 + 0.125 HYPE, the last at 1800.
+  const small = [sw(1500, 1, { hype: 0.25 }), sw(1800, 1, { side: 'sell', hype: 0.125 })];
+  assert.equal(L.nextEventAt(st, { swaps: small, settings: S }), 2100, 'SIM_LOW_VOLUME_GAP_MIN after the last outside swap');
+  assert.deepEqual(outcome(L.decide(st, ctx(2099, 1, small))), [[], null]);
+  const low = L.decide(st, ctx(2100, 1, small));
+  assert.deepEqual(
+    { event: low.events[0].event, id: low.events[0].id, reason: low.events[0].reason, quietForMin: low.events[0].quietForMin, outsideVolumeHype: low.events[0].outsideVolumeHype, buy: low.action.step },
+    { event: 'quiet_activate', id: 'A1', reason: 'low_volume', quietForMin: 5, outsideVolumeHype: 0.375, buy: 'quiet_buy' },
+  );
+  // 2 HYPE at 400 is in the window until 2200: the bot waits for it to leave, which comes before the quiet (2400).
+  const big = [sw(400, 1, { hype: 2 }), ...small];
+  assert.equal(L.nextEventAt(st, { swaps: big, settings: S }), 2200);
+  assert.deepEqual(outcome(L.decide(st, ctx(2199, 1, big))), [[], null]);
+  assert.equal(L.decide(st, ctx(2200, 1, big)).events[0].reason, 'low_volume');
+  // 2 HYPE at 700 would stay until 2500: the quiet comes first.
+  const later = [sw(700, 1, { hype: 2 }), ...small];
+  assert.equal(L.nextEventAt(st, { swaps: later, settings: S }), 2400);
+  assert.equal(L.decide(st, ctx(2400, 1, later)).events[0].reason, 'quiet');
+  // Both hold at 2400 with the small trades alone: the reason is 'quiet'.
+  assert.equal(L.decide(st, ctx(2400, 1, small)).events[0].reason, 'quiet');
+});
+
+test('the first outside swap after the activation stops the bot, a sell or a buy, and dust and the bot\'s own swaps do not; a round trip holding still sells; nothing starts until it activates again, the gap after the stopping trade', () => {
+  // One small outside buy: the volume is low, so the bot activates the gap later.
+  const swaps = [sw(1000, 1, { hype: 0.125 })];
+  let r = L.decide(L.newState({ startAt: 0, bots: [BOT] }), ctx(1300, 1, swaps));
+  assert.deepEqual([r.events[0].reason, r.action.id], ['low_volume', 'RT1']);
+  let st = L.recordFill(r.state, r.action, fill(1301, { hypeRaw: r.action.hypeWei, tokensRaw: 5n }));
+  const due = 1301 + r.action.holdSec;
+  swaps.push(sw(1301, 1.01, { trader: BOT, hype: 0.1 }), sw(1310, 1.01, { hype: 0.01 }));
+  r = L.decide(st, ctx(1311, 1.01, swaps));
+  assert.deepEqual([r.events, r.state.active.id], [[], 'A1'], 'the bot\'s own buy and dust stop nothing');
+  // An outside sell during RT1's hold stops it.
+  swaps.push(sw(1320, 1, { trader: OWNER, side: 'sell', hype: 0.25 }));
+  r = L.decide(st, ctx(1320, 1, swaps));
+  assert.deepEqual(
+    { event: r.events[0].event, id: r.events[0].id, activatedAt: r.events[0].activatedAt, holding: r.events[0].holding, stoppedBy: r.events[0].stoppedBy, active: r.state.active, action: r.action },
+    { event: 'quiet_stop', id: 'A1', activatedAt: 1300, holding: 'RT1', stoppedBy: { tx: swaps[3].tx, wallet: null, address: OWNER, side: 'sell', hype: 0.25, block: 1320, time: 1320 }, active: null, action: null },
+  );
+  st = r.state;
+  // RT1 still sells at its time, and says the bot had stopped.
+  assert.equal(L.nextEventAt(st, { swaps, settings: S }), due);
+  const sell = L.decide(st, ctx(due, 1, swaps));
+  assert.deepEqual([sell.events, sell.action.step, sell.action.trigger.activationId, sell.action.trigger.afterStop], [[], 'quiet_sell', 'A1', true]);
+  st = L.recordFill(sell.state, sell.action, fill(due + 1, { tokensRaw: 5n }));
+  swaps.push(sw(due + 1, 0.99, { trader: BOT, side: 'sell', hype: 0.1 }));
+  // Stopped: no round trip, and no activation until SIM_LOW_VOLUME_GAP_MIN after the sell that stopped it.
+  assert.equal(L.nextEventAt(st, { swaps, settings: S }), 1620);
+  assert.deepEqual(outcome(L.decide(st, ctx(1619, 0.99, swaps))), [[], null]);
+  r = L.decide(st, ctx(1620, 0.99, swaps));
+  assert.deepEqual([r.events[0].id, r.events[0].reason, r.events[0].outsideVolumeHype, r.action.id, r.action.trigger.activationId], ['A2', 'low_volume', 0.375, 'RT2', 'A2']);
+  // An outside buy during RT2's hold stops it too.
+  st = L.recordFill(r.state, r.action, fill(1621, { hypeRaw: r.action.hypeWei, tokensRaw: 6n }));
+  swaps.push(sw(1621, 1, { trader: BOT, hype: 0.1 }), sw(1650, 1.02, { hype: 0.5 }));
+  r = L.decide(st, ctx(1650, 1.02, swaps));
+  assert.deepEqual([r.events[0].event, r.events[0].id, r.events[0].holding, r.events[0].stoppedBy.side, r.events[0].stoppedBy.hype], ['quiet_stop', 'A2', 'RT2', 'buy', 0.5]);
+});
+
+test('round-trip draws: from SIM_SEED and the id alone, inside the settings\' bounds, and not all alike', () => {
+  assert.deepEqual(L.drawRoundTrip('a', 'RT1', S), L.drawRoundTrip('a', 'RT1', S));
+  assert.notDeepEqual(L.drawRoundTrip('a', 'RT1', S), L.drawRoundTrip('b', 'RT1', S));
+  const draws = Array.from({ length: 50 }, (_, i) => L.drawRoundTrip(S.seed, `RT${i + 1}`, S));
+  for (const d of draws) {
+    assert.ok(d.buyWei >= 50000000000000000n && d.buyWei <= 200000000000000000n, String(d.buyWei));
+    assert.equal(d.buyWei % 1000000000000n, 0n);
+    assert.ok(Number.isInteger(d.holdSec) && d.holdSec >= 60 && d.holdSec <= 180, String(d.holdSec));
+  }
+  assert.ok(new Set(draws.map((d) => d.buyWei)).size > 10);
+  assert.ok(new Set(draws.map((d) => d.holdSec)).size > 10);
+});
+
+test('nothing happens before the sim\'s start; once the run closes nothing activates and no round trip starts, though one holding still sells', () => {
+  const swaps = [sw(1000, 1)];
+  let st = L.newState({ startAt: 5000, bots: [BOT] });
+  // The last outside swap (1000) is more than SIM_QUIET_MIN old at the sim's start: the bot activates
+  // ('quiet') the moment it may act, and not before.
+  assert.equal(L.nextEventAt(st, { swaps, settings: S }), 5000);
+  assert.deepEqual(outcome(L.decide(st, ctx(4999, 1, swaps))), [[], null]);
+  const r = L.decide(st, ctx(5000, 1, swaps));
+  assert.deepEqual([r.events[0].reason, r.events[0].quietSince, r.events[0].quietForMin, r.action.step], ['quiet', 1000, 4000 / 60, 'quiet_buy']);
+  // A small outside swap 2 minutes before the start: low volume, SIM_LOW_VOLUME_GAP_MIN after that swap.
+  const small = [sw(4880, 1, { hype: 0.25 })];
+  assert.equal(L.nextEventAt(st, { swaps: small, settings: S }), 5180);
+  const low = L.decide(st, ctx(5180, 1, small));
+  assert.deepEqual([low.events[0].reason, low.events[0].quietSince, low.events[0].quietForMin], ['low_volume', 4880, 5]);
+  st = L.recordFill(r.state, r.action, fill(5001, { tokensRaw: 7n }));
+  st = L.closeRun(st, ctx(5010, 1, swaps)).state;
+  const due = 5001 + r.action.holdSec;
+  assert.equal(L.nextEventAt(st, { swaps, settings: S }), due);
+  const sell = L.decide(st, ctx(due, 1, swaps)).action;
+  assert.equal(sell.step, 'quiet_sell');
+  st = L.recordFill(st, sell, fill(due + 1, { tokensRaw: 7n }));
+  assert.equal(L.nextEventAt(st, { swaps, settings: S }), null);
+  assert.deepEqual(outcome(L.decide(st, ctx(due + 3600, 1, swaps))), [[], null], 'still active, but no round trip once the run closes');
+  // An outside swap stops it; closing, it does not activate again.
+  swaps.push(sw(due + 100, 1, { hype: 0.5 }));
+  const late = L.decide(st, ctx(due + 3600, 1, swaps));
+  assert.deepEqual([late.events.map((e) => e.event), late.action], [['quiet_stop'], null]);
+  assert.equal(L.nextEventAt(late.state, { swaps, settings: S }), null);
+  assert.throws(() => L.recordFill(st, sell, fill(due + 2)), /^Error: recordFill: round trip RT1 is not open$/);
+  // A round trip's buy is recorded only while its own activation is active.
+  assert.throws(() => L.recordFill(L.newState({ startAt: 0, bots: [BOT] }), r.action, fill(5001)), /^Error: recordFill: round trip RT1 belongs to A1, which is not active$/);
+});

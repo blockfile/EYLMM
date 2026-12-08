@@ -6,6 +6,8 @@
 // TESTNET ONLY: test data for the owner's manipulation detector. ELYMM never loads this file
 // (test/forkSimIsolation.test.js), and its quiet round trips are never to be ported to ELYMM.
 
+const { seededRandom } = require('../../src/learn/random');
+
 const WEI_PER_MICRO = 10n ** 12n;
 const MINUTE = 60;
 const LABELS = Object.freeze({ quiet: 'quiet_round_trip', ladder: 'dump_support_ladder', organic: 'organic' });
@@ -114,4 +116,229 @@ function rollingHigh(points, now, windowSec) {
   return best && { high: best.close, minute: best.minute, minuteTime: best.minute * MINUTE };
 }
 
-module.exports = { SETTINGS, LABELS, MINUTE, readSettings, simEnvOf, toWei, minuteCloses, rollingHigh };
+// ---- Outside swaps, the bot's switch and quiet round trips (Task 4) ----
+
+// An outside swap: a buy or a sell by a wallet that is not a sim bot wallet, of at least
+// SIM_OUTSIDE_MIN_HYPE on the pool side (the HYPE the pool's Swap moved, after the fee; ELYMM's dust
+// rule is measured there). The owner and fee wallets count: the sim's rule is "not a bot wallet".
+function isOutsideSwap(swap, { bots, outsideMinHype }) {
+  return !bots.includes(String(swap.trader).toLowerCase()) && swap.poolQuoteHype >= outsideMinHype;
+}
+
+// An outside buy: an outside swap that buys. Only an outside buy follows a ladder buy (Task 5).
+function isOutsideBuy(swap, o) {
+  return swap.side === 'buy' && isOutsideSwap(swap, o);
+}
+
+const outsideOf = (state, settings) => (w) => isOutsideSwap(w, { bots: state.bots, outsideMinHype: settings.outsideMinHype });
+
+// The quiet clock: the chain time of the last outside swap, a buy or a sell, even one from before the
+// sim's start (the launch's first buy is one); with no outside swap yet, the sim's start.
+function quietSince(state, swaps, settings) {
+  const outside = outsideOf(state, settings);
+  let last = null;
+  for (const w of swaps) if (outside(w) && (last === null || w.block > last.block)) last = w;
+  return { since: last ? last.time : state.startAt, lastOutsideSwap: last };
+}
+
+// The outside volume at chain time `now`: the pool-side HYPE of the outside swaps, buys and sells, of the
+// last SIM_LOW_VOLUME_WINDOW_MIN (now - window < time <= now: a swap leaves the window that long after it).
+function outsideVolume(state, swaps, now, settings) {
+  const from = now - settings.lowVolumeWindowMin * MINUTE;
+  const outside = outsideOf(state, settings);
+  let sum = 0;
+  for (const w of swaps) if (w.time > from && w.time <= now && outside(w)) sum += w.poolQuoteHype;
+  return sum;
+}
+
+// A round trip's size and hold, drawn from SIM_SEED and its id alone: the same seed draws the same.
+// → { buyWei, holdSec }: the size in micro-HYPE steps, the hold in whole seconds, both bounds included.
+function drawRoundTrip(seed, id, settings) {
+  const rand = seededRandom(`${seed}:${id}`);
+  const lo = Math.round(settings.quietBuyMinHype * 1e6);
+  const hi = Math.round(settings.quietBuyMaxHype * 1e6);
+  const micro = lo + Math.floor(rand() * (hi - lo + 1));
+  const holdSec = settings.quietHoldMinSec + Math.floor(rand() * (settings.quietHoldMaxSec - settings.quietHoldMinSec + 1));
+  return { buyWei: BigInt(micro) * WEI_PER_MICRO, holdSec };
+}
+
+// The sim's state at its start, behaviour 1 STOPPED (active: null). startAt: the chain time it may
+// first act (after the anti-snipe window).
+function newState({ startAt, bots }) {
+  return {
+    startAt, bots: bots.map((a) => String(a).toLowerCase()), armed: true, closing: false,
+    episode: null, episodeCount: 0, roundTrip: null, roundTripCount: 0, active: null, activationCount: 0,
+  };
+}
+
+// What the bot sees at a decision: the time, block and price, the rolling high, the swap whose close
+// made it (h24Tx: the last swap up to the end of the high's minute; the bot's own swaps count), and
+// how far below the high the price is.
+function viewOf({ now, block, price, swaps, settings }) {
+  const hi = rollingHigh(swaps, now, settings.dumpWindowH * 3600);
+  let source = null;
+  if (hi) for (const w of swaps) if (w.time < (hi.minute + 1) * MINUTE && w.time <= now) source = w;
+  return {
+    now, block, price,
+    h24: hi ? hi.high : null,
+    h24MinuteTime: hi ? hi.minuteTime : null,
+    h24Tx: source ? source.tx : null,
+    triggerLevel: hi ? hi.high * (1 - settings.dumpTriggerPct / 100) : null,
+    drawdownPct: hi ? (1 - price / hi.high) * 100 : 0,
+  };
+}
+
+// Whether the stopped bot activates at `now`, and the values that decide it. 'quiet': SIM_QUIET_MIN
+// since the quiet clock started. Else 'low_volume': SIM_LOW_VOLUME_GAP_MIN since then, and under
+// SIM_LOW_VOLUME_HYPE of outside volume. Else null. Both: 'quiet'.
+function activationCheck(state, swaps, now, settings) {
+  const q = quietSince(state, swaps, settings);
+  const quietSec = now - q.since;
+  const volume = outsideVolume(state, swaps, now, settings);
+  let reason = null;
+  if (quietSec >= settings.quietMin * MINUTE) reason = 'quiet';
+  else if (quietSec >= settings.lowVolumeGapMin * MINUTE && volume < settings.lowVolumeHype) reason = 'low_volume';
+  return {
+    reason, quietSince: q.since, quietForMin: quietSec / MINUTE, lastOutsideSwapTx: q.lastOutsideSwap ? q.lastOutsideSwap.tx : null,
+    outsideVolumeHype: volume, quietMinSetting: settings.quietMin, lowVolumeWindowMin: settings.lowVolumeWindowMin,
+    lowVolumeHype: settings.lowVolumeHype, lowVolumeGapMin: settings.lowVolumeGapMin, outsideMinHype: settings.outsideMinHype,
+  };
+}
+
+// The first chain time the stopped bot may activate, from the swaps so far: the quiet time, or before it
+// the first time from the gap's end that the volume is under the bar. With no new swap the volume only
+// falls, one step as each swap leaves the window, so those times are the only ones to try.
+function activationDueAt(state, swaps, settings) {
+  const { since } = quietSince(state, swaps, settings);
+  const quietAt = since + settings.quietMin * MINUTE;
+  const gapAt = since + settings.lowVolumeGapMin * MINUTE;
+  const leaves = swaps.filter(outsideOf(state, settings)).map((w) => w.time + settings.lowVolumeWindowMin * MINUTE).filter((t) => t > gapAt);
+  for (const t of [gapAt, ...leaves.sort((a, b) => a - b)]) {
+    if (t >= quietAt) break;
+    if (outsideVolume(state, swaps, t, settings) < settings.lowVolumeHype) return t;
+  }
+  return quietAt;
+}
+
+// Behaviour 1's switch. STOPPED, the bot activates when activationCheck says so (never once the run is
+// closing). ACTIVE, the first outside swap in a block after the activation's stops it, a buy or a sell;
+// the round trip holding then still sells (roundTripStep). Each activation and each stop is an event
+// with the values that decided it.
+function activeStep(state, view, { swaps, settings }) {
+  let s = state;
+  const events = [];
+  if (s.active) {
+    const a = s.active;
+    const outside = outsideOf(s, settings);
+    const stop = swaps.find((w) => w.block > a.block && w.time <= view.now && outside(w)) || null;
+    if (stop) {
+      events.push({
+        event: 'quiet_stop', label: LABELS.quiet, id: a.id, ...view, activatedAt: a.at, activateReason: a.reason,
+        stoppedBy: { tx: stop.tx, wallet: stop.wallet === undefined ? null : stop.wallet, address: String(stop.trader).toLowerCase(), side: stop.side, hype: stop.poolQuoteHype, block: stop.block, time: stop.time },
+        holding: s.roundTrip ? s.roundTrip.id : null,
+      });
+      s = { ...s, active: null };
+    }
+  }
+  if (!s.active && !s.closing) {
+    const c = activationCheck(s, swaps, view.now, settings);
+    if (c.reason) {
+      const n = s.activationCount + 1;
+      s = { ...s, activationCount: n, active: { id: `A${n}`, at: view.now, block: view.block, reason: c.reason, lastRoundTripAt: null } };
+      events.push({ event: 'quiet_activate', label: LABELS.quiet, id: `A${n}`, ...view, ...c });
+    }
+  }
+  return { state: s, events };
+}
+
+// While active, a round trip starts at the activation, and the next SIM_QUIET_EVERY_MIN after the last
+// one's buy in the same activation.
+const roundTripStartAt = (active, settings) => (active.lastRoundTripAt === null ? active.at : active.lastRoundTripAt + settings.quietEveryMin * MINUTE);
+
+// Behaviour 1's round trips: while the bot is active, buy a drawn size, hold a drawn time, sell exactly
+// that. A round trip whose buy filled sells at its hold's end even when the bot stopped meanwhile. No
+// round trip starts while a ladder episode is open or the run is closing, and a sell due during an
+// episode waits for its end.
+function roundTripStep(s, view, { swaps, settings }) {
+  const none = (state) => ({ state, events: [], action: null });
+  if (s.roundTrip) {
+    const rt = s.roundTrip;
+    if (view.now < rt.sellDueAt) return none(s);
+    if (s.episode) return none(rt.deferredBy ? s : { ...s, roundTrip: { ...rt, deferredBy: s.episode.id } });
+    return { state: s, events: [], action: {
+      label: LABELS.quiet, id: rt.id, step: 'quiet_sell', side: 'sell', tokensRaw: rt.tokensRaw,
+      trigger: {
+        ...view, activationId: rt.activationId, afterStop: !s.active || s.active.id !== rt.activationId,
+        buyTx: rt.buyTx, holdSec: rt.holdSec, heldSec: view.now - rt.boughtAt, deferredBy: rt.deferredBy,
+      },
+    } };
+  }
+  if (!s.active || s.episode || s.closing) return none(s);
+  if (view.now < roundTripStartAt(s.active, settings)) return none(s);
+  const id = `RT${s.roundTripCount + 1}`;
+  const draw = drawRoundTrip(settings.seed, id, settings);
+  const q = quietSince(s, swaps, settings);
+  return { state: s, events: [], action: {
+    label: LABELS.quiet, id, step: 'quiet_buy', side: 'buy', hypeWei: draw.buyWei, holdSec: draw.holdSec,
+    // activationId: the active span it belongs to; quietForMin: how long since the last outside swap.
+    trigger: {
+      ...view, activationId: s.active.id, activateReason: s.active.reason, activatedAt: s.active.at,
+      quietSince: q.since, quietForMin: (view.now - q.since) / MINUTE, lastOutsideSwapTx: q.lastOutsideSwap ? q.lastOutsideSwap.tx : null,
+      everyMin: settings.quietEveryMin, holdSec: draw.holdSec,
+    },
+  } };
+}
+
+// One decision at chain time `now` (the head block's timestamp), with the head's `block` and pool
+// `price` (HYPE per token), over every swap so far (`swaps`: { block, time, price, trader, wallet, side,
+// poolQuoteHype, tx } in chain order, the bot's own included), under `settings`.
+// → { state, events, action }: at most one action ({ label, id, step, side, hypeWei | tokensRaw, trigger });
+// the runner sends it, hands the fill to recordFill, and asks again.
+function decide(state, ctx) {
+  if (ctx.now < state.startAt) return { state, events: [], action: null };
+  const view = viewOf(ctx);
+  const sw = activeStep(state, view, ctx);
+  const rt = roundTripStep(sw.state, view, ctx);
+  return { state: rt.state, events: [...sw.events, ...rt.events], action: rt.action };
+}
+
+// The state after the runner sent `action`. fill: { tx, block, time, hypeRaw, tokensRaw } (raw amounts).
+function recordFill(state, action, fill) {
+  if (action.step === 'quiet_buy') {
+    const a = state.active;
+    if (!a || a.id !== action.trigger.activationId) throw new Error(`recordFill: round trip ${action.id} belongs to ${action.trigger.activationId}, which is not active`);
+    return {
+      ...state, roundTripCount: state.roundTripCount + 1, active: { ...a, lastRoundTripAt: fill.time },
+      roundTrip: { id: action.id, activationId: a.id, buyTx: fill.tx, boughtAt: fill.time, holdSec: action.holdSec, sellDueAt: fill.time + action.holdSec, tokensRaw: BigInt(fill.tokensRaw), deferredBy: null },
+    };
+  }
+  if (action.step === 'quiet_sell') {
+    if (!state.roundTrip || state.roundTrip.id !== action.id) throw new Error(`recordFill: round trip ${action.id} is not open`);
+    return { ...state, roundTrip: null };
+  }
+  throw new Error(`recordFill: unknown step ${action.step}`);
+}
+
+// The chain time of the bot's next own event (a sell due, an activation, a round trip due), whole
+// seconds, never before startAt; null: nothing is scheduled. Swaps can stop the bot or open an episode
+// at any time: the runner decides again after every scenario step.
+function nextEventAt(state, { swaps, settings }) {
+  const s = state;
+  const times = [];
+  if (s.roundTrip && !s.episode) times.push(s.roundTrip.sellDueAt);
+  if (!s.active && !s.closing) times.push(activationDueAt(s, swaps, settings));
+  if (s.active && !s.roundTrip && !s.episode && !s.closing) times.push(roundTripStartAt(s.active, settings));
+  if (!times.length) return null;
+  return Math.ceil(Math.max(s.startAt, Math.min(...times)));
+}
+
+// The run's end: nothing new starts (no activation, no round trip); an open round trip still sells at
+// its time.
+function closeRun(state) {
+  return { state: { ...state, closing: true }, events: [] };
+}
+
+module.exports = {
+  SETTINGS, LABELS, MINUTE, readSettings, simEnvOf, toWei, minuteCloses, rollingHigh,
+  isOutsideSwap, isOutsideBuy, quietSince, outsideVolume, drawRoundTrip, newState, decide, recordFill, nextEventAt, closeRun,
+};
