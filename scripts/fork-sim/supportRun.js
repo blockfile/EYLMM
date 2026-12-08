@@ -30,7 +30,7 @@ const short = (n) => Number(n).toPrecision(6);
 function describe(r) {
   const hype = r.side === 'buy' ? r.hypeIn : r.hypeOut;
   const tokens = r.side === 'buy' ? r.tokensOut : r.tokensIn;
-  return `support: #${r.seq} ${r.label}${r.id ? ` ${r.id}` : ''} ${r.step} ${r.wallet} ${r.side} ${short(hype)} HYPE / ${short(tokens)} tokens, price ${r.priceBefore === null ? '-' : short(r.priceBefore)} -> ${short(r.priceAfter)}, block ${r.block} ${r.timeIso}`;
+  return `support: #${r.seq} ${r.label}${r.id ? ` ${r.id}` : ''} ${r.step} ${r.wallet} ${r.side} ${short(hype)} HYPE / ${short(tokens)} tokens, price ${r.priceBefore === null ? '-' : short(r.priceBefore)} -> ${r.priceAfter === null ? '-' : short(r.priceAfter)}, block ${r.block} ${r.timeIso}`;
 }
 
 function describeEvent(r) {
@@ -40,10 +40,25 @@ function describeEvent(r) {
   return `${head}: price ${short(r.price)}, high ${short(r.h24)}, ${Number(r.drawdownPct).toFixed(2)}% below it`;
 }
 
+// What is on chain goes into the key before any further read: the approval, then the swap. If the read
+// of the price after the swap fails, the swap is keyed anyway (priceAfter null, priceAfterError the
+// error's message: no RPC URL) and the error goes on, so the run stops. The swap is not pushed to
+// run.swaps then: the run ends at once, and a point without a price would mislead the logic.
 async function record(run, { label, id = null, step, role, wallet, fill, priceBefore, trigger = null }) {
   if (fill.approveTx) run.writer.append(K.approveRecord({ label, id, role, wallet, address: fill.address, ...fill.approveTx }));
-  const after = await run.chain.poolAt(fill.block);
-  const rec = run.writer.append(K.swapRecord({ label, id, step, role, wallet, fill, priceBefore, priceAfter: after.price, outsideMinHype: run.settings.outsideMinHype, bots: run.bots, trigger }));
+  let after = null;
+  let readError = null;
+  try {
+    after = await run.chain.poolAt(fill.block);
+  } catch (err) {
+    readError = err;
+  }
+  const base = K.swapRecord({ label, id, step, role, wallet, fill, priceBefore, priceAfter: after ? after.price : null, outsideMinHype: run.settings.outsideMinHype, bots: run.bots, trigger });
+  const rec = run.writer.append(readError ? { ...base, priceAfterError: readError.message } : base);
+  if (readError) {
+    run.log(describe(rec));
+    throw readError;
+  }
   run.swaps.push({ block: fill.block, time: fill.time, price: after.price, trader: rec.address, wallet: rec.wallet, side: fill.side, poolQuoteHype: Number(rec.poolQuoteHype), tx: fill.tx });
   run.log(describe(rec));
   return rec;
@@ -211,8 +226,10 @@ async function runPhase(run, p) {
     return advanceUntil(run, () => !run.state.episode, 'the ladder episode\'s end');
   }
   if (p.waitFor === 'round-trip-holding') {
-    // The next step lands inside the hold. A hold is at least SIM_QUIET_HOLD_MIN_SEC (60), and a dump
-    // waits at most for the next chain minute (newMinute), which goes first at an equal second.
+    // This returns as soon as any round trip is holding, however long ago it bought. The next step lands
+    // during that hold only if the hold has time left: a hold is at least SIM_QUIET_HOLD_MIN_SEC (60),
+    // and a dump waits at most for the next chain minute (newMinute), which goes first at an equal
+    // second. The scenario author must meet that; the default scenario's expect.stopWhileHolding proves it.
     return advanceUntil(run, () => run.state.roundTrip !== null, 'a quiet round trip holding its tokens');
   }
   if (p.quietMin !== undefined) {

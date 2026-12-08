@@ -23,14 +23,22 @@ function walletsOf() {
 // accounts.js BALANCES.
 const START_HYPE = { owner: 25, fee: 2, bot: 20, trader: 100 };
 
-async function runOn(scenario, { env = {}, tickSec = 0, firstBuy = true, revertSell = 0 } = {}) {
+async function runOn(scenario, { env = {}, tickSec = 0, firstBuy = true, revertSell = 0, failPriceAfterSell = false } = {}) {
   const wallets = walletsOf();
   const fake = fakeSupportChain({ tickSec, revertSell, hype: Object.fromEntries(wallets.list.map((w) => [w.address, START_HYPE[w.name.startsWith('trader') ? 'trader' : w.name]])) });
   const launchFill = firstBuy ? fake.launch(wallets.byName('owner')) : null;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'support-run-'));
   try {
     const writer = K.createKeyWriter({ dir });
-    const out = await runSupport({ chain: fake.chain, wallets, scenario, env, writer, launchFill });
+    let chain = fake.chain;
+    if (failPriceAfterSell) {
+      // The read of the price at a swap's block fails once, right after a sell is mined.
+      let failBlock = null;
+      chain = { ...fake.chain,
+        async swap(args) { const f = await fake.chain.swap(args); if (args.side === 'sell' && failBlock === null) failBlock = f.block; return f; },
+        async poolAt(at) { if (at !== undefined && at === failBlock) { failBlock = -1; throw new Error('upstream read failed'); } return fake.chain.poolAt(at); } };
+    }
+    const out = await runSupport({ chain, wallets, scenario, env, writer, launchFill });
     const head = await fake.chain.head();
     const summary = writer.finish({
       scenario: scenario.name, expect: scenario.expect || null, complete: !out.error, error: out.error ? out.error.message : null, bots: [wallets.bot.address],
@@ -109,6 +117,12 @@ test('the default scenario on an in-memory pool: the bot activates on a quiet po
   assert.deepEqual(v.summary.episodes.map((e) => [e.id, e.endReason, e.buys]), [['E1', 'max_buys', 2]]);
   const held = v.summary.roundTrips[0];
   assert.deepEqual([held.id, held.deferredBy], ['RT1', 'E1']);
+  // The path this pins: the sell was not yet due when E1's first ladder buy was made, so the mark comes
+  // from the ladder action (markDeferred), not from an idle-ladder decision after the sell was due.
+  const rt1Buy = v.records.find((r) => r.kind === 'swap' && r.id === 'RT1' && r.side === 'buy');
+  const ladder1 = v.records.find((r) => r.kind === 'swap' && r.id === 'E1' && r.step === 'ladder_buy_1');
+  const rt1Trigger = v.records.find((r) => r.kind === 'swap' && r.id === 'RT1' && r.side === 'sell').trigger;
+  assert.ok(rt1Buy.time + rt1Trigger.holdSec > ladder1.time, "RT1 due at " + (rt1Buy.time + rt1Trigger.holdSec) + ", E1 first buy at " + ladder1.time);
   assert.equal(v.records.find((r) => r.kind === 'swap' && r.id === 'RT1' && r.side === 'sell').trigger.deferredBy, 'E1');
   assert.deepEqual(K.checkKey({ records: v.records, summary: v.summary, chainSwaps: v.fake.swaps }).filter((c) => !c.ok), []);
 });
@@ -186,4 +200,14 @@ test('a swap the chain reverts stops the run, and goes into the key with the app
   assert.deepEqual([approve.kind, approve.wallet, failed.kind, failed.what, failed.wallet, failed.step], ['approve', 'trader1', 'failed', 'swap', 'trader1', 'noise']);
   assert.ok(failed.block > approve.block && failed.error === out.error.message);
   assert.deepEqual([summary.counts.swaps, summary.counts.failed], [2, 1]);
+  // The price read after a mined swap fails: the swap is keyed anyway (priceAfter null, the error), the
+  // approval before it too, the run stops, and the key says so without a swap missing from it.
+  const f = await runOn(s, { failPriceAfterSell: true });
+  assert.equal(f.out.error.message, 'upstream read failed');
+  const lastSwap = f.records.filter((x) => x.kind === 'swap').pop();
+  assert.deepEqual([lastSwap.step, lastSwap.side, lastSwap.priceAfter, lastSwap.priceAfterError], ['noise', 'sell', null, 'upstream read failed']);
+  const lastApprove = f.records.filter((x) => x.kind === 'approve').pop();
+  assert.ok(lastApprove && lastApprove.block < lastSwap.block);
+  const fc = K.checkKey({ records: f.records, summary: f.summary, chainSwaps: f.fake.swaps }).filter((c) => !c.ok);
+  assert.deepEqual(fc.map((c) => c.name), ['the run completed']);
 });
