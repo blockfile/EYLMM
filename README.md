@@ -291,7 +291,7 @@ Off by default, and watch-only. With `A_SCORES=true` the agent scores each close
 - **The scores.**
   - Health (V2.0 9.3) has 11 metrics and 100 points. Its bands are constants in code (score version `a1.0`), not settings.
   - A missing, stale or too-thin input scores 0. A share needs at least `METRIC_MIN_SWAPS` (3) swaps in its window.
-  - H1's exit time assumes selling into `A_EXIT_SLICE_FLOW_PCT` (50%) of outside buying.
+  - H1's exit time assumes selling into `A_EXIT_SLICE_FLOW_PCT` (50%) of outside buying. With no outside buying on rising minutes, or nothing planned to exit (no capital, or `A_CEILING_PCT` or `A_POSITION_CEILING_PCT` at 0), H1 scores 0.
   - H9, H10 and H11 need Montra-wide data this build does not read, so they always score 0. The best Health here is 91.
   - Timeframe (V2.0 9.4) has six segments over 7 days, with version 1.0's weights.
   - A bounce counts only above the cost floor (V2.0 9.5): `A_COST_FLOOR_K` (1) times the round-trip cost. That cost is two pool fees plus a buy's impact. The impact is the depth probe's, and never above `MAX_IMPACT_BPS`, the most a buy may cost (V2.0 9.8).

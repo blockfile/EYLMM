@@ -160,6 +160,14 @@ test('an open episode whose Dmax first crosses A_SEVERE_PCT sizes W as N1 in tha
   assert.deepEqual([row.verdict, row.change, next.episode.severeSec], ['severe', { from: 'wait', to: 'severe', reason: null }, T]);
 });
 
+test('a planned W of 0 gives H1 no points, whatever made it 0: no capital, A_CEILING_PCT=0 or A_POSITION_CEILING_PCT=0 (final review F5; fails closed, V2.0 9.3)', () => {
+  assert.equal(assess(severeInput()).row.health.metrics.h1.points, 20, 'F is 1 an hour here: W alone decides H1');
+  for (const [why, over] of [['no capital', { capitalQuote: 0 }], ['A_CEILING_PCT=0', { config: loadConfig({ ...ENV, A_CEILING_PCT: '0' }) }], ['A_POSITION_CEILING_PCT=0', { config: loadConfig({ ...ENV, A_POSITION_CEILING_PCT: '0' }) }]]) {
+    const { row } = assess(severeInput(over));
+    assert.deepEqual([row.sizing.W, row.health.metrics.h1], [0, { value: null, points: 0, reason: 'band' }], why);
+  }
+});
+
 test('the cost is bounded per pass: 7 days at 20 swaps a minute is five passes, none near a second; past MAX_SWAPS no pass runs', () => {
   const swaps = [];
   for (let ago = CLOSE_MINUTES - 1; ago >= 0; ago -= 1) {

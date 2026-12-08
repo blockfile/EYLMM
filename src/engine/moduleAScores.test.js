@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { SCORE_VERSION, WHY, HEALTH, healthScore, exitHours, healthInputs, costFloor, plannedSizes } = require('./moduleAScores');
 const { windowInputs } = require('./moduleBMetrics');
+const { loadConfig } = require('../config');
 
 // The Health Score, the cost floor and the planned sizes (Module A plan, Task 3; V2.0 9.3, 9.5, 9.8).
 const T = 100 * 86400;
@@ -107,4 +108,16 @@ test('the cost floor (V2.0 9.5) and the planned sizes (V2.0 9.8, first terms)', 
   assert.equal(plannedSizes({ capitalQuote: 1000, settings: S, minTradeQuote: 1, severe: false }).ceiling, 10, 'A_CEILING_MAX_QUOTE caps it');
   assert.equal(plannedSizes({ capitalQuote: 4, settings: S, minTradeQuote: 1, severe: false }).qPlan, 1, 'never under MIN_TRADE_QUOTE');
   assert.deepEqual(plannedSizes({ capitalQuote: null, settings: S, minTradeQuote: 1, severe: false }), { capitalQuote: null, ceiling: null, position: null, n1: null, n2: null, W: null, qPlan: null });
+});
+
+// Final review F5: W = 0 is nothing to exit, not an instant exit. Settings that pass validation give
+// it on every minute.
+test('a W of 0 scores H1 0 with no value, as F = 0 does: no capital, A_CEILING_PCT=0 or A_POSITION_CEILING_PCT=0 (fails closed; V2.0 9.3)', () => {
+  const ENV = { MONGODB_URI: 'mongodb://127.0.0.1:27017', TOKEN: '0x7e57000000000000000000000000000000007e57', PAPER_START_QUOTE: '1000', MIN_TRADE_QUOTE: '1', A_SCORES: 'true', A_CEILING_MAX_QUOTE: '10' };
+  for (const [why, env, capitalQuote] of [['no capital', {}, 0], ['A_CEILING_PCT=0', { A_CEILING_PCT: '0' }, 40], ['A_POSITION_CEILING_PCT=0', { A_POSITION_CEILING_PCT: '0' }, 40]]) {
+    const sizing = plannedSizes({ capitalQuote, settings: loadConfig({ ...ENV, ...env }).moduleA, minTradeQuote: 1, severe: false });
+    assert.equal(sizing.W, 0, why);
+    assert.deepEqual(healthScore(healthInputs({ ...FULL, W: sizing.W })).metrics.h1, { value: null, points: 0, reason: 'band' }, why);
+  }
+  assert.deepEqual(healthScore(healthInputs({ ...FULL, W: 0, coveredFrom: T - 7200 })).metrics.h1, { value: null, points: 0, reason: 'short' }, 'a short window still says so');
 });

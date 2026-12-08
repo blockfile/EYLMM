@@ -73,6 +73,7 @@ function healthInputs({ T, coveredFrom, W, F, exitSliceFlowPct, removable, flow6
   let h1;
   if (!known(F) || !known(W)) h1 = missing();
   else if (!(F > 0)) h1 = { value: null, why: 'band' }; // F = 0 is a measurement: 0 points (V2.0 9.3)
+  else if (!(W > 0)) h1 = { value: null, why: 'band' }; // nothing to exit is no exit time: 0 points, as F = 0 (fails closed)
   else h1 = { value: exitHours({ W, F, exitSliceFlowPct }) };
   let h3;
   if (!flow6h) h3 = missing();
