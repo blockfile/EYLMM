@@ -260,7 +260,7 @@ Off by default, and watch-only. With `A_SCORES=true` the agent scores each close
 
 - **When it runs.**
   - Once per closed chain minute, on its own. The tick starts it last and never waits for it.
-  - It makes no RPC call. It reads the stored swaps and the pool read the tick already made.
+  - It makes no RPC call. It reads the stored swaps, the pool read the tick already made, and how far the learner's backfill of the token's older swaps has got.
   - The work is five short passes, and the job hands the event loop back once the swaps are read and merged and after each pass, so a tick waits at most one pass (about 30 ms on 200,000 swaps). A minute over its time budget runs no further pass.
   - One minute runs at a time, with at most 20 seconds to compute and 20 to record. A minute that closes while one is still in flight, its record included, is skipped, with one log line.
   - A minute that fails, runs out of time or has more than 300,000 stored swaps to read is recorded as `unknown`, with the reason `error`, `timeout` or `too_many_swaps` and a log line. The tick goes on as before.
@@ -271,7 +271,11 @@ Off by default, and watch-only. With `A_SCORES=true` the agent scores each close
   - Organic flow is Module B's: every swap except those of the trading wallet, `EXCLUDED_WALLETS`, `OWNER_ADDRESS` and the fee wallet.
   - The prices the Timeframe Score reads leave out the lift from the trading wallet's buys.
   - The history starts at the oldest stored swap. A Health window that reaches back before that is short: its metric scores 0, with the reason `short`. A Timeframe segment is scored on the minutes it has, and marked short.
-  - While the agent's own backfill of the token's older swaps is still running, where the history starts, and so the token's age, is not known. The agent's first read stands in, kept across restarts, and no minute is scored on it: each is recorded as `no_score` (`backfill_running`), and an episode's clocks keep running. Once the backfill is done, the start is read again from the stored swaps, and scoring resumes.
+  - The learner backfills the token's older swaps, from its launch, once its launch scan has found the launch: that can be after the agent's first minutes. Module A reads how far the backfill has got each minute:
+    - Before the backfill starts, or with no learner, the history starts at the oldest swap the agent stored, and minutes are scored on that. Until a backfill starts, a token can read younger than it is.
+    - While it runs, where the history starts, and so the token's age, is not known. The start the agent had stands in (with none yet, the second after the block of that minute's pool read), kept across restarts. No minute is scored on it: each is recorded as `no_score` (`backfill_running`), and an episode's clocks keep running.
+    - Once it is done, where the history starts and the last 7 days of swaps are read again from the database, and scoring resumes. The same holds when the backfill started and finished between two minutes, or while the agent was stopped.
+    - A start stored by a build from before the stand-in mark counts as a stand-in until the backfill is known done.
 - **The trigger** (V2.0 9.2). A candidate opens when all of these hold:
   - the last close is `A_TRIGGER_MIN_PCT` (30%) or more under the 24-hour high;
   - the token is at least `A_MIN_AGE_H` (24) hours old;

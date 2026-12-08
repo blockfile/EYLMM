@@ -16,9 +16,9 @@ const { assessSteps, unscored, gateOf, restore, CLOSE_MINUTES, STALE_MS } = requ
 // closes meanwhile is skipped, logged once. The computation is five passes (assessSteps), and the
 // job hands the event loop back once the swaps are read and merged and after each pass, so the tick
 // waits at most one pass; its reads and its passes have `budgetMs`, its record `recordBudgetMs`. It
-// reads the stored swaps once (7 days), then extends them from each tick's tape, and makes no RPC
-// call. It sends nothing, writes no decision and changes no state but state.moduleA. With A_SCORES
-// off it does nothing.
+// reads the stored swaps once (7 days), and again once the own backfill is done, then extends them
+// from each tick's tape, and makes no RPC call. It sends nothing, writes no decision and changes no
+// state but state.moduleA. With A_SCORES off it does nothing.
 
 const DAY_SEC = 86400; // the tape holds the last day of swaps (marketStep.js)
 const SETTLE_SLACK_MS = 5000; // settled() waits the two budgets and this
@@ -68,7 +68,8 @@ function createModuleAStep({
   let lastMinute = null;
   let lastReadMs = null; // now() at the last tick that had a fresh read
   let coveredFrom = null;
-  let provisional = false; // coveredFrom is a stand-in, set while the own backfill runs
+  let provisional = false; // coveredFrom is a stand-in: the own backfill runs
+  let basis = null; // the own backfill at the last settle: 'none', 'running' or 'done'; null before one
   let job = null;
   let cache = null; // { swaps, prevPrice, fromSec, key: { blockNumber, logIndex }, toSec }
   const writable = () => !closed && canWrite();
@@ -83,31 +84,45 @@ function createModuleAStep({
     return Promise.race([p, late]).finally(() => timers.clearTimeout(timer));
   }
 
-  // Where the stored swaps are whole from: the oldest stored swap, when the own token's backfill is
-  // done or there is none for it (src/learn/corpus.js backfillOwn); else this read's next second.
-  // While the backfill runs, that start is a stand-in: it is kept, marked provisional, and read
-  // again once the backfill is done (final review F3). No minute is scored on a provisional start
-  // (compute), so the swap cache is only ever built on a final one.
+  // Where the stored swaps are whole from: the oldest stored swap, when the own token's backfill
+  // (src/learn/corpus.js backfillOwn) is absent, for another token, or done; with none stored, this
+  // read's next second. The learner, a separate process, makes the backfill's job only once its
+  // launch scan finds the launch, maybe after this step's first minutes, so the job is read every
+  // minute, one findOne by _id (final review F3):
+  // - while it runs, the start is a stand-in (the one there was, else this read's next second),
+  //   marked provisional, and the swap cache is dropped: older swaps are being added. No minute is
+  //   scored on a provisional start (compute), so no cache is built while it runs.
+  // - once it is done, a start not settled with it done is read again from the stored swaps, and
+  //   the cache is dropped, so the next swaps are read from the database: also when the backfill
+  //   started and finished between two minutes, or while the agent was stopped.
+  // - with none for the own token, a provisional start (or none yet) is read from the stored swaps.
   async function settleCoverage(read, poolInfo) {
     const b = await ownBackfill(db);
-    const mine = b && poolInfo && typeof b.token === 'string' && b.token === String(poolInfo.token || '').toLowerCase();
-    const done = !mine || (known(Number(b.cursor)) && known(Number(b.until)) && Number(b.cursor) >= Number(b.until));
-    if (!done) {
+    const mine = Boolean(b && poolInfo && typeof b.token === 'string' && b.token === String(poolInfo.token || '').toLowerCase());
+    const done = mine && known(Number(b.cursor)) && known(Number(b.until)) && Number(b.cursor) >= Number(b.until);
+    const seen = mine ? (done ? 'done' : 'running') : 'none';
+    if (seen === 'running') {
       if (coveredFrom === null) coveredFrom = read.blockTime + 1;
       provisional = true;
+      basis = seen;
+      cache = null;
       return;
     }
+    if (coveredFrom !== null && !provisional && (seen === 'none' || basis === 'done')) return;
     const first = await firstSwapTime(db);
     coveredFrom = known(first) ? first : read.blockTime + 1;
     provisional = false;
+    basis = seen;
+    cache = null;
   }
 
   const after = (x, k) => x.blockNumber > k.blockNumber || (x.blockNumber === k.blockNumber && x.logIndex > k.logIndex);
   const keyOf = (list, k) => (list.length ? { blockNumber: list[list.length - 1].blockNumber, logIndex: list[list.length - 1].logIndex } : k);
 
   // 7 days of swaps up to the read, in chain order, and the price before them. Read from the
-  // database on the first minute and after a gap longer than the tape; else from the tape. One job
-  // runs at a time, so only it writes the cache.
+  // database on the first minute, after a gap longer than the tape and once the own backfill is
+  // done (settleCoverage drops the cache); else from the tape. One job runs at a time, so only it
+  // writes the cache.
   async function swapsFor(read, tape, M) {
     const fromSec = (M - CLOSE_MINUTES + 1) * 60;
     let c = cache;
@@ -141,7 +156,7 @@ function createModuleAStep({
     const tapeComplete = Boolean(m && m.tape && m.tape.complete === true);
     const early = gateOf({ nowMs: clock(), readAt, read, tapeComplete });
     if (early) return unscored({ M, nowMs: clock(), mode, outcome: 'no_score', reason: early, stored, coveredFrom, settings: s }); // no swap is read
-    if (coveredFrom === null || provisional) await settleCoverage(read, input.poolInfo);
+    await settleCoverage(read, input.poolInfo);
     // A stand-in start can lift a score (a young token's re-normalised Timeframe, a high the 24 h
     // window has not covered yet): no score until the backfill is done (V2.0 9.3, fails closed).
     if (provisional) return unscored({ M, nowMs: clock(), mode, outcome: 'no_score', reason: 'backfill_running', stored, coveredFrom, settings: s }); // no swap is read
@@ -227,6 +242,7 @@ function createModuleAStep({
         if (known(was.coveredFrom)) {
           coveredFrom = was.coveredFrom;
           provisional = was.coverageProvisional !== false; // stored before the mark: provisional until the backfill is known done
+          // basis stays null: a final start is read again if the backfill is done (it may have run while the agent was stopped)
         }
       }
       const hasRead = Boolean(m && m.read && known(m.read.blockTime));

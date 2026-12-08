@@ -359,6 +359,67 @@ test('a state.moduleA from before the provisional mark restores safely: its star
   assert.deepEqual(await restored({ ...RUNNING, token: '0x00000000000000000000000000000000000000f1' }), ['scored', null, OLDEST, false], 'another token\'s backfill');
 });
 
+// Final review F3, round 2: the learner (a separate process) makes the own backfill's job only once
+// its launch scan finds the launch, which can be after Module A's first minutes. So the job is read
+// every minute. The backfill adds a swap 20 days old (so the token is not young) and one 2 h old at
+// a higher price (inside the 24 h high, so only a swaps read made after it sees it).
+const AGED = T0 - 20 * 86400;
+const BACKFILLED = T0 - 7200;
+
+test('a backfill that starts after the start was settled: its minutes are unscored, and once it is done the start and the swaps are read again, once (final review F3, round 2; V2.0 9.3)', async () => {
+  await insertSwaps(db, [swapAt(T0 - 3590, 0.001)]);
+  const spy = spyDb(db);
+  const { at } = await stepper({ dbh: spy.db, poolInfo: POOL });
+  await at(T0);
+  assert.deepEqual([(await rows()).map((r) => r.outcome), (await stored()).coveredFrom, (await stored()).coverageProvisional], [['scored'], T0 - 3590, false], 'no backfill yet: the oldest stored swap');
+  await setOwnBackfill(db, RUNNING);
+  await at(T0 + 60);
+  assert.deepEqual((await rows()).map((r) => [r.minute, r.outcome, r.reason]).at(-1), [M0 + 1, 'no_score', 'backfill_running'], 'the backfill runs: not scored');
+  assert.deepEqual([(await stored()).coveredFrom, (await stored()).coverageProvisional], [T0 - 3590, true]);
+  await insertSwaps(db, [swapAt(AGED, 0.001), swapAt(BACKFILLED, 0.0012)]);
+  await setOwnBackfill(db, { cursor: 100 });
+  const before = spy.readsOf('swaps').length;
+  await at(T0 + 120);
+  const last = (await rows()).at(-1);
+  assert.deepEqual([last.minute, last.outcome, last.ageSec, last.young, last.mark], [M0 + 2, 'scored', T0 + 120 - AGED, false, 80], 'the age runs from the backfill\'s oldest swap');
+  assert.equal(last.trigger.high, 0.0012, 'the swaps are read again: the backfilled swap inside the 24 h is the high');
+  assert.ok(spy.readsOf('swaps').length > before, 'read from the database');
+  assert.deepEqual([(await stored()).coveredFrom, (await stored()).coverageProvisional], [AGED, false]);
+  const read = spy.readsOf('swaps').length;
+  await at(T0 + 180);
+  assert.deepEqual([(await rows()).at(-1).outcome, spy.readsOf('swaps').length], ['scored', read], 'read once: the next minute reads only the tape');
+});
+
+test('a backfill that starts and finishes between two minutes is seen once it is done: the start and the swaps are read again (final review F3, round 2)', async () => {
+  await insertSwaps(db, [swapAt(T0 - 3590, 0.001)]);
+  const { at } = await stepper({ poolInfo: POOL });
+  await at(T0);
+  await insertSwaps(db, [swapAt(AGED, 0.001), swapAt(BACKFILLED, 0.0012)]);
+  await setOwnBackfill(db, { ...RUNNING, cursor: 100 });
+  await at(T0 + 60);
+  assert.deepEqual((await rows()).map((r) => [r.minute, r.outcome, r.ageSec, r.young, r.trigger.high]), [
+    [M0, 'scored', 3590, true, 0.001], [M0 + 1, 'scored', T0 + 60 - AGED, false, 0.0012],
+  ]);
+  assert.deepEqual([(await stored()).coveredFrom, (await stored()).coverageProvisional], [AGED, false]);
+});
+
+test('a final start restored after a restart is read again when the backfill ran while the agent was stopped, and turns provisional while it runs (final review F3, round 2)', async () => {
+  const FINAL = Object.freeze({ lastMinute: M0 - 1, coveredFrom: T0 - 3590, coverageProvisional: false, episodeCount: 0, episode: null, lastEnded: null });
+  const restored = async (backfill) => {
+    await clearDatabase(db);
+    await insertSwaps(db, [swapAt(AGED, 0.001), swapAt(T0 - 3590, 0.001)]);
+    await setOwnBackfill(db, backfill);
+    const { config, at } = await stepper({ poolInfo: POOL });
+    await getState(db, config);
+    await patchState(db, { moduleA: FINAL });
+    await at(T0);
+    const [r] = await rows();
+    return [r.outcome, r.reason, (await stored()).coveredFrom, (await stored()).coverageProvisional];
+  };
+  assert.deepEqual(await restored({ ...RUNNING, cursor: 100 }), ['scored', null, AGED, false], 'the backfill ran while the agent was stopped: read again');
+  assert.deepEqual(await restored(RUNNING), ['no_score', 'backfill_running', T0 - 3590, true], 'the backfill runs: provisional, and not scored');
+});
+
 test('with the lease lost it writes nothing; once closed it starts nothing', async () => {
   await insertSwaps(db, [swapAt(T0 - 3590, 0.001)]);
   let lease = false;
