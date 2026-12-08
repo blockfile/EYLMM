@@ -39,6 +39,7 @@ const { createPendingTrades } = require('./pendingTrades');
 const { createMarketStep } = require('./marketStep');
 const { createSupportStep } = require('./supportStep');
 const { createModuleBStep } = require('./moduleBStep');
+const { createModuleAStep } = require('./moduleAStep');
 const { supportOffPatch, emitSupport } = require('./supportCommands');
 const { createBurnStep } = require('../burn/step');
 const { bpsOf } = require('../burn/book');
@@ -116,6 +117,10 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // Module B's modes (moduleBStep.js; V2.0 8.2): the mode on each tick, before any decision. With
   // B_MODES off it answers null, and every decision is today's.
   const moduleBStep = createModuleBStep({ db, config, log, tradingAddress, excluded: excludedWallets });
+  // Module A's scores, watch-only (moduleAStep.js; V2.0 9.2-9.7): a job once per closed chain minute
+  // that the tick starts last and never waits for. It sends nothing, makes no RPC call and changes
+  // no decision; without the lease it writes nothing. With A_SCORES off it does nothing.
+  const moduleAStep = createModuleAStep({ db, config, log, now, tradingAddress, excluded: excludedWallets, canWrite: () => !lockLost });
   // The live burn (src/burn/step.js, step 12b): what live fills owe, burned from the trading wallet.
   const burnStep = createBurnStep({ db, config, log, readRpc, ctx: ctxs.trading, tradingAddress });
   // Live burns are on: LIVE_BURNS_ALLOWED with a BURN_PCT above 0 (held burn bytes need it to be
@@ -701,6 +706,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     await patchState(db, { lastTickAt: new Date(nowMs), ...shown });
     await lockOrStop();
     log.debug(`tick ${ticks} ${mode}${m ? ` mid ${m.read.mid}` : ' (no read)'}`);
+    // 14. Module A (V2.0 9.2-9.7): starts the closed minute's evaluation and returns at once; its
+    // work runs beside the next ticks. It never throws. Not once the agent is stopping.
+    if (!stopping) moduleAStep.maybeRun({ nowMs, m, state, mode, poolInfo });
   }
 
   async function run() {
@@ -717,6 +725,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
         await Promise.race([sleep(Math.max(0, config.tickMs - (now() - started))), new Promise((r) => { wake = r; })]);
       }
     } finally {
+      if (!lockLost) await moduleAStep.settled(); // the minute in flight, at most its budgets more
+      moduleAStep.close(); // nothing more starts or is written
       if (!lockLost) await releaseLock(db, owner).catch(() => {});
     }
   }
@@ -826,7 +836,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     }
   }
 
-  return { owner, start, stop, tick, strategyView };
+  return { owner, start, stop, tick, strategyView, moduleASettled: moduleAStep.settled };
 }
 
 module.exports = { createAgent, LockLostError, LEASE_MS };
