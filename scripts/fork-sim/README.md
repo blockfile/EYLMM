@@ -910,3 +910,17 @@ The stop paths were also run by hand that day. Each run ended with `procs.js` at
 - **ELYMM.** A paper `elymm.js --detach` brought up the server and the agent, and the agent ticked
   on the fork every 5 s. Its `--stop` ended the agent, then the server. It named a guarded process
   it had not started, exited 1, and did not kill it.
+
+## Last support sim run (2026-12-09 UTC, 21/21 checks passed)
+
+- `supportE2E.js`, all 10 steps passed in 214 s; fork block 21072027, token FSIM
+  `0x609D4E570d7370d7E7952089A41b602ED797290E`, blocks 21072045-21072214.
+- 56 swaps: 26 organic (the launch's first buy among them), 6 round trips (12 swaps), 18 ladder
+  buys; 6 approvals, each just before its wallet's first sell; no failed transaction.
+- The bot activated 6 times (5 `quiet`, 1 `low_volume`); outside swaps stopped it 2 times by a sell
+  and 4 by a buy; RT2, RT3 and RT4 sold after their stop (`afterStop`).
+- E1 followed after 3 buys (0.3 HYPE); E2 max_buys after 10 (1.0 HYPE); E3 budget after 5 (0.5
+  HYPE). RT3 was held through E1: due after 112 s, it sold after 720 s (`deferredBy` E1).
+- 7718 s warped; the fork's clock ended 7716 s ahead of the wall clock.
+- A second run on the same token was refused (the fresh-pool rule); procs.js exit 0 after fork.js
+  --stop.
