@@ -18,11 +18,12 @@ const { ForkProvider, ForkGuardError } = require('./safety');
 const { readSwapReceipt } = require('./traders');
 const { readBack, readSwapLogs } = require('./readback');
 const { harnessProcesses } = require('./procs');
-const { sleep } = require('./config');
+const { sleep, FORBIDDEN_SIGNERS } = require('./config');
 const M = require('./montra');
 
 const DEADLINE_SEC = 120;
 const BLOCK_WAIT_MS = 15000;
+const TIME_READS = 3; // tries at a mined transaction's block time, 100 ms apart (the fork is on loopback)
 const WARP_BLOCKS = 5; // blocks a warp may take to reach its target time
 
 // ELYMM on the fork (procs.js finds it by the guard it preloads): refused, before the sim starts and
@@ -85,6 +86,8 @@ function forkChain({ provider, rpc, launch, pool, signers, slippageBps = 1000 })
   if (!(Number.isInteger(slippageBps) && slippageBps >= 0 && slippageBps < 10000)) throw new Error('--slippage-bps must be 0 to 9999');
   for (const [name, s] of Object.entries(signers)) {
     if (!s || s.provider !== provider) throw new ForkGuardError(`signer ${name} is not on this ForkProvider: make it with forkSigner(provider, key)`);
+    // Defence in depth for "no way around forkSigner": the same refusal forkSigner makes, before any request.
+    if (FORBIDDEN_SIGNERS.includes(String(s.address).toLowerCase())) throw new ForkGuardError(`refused signer ${s.address}: one of the owner's real wallets`);
   }
   if (!rpc || rpc.url !== provider.forkUrl) throw new ForkGuardError('the read client must be M.readRpc(provider.forkUrl)');
   const latest = async () => {
@@ -106,17 +109,50 @@ function forkChain({ provider, rpc, launch, pool, signers, slippageBps = 1000 })
     if (!s || s.address.toLowerCase() !== String(who.address).toLowerCase()) throw new Error(`no signer for ${who.name} ${who.address}`);
     return s;
   }
-  const blockTime = async (n) => (await provider.getBlock(n)).timestamp;
-  // A transaction montra.js sendTx sent and the chain mined but reverted: its message names the hash
-  // ("<label> (<hash>) failed: ..." or "<label> (<hash>) reverted"). → { what, tx, block, time }, or null
-  // when nothing was mined (a "would revert" refused before sending names no hash; a lost receipt).
-  // The receipt read runs only on this error path: the original error is rethrown by the caller either way.
-  async function failedTxOf(err, what) {
-    const m = /\((0x[0-9a-fA-F]{64})\) (?:failed: |reverted)/.exec(String(err && err.message));
-    if (!m) return null;
-    const receipt = await provider.getTransactionReceipt(m[1]).catch(() => null);
-    if (!receipt) return null;
-    return { what, tx: m[1], block: receipt.blockNumber, time: await blockTime(receipt.blockNumber) };
+  // A mined transaction's block time, or null when it cannot be read: a few tries (the fork is on
+  // loopback), never a throw, so the record of a mined transaction is never lost to this read.
+  async function timeOf(n) {
+    for (let i = 0; i < TIME_READS; i += 1) {
+      try {
+        const b = await provider.getBlock(n);
+        if (b && Number.isFinite(Number(b.timestamp))) return Number(b.timestamp);
+      } catch { /* try again */ }
+      if (i < TIME_READS - 1) await sleep(100);
+    }
+    return null;
+  }
+  // What an error from montra.js sendTx says about a transaction it sent: the message names the hash
+  // ("<label> (<hash>) failed: ..." or "<label> (<hash>) reverted"). → the receipt, or null when none
+  // was named, the receipt is not there (a lost receipt) or the read fails; never throws. A "would
+  // revert" refused before sending names no hash.
+  async function minedBehind(err) {
+    try {
+      const m = /[(](0x[0-9a-fA-F]{64})[)] (?:failed: |reverted)/.exec(String(err && err.message));
+      if (!m) return null;
+      const receipt = await provider.getTransactionReceipt(m[1]);
+      return receipt ? { hash: m[1], receipt } : null;
+    } catch { return null; }
+  }
+  // What an error's transaction became (the original error is rethrown by the caller either way):
+  // status 0 is a failed transaction; status 1 is a mined success behind a transport error.
+  // Fills sent; never throws.
+  async function settle(err, stage, sent, receiptFill) {
+    try {
+      const got = await minedBehind(err);
+      if (!got) return;
+      const { hash, receipt } = got;
+      const rec = { tx: hash, block: receipt.blockNumber, time: null };
+      if (Number(receipt.status) === 0) {
+        sent.failedTx = { what: stage, ...rec };
+        sent.failedTx.time = await timeOf(receipt.blockNumber);
+      } else if (stage === 'approve') {
+        sent.approveTx = rec;
+        rec.time = await timeOf(receipt.blockNumber);
+      } else {
+        sent.minedSwap = { ...rec, fill: receiptFill(receipt) };
+        sent.minedSwap.time = await timeOf(receipt.blockNumber);
+      }
+    } catch { /* what could be recorded is recorded */ }
   }
 
   return {
@@ -144,19 +180,25 @@ function forkChain({ provider, rpc, launch, pool, signers, slippageBps = 1000 })
       }
       throw new Error(`the fork's clock did not reach ${t} in ${WARP_BLOCKS} blocks after the warp (head ${h.time})`);
     },
-    // A failure throws with err.sent = { approveTx, failedTx }: what it mined before failing, so the
-    // key holds an approval that went through and a transaction the chain reverted.
+    // A failure throws with err.sent = { approveTx, failedTx, minedSwap? }: everything it mined before
+    // failing, so the key holds an approval that went through, a transaction the chain reverted (receipt
+    // status 0) and a swap that mined and succeeded whose later reads failed. Each mined transaction is
+    // recorded the moment its receipt is in hand, before any further read; a block time that cannot be
+    // read is null. err.sent is set before anything else on the error path can throw.
     async swap({ who, side, amountInRaw, label }) {
       const signer = signerOf(who);
       const amountIn = BigInt(amountInRaw);
-      let approveTx = null;
+      const sent = { approveTx: null, failedTx: null };
       let stage = 'approve';
+      let receiptFill = () => null;
       try {
         if (side === 'sell') {
           const [allowance] = await M.callView(rpc, { to: launch.token, iface: M.ERC20, fn: 'allowance', args: [signer.address, launch.addresses.router] });
           if (BigInt(allowance) < amountIn) {
             const r = await M.sendTx(signer, M.approveTx({ token: launch.token, spender: launch.addresses.router }), { label: `${label} approve` });
-            approveTx = { tx: r.hash, block: r.blockNumber, time: await blockTime(r.blockNumber) };
+            sent.approveTx = { tx: r.hash, block: r.blockNumber, time: null };
+            sent.approveTx.time = await timeOf(r.blockNumber);
+            if (sent.approveTx.time === null) throw new Error(`the block time of the approval ${r.hash} could not be read`);
           }
         }
         stage = 'swap';
@@ -164,15 +206,27 @@ function forkChain({ provider, rpc, launch, pool, signers, slippageBps = 1000 })
         const expected = await M.quote(rpc, { router: launch.addresses.router, key: launch.key, quoteIsCurrency0: launch.quoteIsCurrency0, side, amountIn });
         const minOut = (expected * BigInt(10000 - slippageBps)) / 10000n;
         const tx = M.swapTx({ router: launch.addresses.router, key: launch.key, quoteIsCurrency0: launch.quoteIsCurrency0, side, amountIn, minOut, recipient: signer.address, deadline: BigInt(h.time + DEADLINE_SEC) });
-        const receipt = await M.sendTx(signer, tx, { label });
-        const r = readSwapReceipt(receipt, launch);
-        return {
-          tx: receipt.hash, block: receipt.blockNumber, time: await blockTime(receipt.blockNumber), side, address: signer.address,
-          hypeRaw: side === 'buy' ? r.amountIn : r.amountOut, tokensRaw: side === 'buy' ? r.amountOut : r.amountIn,
-          poolQuoteRaw: r.poolQuote, feeRaw: r.feeRaw, approveTx,
+        // The fill from a receipt in hand: no request (readSwapReceipt is pure over it).
+        const fillOf = (receipt, time) => {
+          const r = readSwapReceipt(receipt, launch);
+          return {
+            tx: receipt.hash, block: receipt.blockNumber, time, side, address: signer.address,
+            hypeRaw: side === 'buy' ? r.amountIn : r.amountOut, tokensRaw: side === 'buy' ? r.amountOut : r.amountIn,
+            poolQuoteRaw: r.poolQuote, feeRaw: r.feeRaw, approveTx: sent.approveTx,
+          };
         };
+        receiptFill = (receipt) => { try { return fillOf(receipt, null); } catch { return null; } };
+        const receipt = await M.sendTx(signer, tx, { label });
+        // Mined and succeeded: kept before any further read.
+        sent.minedSwap = { tx: receipt.hash, block: receipt.blockNumber, time: null, fill: receiptFill(receipt) };
+        const time = await timeOf(receipt.blockNumber);
+        if (time === null) throw new Error(`the block time of swap ${receipt.hash} could not be read`);
+        sent.minedSwap.time = time;
+        const fill = fillOf(receipt, time); // throws if the receipt has no swap events: minedSwap stays, fill null
+        return fill;
       } catch (err) {
-        err.sent = { approveTx, failedTx: await failedTxOf(err, stage) };
+        err.sent = sent;
+        await settle(err, stage, sent, receiptFill);
         throw err;
       }
     },
