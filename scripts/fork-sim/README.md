@@ -11,7 +11,9 @@ Nothing here reaches the real chain. The scripts talk only to the local fork, th
 Plain Node.js (CommonJS), run from the EYLMM repo root. It uses EYLMM's `node_modules` (ethers,
 mongodb) and ELYMM's own code to read the pool (`src/market/pool.js`, `src/montra/*`,
 `src/learn/rpc.js`), so what the harness sees is what ELYMM sees. There are no `*.test.js` files
-here on purpose: `npm test` globs `scripts/**/*.test.js` and must not start a fork.
+here on purpose: `npm test` globs `scripts/**/*.test.js` and must not start a fork. The support
+sim's pure parts are tested from `test/` instead (`test/supportSimLogic.test.js` and its
+neighbours), on an in-memory pool; those tests load none of the chain code.
 
 ## Requirements
 
@@ -162,6 +164,11 @@ about a minute.
 | `procs.js` | Finds and stops the harness's processes by identity; the final "nothing left" check |
 | `selftest.js` | Everything above, with evidence (`--guard-only`: the guard alone) |
 | `elymmGuardCheck.js` | The self-test's probe inside a guarded process (not a test of `npm test`) |
+| `supportSim.js` + `scenario.support.json`, `scenario.support.window.json` | Test data for a manipulation detector: the bot's quiet round trips and dump-support ladder, with an answer key |
+| `supportLogic.js`, `supportScenario.js`, `supportKey.js`, `supportRun.js` | The support sim's pure parts: decisions, scenario, key, run loop (tested from `test/`, no fork) |
+| `supportChain.js` | The support sim's chain on the fork: reads, swaps and the clock warp |
+| `supportCheck.js` | The support sim's answer key against the chain |
+| `supportE2E.js` | The support sim end to end on a fresh fork, then the fork stopped (manual) |
 
 ### fork.js
 
@@ -385,6 +392,257 @@ A throwaway mongod for ELYMM: the cached 7.0.24 binary, on `127.0.0.1:27018`, wi
 A standalone mongod is enough: ELYMM uses no transactions or change streams. ELYMM's
 `ensureIndexes` was checked on it (14 collections).
 
+### supportSim.js
+
+    node scripts/fork-sim/supportSim.js [--scenario file] [--slippage-bps 1000]
+
+Test data for the owner's manipulation detector, on the fork only. The sim's bot wallet (`bot` in
+`out/wallets.json`) trades two patterns on a fresh token while scripted outside traders move the
+price. Every transaction and every bot decision goes into an answer key, labelled with the pattern
+behind it. This is test data only: it is never ported to ELYMM's live code, and nothing in `src/`,
+`agent.js`, `server.js`, `scripts/check.js` or the deployment loads it
+(`test/forkSimIsolation.test.js` checks that).
+
+Run it on a fork of its own, with a fresh token. `supportE2E.js` does all of this, and stops the
+fork after:
+
+    node scripts/fork-sim/fork.js --detach
+    node scripts/fork-sim/accounts.js --new
+    node scripts/fork-sim/launch.js --window 60
+    node scripts/fork-sim/supportSim.js
+    node scripts/fork-sim/supportCheck.js
+
+It refuses a pool that has any swap besides the launch's first buy, so run `launch.js` again before
+each run. The default scenario covers about 2 hours of chain time in a few minutes of wall time.
+
+Start `supportSim.js` within `SIM_LOW_VOLUME_GAP_MIN` (5 minutes) of `launch.js`, with an anti-snipe
+window shorter than that (the 60 s above). The launch's first buy is an outside swap, so a later
+start meets a low-volume chart and the bot activates at once, before the pump. That is the owner's
+rule. Its activations and round trips are then numbered one higher than the scenario's notes say;
+on the in-memory pool with a 400 s window such a run makes seven activations, the first stopped by
+the pump, and all 17 checks pass.
+
+**Never start ELYMM on a fork the support sim has run on.** The sim moves the fork's clock forward
+with `evm_increaseTime`, so an hour of quiet takes seconds. ELYMM's windows run on `Date.now()`, so
+on that fork they would disagree with the chain. The sim refuses to start, and to warp, while ELYMM
+runs on the fork. Afterwards stop the fork (`fork.js --stop`) and start a new one.
+
+The two patterns:
+
+- `quiet_round_trip`. The bot starts stopped, and a switch turns its round trips on and off. It
+  activates when no outside swap has come for `SIM_QUIET_MIN` minutes of chain time (reason
+  `quiet`), or earlier on a low-volume chart: the outside swaps of the last
+  `SIM_LOW_VOLUME_WINDOW_MIN` minutes come to under `SIM_LOW_VOLUME_HYPE` pool-side, and the last
+  one is at least `SIM_LOW_VOLUME_GAP_MIN` minutes old (reason `low_volume`; `quiet` when both
+  hold). The quiet clock runs from the last outside swap, even one from before the sim started
+  (the launch's first buy is one); with none yet, from when the bot may first act. While active,
+  the bot buys a random amount from `SIM_QUIET_BUY_MIN_HYPE` to
+  `SIM_QUIET_BUY_MAX_HYPE` at once, holds it for a random `SIM_QUIET_HOLD_MIN_SEC` to
+  `SIM_QUIET_HOLD_MAX_SEC`, then sells exactly the tokens that buy got; the next round trip starts
+  `SIM_QUIET_EVERY_MIN` minutes after the last one's buy. The first outside swap after the
+  activation, a buy or a sell, stops it: no round trip starts until it activates again, and one
+  already holding still sells at its hold's end (`afterStop` in the key). An outside swap is a buy
+  or a sell of at least `SIM_OUTSIDE_MIN_HYPE` on the pool side by any wallet but the bot's (the
+  owner and fee wallets count); dust is not. No round trip starts while a ladder episode is open
+  (the switch still activates and stops underneath), and a sell due then waits for the episode's
+  end (`deferredBy` in the key).
+- `dump_support_ladder`. H24 is the highest of the last 1440 one-minute closes
+  (`SIM_DUMP_WINDOW_H` x 60), the current minute's included: a minute leaves the window 24 hours
+  after it began, and a minute with no swap keeps the close before it. H24 counts every swap, the
+  bot's own included. When the price is `SIM_DUMP_TRIGGER_PCT` or more below H24, an episode opens
+  and the bot buys `SIM_LADDER_FIRST_HYPE`. If no outside buy comes within `SIM_FOLLOW_WAIT_MIN`
+  minutes, it buys `SIM_LADDER_STEP_HYPE`, and so on. The episode ends, first match wins:
+  `followed` (an outside buy came), `recovered` (the price is back above the trigger level),
+  `stop_below` (the price is `SIM_LADDER_STOP_BELOW_PCT` below H24; off by default), `max_buys`
+  (right after the `SIM_LADDER_MAX_BUYS`-th buy), `budget` (right after the buy that left too little
+  for the next full one within `SIM_LADDER_MAX_HYPE`; no cut-down buy), or `run_end`. With the stop
+  on, a dump at or past it opens nothing and buys nothing; the ladder stays armed for a bounce back
+  into the band. The ladder never sells. One episode at a time, and the next one opens only after
+  the price has been above the trigger level again.
+
+Settings come from the defaults, then `SIM_*` variables in the environment (never from a `.env`),
+then the scenario's `settings`, then each `set` phase. An unknown `SIM_*` name stops the sim, and
+so does a `set` while an episode is open. `SIM_OUTSIDE_MIN_HYPE` is set once for the run, in the
+environment or the scenario's `settings`: a `set` may not change what counts as an outside swap.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `SIM_QUIET_MIN` | 10 | minutes with no outside swap before the bot activates (`quiet`) |
+| `SIM_LOW_VOLUME_WINDOW_MIN` | 30 | the low-volume window, in minutes (above 0) |
+| `SIM_LOW_VOLUME_HYPE` | 0.5 | the bot activates (`low_volume`) when the window's outside swaps come to under this, pool-side HYPE (above 0) |
+| `SIM_LOW_VOLUME_GAP_MIN` | 5 | ... and the last outside swap is at least this many minutes old (0 or more, under `SIM_QUIET_MIN`) |
+| `SIM_QUIET_EVERY_MIN` | 5 | minutes from one round trip's buy to the next one's, while active |
+| `SIM_QUIET_BUY_MIN_HYPE` | 0.05 | the smallest round-trip buy |
+| `SIM_QUIET_BUY_MAX_HYPE` | 0.2 | the largest round-trip buy |
+| `SIM_QUIET_HOLD_MIN_SEC` | 60 | the shortest hold |
+| `SIM_QUIET_HOLD_MAX_SEC` | 180 | the longest hold |
+| `SIM_OUTSIDE_MIN_HYPE` | 0.015 | the smallest outside swap (a buy or a sell), pool-side HYPE (ELYMM's `OUTSIDE_SWAP_MIN_QUOTE`) |
+| `SIM_DUMP_WINDOW_H` | 24 | the rolling high's window, in hours |
+| `SIM_DUMP_TRIGGER_PCT` | 35 | how far below the high an episode opens |
+| `SIM_LADDER_FIRST_HYPE` | 0.1 | the first ladder buy |
+| `SIM_LADDER_STEP_HYPE` | 0.1 | each later ladder buy |
+| `SIM_FOLLOW_WAIT_MIN` | 5 | minutes the ladder waits for a follower after each buy |
+| `SIM_LADDER_MAX_HYPE` | 2 | the HYPE one episode may spend |
+| `SIM_LADDER_MAX_BUYS` | 10 | the buys one episode may make |
+| `SIM_LADDER_STOP_BELOW_PCT` | 0 (off) | end the episode this far below the high, and open none there (above the trigger, below 100) |
+| `SIM_SEED` | support-sim | the seed of the round trips' sizes and holds: the same seed draws the same sizes and holds |
+
+The default scenario (`scenario.support.json`):
+
+| Phase | What happens |
+| --- | --- |
+| window-end | the anti-snipe fee falls to the pool fee; the bot never buys before |
+| pump | trader1-3 buy 32 HYPE: about 3x the opening price |
+| quiet-1 | 13 minutes with no outside swap: the bot activates (A1, `quiet`) at +10 minutes and runs a round trip |
+| stop-on-sell | trader5 buys 0.005 HYPE (dust: it stops nothing), then trader3 sells 2%: the outside sell stops A1 |
+| quiet-1b | 10.5 quiet minutes: A2 activates (`quiet`) and starts a round trip |
+| hold-1 | until A2's round trip holds its tokens |
+| stop-on-buy | trader5 buys 0.1 HYPE during that hold: the outside buy stops A2, and the held round trip still sells |
+| low-volume | 6 minutes: once the pump leaves the 30-minute window, the outside volume is under 0.5 HYPE and the last outside swap 5 minutes old: A3 activates (`low_volume`) and starts a round trip |
+| hold | until A3's round trip holds its tokens |
+| dump-1 | outside sells to 40% below the high, during that hold: it stops A3, E1 opens and buys 0.1 HYPE; the held round trip's sell waits |
+| ladder-1 | ladder buys 2 and 3, five minutes apart; the bot activates underneath (A4), with no round trip during E1 |
+| follower | trader4 buys 0.5 HYPE: E1 ends `followed`, A4 stops, and the held round trip sells |
+| recovery-1 | buys back to 25% below the high: the ladder re-arms |
+| noise-1, noise-1b, noise-1c | trader5 and trader6 trade both ways (0.02-0.3 HYPE buys, sells; trader6 sells all it bought): false-alarm data |
+| dump-2 | sells to 45% below: E2 |
+| noise-2 | a 0.005 HYPE buy (dust) and a sell: neither is a follower |
+| ladder-2 | ten buys: E2 ends `max_buys` right after the tenth; the bot activated during E2 (A5), so a round trip starts |
+| smaller-budget | `SIM_LADDER_MAX_HYPE` is 0.5 from here, still 0.1 HYPE a buy |
+| recovery-2 | back to 25% below: the ladder re-arms, and A5 stops while its round trip holds |
+| dump-3 | to 45% below: E3 |
+| ladder-3 | five 0.1 HYPE buys; a sixth would pass 0.5 HYPE: E3 ends `budget` right after the fifth; the bot activated during E3 (A6) |
+| quiet-2 | 8 minutes: A6's round trips |
+| tail | trader6 buys 0.3 HYPE: the outside buy stops A6 |
+
+On the in-memory pool of `test/supportRun.test.js` it makes 56 swaps over about 2.2 hours of chain
+time: 26 organic (14 of them noise), 6 round trips (12 swaps) and 18 ladder buys. The bot activates
+six times, five times `quiet` and once `low_volume` (A3, 5.3 minutes after the last outside swap,
+with 0.27 HYPE of outside swaps in the window); outside swaps stop it twice by a sell and four
+times by a buy. Three round trips come before the first dump; RT2 sells after the buy that stopped
+A2, and RT3 holds through E1 (`deferredBy` E1). E1 ends `followed` after 3 buys (0.3 HYPE), E2
+`max_buys` after 10 (1.0 HYPE), E3 `budget` after 5 (0.5 HYPE). Every episode's H24 there is the
+close of RT1's quiet buy: the bot's own buy set the high.
+
+`scenario.support.window.json` shows the 24 h window on the chain: a pump to a high H, a dip to
+0.8 H, then 25 hours with no trade. A sell to 40% below H then opens nothing, because H left the
+window. A sell to 40% below the 24 h high (the dip's close, carried) opens E1. The bot never
+activates in it (`SIM_QUIET_MIN` 2000, `SIM_LOW_VOLUME_GAP_MIN` 1999), so it makes no round trips.
+
+Only the in-memory pool repeats a run exactly. On the fork the block producer's timing moves the
+blocks a little, and the public chain moves on, so the same scenario gives a key of the same shape,
+not the same bytes. To come close, fork the same block and reuse the wallets:
+`fork.js --detach --fork-block <the summary's forkBlockNumber>`, then `accounts.js` without
+`--new`, while the public RPC still serves that block. The summary keeps the scenario as run
+(`scenarioContent`, `scenarioSha256`) and the `SIM_*` values (`simEnv`).
+
+**Scenario format.** A phase gives exactly one of:
+
+- `trades`: a list of `{ wallet, side, role, hype | pct | toDrawdownPct }`, with `gapSec` of chain
+  time before each. `toDrawdownPct` sells (a `dump`) or buys (a `recovery`) until the price is that
+  far below H24; a dump's `wallet` may be a list, each selling in turn.
+- `quietMin`: minutes of chain time with no outside trade (the bot acts meanwhile)
+- `waitFor`: `"window-end"`, `"ladder-buys"` with a `count`, `"episode-end"`, or
+  `"round-trip-holding"` (until a round trip holds its tokens, so the next step lands in its hold)
+- `set`: `SIM_*` settings from here on (never inside an episode, and not `SIM_OUTSIDE_MIN_HYPE`)
+
+The wallet is `owner`, `fee` or `traderN`; the bot wallet is the sim's own. The roles are `pump`,
+`dump`, `follower`, `recovery` and `noise` (the launch's first buy is recorded as `launch`). A
+scenario's `expect` (`labels`, `endReasons`, `episodes`, `activateReasons`, `stopSides`,
+`stopWhileHolding`) says what its run must show: `supportCheck.js` checks it.
+
+**The answer key.** `out/support-key.jsonl` has one record a line, in the order things happened,
+each numbered (`seq`):
+
+- `kind: "swap"`: `label` (`organic`, `quiet_round_trip` or `dump_support_ladder`), `id` (`RT1`...
+  or `E1`...), `step` (`quiet_buy`, `quiet_sell`, `ladder_buy_N`, or the organic trade's role),
+  `role`, `wallet`, `address`, `side`, `tx`, `block`, `time`, `timeIso`, `hypeIn`, `hypeOut`,
+  `tokensIn`, `tokensOut`, `poolQuoteHype`, `hookFeeHype`, `priceBefore` and `priceAfter` (HYPE per
+  token), `dust`, `outsideSwap` (it would stop the bot), `outsideBuy` (it would follow a ladder
+  buy), and `trigger`: what the bot saw (the price, H24 with the minute and `h24Tx` that set it,
+  the trigger level, the drawdown), and why it acted (a round trip's buy: `activationId`,
+  `activateReason`, `quietForMin`, `lastOutsideSwapTx`, `everyMin`; its sell: `afterStop`,
+  `heldSec`, `deferredBy`; a ladder buy: `spentHypeBefore`, `followWaitMin`, `stopBelowPct`).
+- `kind: "approve"`: an approval before a wallet's first sell.
+- `kind: "failed"`: a transaction the chain reverted (`what`: `approve` or `swap`); the run stopped
+  right after it.
+- `kind: "event"`: `quiet_activate` (`id` `A1`..., with `reason` `quiet` or `low_volume`,
+  `quietSince`, `quietForMin`, `lastOutsideSwapTx`, `outsideVolumeHype` and the settings that
+  decided it), `quiet_stop` (with `stoppedBy`, the outside swap that stopped the bot: its `tx`,
+  `wallet`, `address`, `side` and pool-side `hype`; and `holding`, the round trip holding then),
+  `episode_open`, `episode_end` (with `reason`, `buys`, `spentHype`, `followerTx`), each with the
+  view the bot decided on, and `settings_changed`.
+
+`out/support-key.csv` has the swap records, one a row. `out/support-summary.json` has the run: the
+fork, the token, the blocks, the settings, the scenario as run (`scenarioContent`,
+`scenarioSha256`, `simEnv`, `expect`), `startAt` (when the bot could first act), the counts, each
+episode and round trip, each activation (`activations`: its reason, its round trips and the swap
+that stopped it), `clockAheadSec`, and `detector`. A copy of all three stays in `out/support-runs/<fromBlock>-<token>/` (the summary's
+`archive`), so the next run does not overwrite it.
+
+**Pointing a detector at it.** Keep the fork running while the detector reads: `fork.js --stop`
+discards the chain.
+
+- RPC `http://127.0.0.1:8545`, chain id 99901 (an anvil fork: `anvil_nodeInfo` answers).
+- The token, pool id, PoolManager, hook and router, the bot wallet and every wallet by name are in
+  the summary's `detector`.
+- Read from the summary's `fromBlock` to its `toBlock`, never below `forkBlockNumber` + 1: anvil
+  fetches the blocks up to the fork block from the public chain.
+- The trader of a swap is the transaction's `tx.from`; the `Swap` event's sender is the router.
+- The wallets were funded with `anvil_setBalance`: no funding transfer is on chain, so there is no
+  funder to trace.
+- Time is the block timestamp, never the wall clock: the chain is `clockAheadSec` ahead. Never
+  measure time in blocks: a warp is a single block, the fork mines one block a second, and Elysium
+  about ten.
+- To watch the run live, read `out/launch.json`'s `token` and `launchBlock` as soon as `launch.js`
+  is done, and follow the pool from there.
+- H24 counts every swap, the bot's own included: a high may be the bot's own buy (`h24Tx`).
+- Score by `tx`: `label` names the pattern (or `organic`), `id` the round trip or episode; a round
+  trip's `activationId` names the activation it ran in.
+
+### supportCheck.js
+
+    node scripts/fork-sim/supportCheck.js [--run support-runs/<fromBlock>-<token>]
+
+The key against the chain. It reads the key and the summary (`--run`: a run kept under `out/`,
+while its fork still runs), then the pool's swaps over the run's blocks the way ELYMM's ingest
+reads them (`readback.js`), from the pool the summary's `detector` names. First it checks that the
+key is from this fork, after its fork block, and on this token; if not, it stops there and reads
+nothing more. Then these integrity checks, on every run:
+
+- the run completed;
+- every swap on chain in those blocks has exactly one key record, every swap in the key is on chain,
+  and both agree on the trader (`tx.from`), side, block, time and pool-side HYPE;
+- every episode opened at or below its trigger level and ended;
+- each round trip sold exactly what its buy got, after its hold, from the bot wallet, and none
+  landed inside an episode;
+- ladder buys are `SIM_FOLLOW_WAIT_MIN` apart, the only outside buy inside an episode is the
+  follower that ended it, and no ladder buy came at or past the deepest-drop stop;
+- every round trip's buy lies inside its own activation's active span (an active span ends at the
+  first outside swap after the activation; its sell may come after the stop, and `afterStop` says
+  so); every stop names that swap as the key has it (its tx, wallet, address, side, pool-side
+  HYPE, block and time) and the round trip holding then, and every activation met by an outside
+  swap stopped; every activation came while the bot was stopped, under the run's settings (the
+  summary's `settings` and each `set` before it), and its reason and values agree with the key's
+  swaps.
+
+Then the coverage checks the scenario's `expect` names: the labels the run must have, the end
+reasons, the number of episodes, the activation reasons, the sides of the outside swaps that
+stopped the bot, and a stop during a round trip's hold. A scenario of organic trades only names
+none, and checks out. The default scenario: 1 + 12 + 5 = 18 checks; the window scenario: 16. Evidence in
+`support-check.json` next to the key; it exits 1 if a check fails.
+
+### supportE2E.js
+
+    node scripts/fork-sim/supportE2E.js [--scenario file] [--fork-block N]
+
+The support sim end to end, as the commands above, on a fresh fork: `procs.js` must find nothing
+running first (it stops nothing it did not start), then `fork.js --detach`, `accounts.js --new`,
+`launch.js --window 60`, `supportSim.js`, `supportCheck.js`, and a second `supportSim.js` that must
+be refused. `fork.js --stop` and a final `procs.js` (exit 0) run after, also after a failure or
+Ctrl+C. The children get no `SIM_*` values: the scenario file says what runs. Evidence in
+`out/support-e2e.json`. It starts a fork, so it is manual: `npm test` never runs it.
+
 ## Files in out/ (gitignored)
 
 | File | Contents |
@@ -399,6 +657,11 @@ A standalone mongod is enough: ELYMM uses no transactions or change streams. ELY
 | `elymm.json`, `elymm-server.log`, `elymm-agent.log` | ELYMM's processes (entry, pid, start time) and their output |
 | `mongo.json`, `mongod.log`, `mongo/` | the local mongod |
 | `selftest.json`, `selftest.guard.json` | the last self-test's evidence, and the last `--guard-only` run's |
+| `support-key.jsonl`, `support-key.csv` | the support sim's answer key: every swap, approval, failed transaction and bot decision, labelled |
+| `support-summary.json` | the support sim's run: fork, token, blocks, the scenario as run, settings, episodes, round trips, the bot's activations, and how a detector reads it |
+| `support-check.json` | the last `supportCheck.js` evidence (a kept run's sits in its own directory) |
+| `support-runs/` | a copy of each support sim run's key and summary, by first block and token |
+| `support-e2e.json` | the last `supportE2E.js` evidence |
 
 ## Running ELYMM against the fork (for the runner)
 
@@ -540,6 +803,8 @@ keeps no pid and says `stoppedAt`, and a record that says `stoppedAt` is never a
 - **The chain clock is the wall clock.** Every block is stamped "now", so ELYMM's real-time windows
   (24 h net-buy cap, quiet periods, trade gaps) line up with the chain. Do not use
   `evm_increaseTime`: ELYMM's `Date.now()` would then disagree with the chain.
+  `supportSim.js` is the one exception: it warps the clock, so ELYMM must never run on a fork the
+  support sim has run on (see its section).
 - **Block cadence differs.** Elysium makes about 10 blocks a second. Its block number advanced
   9.6-9.8 a second between the three forks made on 2026-12-08. The fork makes one block a second.
   Montra's anti-snipe window and ELYMM's rules run on timestamps, so they behave the same.
