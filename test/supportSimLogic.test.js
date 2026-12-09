@@ -42,6 +42,12 @@ test('settings: the owner\'s numbers are the defaults, every one can be set, and
   assert.equal(L.readSettings({ SIM_FOLLOW_WAIT_MIN: '' }).followWaitMin, 5);
   // The low-volume gap may be 0: then only the volume decides.
   assert.equal(L.readSettings({ SIM_LOW_VOLUME_GAP_MIN: 0 }).lowVolumeGapMin, 0);
+  // A number is taken as it is: a run's settings read back (checkKey's settingsAt) must give the same
+  // values, and 0.0000001 is stored as 1e-7, which prints in exponent form.
+  const tiny = L.readSettings({ SIM_OUTSIDE_MIN_HYPE: '0.0000001' });
+  assert.equal(tiny.outsideMinHype, 1e-7);
+  assert.equal(L.readSettings({ SIM_OUTSIDE_MIN_HYPE: tiny.outsideMinHype }).outsideMinHype, 1e-7);
+  assert.equal(L.readSettings({ SIM_LADDER_MAX_HYPE: 1e21 }).ladderMaxHype, 1e21);
 });
 
 test('settings: the outside-swap minimum is ELYMM\'s dust rule, as traders.js states it', () => {
@@ -60,6 +66,9 @@ test('settings: a value out of its range, or an unknown SIM_ name, stops the run
     [{ SIM_QUIET_MIN: '0b11' }, /^Error: SIM_QUIET_MIN: not a number: "0b11"$/],
     [{ SIM_QUIET_MIN: '1e1' }, /^Error: SIM_QUIET_MIN: not a number: "1e1"$/],
     [{ SIM_QUIET_MIN: 'Infinity' }, /^Error: SIM_QUIET_MIN: not a number: "Infinity"$/],
+    // A number that is not finite is refused as well.
+    [{ SIM_QUIET_MIN: Infinity }, /^Error: SIM_QUIET_MIN: not a number: "Infinity"$/],
+    [{ SIM_QUIET_MIN: NaN }, /^Error: SIM_QUIET_MIN: not a number: "NaN"$/],
     [{ SIM_QUIET_MIN: '0' }, /^Error: SIM_QUIET_MIN: must be above 0, got 0$/],
     [{ SIM_LOW_VOLUME_WINDOW_MIN: '0' }, /^Error: SIM_LOW_VOLUME_WINDOW_MIN: must be above 0, got 0$/],
     [{ SIM_LOW_VOLUME_HYPE: '0' }, /^Error: SIM_LOW_VOLUME_HYPE: must be above 0, got 0$/],

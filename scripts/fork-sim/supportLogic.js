@@ -56,8 +56,10 @@ function readSettings(env = {}) {
     const raw = env[name] === undefined || env[name] === null ? '' : String(env[name]).trim();
     if (raw === '') { s[key] = def; continue; }
     if (kind === 'str') { s[key] = raw; continue; }
-    // A plain decimal only: Number() would also take 0x10, 0b11, 1e1 and Infinity.
-    const n = /^-?\d+(\.\d+)?$/.test(raw) ? Number(raw) : NaN;
+    // A number is taken as it is: a scenario file's, or a run's settings read back (checkKey), where
+    // 0.0000001 prints as 1e-7. A string must be a plain decimal: Number() would also take 0x10, 0b11,
+    // 1e1 and Infinity.
+    const n = typeof env[name] === 'number' ? env[name] : /^-?\d+(\.\d+)?$/.test(raw) ? Number(raw) : NaN;
     if (!Number.isFinite(n)) throw new Error(`${name}: not a number: "${raw}"`);
     if (kind === 'int' && !Number.isInteger(n)) throw new Error(`${name}: must be a whole number, got ${raw}`);
     s[key] = n;
