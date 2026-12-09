@@ -420,7 +420,7 @@ window shorter than that (the 60 s above). The launch's first buy is an outside 
 start meets a low-volume chart and the bot activates at once, before the pump. That is the owner's
 rule. Its activations and round trips are then numbered one higher than the scenario's notes say;
 on the in-memory pool with a 400 s window such a run makes seven activations, the first stopped by
-the pump, and all 17 checks pass.
+the pump, and all 20 checks pass.
 
 **Never start ELYMM on a fork the support sim has run on.** The sim moves the fork's clock forward
 with `evm_increaseTime`, so an hour of quiet takes seconds. ELYMM's windows run on `Date.now()`, so
@@ -624,13 +624,27 @@ nothing more. Then these integrity checks, on every run:
   HYPE, block and time) and the round trip holding then, and every activation met by an outside
   swap stopped; every activation came while the bot was stopped, under the run's settings (the
   summary's `settings` and each `set` before it), and its reason and values agree with the key's
-  swaps.
+  swaps;
+- every swap, approval and failed transaction is labelled for the wallet that sent it: `organic`
+  from a wallet that is not a bot, with a scenario role (the launch's first buy is `launch`) that
+  is also a swap's step; `quiet_round_trip` and `dump_support_ladder` from a bot wallet, role `bot`;
+- every ladder swap is a buy (the ladder never sells), `ladder_buy_1`, `ladder_buy_2`, ... in
+  order, of `SIM_LADDER_FIRST_HYPE` and then `SIM_LADDER_STEP_HYPE` each, never past
+  `SIM_LADDER_MAX_BUYS` or `SIM_LADDER_MAX_HYPE`; an episode that ended `max_buys` made exactly
+  `SIM_LADDER_MAX_BUYS` buys, and one that ended `budget` had too little left for its next buy;
+- every round trip is one buy and then no more than one sell; its buy is `SIM_QUIET_BUY_MIN_HYPE`
+  to `SIM_QUIET_BUY_MAX_HYPE`, its hold `SIM_QUIET_HOLD_MIN_SEC` to `SIM_QUIET_HOLD_MAX_SEC`, and
+  it bought at least `SIM_QUIET_EVERY_MIN` after the round trip before it in the same activation.
+
+These last three read the settings in force at each swap, as the activation check does. They
+compare a buy's `hypeIn` (the router's `Swapped` amount in) with the owner's sizes exactly, so on a
+fork they also show that the router took the exact amount the bot sent.
 
 Then the coverage checks the scenario's `expect` names: the labels the run must have, the end
 reasons, the number of episodes, the activation reasons, the sides of the outside swaps that
 stopped the bot, and a stop during a round trip's hold. A scenario of organic trades only names
-none, and checks out. The default scenario: 1 + 12 + 5 = 18 checks; the window scenario: 16. Evidence in
-`support-check.json` next to the key; it exits 1 if a check fails.
+none, and checks out. The default scenario: 1 + 15 + 5 = 21 checks; the window scenario: 19.
+Evidence in `support-check.json` next to the key; it exits 1 if a check fails.
 
 ### supportE2E.js
 

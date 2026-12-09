@@ -103,9 +103,9 @@ test('the default scenario on an in-memory pool: the bot activates on a quiet po
   // a little above the pump's top.
   const highs = summary.episodes.map((e) => records.find((r) => r.kind === 'swap' && r.tx === e.h24Tx));
   assert.deepEqual(highs.map((r) => [r.label, r.id, r.step]), Array(3).fill(['quiet_round_trip', 'RT1', 'quiet_buy']));
-  // The default scenario's expect adds five coverage checks to the twelve; all pass.
+  // The default scenario's expect adds five coverage checks to the fifteen; all pass.
   const checks = K.checkKey({ records, summary, chainSwaps: fake.swaps });
-  assert.equal(checks.length, 17);
+  assert.equal(checks.length, 20);
   assert.deepEqual(checks.filter((c) => !c.ok), []);
   // The settings change is in the key, and the bot never traded inside the anti-snipe window.
   assert.deepEqual(out.settingsChanges.map((c) => c.changes), [{ SIM_LADDER_MAX_HYPE: '0.5' }]);
@@ -137,6 +137,36 @@ test('the default scenario on an in-memory pool: the bot activates on a quiet po
   assert.ok(rt1Buy.time + rt1Trigger.holdSec > ladder1.time, "RT1 due at " + (rt1Buy.time + rt1Trigger.holdSec) + ", E1 first buy at " + ladder1.time);
   assert.equal(v.records.find((r) => r.kind === 'swap' && r.id === 'RT1' && r.side === 'sell').trigger.deferredBy, 'E1');
   assert.deepEqual(K.checkKey({ records: v.records, summary: v.summary, chainSwaps: v.fake.swaps }).filter((c) => !c.ok), []);
+});
+
+// The default run's key, changed against the owner's rules with the chain kept consistent, fails the
+// check that rule belongs to, and only that one.
+test('checkKey catches the default run\'s key changed against the owner\'s rules: a ladder sell, a bot swap keyed organic, the ladder\'s caps, the round trips\' spacing, sizes and holds', async () => {
+  const { records, summary, fake } = await runOn(loadSupportScenario());
+  const failedOf = (recs, chain = fake.swaps, settings = summary.settings) => K.checkKey({ records: recs, summary: K.summarize({ records: recs, run: { ...summary, settings } }), chainSwaps: chain })
+    .filter((c) => !c.ok).map((c) => c.name);
+  const names = K.checkKey({ records, summary, chainSwaps: fake.swaps }).map((c) => c.name);
+  const named = (start) => { const n = names.find((x) => x.startsWith(start)); assert.ok(n, start); return n; };
+  const LABEL = named('every swap, approval and failed transaction is labelled for the wallet that sent it');
+  const CAPS = named('every ladder swap is a buy');
+  const QUIET = named('every quiet round trip is one buy');
+  assert.deepEqual(failedOf(records), []);
+  const swapOf = (id, step) => records.find((r) => r.kind === 'swap' && r.id === id && r.step === step);
+  // A ladder buy turned into a sell, on the key and on the chain: no sells in the ladder.
+  const b = swapOf('E2', 'ladder_buy_4');
+  const sold = records.map((r) => (r === b ? { ...r, side: 'sell', hypeIn: '0.0', hypeOut: b.hypeIn, tokensIn: b.tokensOut, tokensOut: '0.0' } : r));
+  assert.deepEqual(failedOf(sold, fake.swaps.map((c) => (c.tx === b.tx ? { ...c, side: 'sell' } : c))), [CAPS]);
+  // The bot wallet's ladder buy keyed organic noise (E1's last, so the ladder's order still holds).
+  const l = swapOf('E1', 'ladder_buy_3');
+  assert.deepEqual(failedOf(records.map((r) => (r === l ? { ...r, label: 'organic', id: null, step: 'noise', role: 'noise' } : r))), [LABEL]);
+  // SIM_LADDER_MAX_HYPE 0.5 from the start (E2 spent 1.0 HYPE), SIM_LADDER_MAX_BUYS 9 (E2 made 10 buys).
+  assert.deepEqual(failedOf(records, undefined, { ...summary.settings, ladderMaxHype: 0.5 }), [CAPS]);
+  assert.deepEqual(failedOf(records, undefined, { ...summary.settings, ladderMaxBuys: 9 }), [CAPS]);
+  // SIM_QUIET_EVERY_MIN 10 (A6's round trips are 5 minutes apart), SIM_QUIET_BUY_MAX_HYPE 0.06 and
+  // SIM_QUIET_HOLD_MAX_SEC 60 (the round trips are bigger, and held longer).
+  for (const s of [{ quietEveryMin: 10 }, { quietBuyMaxHype: 0.06 }, { quietHoldMaxSec: 60 }]) {
+    assert.deepEqual(failedOf(records, undefined, { ...summary.settings, ...s }), [QUIET], JSON.stringify(s));
+  }
 });
 
 test('a run repeats exactly on the in-memory pool: the same scenario gives the same key', async () => {
@@ -199,7 +229,7 @@ test('the window scenario: a fall from a high that left the 24 h window opens no
   assert.ok(open.h24 / top > 0.79 && open.h24 / top < 0.8, `E1's high is ${open.h24 / top} of the pump's top`);
   assert.equal(records.find((r) => r.tx === open.h24Tx).trigger.phase, 'dip');
   const checks = K.checkKey({ records, summary, chainSwaps: fake.swaps });
-  assert.equal(checks.length, 15);
+  assert.equal(checks.length, 18);
   assert.deepEqual(checks.filter((c) => !c.ok), []);
 });
 

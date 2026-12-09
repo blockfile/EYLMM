@@ -12,7 +12,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { formatEther, parseEther } = require('ethers');
 const { OUT_DIR } = require('./config');
-const { SETTINGS, LABELS, readSettings, isOutsideSwap, isOutsideBuy } = require('./supportLogic');
+const { SETTINGS, LABELS, readSettings, toWei, isOutsideSwap, isOutsideBuy } = require('./supportLogic');
+const { ROLES } = require('./supportScenario');
+
+// The roles an organic record may carry: the launch's first buy, and the scenario's trade roles.
+const ORGANIC_ROLES = Object.freeze(['launch', ...ROLES]);
 
 const KEY_FILES = Object.freeze({ key: 'support-key.jsonl', csv: 'support-key.csv', summary: 'support-summary.json', check: 'support-check.json' });
 
@@ -317,6 +321,97 @@ function checkKey({ records, summary, chainSwaps }) {
   });
   check('every activation came while the bot was stopped, under the run\'s settings, and its reason and values agree with the key\'s swaps', badActs.length === 0,
     badActs.length ? badActs : `${acts.length} activations`);
+
+  // The owner's rules on each record, read from its label, wallet, side and size under the settings in
+  // force at it. A swap whose fill could not be read (fillUnreadable: its amounts are zeros) has no size
+  // to check; the run that keyed it did not complete.
+  // Labels: a pattern's records come from a bot wallet with role bot; an organic one from any other
+  // wallet, with a scenario role (the launch's first buy is 'launch'), which is a swap's step too.
+  const sent = records.filter((r) => r.kind === 'swap' || r.kind === 'approve' || r.kind === 'failed');
+  const badLabels = sent.filter((r) => {
+    const fromBot = bots.includes(lower(r.address));
+    if (r.label === LABELS.organic) return fromBot || !ORGANIC_ROLES.includes(r.role) || (r.kind !== 'approve' && r.step !== r.role);
+    return (r.label !== LABELS.quiet && r.label !== LABELS.ladder) || !fromBot || r.role !== 'bot';
+  }).map((r) => `#${r.seq} ${r.kind} ${r.label} ${r.kind === 'approve' ? r.role : r.step} (role ${r.role}) from ${r.wallet} ${r.address}`);
+  check('every swap, approval and failed transaction is labelled for the wallet that sent it: organic from a wallet that is not a bot, its step its scenario role; quiet_round_trip and dump_support_ladder from a bot wallet, role bot',
+    badLabels.length === 0, badLabels.length ? badLabels : `${sent.length} records`);
+
+  // The ladder: no sells; ladder_buy_1, 2, ... in order; the first SIM_LADDER_FIRST_HYPE, then
+  // SIM_LADDER_STEP_HYPE; never past SIM_LADDER_MAX_BUYS or SIM_LADDER_MAX_HYPE; and a cap end only at
+  // that cap (the buys cap comes before the budget, and a budget end leaves too little for the next buy).
+  const ladderSwaps = swaps.filter((w) => w.label === LABELS.ladder);
+  const badCaps = ladderSwaps.filter((w) => !summary.episodes.some((e) => e.id === w.id)).map((w) => `#${w.seq} ${w.step}: ${w.id} is no episode`);
+  for (const e of summary.episodes) {
+    let n = 0;
+    let spent = 0n;
+    for (const w of ladderSwaps.filter((x) => x.id === e.id)) {
+      n += 1;
+      const run = settingsAt(w.seq);
+      if (w.step !== `ladder_buy_${n}`) badCaps.push(`${e.id}: its buy ${n} is keyed ${w.step}`);
+      if (w.side !== 'buy') {
+        badCaps.push(`${e.id} ${w.step}: a ${w.side}, and the ladder never sells`);
+        continue;
+      }
+      const wei = parseEther(w.hypeIn);
+      const size = toWei(n === 1 ? run.ladderFirstHype : run.ladderStepHype);
+      if (!w.fillUnreadable && wei !== size) badCaps.push(`${e.id} ${w.step}: ${w.hypeIn} HYPE; ${n === 1 ? 'SIM_LADDER_FIRST_HYPE' : 'SIM_LADDER_STEP_HYPE'} is ${formatEther(size)}`);
+      spent += wei;
+      if (n > run.ladderMaxBuys) badCaps.push(`${e.id} ${w.step}: buy ${n}, past SIM_LADDER_MAX_BUYS ${run.ladderMaxBuys}`);
+      if (spent > toWei(run.ladderMaxHype)) badCaps.push(`${e.id} ${w.step}: ${formatEther(spent)} HYPE spent, past SIM_LADDER_MAX_HYPE ${run.ladderMaxHype}`);
+    }
+    if (e.endReason === 'max_buys' || e.endReason === 'budget') {
+      const end = records.find((r) => r.kind === 'event' && r.event === 'episode_end' && r.id === e.id);
+      const run = settingsAt(end.seq);
+      const next = toWei(n === 0 ? run.ladderFirstHype : run.ladderStepHype);
+      if (e.endReason === 'max_buys' && n !== run.ladderMaxBuys) badCaps.push(`${e.id}: ended max_buys after ${n} buys; SIM_LADDER_MAX_BUYS is ${run.ladderMaxBuys}`);
+      if (e.endReason === 'budget' && !(n < run.ladderMaxBuys && spent + next > toWei(run.ladderMaxHype))) {
+        badCaps.push(`${e.id}: ended budget after ${n} buys and ${formatEther(spent)} HYPE; SIM_LADDER_MAX_BUYS is ${run.ladderMaxBuys}, SIM_LADDER_MAX_HYPE ${run.ladderMaxHype}, the next buy ${formatEther(next)}`);
+      }
+    }
+  }
+  check('every ladder swap is a buy, ladder_buy_1, 2, ... in order, of SIM_LADDER_FIRST_HYPE then SIM_LADDER_STEP_HYPE, within SIM_LADDER_MAX_BUYS and SIM_LADDER_MAX_HYPE, and an episode that ended max_buys or budget had reached that cap, under the run\'s settings',
+    badCaps.length === 0, badCaps.length ? badCaps : `${ladderSwaps.length} ladder buys`);
+
+  // The round trips: one quiet_buy, then no more than one quiet_sell (a missing sell is the round-trip
+  // check's); the buy SIM_QUIET_BUY_MIN_HYPE to SIM_QUIET_BUY_MAX_HYPE and its hold SIM_QUIET_HOLD_MIN_SEC to
+  // SIM_QUIET_HOLD_MAX_SEC, both ends included; and each buy SIM_QUIET_EVERY_MIN or more after the buy
+  // before it in the same activation, in the sum form supportLogic uses.
+  const badQuiet = [];
+  for (const id of [...new Set(quietSwaps.map((w) => w.id))]) {
+    const own = quietSwaps.filter((w) => w.id === id);
+    const buys = own.filter((w) => w.step === 'quiet_buy');
+    const sells = own.filter((w) => w.step === 'quiet_sell');
+    const others = own.filter((w) => w.step !== 'quiet_buy' && w.step !== 'quiet_sell').map((w) => w.step);
+    if (buys.length !== 1 || sells.length > 1 || others.length) badQuiet.push(`${id}: ${buys.length} buys, ${sells.length} sells${others.length ? `, and ${others.join(', ')}` : ''}`);
+    const [buy] = buys;
+    if (!buy) continue;
+    if (buy.side !== 'buy') badQuiet.push(`${id}: its quiet_buy is a ${buy.side}`);
+    for (const s of sells) {
+      if (s.side !== 'sell') badQuiet.push(`${id}: its quiet_sell is a ${s.side}`);
+      if (s.seq < buy.seq) badQuiet.push(`${id}: sold (#${s.seq}) before it bought (#${buy.seq})`);
+    }
+    const run = settingsAt(buy.seq);
+    const wei = parseEther(buy.hypeIn);
+    if (!buy.fillUnreadable && (wei < toWei(run.quietBuyMinHype) || wei > toWei(run.quietBuyMaxHype))) {
+      badQuiet.push(`${id}: bought ${buy.hypeIn} HYPE; SIM_QUIET_BUY_MIN_HYPE-SIM_QUIET_BUY_MAX_HYPE is ${run.quietBuyMinHype}-${run.quietBuyMaxHype}`);
+    }
+    const hold = buy.trigger ? buy.trigger.holdSec : null;
+    if (!(Number.isInteger(hold) && hold >= run.quietHoldMinSec && hold <= run.quietHoldMaxSec)) {
+      badQuiet.push(`${id}: a hold of ${hold} s; SIM_QUIET_HOLD_MIN_SEC-SIM_QUIET_HOLD_MAX_SEC is ${run.quietHoldMinSec}-${run.quietHoldMaxSec}`);
+    }
+  }
+  const lastBuyIn = new Map();
+  for (const buy of quietSwaps.filter((w) => w.step === 'quiet_buy')) {
+    const activationId = buy.trigger ? buy.trigger.activationId : null;
+    const prev = lastBuyIn.get(activationId);
+    if (prev && buy.time !== null && prev.time !== null) {
+      const every = settingsAt(buy.seq).quietEveryMin;
+      if (buy.time < prev.time + every * 60) badQuiet.push(`${buy.id}: bought ${buy.time - prev.time} s after ${prev.id} in ${activationId}; SIM_QUIET_EVERY_MIN is ${every}`);
+    }
+    lastBuyIn.set(activationId, buy);
+  }
+  check('every quiet round trip is one buy, then no more than one sell; its buy is SIM_QUIET_BUY_MIN_HYPE to SIM_QUIET_BUY_MAX_HYPE, its hold SIM_QUIET_HOLD_MIN_SEC to SIM_QUIET_HOLD_MAX_SEC, and it bought SIM_QUIET_EVERY_MIN or more after the round trip before it in its activation, under the run\'s settings',
+    badQuiet.length === 0, badQuiet.length ? badQuiet : `${summary.roundTrips.length} round trips`);
 
   const expect = summary.expect || null;
   if (expect && expect.labels) {

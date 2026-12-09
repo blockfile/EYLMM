@@ -31,8 +31,9 @@ const stop = (n, a, by, holding = null) => ev(n, {
 });
 
 // A small run: a launch and a pump; the bot activates on a quiet pool (A1), runs one round trip, and the
-// first dump stops it; two episodes ('followed' and 'max_buys'); between them the bot activates on low
-// volume (A2), and the recovery stops it while its round trip holds, which still sells.
+// first dump stops it; two episodes ('followed', and 'max_buys' at the run's SIM_LADDER_MAX_BUYS 2);
+// between them the bot activates on low volume (A2), and the recovery stops it while its round trip
+// holds, which still sells.
 function fixtureRecords() {
   const dump = organic(150, 'sell', TRADER, 'dump', { hype: '6', tokens: '90000' });
   const recovery = organic(600, 'buy', TRADER, 'recovery', { hype: '4', pool: '3.88' });
@@ -61,14 +62,16 @@ function fixtureRecords() {
     ev(701, { event: 'episode_open', id: 'E2' }),
     bot(702, 'buy', 'dump_support_ladder', 'E2', 'ladder_buy_1', { hype: '0.1', pool: '0.097' }, { buyN: 1, followWaitMin: 5 }),
     organic(800, 'buy', TRADER, 'noise', { hype: '0.005', pool: '0.00485' }),
-    ev(1003, { event: 'episode_end', id: 'E2', reason: 'max_buys', buys: 1, spentWei: parseEther('0.1'), followerTx: null, openedAt: 1701 }),
+    bot(1002, 'buy', 'dump_support_ladder', 'E2', 'ladder_buy_2', { hype: '0.1', pool: '0.097' }, { buyN: 2, followWaitMin: 5 }),
+    ev(1003, { event: 'episode_end', id: 'E2', reason: 'max_buys', buys: 2, spentWei: parseEther('0.2'), followerTx: null, openedAt: 1701 }),
   ];
   return list.map((r, i) => ({ seq: i + 1, ...r }));
 }
-// The run's settings (readSettings' keys): the switch's are QS's, which every activation records.
+// The run's settings (readSettings' keys): the switch's are QS's, which every activation records; E2's
+// two buys are SIM_LADDER_MAX_BUYS.
 const RUN = {
   scenario: 'fixture', complete: true, bots: [BOT], startAt: 1000, fromBlock: 1, toBlock: 1100,
-  settings: { quietMin: 0.1, lowVolumeWindowMin: 1, lowVolumeHype: 0.5, lowVolumeGapMin: 0.05, outsideMinHype: MIN, followWaitMin: 5, dumpTriggerPct: 35 },
+  settings: { quietMin: 0.1, lowVolumeWindowMin: 1, lowVolumeHype: 0.5, lowVolumeGapMin: 0.05, outsideMinHype: MIN, followWaitMin: 5, dumpTriggerPct: 35, ladderMaxBuys: 2 },
 };
 
 // ---- Task 8: records, CSV, summary, writer ----
@@ -114,14 +117,14 @@ test('the summary: counts by label and step, each episode with its buys and end,
   const s = K.summarize({ records: fixtureRecords(), run: RUN });
   assert.deepEqual([s.scenario, s.startAt], ['fixture', 1000]);
   assert.deepEqual(s.counts, {
-    records: 23, swaps: 14, approvals: 1, events: 8, failed: 0,
-    byLabel: { organic: 7, quiet_round_trip: 4, dump_support_ladder: 3 },
-    byStep: { launch: 1, pump: 1, quiet_buy: 2, quiet_sell: 2, dump: 2, ladder_buy_1: 2, ladder_buy_2: 1, follower: 1, recovery: 1, noise: 1 },
+    records: 24, swaps: 15, approvals: 1, events: 8, failed: 0,
+    byLabel: { organic: 7, quiet_round_trip: 4, dump_support_ladder: 4 },
+    byStep: { launch: 1, pump: 1, quiet_buy: 2, quiet_sell: 2, dump: 2, ladder_buy_1: 2, ladder_buy_2: 2, follower: 1, recovery: 1, noise: 1 },
     endReasons: { followed: 1, max_buys: 1 },
     activateReasons: { quiet: 1, low_volume: 1 },
     stopSides: { sell: 1, buy: 1 },
   });
-  assert.deepEqual(s.episodes.map((e) => [e.id, e.buys, e.spentHype, e.endReason, e.followerTx]), [['E1', 2, '0.2', 'followed', txOf(500)], ['E2', 1, '0.1', 'max_buys', null]]);
+  assert.deepEqual(s.episodes.map((e) => [e.id, e.buys, e.spentHype, e.endReason, e.followerTx]), [['E1', 2, '0.2', 'followed', txOf(500)], ['E2', 2, '0.2', 'max_buys', null]]);
   assert.deepEqual(s.episodes[0].buyTxs, [txOf(152), txOf(452)]);
   assert.deepEqual(s.roundTrips, [
     { id: 'RT1', activationId: 'A1', buyTx: txOf(10), sellTx: txOf(100), hypeIn: '0.137', hypeOut: '0.128', tokens: '555.5', holdSec: 90, heldSec: 90, deferredBy: null, afterStop: false },
@@ -178,10 +181,10 @@ test('the writer: each record on its own JSONL line at once, numbered; then the 
 const chainOf = (records) => records.filter((r) => r.kind === 'swap').map((w) => ({ block: w.block, tx: w.tx, trader: w.address, side: w.side, quoteRaw: parseEther(w.poolQuoteHype), time: w.time }));
 const failed = (records, chain = chainOf(records), run = RUN) => K.checkKey({ records, summary: K.summarize({ records, run }), chainSwaps: chain }).filter((c) => !c.ok).map((c) => c.name);
 
-test('checkKey passes a key that matches its chain: 12 integrity checks, and no coverage check when the scenario expects nothing', () => {
+test('checkKey passes a key that matches its chain: 15 integrity checks, and no coverage check when the scenario expects nothing', () => {
   const records = fixtureRecords();
   const results = K.checkKey({ records, summary: K.summarize({ records, run: RUN }), chainSwaps: chainOf(records) });
-  assert.equal(results.length, 12);
+  assert.equal(results.length, 15);
   assert.deepEqual(results.filter((c) => !c.ok), []);
 });
 
@@ -220,11 +223,12 @@ test('checkKey catches an episode left open or opened above its level, the ladde
   const STOP = 'no ladder buy at or past the deepest-drop stop (SIM_LADDER_STOP_BELOW_PCT, when it is on)';
   assert.deepEqual(failed(fixtureRecords().filter((r) => !(r.event === 'episode_end' && r.id === 'E2'))), [OPEN]);
   assert.deepEqual(failed(fixtureRecords().map((r) => (r.event === 'episode_open' && r.id === 'E1' ? { ...r, price: 2 } : r))), [OPEN]);
-  const early = fixtureRecords().map((r) => (r.step === 'ladder_buy_2' ? { ...r, time: 1300 } : r));
+  const e1Buy2 = (r) => r.id === 'E1' && r.step === 'ladder_buy_2';
+  const early = fixtureRecords().map((r) => (e1Buy2(r) ? { ...r, time: 1300 } : r));
   assert.deepEqual(failed(early, chainOf(early)), [LADDER]);
   const crowd = fixtureRecords().map((r) => (r.step === 'noise' ? { ...r, outsideBuy: true } : r));
   assert.deepEqual(failed(crowd), [LADDER]);
-  const atStop = (drawdownPct) => fixtureRecords().map((r) => (r.step === 'ladder_buy_2' ? { ...r, trigger: { ...r.trigger, drawdownPct, stopBelowPct: 50 } } : r));
+  const atStop = (drawdownPct) => fixtureRecords().map((r) => (e1Buy2(r) ? { ...r, trigger: { ...r.trigger, drawdownPct, stopBelowPct: 50 } } : r));
   assert.deepEqual(failed(atStop(50)), [STOP]);
   assert.deepEqual(failed(atStop(49.9)), []);
   assert.deepEqual(failed(fixtureRecords(), chainOf(fixtureRecords()), { ...RUN, complete: false, error: 'boom' }), ['the run completed']);
@@ -239,7 +243,7 @@ test('the coverage checks run only for what the scenario expects: an organic-onl
   assert.deepEqual(failed(organicOnly), []);
   const run = { ...RUN, expect: { labels: ['organic', 'quiet_round_trip', 'dump_support_ladder'], endReasons: ['followed', 'max_buys'], episodes: 2 } };
   const records = fixtureRecords();
-  assert.equal(K.checkKey({ records, summary: K.summarize({ records, run }), chainSwaps: chainOf(records) }).length, 15);
+  assert.equal(K.checkKey({ records, summary: K.summarize({ records, run }), chainSwaps: chainOf(records) }).length, 18);
   assert.deepEqual(failed(records, undefined, run), []);
   const swapEnd = (reason) => fixtureRecords().map((r) => (r.event === 'episode_end' && r.id === 'E2' ? { ...r, reason } : r));
   assert.deepEqual(failed(swapEnd('recovered'), undefined, run), [ENDS_X]);
@@ -312,13 +316,112 @@ test('the switch\'s coverage checks run only for what the scenario expects: both
   const HOLD_X = 'a stop landed while a quiet round trip held its tokens, and that round trip sold after it';
   const run = { ...RUN, expect: { activateReasons: ['quiet', 'low_volume'], stopSides: ['sell', 'buy'], stopWhileHolding: true } };
   const records = fixtureRecords();
-  assert.equal(K.checkKey({ records, summary: K.summarize({ records, run }), chainSwaps: chainOf(records) }).length, 15);
+  assert.equal(K.checkKey({ records, summary: K.summarize({ records, run }), chainSwaps: chainOf(records) }).length, 18);
   assert.deepEqual(failed(records, undefined, run), []);
   // stopWhileHolding: false checks nothing.
   const noHold = { ...RUN, expect: { stopWhileHolding: false } };
-  assert.equal(K.checkKey({ records, summary: K.summarize({ records, run: noHold }), chainSwaps: chainOf(records) }).length, 12);
+  assert.equal(K.checkKey({ records, summary: K.summarize({ records, run: noHold }), chainSwaps: chainOf(records) }).length, 15);
   // Without A2: no low-volume activation, no stop by a buy, no stop during a hold.
   assert.deepEqual(failed(records.filter((r) => r.id !== 'A2' && r.id !== 'RT2'), undefined, run), [REASONS_X, SIDES_X, HOLD_X]);
   // RT2 never sold: the stop came during its hold, but no sell after it.
   assert.deepEqual(failed(records.filter((r) => !(r.id === 'RT2' && r.step === 'quiet_sell')), undefined, run), [TRIP, HOLD_X]);
+});
+
+// ---- The owner's rules on each swap: its label against the wallet that sent it, the ladder's sizes and
+// caps, the round trips' settings, each under the settings in force at it ----
+
+const LABEL_FITS = 'every swap, approval and failed transaction is labelled for the wallet that sent it: organic from a wallet that is not a bot, its step its scenario role; quiet_round_trip and dump_support_ladder from a bot wallet, role bot';
+const LADDER_CAPS = 'every ladder swap is a buy, ladder_buy_1, 2, ... in order, of SIM_LADDER_FIRST_HYPE then SIM_LADDER_STEP_HYPE, within SIM_LADDER_MAX_BUYS and SIM_LADDER_MAX_HYPE, and an episode that ended max_buys or budget had reached that cap, under the run\'s settings';
+const QUIET_BOUNDS = 'every quiet round trip is one buy, then no more than one sell; its buy is SIM_QUIET_BUY_MIN_HYPE to SIM_QUIET_BUY_MAX_HYPE, its hold SIM_QUIET_HOLD_MIN_SEC to SIM_QUIET_HOLD_MAX_SEC, and it bought SIM_QUIET_EVERY_MIN or more after the round trip before it in its activation, under the run\'s settings';
+const changed = (match, f) => fixtureRecords().map((r) => (match(r) ? f(r) : r));
+const swapIs = (id, step) => (r) => r.kind === 'swap' && r.id === id && r.step === step;
+const withRun = (settings) => ({ ...RUN, settings: { ...RUN.settings, ...settings } });
+// The fixture's records without seq, to splice; renumber() numbers them again.
+const unnumbered = () => fixtureRecords().map(({ seq, ...r }) => r);
+const renumber = (list) => list.map((r, i) => ({ seq: i + 1, ...r }));
+
+test('checkKey catches a label that does not fit the wallet that sent it: a pattern from another wallet or role, organic from the bot wallet or off its role, an unknown label', () => {
+  const noise = (r) => r.step === 'noise';
+  for (const [what, key] of [
+    // A ladder buy from a trader's wallet, and a round trip's buy with another role.
+    ['a ladder buy from trader1', changed(swapIs('E2', 'ladder_buy_1'), (r) => ({ ...r, address: TRADER.toLowerCase(), wallet: 'trader1' }))],
+    ['a quiet buy with role noise', changed(swapIs('RT1', 'quiet_buy'), (r) => ({ ...r, role: 'noise' }))],
+    // The bot wallet's ladder buy keyed organic noise (E1's last: the ladder's order still holds), the
+    // noise sent from the bot wallet, and an organic approval from it.
+    ['a ladder buy keyed organic noise', changed(swapIs('E1', 'ladder_buy_2'), (r) => ({ ...r, label: 'organic', id: null, step: 'noise', role: 'noise' }))],
+    ['organic noise from the bot', changed(noise, (r) => ({ ...r, address: BOT }))],
+    ['an organic approval from the bot', changed((r) => r.kind === 'approve', (r) => ({ ...r, address: BOT }))],
+    // Organic off its role: a dump keyed as a pump, a role no scenario has, the bot's role.
+    ['a dump keyed as a pump', changed((r) => r.kind === 'swap' && r.block === 150, (r) => ({ ...r, step: 'pump' }))],
+    ['an unknown role', changed(noise, (r) => ({ ...r, step: 'whale', role: 'whale' }))],
+    ['organic with role bot', changed(noise, (r) => ({ ...r, step: 'bot', role: 'bot' }))],
+    ['an unknown label', changed(noise, (r) => ({ ...r, label: 'noise_trader' }))],
+  ]) assert.deepEqual(failed(key, chainOf(key)), [LABEL_FITS], what);
+});
+
+test('checkKey catches the ladder broken: a sell, a step out of order or off its size, a buy past SIM_LADDER_MAX_BUYS or SIM_LADDER_MAX_HYPE, a cap end the episode had not reached, a swap of no episode', () => {
+  // A ladder buy turned into a sell, on the key and on the chain: no sells in the ladder.
+  const sold = changed(swapIs('E1', 'ladder_buy_2'), (r) => ({ ...r, side: 'sell', hypeIn: '0.0', hypeOut: '0.1', tokensIn: r.tokensOut, tokensOut: '0.0' }));
+  assert.deepEqual(failed(sold, chainOf(sold)), [LADDER_CAPS]);
+  // Steps out of order; a first buy off SIM_LADDER_FIRST_HYPE; the settings' first and step sizes.
+  assert.deepEqual(failed(changed(swapIs('E1', 'ladder_buy_2'), (r) => ({ ...r, step: 'ladder_buy_3' }))), [LADDER_CAPS]);
+  assert.deepEqual(failed(changed(swapIs('E1', 'ladder_buy_1'), (r) => ({ ...r, hypeIn: '0.11' }))), [LADDER_CAPS]);
+  assert.deepEqual(failed(fixtureRecords(), undefined, withRun({ ladderFirstHype: 0.2 })), [LADDER_CAPS]);
+  assert.deepEqual(failed(fixtureRecords(), undefined, withRun({ ladderStepHype: 0.05 })), [LADDER_CAPS]);
+  // The caps: E1 and E2 each made two buys of 0.1 HYPE.
+  assert.deepEqual(failed(fixtureRecords(), undefined, withRun({ ladderMaxBuys: 1 })), [LADDER_CAPS]);
+  assert.deepEqual(failed(fixtureRecords(), undefined, withRun({ ladderMaxHype: 0.15 })), [LADDER_CAPS]);
+  // A cap end the episode had not reached: E2's max_buys under SIM_LADDER_MAX_BUYS 3; a budget end at
+  // the buys cap (max_buys comes first) or with 1.8 HYPE left. With 0.25 HYPE, a third 0.1 HYPE buy
+  // would pass it: budget.
+  assert.deepEqual(failed(fixtureRecords(), undefined, withRun({ ladderMaxBuys: 3 })), [LADDER_CAPS]);
+  const budget = changed((r) => r.event === 'episode_end' && r.id === 'E2', (r) => ({ ...r, reason: 'budget' }));
+  assert.deepEqual(failed(budget), [LADDER_CAPS]);
+  assert.deepEqual(failed(budget, undefined, withRun({ ladderMaxBuys: 3 })), [LADDER_CAPS]);
+  assert.deepEqual(failed(budget, undefined, withRun({ ladderMaxBuys: 3, ladderMaxHype: 0.25 })), []);
+  // The settings in force at the episode: a set before E2 (SIM_LADDER_MAX_BUYS 2) after a start at 3.
+  const list = unnumbered();
+  list.splice(list.findIndex((r) => r.event === 'episode_open' && r.id === 'E2'), 0, K.settingsRecord({ time: 1700, block: 700, changes: { SIM_LADDER_MAX_BUYS: '2' } }));
+  assert.deepEqual(failed(renumber(list), undefined, withRun({ ladderMaxBuys: 3 })), []);
+  // A ladder swap that names no episode.
+  assert.deepEqual(failed(changed(swapIs('E1', 'ladder_buy_2'), (r) => ({ ...r, id: 'E9' }))), [LADDER_CAPS]);
+});
+
+test('checkKey catches a round trip off its settings: a second buy or sell, the sell first, a side swapped, a size or hold out of bounds, a buy sooner than SIM_QUIET_EVERY_MIN after the one before it', () => {
+  const rt1 = { hype: '0.137', tokens: '555.5', pool: '0.132' };
+  const after = (list, match) => list.findIndex(match) + 1;
+  // A second sell under RT1 after it sold (the chain has it too), and a second buy a second after its first.
+  const twoSells = unnumbered();
+  twoSells.splice(after(twoSells, swapIs('RT1', 'quiet_sell')), 0, bot(101, 'sell', 'quiet_round_trip', 'RT1', 'quiet_sell', rt1, { activationId: 'A1', afterStop: false, holdSec: 90, heldSec: 91, deferredBy: null }));
+  assert.deepEqual(failed(renumber(twoSells), chainOf(renumber(twoSells))), [QUIET_BOUNDS]);
+  const twoBuys = unnumbered();
+  twoBuys.splice(after(twoBuys, swapIs('RT1', 'quiet_buy')), 0, bot(11, 'buy', 'quiet_round_trip', 'RT1', 'quiet_buy', rt1, { activationId: 'A1', holdSec: 90, deferredBy: null }));
+  assert.deepEqual(failed(renumber(twoBuys), chainOf(renumber(twoBuys))), [QUIET_BOUNDS]);
+  // RT1's sell keyed before its buy; RT1's sell keyed as a buy (the chain agrees).
+  const sellFirst = unnumbered();
+  const [sell1] = sellFirst.splice(sellFirst.findIndex(swapIs('RT1', 'quiet_sell')), 1);
+  sellFirst.splice(sellFirst.findIndex(swapIs('RT1', 'quiet_buy')), 0, sell1);
+  assert.deepEqual(failed(renumber(sellFirst)), [QUIET_BOUNDS]);
+  const asBuy = changed(swapIs('RT1', 'quiet_sell'), (r) => ({ ...r, side: 'buy' }));
+  assert.deepEqual(failed(asBuy, chainOf(asBuy)), [QUIET_BOUNDS]);
+  // The bounds, both ends counted: RT1 bought 0.137 HYPE and held 90 s, RT2 0.1 HYPE and 120 s.
+  for (const s of [{ quietBuyMaxHype: 0.136 }, { quietBuyMinHype: 0.101 }, { quietHoldMaxSec: 119 }, { quietHoldMinSec: 91 }]) {
+    assert.deepEqual(failed(fixtureRecords(), undefined, withRun(s)), [QUIET_BOUNDS], JSON.stringify(s));
+  }
+  assert.deepEqual(failed(fixtureRecords(), undefined, withRun({ quietBuyMinHype: 0.1, quietBuyMaxHype: 0.137, quietHoldMinSec: 90, quietHoldMaxSec: 120 })), []);
+  // SIM_QUIET_EVERY_MIN: RT3, a second round trip in A1, bought 101 s after RT1 and sold 20 s later,
+  // before the dump (the run's shortest hold 1 s). Too soon at 5 minutes; on time at 1, from the start or
+  // from a set before RT3's buy.
+  const withRt3 = (set = null) => {
+    const l = unnumbered();
+    const rt3 = [
+      bot(111, 'buy', 'quiet_round_trip', 'RT3', 'quiet_buy', { hype: '0.1', tokens: '300', pool: '0.097' }, { activationId: 'A1', holdSec: 20, deferredBy: null }),
+      bot(131, 'sell', 'quiet_round_trip', 'RT3', 'quiet_sell', { hype: '0.09', tokens: '300', pool: '0.093' }, { activationId: 'A1', afterStop: false, holdSec: 20, heldSec: 20, deferredBy: null }),
+    ];
+    l.splice(after(l, swapIs('RT1', 'quiet_sell')), 0, ...(set ? [K.settingsRecord({ time: 1105, block: 105, changes: set })] : []), ...rt3);
+    return renumber(l);
+  };
+  assert.deepEqual(failed(withRt3(), undefined, withRun({ quietHoldMinSec: 1 })), [QUIET_BOUNDS]);
+  assert.deepEqual(failed(withRt3(), undefined, withRun({ quietHoldMinSec: 1, quietEveryMin: 1 })), []);
+  assert.deepEqual(failed(withRt3({ SIM_QUIET_EVERY_MIN: '1' }), undefined, withRun({ quietHoldMinSec: 1 })), []);
 });
