@@ -55,6 +55,12 @@ function parseArgs(argv) {
 }
 
 const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// A Swap log's amount0 and amount1 (int128, ABI-encoded as the first two 32-byte words of its data).
+const amountsOf = (log) => [0, 1].map((k) => BigInt.asIntN(256, BigInt(`0x${log.data.slice(2 + 64 * k, 66 + 64 * k)}`)));
+const abs = (x) => (x < 0n ? -x : x);
+const noFlow = () => ({ net0: 0n, gross0: 0n, net1: 0n, gross1: 0n });
+const addFlow = (f, g) => ({ net0: f.net0 + g.net0, gross0: f.gross0 + g.gross0, net1: f.net1 + g.net1, gross1: f.gross1 + g.gross1 });
+
 const isNewer = (a, b) => num(a.blockNumber) > num(b.blockNumber) || (num(a.blockNumber) === num(b.blockNumber) && num(a.logIndex) > num(b.logIndex));
 
 // Swaps per pool over [fromBlock, toBlock], counted from sinceSec on (the log's time, else the coarse
@@ -64,7 +70,8 @@ const isNewer = (a, b) => num(a.blockNumber) > num(b.blockNumber) || (num(a.bloc
 // when it completes; one that throws Montra's busy answer or a wait-type refusal anyway (a short
 // outage) is scanned again whole (up to SEGMENT_RETRIES more times, SEGMENT_WAIT_MS apart), never counting a swap twice. Any other error throws
 // at once. log(line) reports each finished segment. → Map(poolId → { poolId, swaps, last: the pool's
-// newest Swap log }).
+// newest Swap log, flow: each currency's net and gross flow over the counted swaps, raw: { net0, gross0,
+// net1, gross1 } }).
 async function countSwapsByPool(chain, { poolManager, fromBlock, toBlock, sinceSec, timeline, log = () => {}, sleep = sleepMs }) {
   const pools = new Map();
   const total = Math.ceil((toBlock - fromBlock + 1) / SEGMENT_BLOCKS);
@@ -83,9 +90,11 @@ async function countSwapsByPool(chain, { poolManager, fromBlock, toBlock, sinceS
               const time = l.blockTimestamp ? num(l.blockTimestamp) : timeline.timeAt(num(l.blockNumber));
               if (time < sinceSec) continue;
               const poolId = lower(l.topics[1]);
-              const p = part.get(poolId) || { poolId, swaps: 0, last: null };
+              const p = part.get(poolId) || { poolId, swaps: 0, last: null, flow: noFlow() };
+              const [a0, a1] = amountsOf(l);
               p.swaps += 1;
               if (!p.last || isNewer(l, p.last)) p.last = l;
+              p.flow = addFlow(p.flow, { net0: a0, gross0: abs(a0), net1: a1, gross1: abs(a1) });
               part.set(poolId, p);
             }
           },
@@ -99,8 +108,9 @@ async function countSwapsByPool(chain, { poolManager, fromBlock, toBlock, sinceS
       }
     }
     for (const [poolId, q] of local) {
-      const p = pools.get(poolId) || { poolId, swaps: 0, last: null };
+      const p = pools.get(poolId) || { poolId, swaps: 0, last: null, flow: noFlow() };
       p.swaps += q.swaps;
+      p.flow = addFlow(p.flow, q.flow);
       if (q.last && (!p.last || isNewer(q.last, p.last))) p.last = q.last;
       pools.set(poolId, p);
       counted += q.swaps;
@@ -123,11 +133,19 @@ async function lastSwapLog(chain, { poolManager, poolId, toBlock }) {
   return last;
 }
 
-// A pick: the target (launches.js targetOf) with its swaps in the last 48 h, its mid now (from its newest
-// swap) and its market cap in HYPE (the mid times the total supply).
-function entryOf(target, { swaps, last }) {
+// The token side's net flow over the counted swaps as a % of its gross flow (0: every token bought was
+// sold back, as in a volume bot's round trips; 100: one way only), to 4 decimals; null with no flow.
+function netPctOf(flow, quoteIsCurrency0) {
+  const [net, gross] = quoteIsCurrency0 ? [flow.net1, flow.gross1] : [flow.net0, flow.gross0];
+  return gross === 0n ? null : Number((abs(net) * 1_000_000n) / gross) / 10_000;
+}
+
+// A pick: the target (launches.js targetOf) with its swaps in the last 48 h, the net of its token flow
+// over them (netPctOf; null when not counted), its mid now (from its newest swap) and its market cap in
+// HYPE (the mid times the total supply).
+function entryOf(target, { swaps, last, flow = null }) {
   const s = decodeSwapLog(last, { quoteIsCurrency0: target.quoteIsCurrency0, quoteDecimals: 18, tokenDecimals: target.tokenDecimals });
-  return { ...target, swaps48h: swaps, price: s.price, priceBlock: s.block, capHype: s.price * toNum(target.totalSupply, target.tokenDecimals) };
+  return { ...target, swaps48h: swaps, netPct: flow ? netPctOf(flow, target.quoteIsCurrency0) : null, price: s.price, priceBlock: s.block, capHype: s.price * toNum(target.totalSupply, target.tokenDecimals) };
 }
 
 // The pick among candidates (entryOf's shape): those with at least minSwaps swaps and a cap above 0, by
@@ -154,13 +172,22 @@ async function pick({ chain, settings, overrides = { low: null, high: null }, lo
   log(`pick: ${pools.size} pools swapped, ${busy.length} of them at least ${settings.minSwaps} times, ${registered.size} of those registered by Montra's hook; finding their launches`);
   const launches = await findLaunchesByPool(chain, { factory: addresses.factory, poolIds: [...registered], toBlock: head.number, log: (m) => log(`pick: ${m}`) });
   const quoted = busy.filter((p) => launches.has(p.poolId) && isHypeQuoted(launches.get(p.poolId)));
+  // A pool whose trades net to under BT_MIN_NET_PCT of its token volume traded back and forth, as a volume
+  // bot's round trips do (the first low-cap pick, 2026-12-11: 102 swaps netting exactly 0 tokens): its
+  // swap count says nothing of demand, so it is not picked. 0 turns the filter off.
+  const organic = quoted.filter((p) => {
+    const pct = netPctOf(p.flow, launches.get(p.poolId).quoteIsCurrency0);
+    return pct === null || pct >= settings.minNetPct;
+  });
+  const roundTrips = quoted.length - organic.length;
+  if (roundTrips) log(`pick: ${roundTrips} of ${quoted.length} HYPE-quoted busy pools traded back and forth (their trades net to under ${settings.minNetPct}% of their token volume, as a volume bot's do) and are left out`);
   // A replay needs the warm-up and the window of history: a token launched less than that ago (by its own
   // time, else the coarse lookup's) would only be refused by run.js.
   const needSec = (settings.ladder.dumpWindowH + settings.windowH) * 3600;
   const launchedAt = (l) => (l.time === null || l.time === undefined ? timeline.timeAt(l.block) : l.time);
-  const hype = quoted.filter((p) => launchedAt(launches.get(p.poolId)) <= head.time - needSec);
-  const tooYoung = quoted.length - hype.length;
-  if (tooYoung) log(`pick: ${tooYoung} of ${quoted.length} busy pools were launched less than ${settings.ladder.dumpWindowH + settings.windowH} h ago and are left out (a replay needs ${settings.ladder.dumpWindowH} h of warm-up and a ${settings.windowH} h window)`);
+  const hype = organic.filter((p) => launchedAt(launches.get(p.poolId)) <= head.time - needSec);
+  const tooYoung = organic.length - hype.length;
+  if (tooYoung) log(`pick: ${tooYoung} of ${organic.length} busy pools were launched less than ${settings.ladder.dumpWindowH + settings.windowH} h ago and are left out (a replay needs ${settings.ladder.dumpWindowH} h of warm-up and a ${settings.windowH} h window)`);
   const described = hype.length ? await describeTokens(chain, { tokens: hype.map((p) => launches.get(p.poolId).token) }) : [];
   const skipped = described.filter((d) => d.skipped).map((d) => ({ token: d.token, why: d.skipped }));
   for (const k of skipped) log(`pick: skipped ${k.token}: ${k.why}`);
@@ -173,11 +200,11 @@ async function pick({ chain, settings, overrides = { low: null, high: null }, lo
     const counted = pools.get(target.poolId);
     const last = counted ? counted.last : await lastSwapLog(chain, { poolManager: addresses.poolManager, poolId: target.poolId, toBlock: head.number });
     if (!last) throw new Error(`${target.token}: its pool has never swapped`);
-    picks[side] = { ...entryOf(target, { swaps: counted ? counted.swaps : 0, last }), override: true };
+    picks[side] = { ...entryOf(target, { swaps: counted ? counted.swaps : 0, last, flow: counted ? counted.flow : null }), override: true };
   }
   return {
     pickedAt: head.time, head, host: chain.host, settings: settingsTable(settings),
-    pools: pools.size, busy: busy.length, registered: registered.size, tooYoung, skipped, candidates: candidates.length, low: picks.low, high: picks.high, calls: chain.calls,
+    pools: pools.size, busy: busy.length, registered: registered.size, roundTrips, tooYoung, skipped, candidates: candidates.length, low: picks.low, high: picks.high, calls: chain.calls,
   };
 }
 

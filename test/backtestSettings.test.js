@@ -6,11 +6,12 @@ const assert = require('node:assert/strict');
 const L = require('../scripts/fork-sim/supportLogic');
 const S = require('../scripts/backtest/settings');
 
-// The spec's table, verbatim (0 is "0 (off)" there).
+// The spec's table, verbatim (0 is "0 (off)" there), and BT_MIN_NET_PCT, the volume-bot filter the owner
+// asked for after the first real run (2026-12-11).
 const TABLE = {
   BT_DUMP_TRIGGER_PCT: 35, BT_DUMP_WINDOW_H: 24, BT_LADDER_FIRST_HYPE: 0.1, BT_LADDER_STEP_HYPE: 0.1, BT_FOLLOW_WAIT_MIN: 5,
   BT_LADDER_MAX_BUYS: 10, BT_LADDER_MAX_HYPE: 2, BT_LADDER_STOP_BELOW_PCT: 0, BT_OUTSIDE_MIN_HYPE: 0.015,
-  BT_WINDOW_H: 48, BT_LOOKBACK_DAYS: 30, BT_MIN_SWAPS: 100,
+  BT_WINDOW_H: 48, BT_LOOKBACK_DAYS: 30, BT_MIN_SWAPS: 100, BT_MIN_NET_PCT: 1,
 };
 
 test('settings: the defaults are the owner\'s table, in its order, frozen two levels deep', () => {
@@ -24,13 +25,14 @@ test('settings: the defaults are the owner\'s table, in its order, frozen two le
   assert.equal(s.windowH, 48);
   assert.equal(s.lookbackDays, 30);
   assert.equal(s.minSwaps, 100);
+  assert.equal(s.minNetPct, 1);
 });
 
 test('settings: each ladder setting sets its SIM_* twin, through readSettings; SIM_* in the environment is ignored', () => {
   const s = S.readBacktestSettings({
     BT_DUMP_TRIGGER_PCT: '40', BT_DUMP_WINDOW_H: '12', BT_LADDER_FIRST_HYPE: '0.2', BT_LADDER_STEP_HYPE: '0.3', BT_FOLLOW_WAIT_MIN: '7',
     BT_LADDER_MAX_BUYS: '4', BT_LADDER_MAX_HYPE: '1.5', BT_LADDER_STOP_BELOW_PCT: '80', BT_OUTSIDE_MIN_HYPE: '0.05',
-    BT_WINDOW_H: '36', BT_LOOKBACK_DAYS: '14', BT_MIN_SWAPS: '50',
+    BT_WINDOW_H: '36', BT_LOOKBACK_DAYS: '14', BT_MIN_SWAPS: '50', BT_MIN_NET_PCT: '2.5',
     SIM_DUMP_TRIGGER_PCT: '50', PATH: '/usr/bin',
   });
   assert.deepEqual(
@@ -40,6 +42,8 @@ test('settings: each ladder setting sets its SIM_* twin, through readSettings; S
   assert.equal(s.windowH, 36);
   assert.equal(s.lookbackDays, 14);
   assert.equal(s.minSwaps, 50);
+  assert.equal(s.minNetPct, 2.5);
+  assert.equal(S.readBacktestSettings({ BT_MIN_NET_PCT: '0' }).minNetPct, 0, '0 turns the filter off');
   // Numbers are taken as they are; blank means the default.
   assert.equal(S.readBacktestSettings({ BT_WINDOW_H: 24.5, BT_DUMP_TRIGGER_PCT: ' ' }).windowH, 24.5);
   assert.equal(S.readBacktestSettings({ BT_DUMP_TRIGGER_PCT: '' }).ladder.dumpTriggerPct, 35);
@@ -58,6 +62,8 @@ test('settings: a refusal names the BT_* setting, never its SIM_* twin', () => {
     [{ BT_LOOKBACK_DAYS: '0' }, /^BT_LOOKBACK_DAYS: must be above 0, got 0$/],
     [{ BT_MIN_SWAPS: '0' }, /^BT_MIN_SWAPS: must be at least 1, got 0$/],
     [{ BT_MIN_SWAPS: '2.5' }, /^BT_MIN_SWAPS: must be a whole number, got 2\.5$/],
+    [{ BT_MIN_NET_PCT: '-1' }, /^BT_MIN_NET_PCT: must be 0 \(off\) or more and below 100, got -1$/],
+    [{ BT_MIN_NET_PCT: '100' }, /^BT_MIN_NET_PCT: must be 0 \(off\) or more and below 100, got 100$/],
   ]) {
     assert.throws(() => S.readBacktestSettings(env), (err) => re.test(err.message) && !/SIM_/.test(err.message), JSON.stringify(env));
   }

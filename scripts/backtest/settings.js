@@ -2,8 +2,8 @@
 // The backtest's settings (docs/superpowers/specs/2026-12-10-ladder-backtest-design.md, "Hard lines"):
 // every number is a setting with the owner's default. The ladder's nine map one to one onto the support
 // sim's SIM_* settings and go through its readSettings, so the same rules check them; a refusal names
-// the BT_* setting. The backtest's own three (the window, the lookback, the pick's swap bar) are checked
-// here. Pure: no file, no network, no clock.
+// the BT_* setting. The backtest's own four (the window, the lookback, the pick's swap bar and its
+// volume-bot filter) are checked here. Pure: no file, no network, no clock.
 const L = require('../fork-sim/supportLogic');
 
 // The window starts this many hours before the anchor (decision 3); BT_WINDOW_H must be longer.
@@ -27,6 +27,10 @@ const OWN = Object.freeze([
   ['BT_WINDOW_H', 'windowH', 48, 'num'],
   ['BT_LOOKBACK_DAYS', 'lookbackDays', 30, 'num'],
   ['BT_MIN_SWAPS', 'minSwaps', 100, 'int'],
+  // A busy pool whose 48 h trades net to under this % of their token volume (buys and sells cancelling
+  // out, as a volume bot's round trips do) is not picked; 0 turns the filter off. Added 2026-12-11 at the
+  // owner's request, after the first low-cap pick was such a pool.
+  ['BT_MIN_NET_PCT', 'minNetPct', 1, 'num'],
 ].map((t) => Object.freeze(t)));
 
 const simRow = (sim) => L.SETTINGS.find(([name]) => name === sim);
@@ -52,7 +56,7 @@ function numberOf(name, value, kind) {
 // The settings from BT_* values (strings or numbers; blank = the default). Only BT_* names are read:
 // SIM_* values in the environment are the sim's, never the backtest's. Refuses an unknown BT_* name and
 // any value out of its range, naming the BT_* setting. → frozen { ladder: readSettings' frozen result
-// (the sim's keys: dumpTriggerPct, ladderFirstHype, ...), windowH, lookbackDays, minSwaps }.
+// (the sim's keys: dumpTriggerPct, ladderFirstHype, ...), windowH, lookbackDays, minSwaps, minNetPct }.
 function readBacktestSettings(env = {}) {
   for (const name of Object.keys(env)) if (name.startsWith('BT_') && !NAMES.has(name)) throw new Error(`${name}: not a backtest setting`);
   const simEnv = {};
@@ -72,6 +76,7 @@ function readBacktestSettings(env = {}) {
   need(own.windowH > LEAD_H, 'BT_WINDOW_H', `must be above ${LEAD_H} (the window starts ${LEAD_H} h before the anchor), got ${own.windowH}`);
   need(own.lookbackDays > 0, 'BT_LOOKBACK_DAYS', `must be above 0, got ${own.lookbackDays}`);
   need(own.minSwaps >= 1, 'BT_MIN_SWAPS', `must be at least 1, got ${own.minSwaps}`);
+  need(own.minNetPct >= 0 && own.minNetPct < 100, 'BT_MIN_NET_PCT', `must be 0 (off) or more and below 100, got ${own.minNetPct}`);
   return Object.freeze({ ladder, ...own });
 }
 

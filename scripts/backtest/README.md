@@ -65,11 +65,18 @@ Every number is a setting with the owner's default, set in the environment
 | `BT_WINDOW_H` | 48 |
 | `BT_LOOKBACK_DAYS` | 30 |
 | `BT_MIN_SWAPS` | 100 |
+| `BT_MIN_NET_PCT` | 1 |
 
 The nine ladder settings map one to one onto the support sim's `SIM_*` settings and pass through its
 `readSettings`, so the same rules check them. A refusal names the `BT_*` setting. `SIM_*` values in the
 environment are never read. An unknown `BT_*` name is refused. `BT_WINDOW_H` must be above 12 (the
 window starts 12 h before the anchor).
+
+`BT_MIN_NET_PCT` is the pick's volume-bot filter, added at the owner's request after the first real
+low-cap pick: a busy pool whose 48 h trades net to under this % of their token volume (its buys and
+sells cancelling out, as a volume bot's round trips do; that pick's 102 swaps netted exactly 0 tokens)
+is not picked, and the pick prints how many were left out. 0 turns it off. Each pick in `pick.json`
+carries its `netPct`.
 
 ## What a run does
 

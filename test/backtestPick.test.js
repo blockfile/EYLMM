@@ -61,6 +61,7 @@ test('swaps per pool: one PoolManager-wide scan, 10,000 blocks a query, counted 
   const chain = fakeChain({ head: 30_000, timeOf: (n) => 1_700_000_000 + n, logs: [s(id(1), 4_000), s(id(1), 6_000), s(id(1), 24_000, 2), s(id(1), 24_000, 1), s(id(2), 15_000), s(id(3), 5_999)] });
   const pools = await P.countSwapsByPool(chain, { poolManager: ADDR.poolManager, fromBlock: 0, toBlock: 25_000, sinceSec: 1_700_005_000, timeline: null });
   assert.deepEqual([...pools.values()].map((p) => [p.poolId, p.swaps, Number(p.last.blockNumber), Number(p.last.logIndex)]).sort(), [[id(1), 3, 24_000, 2], [id(2), 1, 15_000, 0], [id(3), 1, 5_999, 0]]);
+  assert.deepEqual(pools.get(id(1)).flow, { net0: -3n * E18, gross0: 3n * E18, net1: 3n * E18, gross1: 3n * E18 }, 'each currency\'s net and gross flow, counted swaps only');
   const ranges = chain.requests.filter((r) => r.method === 'eth_getLogs').map((r) => [Number(r.params[0].fromBlock), Number(r.params[0].toBlock), r.params[0].topics.length]);
   assert.deepEqual(ranges, [[0, 9_999, 1], [10_000, 19_999, 1], [20_000, 25_000, 1]]);
 });
@@ -133,6 +134,30 @@ test('pick(): busy HYPE-quoted Montra pools only, capped by their newest swap\'s
   // An override: E has too few swaps for the pick, but the owner may still choose it.
   const o = await P.pick({ chain, settings, overrides: { low: token(5), high: null } });
   assert.deepEqual([o.low.token, o.low.swaps48h, o.low.override, o.high.token], [token(5), 2, true, token(2)]);
+});
+
+test('pick(): a pool whose trades net to under BT_MIN_NET_PCT of its token volume (a volume bot\'s round trips) is not picked; 0 turns the filter off', async () => {
+  const head = 400_000;
+  const timeOf = (n) => 1_700_000_000 + n;
+  const logs = [];
+  const T = 1000n * E18; // tokens a swap
+  // A (the lower cap): buys and sells of the same size, netting to 0 tokens. B: buys only.
+  [[1, 1000n << 96n], [2, 100n << 96n]].forEach(([n, sqrt]) => {
+    for (let k = 0; k < 4; k += 1) {
+      const sell = n === 1 && k % 2 === 1;
+      const b = 250_000 + n * 1_000 + k * 10_000;
+      logs.push(swapLog({ poolManager: ADDR.poolManager, poolId: id(n), block: b, time: timeOf(b), tx: tx(b), amount0: sell ? E18 : -E18, amount1: sell ? -T : T, sqrtPriceX96: sqrt, liquidity: 1n }));
+    }
+    logs.push(launchLog({ factory: ADDR.factory, token: token(n), poolId: id(n), quote: ZeroAddress, block: 50_000 + n, time: timeOf(50_000 + n), tx: tx(n) }));
+  });
+  const chain = fakeChain({ head, timeOf, logs, contracts: contracts([[token(1), 'AAA', 10n ** 27n], [token(2), 'BBB', 10n ** 27n]], [id(1), id(2)]) });
+  const lines = [];
+  const r = await P.pick({ chain, settings: readBacktestSettings({ BT_MIN_SWAPS: '4' }), log: (m) => lines.push(m) });
+  assert.deepEqual([r.candidates, r.roundTrips, r.low.symbol, r.high.symbol], [1, 1, 'BBB', 'BBB']);
+  assert.equal(r.low.netPct, 100);
+  assert.ok(lines.some((l) => /^pick: 1 of 2 HYPE-quoted busy pools traded back and forth \(their trades net to under 1% of their token volume, as a volume bot's do\) and are left out$/.test(l)), lines.join('\n'));
+  const off = await P.pick({ chain, settings: readBacktestSettings({ BT_MIN_SWAPS: '4', BT_MIN_NET_PCT: '0' }) });
+  assert.deepEqual([off.candidates, off.roundTrips, off.low.symbol, off.low.netPct], [2, 0, 'AAA', 0]);
 });
 
 test('pick.json: written with bigints as strings, read back as run.js replays a side; a missing side or file is refused', () => {
