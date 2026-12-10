@@ -14,6 +14,7 @@ const { REGISTRY, TOKEN, HOOK: HOOK_ABI } = require('../src/montra/abi');
 const { DEFAULT_REGISTRY } = require('../src/config');
 const { midFromSqrt } = require('../src/market/price');
 const LA = require('../scripts/backtest/launches');
+const S = require('../scripts/backtest/scan');
 const P = require('../scripts/backtest/pick');
 const { readBacktestSettings } = require('../scripts/backtest/settings');
 const { fakeChain, swapLog, launchLog } = require('./helpers/backtestChain');
@@ -286,7 +287,7 @@ test('a launch-lookup range refused with a nodes answer is asked again at once i
 });
 
 test('a range still refused at 12,500 blocks waits 30 s, then 60 s; six refusals there throw the refusal', async () => {
-  assert.deepEqual(LA.GROUP_WAIT_MS, WAITS);
+  assert.deepEqual(S.GROUP_WAIT_MS, WAITS);
   const chain = fakeChain({ head: 350_000, logs: groupLogs(), logFault: () => nodesError() });
   const sleeps = [];
   const lines = [];
@@ -312,6 +313,14 @@ test('the waits start again from 30 s once the lookup has read a range since the
   assert.deepEqual(sleeps, [30_000, 30_000]);
 });
 
+test('one token\'s launch lookup refused with a nodes answer is asked again at once in half-size ranges', async () => {
+  let n = 0; // the first query (blocks 250,001 to 350,000) is refused once
+  const chain = fakeChain({ head: 350_000, logs: groupLogs(), logFault: () => ((n += 1) === 1 ? nodesError() : undefined) });
+  const found = await LA.findLaunchByToken(chain, { factory: ADDR.factory, token: token(1), toBlock: 350_000, sleep: async () => { throw new Error('no wait for a range that can be cut'); } });
+  assert.deepEqual([found.token, found.block], [token(1), 300_000]);
+  assert.deepEqual(rangesAsked(chain), [[250_001, 350_000], [300_001, 350_000], [250_001, 300_000]]);
+});
+
 test('a launch-lookup error that is not a wait answer throws at once', async () => {
   const chain = fakeChain({ head: 350_000, logs: groupLogs(), logFault: () => new RpcError({ code: -32602, message: 'invalid params' }) });
   const sleeps = [];
@@ -320,13 +329,13 @@ test('a launch-lookup error that is not a wait answer throws at once', async () 
 });
 
 test('isWaitAnswer: Montra\'s busy answer and its wait-type refusals, nothing else', () => {
-  assert.equal(LA.isWaitAnswer(busyError()), true);
-  assert.equal(LA.isWaitAnswer(nodesError()), true);
+  assert.equal(S.isWaitAnswer(busyError()), true);
+  assert.equal(S.isWaitAnswer(nodesError()), true);
   // The live shape (real pick runs 2 and 3, 2026-12-10): -32603 with no data, right after the swap scan.
-  assert.equal(LA.isWaitAnswer(new RpcError({ code: -32603, message: 'Elysium\'s nodes cannot be reached right now; try again shortly' })), true);
-  assert.equal(LA.isWaitAnswer(new RpcError({ code: -32603, message: 'internal error' })), false, 'another internal error is not a wait answer');
-  assert.equal(LA.isWaitAnswer(new RpcError({ code: -32602, message: 'invalid params' })), false);
-  assert.equal(LA.isWaitAnswer(new Error('boom')), false);
+  assert.equal(S.isWaitAnswer(new RpcError({ code: -32603, message: 'Elysium\'s nodes cannot be reached right now; try again shortly' })), true);
+  assert.equal(S.isWaitAnswer(new RpcError({ code: -32603, message: 'internal error' })), false, 'another internal error is not a wait answer');
+  assert.equal(S.isWaitAnswer(new RpcError({ code: -32602, message: 'invalid params' })), false);
+  assert.equal(S.isWaitAnswer(new Error('boom')), false);
 });
 
 // The 48 h swap count runs in SEGMENT_BLOCKS segments, each its own scan with its own busy budget; a segment

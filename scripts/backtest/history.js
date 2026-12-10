@@ -8,8 +8,8 @@ const { POOL_MANAGER, HOOK } = require('../../src/montra/abi');
 const { toNum, midFromSqrt } = require('../../src/market/price');
 const { pairFees } = require('../../src/market/ingest');
 const { feePipsOf } = require('../../src/learn/replay/market');
-const { scanLogs, MAX_BLOCKS_INDEXED } = require('../../src/learn/rpc');
 const { blockTimes } = require('./chain');
+const { scanPatiently } = require('./scan');
 
 const SWAP_TOPIC = POOL_MANAGER.getEvent('Swap').topicHash;
 const FEE_TOPIC = HOOK.getEvent('FeeAccrued').topicHash;
@@ -73,14 +73,15 @@ function attachFees(swaps, feeLogs) {
   });
 }
 
-// One event's logs for the pool over [fromBlock, toBlock]. The query names the contract and the pool id
-// (an indexed topic), so 100,000 blocks a query; scanLogs splits a range the node refuses for holding
-// too many logs, and halves one it is too busy for.
-async function readPoolLogs(chain, { address, topic, poolId, fromBlock, toBlock }) {
+// One event's logs for the pool over [fromBlock, toBlock], oldest first. The query names the contract and
+// the pool id (an indexed topic), so 100,000 blocks a query; scanLogs splits a range the node refuses for
+// holding too many logs, and halves one it is too busy for; scanPatiently (scan.js) carries on from a
+// range Montra refuses, in half-size ranges, and waits out an outage. `label` starts its lines to `log`.
+async function readPoolLogs(chain, { address, topic, poolId, fromBlock, toBlock, label = 'log read', log, sleep }) {
   const out = [];
   if (fromBlock > toBlock) return out;
-  await scanLogs(chain, {
-    address, topics: [topic, poolId], fromBlock, toBlock, maxBlocks: MAX_BLOCKS_INDEXED,
+  await scanPatiently(chain, {
+    address, topics: [topic, poolId], fromBlock, toBlock, label, log, sleep,
     onRange: (logs) => { out.push(...logs); },
   });
   return out;
@@ -88,22 +89,22 @@ async function readPoolLogs(chain, { address, topic, poolId, fromBlock, toBlock 
 
 // The pool's swaps over [fromBlock, toBlock], in chain order. A swap whose log carries no time gets the
 // coarse one from `timeline` (timeExact false): good enough to find the window, never to replay it.
-async function readSwaps(chain, { poolManager, poolId, meta, fromBlock, toBlock, timeline }) {
-  const logs = await readPoolLogs(chain, { address: poolManager, topic: SWAP_TOPIC, poolId, fromBlock, toBlock });
+async function readSwaps(chain, { poolManager, poolId, meta, fromBlock, toBlock, timeline, log, sleep }) {
+  const logs = await readPoolLogs(chain, { address: poolManager, topic: SWAP_TOPIC, poolId, fromBlock, toBlock, label: 'swap history', log, sleep });
   return logs.map((l) => decodeSwapLog(l, meta)).map((s) => (s.time === null ? { ...s, time: timeline.timeAt(s.block) } : s)).sort(byPosition);
 }
 
 // The replayed span made exact: the swaps timed (coarse or not) from fromSec - SPAN_MARGIN_SEC to toSec +
 // SPAN_MARGIN_SEC get their block's exact time where theirs was coarse (batched block reads), and the
 // hook's fee from its FeeAccrued logs over the span's blocks. Every other swap is returned as it was.
-async function refineSpan(chain, { swaps, fromSec, toSec, hook, poolId }) {
+async function refineSpan(chain, { swaps, fromSec, toSec, hook, poolId, log, sleep }) {
   const inSpan = (s) => s.time >= fromSec - SPAN_MARGIN_SEC && s.time <= toSec + SPAN_MARGIN_SEC;
   const span = swaps.filter(inSpan);
   if (!span.length) return swaps;
   const coarse = span.filter((s) => !s.timeExact);
   const times = coarse.length ? await blockTimes(chain, coarse.map((s) => s.block)) : new Map();
   const exact = span.map((s) => (s.timeExact ? s : { ...s, time: times.get(s.block), timeExact: true }));
-  const feeLogs = await readPoolLogs(chain, { address: hook, topic: FEE_TOPIC, poolId, fromBlock: exact[0].block, toBlock: exact[exact.length - 1].block });
+  const feeLogs = await readPoolLogs(chain, { address: hook, topic: FEE_TOPIC, poolId, fromBlock: exact[0].block, toBlock: exact[exact.length - 1].block, label: 'fee history', log, sleep });
   const refined = attachFees(exact, feeLogs);
   let k = 0;
   return swaps.map((s) => (inSpan(s) ? refined[k++] : s));

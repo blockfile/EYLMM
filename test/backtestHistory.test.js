@@ -97,3 +97,20 @@ test('refineSpan: the replayed span (with an hour either side) gets exact block 
   const feeQuery = chain.requests.find((r) => r.method === 'eth_getLogs').params[0];
   assert.deepEqual([feeQuery.address, feeQuery.topics, Number(feeQuery.fromBlock), Number(feeQuery.toBlock)], [HOOK, [H.FEE_TOPIC, POOL], 5_000, 12_000]);
 });
+
+// Montra's -32603 "nodes cannot be reached", a timeout of a slow log query (scripts/backtest/scan.js).
+const { RpcError } = require('../src/rpc/client');
+const timeout = () => new RpcError({ code: -32603, message: 'Elysium\'s nodes cannot be reached right now; try again shortly' });
+
+test('a refused history range is asked again at once in half-size ranges, oldest first from the range refused, every log read once', async () => {
+  const blocks = [5_000, 120_000, 160_000, 260_000, 340_000];
+  const logs = blocks.map((b, k) => swapLog({ poolManager: PM, poolId: POOL, block: b, time: 1_700_000_000 + b, tx: tx(b), amount0: -E18, amount1: 1000n * E18, sqrtPriceX96: SQRT, liquidity: 1n, logIndex: k }));
+  let n = 0; // the second query (blocks 100,000 to 199,999) is refused once
+  const chain = fakeChain({ head: 350_000, logs, logFault: () => ((n += 1) === 2 ? timeout() : undefined) });
+  const lines = [];
+  const got = await H.readSwaps(chain, { poolManager: PM, poolId: POOL, meta: META, fromBlock: 0, toBlock: 349_999, timeline: makeTimeline([{ block: 0, time: 1_700_000_000 }, { block: 350_000, time: 1_700_350_000 }]), log: (m) => lines.push(m), sleep: async () => { throw new Error('no wait for a range that can be cut'); } });
+  assert.deepEqual(got.map((s) => s.block), blocks, 'every swap, once, in chain order');
+  const ranges = chain.requests.filter((r) => r.method === 'eth_getLogs').map((r) => [Number(r.params[0].fromBlock), Number(r.params[0].toBlock)]);
+  assert.deepEqual(ranges, [[0, 99_999], [100_000, 199_999], [100_000, 149_999], [150_000, 199_999], [200_000, 249_999], [250_000, 299_999], [300_000, 349_999]]);
+  assert.ok(lines.some((l) => /^swap history: the RPC refused \(.*\), asking for 50000 blocks at a time$/.test(l)), lines.join('\n'));
+});

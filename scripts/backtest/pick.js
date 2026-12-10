@@ -20,7 +20,8 @@ const { toNum } = require('../../src/market/price');
 const { scanLogs, MAX_BLOCKS, MAX_BLOCKS_INDEXED } = require('../../src/learn/rpc');
 const { CHAIN_ID, createChain, assertChainId, headBlock, sampleTimeline } = require('./chain');
 const { SWAP_TOPIC, decodeSwapLog } = require('./history');
-const { registeredPools, findLaunchesByPool, resolveLaunch, isWaitAnswer, GROUP_WAIT_MS, describeTokens, isHypeQuoted, targetOf, printable } = require('./launches');
+const { registeredPools, findLaunchesByPool, resolveLaunch, describeTokens, isHypeQuoted, targetOf, printable } = require('./launches');
+const { isWaitAnswer, GROUP_WAIT_MS } = require('./scan');
 const { readBacktestSettings, settingsTable } = require('./settings');
 const { phtDateTime } = require('./pht');
 

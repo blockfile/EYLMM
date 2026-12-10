@@ -67,11 +67,11 @@ async function runBacktest({ chain, addresses, target, settings, head, outRoot =
   const lookFrom = head.time - settings.lookbackDays * DAY;
   const fromBlock = Math.max(target.launchBlock || 0, timeline.blockAt(lookFrom - HOUR));
   log(`backtest: reading ${printable(target.symbol)}'s swaps from block ${fromBlock} to ${head.number}`);
-  const read = await readSwaps(chain, { poolManager: addresses.poolManager, poolId: target.poolId, meta, fromBlock, toBlock: head.number, timeline });
+  const read = await readSwaps(chain, { poolManager: addresses.poolManager, poolId: target.poolId, meta, fromBlock, toBlock: head.number, timeline, log: (m) => log(`backtest: ${m}`) });
   const history = read.filter((s) => s.time >= lookFrom);
   const w = findWindow(history, { dumpWindowH: settings.ladder.dumpWindowH, dumpTriggerPct: settings.ladder.dumpTriggerPct, windowH: settings.windowH });
   log(`backtest: ${history.length} swaps; the window is ${phtDateTime(w.from)} to ${phtDateTime(w.to)} PHT`);
-  const swaps = await refine(chain, { swaps: history, fromSec: w.warmFrom, toSec: w.to, hook: target.hook, poolId: target.poolId });
+  const swaps = await refine(chain, { swaps: history, fromSec: w.warmFrom, toSec: w.to, hook: target.hook, poolId: target.poolId, log: (m) => log(`backtest: ${m}`) });
   // A coarse time (the timeline's estimate, off by minutes or more) must never be replayed or printed as exact.
   const coarse = swaps.find((s) => s.time >= w.warmFrom && s.time <= w.to && s.timeExact !== true);
   if (coarse) throw new Error(`block ${coarse.block} is in the replayed span but its time is only a coarse estimate: the run is stopped rather than replay or print it as exact`);
