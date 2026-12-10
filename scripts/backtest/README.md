@@ -39,8 +39,9 @@ not. The one exception is Montra's busy answer to a log query ("this RPC is busy
 second"): it is asked again twice, 2 s then 4 s apart, before its range is halved. The pick's 48 h
 swap count runs in 100,000-block segments, each its own scan; a segment that is still busy past its
 scan's budget is scanned again whole, and a refused group of the launch lookup carries on from the
-range refused, for the pool ids it has not found. The pick and its lookups wait out a short refusal from Montra (30 s, then 60 s, up to 6 tries)
-before giving up and failing the run. A run that still fails exits 1 with nothing written, and can simply be run again.
+range refused, for the pool ids it has not found. The pick and its lookups wait out a short refusal
+from Montra (30 s, then 60 s, up to 6 tries) before giving up and failing the run. A run that still
+fails exits 1 with nothing written, and can simply be run again.
 
 ## Settings
 
