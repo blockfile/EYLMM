@@ -40,7 +40,7 @@ function loadIn(files) {
 }
 
 // The network entry points a pure module's code (comments removed) must never name.
-const NETWORK = /\b(fetch|WebSocket|XMLHttpRequest|EventSource|createRequire|spawn|spawnSync|execSync|execFile|writeFileSync|writeFile|mkdirSync)\b|Provider\b|FetchRequest|process\.binding|\bimport\s*\(/;
+const NETWORK = /\b(fetch|WebSocket|XMLHttpRequest|EventSource|createRequire|spawn|spawnSync|execSync|execFile|writeFileSync|writeFile|mkdirSync)\b|Provider\b|FetchRequest|process\.binding|\bimport\s*\(|readFileSync|readFile\b|Date\.now|new Date\(\s*\)|process\.env/;
 const stripComments = (src) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"`])\/\/.*$/gm, '$1');
 
 test('the backtest\'s pure modules load nothing but each other, supportLogic.js, src/ and packages, and name no network, file write or process', () => {
@@ -61,8 +61,14 @@ test('the purity checks bite: probes in a temporary directory (never the repo)',
     "const { spawnSync } = require('node:child_process');\nmodule.exports = () => spawnSync('chrome');\n",
     "module.exports = (f) => require('node:fs').writeFileSync(f, 'x');\n",
     "module.exports = () => import('node:http');\n",
+    "module.exports = () => require('node:fs').readFileSync('.env', 'utf8');\n",
+    "module.exports = (f) => require('node:fs').promises.readFile(f);\n",
+    "module.exports = () => Date.now();\n",
+    "module.exports = () => new Date( );\n",
+    "module.exports = () => process.env.HOME;\n",
   ]) assert.ok(NETWORK.test(stripComments(text)), text);
   assert.ok(!NETWORK.test(stripComments("// fetch(url) and spawnSync in a comment\nconst a = 1;\n")), 'comments are not flagged');
+  assert.ok(!NETWORK.test("module.exports = (sec) => new Date(sec * 1000);\n"), 'a date made from a given time is pure');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bt-purity-'));
   try {
     const f = path.join(tmp, 'net.js');

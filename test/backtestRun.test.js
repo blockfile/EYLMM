@@ -104,3 +104,21 @@ test('a whole run on the stub chain: the window around the dump, ten buys then m
     assert.match(lines.join('\n'), /the window is Dec 8, 2025, 9:00:00 PM to Dec 10, 2025, 9:00:00 PM PHT/);
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 });
+
+test('a coarse time never reaches the replay: a swap in the replayed span still not timed exactly after the refinement stops the run, naming its block', async () => {
+  const { chain, head } = chainOf();
+  const target = { token: TOKEN, symbol: 'DIP', poolId: POOL, hook: HOOK, tokenDecimals: 18, quoteIsCurrency0: true, totalSupply: 10n ** 27n, launchBlock: 500, launchTime: T0 + 500, launchTx: tx(500) };
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bt-run-'));
+  try {
+    const args = { chain, addresses: { poolManager: POOL_MANAGER }, target, settings: readBacktestSettings({}), head, outRoot: tmp, chrome: { bin: null, why: 'none' } };
+    const coarse = (swaps) => swaps.map((s) => (s.block === 3 * 86400 + 600 * 3 ? { ...s, timeExact: false } : s));
+    const refine = async (c, o) => coarse(await RUN.refineSpan(c, o));
+    await assert.rejects(RUN.runBacktest({ ...args, refine }), (err) => {
+      assert.match(err.message, /block 261000 is in the replayed span but its time is only a coarse estimate/);
+      return true;
+    });
+    assert.deepEqual(fs.readdirSync(tmp), [], 'nothing was written');
+    const ok = await RUN.runBacktest({ ...args });
+    assert.equal(ok.report.result.buys.length, 10, 'the real refinement times the whole span exactly');
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});

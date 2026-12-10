@@ -20,7 +20,7 @@ const { toNum } = require('../../src/market/price');
 const { scanLogs, MAX_BLOCKS, MAX_BLOCKS_INDEXED } = require('../../src/learn/rpc');
 const { CHAIN_ID, createChain, assertChainId, headBlock, sampleTimeline } = require('./chain');
 const { SWAP_TOPIC, decodeSwapLog } = require('./history');
-const { findLaunchesByPool, resolveLaunch, describeTokens, isHypeQuoted, targetOf } = require('./launches');
+const { findLaunchesByPool, resolveLaunch, describeTokens, isHypeQuoted, targetOf, printable } = require('./launches');
 const { readBacktestSettings, settingsTable } = require('./settings');
 const { phtDateTime } = require('./pht');
 
@@ -112,10 +112,19 @@ async function pick({ chain, settings, overrides = { low: null, high: null }, lo
   const pools = await countSwapsByPool(chain, { poolManager: addresses.poolManager, fromBlock, toBlock: head.number, sinceSec, timeline });
   const busy = [...pools.values()].filter((p) => p.swaps >= settings.minSwaps);
   log(`pick: ${pools.size} pools swapped, ${busy.length} of them at least ${settings.minSwaps} times; finding their launches`);
-  const launches = await findLaunchesByPool(chain, { factory: addresses.factory, poolIds: busy.map((p) => p.poolId), toBlock: head.number });
-  const hype = busy.filter((p) => launches.has(p.poolId) && isHypeQuoted(launches.get(p.poolId)));
+  const launches = await findLaunchesByPool(chain, { factory: addresses.factory, poolIds: busy.map((p) => p.poolId), toBlock: head.number, log: (m) => log(`pick: ${m}`) });
+  const quoted = busy.filter((p) => launches.has(p.poolId) && isHypeQuoted(launches.get(p.poolId)));
+  // A replay needs the warm-up and the window of history: a token launched less than that ago (by its own
+  // time, else the coarse lookup's) would only be refused by run.js.
+  const needSec = (settings.ladder.dumpWindowH + settings.windowH) * 3600;
+  const launchedAt = (l) => (l.time === null || l.time === undefined ? timeline.timeAt(l.block) : l.time);
+  const hype = quoted.filter((p) => launchedAt(launches.get(p.poolId)) <= head.time - needSec);
+  const tooYoung = quoted.length - hype.length;
+  if (tooYoung) log(`pick: ${tooYoung} of ${quoted.length} busy pools were launched less than ${settings.ladder.dumpWindowH + settings.windowH} h ago and are left out (a replay needs ${settings.ladder.dumpWindowH} h of warm-up and a ${settings.windowH} h window)`);
   const described = hype.length ? await describeTokens(chain, { tokens: hype.map((p) => launches.get(p.poolId).token) }) : [];
-  const candidates = hype.map((p, i) => entryOf(targetOf(launches.get(p.poolId), described[i]), p));
+  const skipped = described.filter((d) => d.skipped).map((d) => ({ token: d.token, why: d.skipped }));
+  for (const k of skipped) log(`pick: skipped ${k.token}: ${k.why}`);
+  const candidates = hype.map((p, i) => (described[i].skipped ? null : entryOf(targetOf(launches.get(p.poolId), described[i]), p))).filter(Boolean);
   const ranked = rankPicks(candidates, settings);
   const picks = { low: ranked.low, high: ranked.high };
   for (const side of ['low', 'high']) {
@@ -128,7 +137,7 @@ async function pick({ chain, settings, overrides = { low: null, high: null }, lo
   }
   return {
     pickedAt: head.time, head, host: chain.host, settings: settingsTable(settings),
-    pools: pools.size, busy: busy.length, candidates: candidates.length, low: picks.low, high: picks.high, calls: chain.calls,
+    pools: pools.size, busy: busy.length, tooYoung, skipped, candidates: candidates.length, low: picks.low, high: picks.high, calls: chain.calls,
   };
 }
 
@@ -159,7 +168,7 @@ function describeEntry(side, e) {
   if (!e) return `pick: ${name}: none (no HYPE-quoted Montra pool swapped BT_MIN_SWAPS times in 48 h)`;
   const launched = e.launchTime === null || e.launchTime === undefined ? 'at an unknown time' : `${phtDateTime(e.launchTime)} PHT`;
   return [
-    `pick: ${name}  ${e.symbol}  ${e.token}${e.override ? '  (your choice)' : ''}`,
+    `pick: ${name}  ${printable(e.symbol)}  ${e.token}${e.override ? '  (your choice)' : ''}`,
     `      pool ${e.poolId}`,
     `      cap ${fmtHype(e.capHype)} HYPE, ${e.swaps48h} swaps in the last 48 h, launched ${launched}`,
   ].join('\n');

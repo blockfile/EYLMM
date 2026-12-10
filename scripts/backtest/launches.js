@@ -5,7 +5,7 @@
 // each token. Reads go through the read-only client (chain.js) only.
 const { getAddress, zeroPadValue, ZeroAddress } = require('ethers');
 const { FACTORY, ERC20, TOKEN } = require('../../src/montra/abi');
-const { callMany } = require('../../src/montra/call');
+const { txFor } = require('../../src/montra/call');
 const { scanLogs, MAX_BLOCKS_INDEXED } = require('../../src/learn/rpc');
 
 const LAUNCH_TOPIC = FACTORY.getEvent('TokenLaunched').topicHash;
@@ -15,6 +15,12 @@ const IDS_PER_QUERY = 90;
 
 const num = (hex) => Number(BigInt(hex));
 const lower = (a) => String(a).toLowerCase();
+const BATCH = 50; // calls a batch (chain.js: Montra refuses a bigger one whole)
+
+// Text from a permissionless token (its symbol) as the terminal may show it: the C0 and C1 control
+// characters and the bidi controls (U+202A-202E, U+2066-2069) removed. The HTML escapes its text instead.
+const printable = (text) => String(text).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '');
+const shortAddress = (a) => `${a.slice(0, 6)}…${a.slice(-4)}`;
 
 // A TokenLaunched log → { token, creator, poolId, quote, quoteIsCurrency0, supply, block, time (the
 // log's blockTimestamp or null), tx }, addresses and ids lowercase.
@@ -32,10 +38,12 @@ const isHypeQuoted = (launch) => launch.quote === ZeroAddress;
 
 // The launches of these pools: Map(poolId → launch). TokenLaunched by pool id (IDS_PER_QUERY ids a
 // query), newest first, each group until all of its pools are found or block 0 is read. A pool no launch
-// names (not Montra's) is simply absent.
-async function findLaunchesByPool(chain, { factory, poolIds, toBlock }) {
+// names (not Montra's) is simply absent. `log` (optional) gets one line a group: its number, how many of
+// its pools were found, how many pool ids are left to look up, the chain's calls so far.
+async function findLaunchesByPool(chain, { factory, poolIds, toBlock, log = () => {} }) {
   const found = new Map();
   const ids = [...new Set(poolIds.map(lower))];
+  const groups = Math.ceil(ids.length / IDS_PER_QUERY);
   for (let i = 0; i < ids.length; i += IDS_PER_QUERY) {
     const group = ids.slice(i, i + IDS_PER_QUERY);
     const left = new Set(group);
@@ -49,6 +57,7 @@ async function findLaunchesByPool(chain, { factory, poolIds, toBlock }) {
         return left.size === 0;
       },
     });
+    log(`launch lookup: group ${i / IDS_PER_QUERY + 1} of ${groups}: ${group.length - left.size} of ${group.length} found (${found.size} in all), ${ids.length - i - group.length} pool ids left, ${chain.calls} calls so far`);
   }
   return found;
 }
@@ -67,21 +76,40 @@ async function findLaunchByToken(chain, { factory, token, toBlock }) {
 }
 
 // What the pick and the replay read of each token, in batched eth_calls: its symbol, decimals and total
-// supply, and the hook it trades through (FeeAccrued comes from there). → [{ symbol, tokenDecimals,
-// totalSupply, hook }] in the tokens' order.
+// supply, and the hook it trades through (FeeAccrued comes from there). Each token's four answers are
+// decoded on their own: a token is permissionless, so one whose symbol() reverts or is not UTF-8 gets a
+// short address for a symbol, and one whose decimals(), totalSupply() or hook() cannot be read is
+// { token, skipped: why } and fails nothing else. → [{ symbol, tokenDecimals, totalSupply, hook } or
+// { token, skipped }] in the tokens' order.
 async function describeTokens(chain, { tokens }) {
   const calls = [];
   for (const token of tokens) {
     const to = getAddress(token);
     calls.push({ to, iface: ERC20, fn: 'symbol' }, { to, iface: ERC20, fn: 'decimals' }, { to, iface: TOKEN, fn: 'totalSupply' }, { to, iface: TOKEN, fn: 'hook' });
   }
-  const out = await callMany(chain, calls);
-  return tokens.map((_, i) => ({
-    symbol: String(out[4 * i][0]),
-    tokenDecimals: Number(out[4 * i + 1][0]),
-    totalSupply: BigInt(out[4 * i + 2][0]),
-    hook: lower(out[4 * i + 3][0]),
-  }));
+  const answers = [];
+  for (let i = 0; i < calls.length; i += BATCH) {
+    const part = calls.slice(i, i + BATCH);
+    const out = await chain.batch(part.map((c) => ({ method: 'eth_call', params: [txFor(c), 'latest'] })));
+    out.forEach((o, k) => answers.push(o.error ? { error: o.error } : { result: o.result, call: part[k] }));
+  }
+  // One answer decoded: its first value, or throws what went wrong (a revert, bytes that do not decode).
+  const read = (a) => {
+    if (a.error) throw a.error;
+    return a.call.iface.decodeFunctionResult(a.call.fn, a.result)[0];
+  };
+  return tokens.map((token, i) => {
+    const a = answers.slice(4 * i, 4 * i + 4);
+    let symbol;
+    try { symbol = String(read(a[0])); } catch { symbol = shortAddress(lower(token)); }
+    const need = (k, fn, make) => {
+      try { return { value: make(read(a[k])) }; } catch (e) { return { skipped: `${fn}() could not be read: ${String(e.message).split('\n')[0]}` }; }
+    };
+    const parts = [need(1, 'decimals', Number), need(2, 'totalSupply', BigInt), need(3, 'hook', lower)];
+    const bad = parts.find((p) => p.skipped);
+    if (bad) return { token: lower(token), skipped: bad.skipped };
+    return { symbol, tokenDecimals: parts[0].value, totalSupply: parts[1].value, hook: parts[2].value };
+  });
 }
 
 // A token to replay: { token, symbol, poolId, hook, tokenDecimals, quoteIsCurrency0, totalSupply,
@@ -100,7 +128,8 @@ async function resolveLaunch(chain, { factory, token, toBlock }) {
   if (!launch) throw new Error(`${lower(token)}: no TokenLaunched from Montra's factory names this token`);
   if (!isHypeQuoted(launch)) throw new Error(`${launch.token}: quoted in ${launch.quote}, not HYPE: the backtest replays HYPE-quoted pools only`);
   const [d] = await describeTokens(chain, { tokens: [launch.token] });
+  if (d.skipped) throw new Error(`${launch.token}: ${d.skipped}`);
   return targetOf(launch, d);
 }
 
-module.exports = { LAUNCH_TOPIC, IDS_PER_QUERY, decodeLaunch, isHypeQuoted, findLaunchesByPool, findLaunchByToken, describeTokens, targetOf, resolveLaunch };
+module.exports = { LAUNCH_TOPIC, IDS_PER_QUERY, decodeLaunch, isHypeQuoted, findLaunchesByPool, findLaunchByToken, describeTokens, printable, targetOf, resolveLaunch };

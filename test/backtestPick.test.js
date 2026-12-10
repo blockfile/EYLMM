@@ -154,3 +154,77 @@ test('the CLI refuses bad arguments and bad settings before it reads anything', 
     assert.equal(r.stdout, '', 'nothing was read');
   }
 });
+
+// A token whose answers are as `answers` says; a call it has no answer for reverts. bad: ABI bytes for symbol().
+const BAD_UTF8_SYMBOL = `0x${'20'.padStart(64, '0')}${'02'.padStart(64, '0')}${'fffe'.padEnd(64, '0')}`;
+function oddContracts(tokens) {
+  const real = contracts([]);
+  for (const [addr, answers, rawSymbol] of tokens) {
+    const iface = rawSymbol ? { parseTransaction: (x) => TOKEN.parseTransaction(x), encodeFunctionResult: (name, v) => (name === 'symbol' ? rawSymbol : TOKEN.encodeFunctionResult(name, v)) } : TOKEN;
+    real[addr] = { iface, answers };
+  }
+  return real;
+}
+
+test('describing tokens: one token\'s symbol that reverts or is not UTF-8 gets a short address; one whose hook or supply cannot be read is skipped, never failing the rest', async () => {
+  const ok = { symbol: ['AAA'], decimals: [18], totalSupply: [10n ** 27n], hook: [HOOK] };
+  const { symbol, ...noSymbol } = ok;
+  const { hook, ...noHook } = ok;
+  const { totalSupply, ...noSupply } = ok;
+  const chain = fakeChain({ contracts: oddContracts([[token(1), ok], [token(2), noSymbol], [token(3), ok, BAD_UTF8_SYMBOL], [token(4), noHook], [token(5), noSupply]]) });
+  const out = await LA.describeTokens(chain, { tokens: [token(1), token(2), token(3), token(4), token(5)] });
+  assert.deepEqual(out[0], { symbol: 'AAA', tokenDecimals: 18, totalSupply: 10n ** 27n, hook: HOOK });
+  for (const k of [1, 2]) assert.deepEqual([out[k].symbol, out[k].hook, out[k].skipped], [`${token(k + 1).slice(0, 6)}…${token(k + 1).slice(-4)}`, HOOK, undefined], `token ${k + 1}`);
+  assert.match(out[3].skipped, /^hook\(\) could not be read/);
+  assert.match(out[4].skipped, /^totalSupply\(\) could not be read/);
+  assert.deepEqual([out[3].token, out[4].token], [token(4), token(5)]);
+  await assert.rejects(LA.resolveLaunch(fakeChain({ contracts: oddContracts([[token(4), noHook]]), logs: [launchLog({ factory: ADDR.factory, token: token(4), poolId: id(4), quote: ZeroAddress, block: 5, time: 1_700_000_005, tx: tx(4) })], head: 10 }), { factory: ADDR.factory, token: token(4), toBlock: 10 }), new RegExp(`${token(4)}.*hook\\(\\) could not be read`));
+});
+
+test('text from a permissionless token never reaches the terminal with control or bidi characters', () => {
+  assert.equal(LA.printable('A\u001b[31mB\u0007\u202eC\u2067D\u0085E\u007fF\u200bG'), 'A[31mBCDEF\u200bG');
+  const e = { symbol: 'EVIL\u001b]0;x\u0007\u202e', token: token(1), poolId: id(1), capHype: 5, swaps48h: 120, launchTime: 1_700_000_005 };
+  const text = P.describeEntry('low', e);
+  assert.doesNotMatch(text, /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/);
+  assert.match(text, /EVIL\]0;x/);
+});
+
+test('the pick offers no token too young to replay: launched at least BT_DUMP_WINDOW_H + BT_WINDOW_H hours before the head, by its own time; the count dropped is reported; overrides stay', async () => {
+  const head = 800_000;
+  const timeOf = (n) => 1_700_000_000 + n;
+  const age = (h) => head - h * 3600; // the launch block that is h hours old at one block a second
+  const logs = [];
+  const sqrt = 1000n << 96n;
+  const launches = [[1, 'OLD', age(80)], [2, 'EDGE', age(72)], [3, 'YOUNG', age(71)], [4, 'NEW', age(2)]];
+  launches.forEach(([n, , block]) => {
+    for (const b of [head - 30_000, head - 20_000, head - 10_000]) logs.push(swapLog({ poolManager: ADDR.poolManager, poolId: id(n), block: b, time: timeOf(b), tx: tx(b + n), amount0: -E18, amount1: E18, sqrtPriceX96: sqrt, liquidity: 1n }));
+    logs.push(launchLog({ factory: ADDR.factory, token: token(n), poolId: id(n), quote: ZeroAddress, block, time: timeOf(block), tx: tx(n) }));
+  });
+  const chain = fakeChain({ head, timeOf, logs, contracts: contracts(launches.map(([n, symbol]) => [token(n), symbol, 10n ** 27n])) });
+  const lines = [];
+  const settings = readBacktestSettings({ BT_MIN_SWAPS: '3' });
+  const r = await P.pick({ chain, settings, log: (m) => lines.push(m) });
+  assert.deepEqual([r.busy, r.candidates, r.tooYoung], [4, 2, 2]);
+  assert.deepEqual([r.low.symbol, r.high.symbol], ['OLD', 'EDGE'], 'exactly 72 h old counts; 71 h does not');
+  assert.ok(lines.some((l) => /^pick: launch lookup: group 1 of 1: 4 of 4 found/.test(l)), lines.join('\n'));
+  assert.ok(lines.some((l) => /2 of 4 busy pools were launched less than 72 h ago and are left out/.test(l)), lines.join('\n'));
+  // A wider window moves the edge: 24 + 72 = 96 h, and none of them is old enough.
+  const wide = await P.pick({ chain, settings: readBacktestSettings({ BT_MIN_SWAPS: '3', BT_WINDOW_H: '72' }) });
+  assert.deepEqual([wide.candidates, wide.tooYoung, wide.low, wide.high], [0, 4, null, null]);
+  // An override is the owner's own choice: no age filter.
+  const o = await P.pick({ chain, settings, overrides: { low: token(4), high: null } });
+  assert.deepEqual([o.low.symbol, o.low.override], ['NEW', true]);
+});
+
+test('the launch lookup reports each group of pool ids: its number, how many were found, how many are left, the calls so far', async () => {
+  const ids = Array.from({ length: 95 }, (_, i) => id(i + 1));
+  const logs = ids.slice(0, 94).map((p, i) => launchLog({ factory: ADDR.factory, token: token(i + 1), poolId: p, quote: ZeroAddress, block: i < 90 ? 300_000 : 100_000, time: 1_700_000_000 + i, tx: tx(i) }));
+  const chain = fakeChain({ head: 350_000, logs });
+  const lines = [];
+  const found = await LA.findLaunchesByPool(chain, { factory: ADDR.factory, poolIds: ids, toBlock: 350_000, log: (m) => lines.push(m) });
+  assert.equal(found.size, 94);
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /^launch lookup: group 1 of 2: 90 of 90 found \(90 in all\), 5 pool ids left, 1 calls so far$/);
+  assert.match(lines[1], /^launch lookup: group 2 of 2: 4 of 5 found \(94 in all\), 0 pool ids left, 5 calls so far$/);
+  await LA.findLaunchesByPool(chain, { factory: ADDR.factory, poolIds: ids.slice(0, 3), toBlock: 350_000 });
+});

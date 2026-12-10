@@ -18,7 +18,7 @@ const { CHAIN_ID, createChain, assertChainId, headBlock, sampleTimeline } = requ
 const { readSwaps, refineSpan } = require('./history');
 const { findWindow } = require('./window');
 const { replay } = require('./replay');
-const { resolveLaunch } = require('./launches');
+const { resolveLaunch, printable } = require('./launches');
 const { PICK_FILE, readPick } = require('./pick');
 const { readBacktestSettings } = require('./settings');
 const { buildReport, writeReport, findChrome } = require('./report');
@@ -57,20 +57,24 @@ function parseArgs(argv) {
 }
 
 // One backtest on a chain client: the pool's history over the lookback (coarse times where a log has
-// none), the window, the span made exact with the hook's fees, the replay, the report. target:
+// none), the window, the span made exact with the hook's fees (refine: refineSpan, a stub in tests), the
+// replay, the report. target:
 // launches.js targetOf's shape. addresses: the registry's. head: { number, time }. chrome: findChrome's.
 // → { report, files: writeReport's answer }.
-async function runBacktest({ chain, addresses, target, settings, head, outRoot = OUT_DIR, chrome = findChrome(), log = () => {} }) {
+async function runBacktest({ chain, addresses, target, settings, head, outRoot = OUT_DIR, chrome = findChrome(), log = () => {}, refine = refineSpan }) {
   const meta = { quoteIsCurrency0: target.quoteIsCurrency0, quoteDecimals: 18, tokenDecimals: target.tokenDecimals };
   const timeline = await sampleTimeline(chain, { toBlock: head.number });
   const lookFrom = head.time - settings.lookbackDays * DAY;
   const fromBlock = Math.max(target.launchBlock || 0, timeline.blockAt(lookFrom - HOUR));
-  log(`backtest: reading ${target.symbol}'s swaps from block ${fromBlock} to ${head.number}`);
+  log(`backtest: reading ${printable(target.symbol)}'s swaps from block ${fromBlock} to ${head.number}`);
   const read = await readSwaps(chain, { poolManager: addresses.poolManager, poolId: target.poolId, meta, fromBlock, toBlock: head.number, timeline });
   const history = read.filter((s) => s.time >= lookFrom);
   const w = findWindow(history, { dumpWindowH: settings.ladder.dumpWindowH, dumpTriggerPct: settings.ladder.dumpTriggerPct, windowH: settings.windowH });
   log(`backtest: ${history.length} swaps; the window is ${phtDateTime(w.from)} to ${phtDateTime(w.to)} PHT`);
-  const swaps = await refineSpan(chain, { swaps: history, fromSec: w.warmFrom, toSec: w.to, hook: target.hook, poolId: target.poolId });
+  const swaps = await refine(chain, { swaps: history, fromSec: w.warmFrom, toSec: w.to, hook: target.hook, poolId: target.poolId });
+  // A coarse time (the timeline's estimate, off by minutes or more) must never be replayed or printed as exact.
+  const coarse = swaps.find((s) => s.time >= w.warmFrom && s.time <= w.to && s.timeExact !== true);
+  if (coarse) throw new Error(`block ${coarse.block} is in the replayed span but its time is only a coarse estimate: the run is stopped rather than replay or print it as exact`);
   const result = replay({ swaps, window: w, settings: settings.ladder, meta });
   const report = buildReport({ target, settings, window: w, result, swaps, host: chain.host, head, calls: chain.calls });
   const files = writeReport({ report, outRoot, chrome });
@@ -98,7 +102,7 @@ async function main(argv = process.argv.slice(2), env = process.env, { pickFile 
     if (!target) target = await resolveLaunch(chain, { factory: addresses.factory, token: args.token, toBlock: head.number });
     const { report, files } = await runBacktest({ chain, addresses, target, settings, head, outRoot, log: (m) => console.log(m) });
     const r = report.result;
-    console.log(`backtest: ${r.buys.length} buys in ${r.episodes.length} ladder runs, ${r.spentHype.toFixed(4)} HYPE spent, ${r.tokensHeld.toFixed(2)} tokens held, worth ${r.valueAtLast.toFixed(4)} HYPE at the last price`);
+    console.log(`backtest: ${r.buys.length} buys in ${r.episodes.length} ladder runs, ${r.spentHype.toFixed(4)} HYPE spent, ${r.tokensHeld.toFixed(2)} tokens held, worth ${r.valueAtLast.toFixed(4)} HYPE at the last price, ${r.exitHype === null ? 'not priceable if sold at the window\'s end' : `${r.exitHype.toFixed(4)} HYPE if sold at the window's end`}`);
     console.log(`backtest: wrote ${path.relative(process.cwd(), files.dir)} (${chain.calls} calls to ${chain.host})`);
     if (files.pdfSkipped) console.log(`backtest: no PDF: ${files.pdfSkipped}; the HTML is there to print`);
     return 0;
@@ -110,4 +114,4 @@ async function main(argv = process.argv.slice(2), env = process.env, { pickFile 
 
 if (require.main === module) main().then((code) => { process.exitCode = code; });
 
-module.exports = { OUT_DIR, UsageError, parseArgs, runBacktest, main };
+module.exports = { OUT_DIR, UsageError, parseArgs, refineSpan, runBacktest, main };
