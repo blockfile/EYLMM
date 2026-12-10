@@ -229,6 +229,57 @@ test('the launch lookup reports each group of pool ids: its number, how many wer
   await LA.findLaunchesByPool(chain, { factory: ADDR.factory, poolIds: ids.slice(0, 3), toBlock: 350_000 });
 });
 
+// A short outage of Montra's RPC: its 'nodes' refusal outlasts the client's own retries and reaches the code.
+// A launch-lookup group or a swap segment that throws a wait answer waits (30 s, then 60 s) and is asked again.
+const nodesError = (msg = 'Elysium\'s nodes cannot be reached right now; try again shortly') => new RpcError({ code: -32005, message: msg, data: { montra: 'nodes' } });
+const WAITS = [30_000, 60_000, 60_000, 60_000, 60_000];
+function groupLogs() {
+  const l = (n, block) => launchLog({ factory: ADDR.factory, token: token(n), poolId: id(n), quote: ZeroAddress, block, time: 1_700_000_000 + n, tx: tx(n) });
+  return [l(1, 300_000), l(2, 300_000), l(3, 100_000)];
+}
+const GROUP_ARGS = { factory: ADDR.factory, poolIds: [id(1), id(2), id(3)], toBlock: 350_000 };
+
+test('a launch-lookup group refused with a nodes answer partway waits 30 s and asks again for only the pools it has not found', async () => {
+  assert.deepEqual(LA.GROUP_WAIT_MS, WAITS);
+  let n = 0; // the group's first query answers (pools 1 and 2), its second is refused once
+  const chain = fakeChain({ head: 350_000, logs: groupLogs(), logFault: () => ((n += 1) === 2 ? nodesError() : undefined) });
+  const sleeps = [];
+  const lines = [];
+  const found = await LA.findLaunchesByPool(chain, { ...GROUP_ARGS, sleep: async (ms) => { sleeps.push(ms); }, log: (m) => lines.push(m) });
+  assert.deepEqual([...found.keys()].sort(), [id(1), id(2), id(3)], 'every launch found, the one before the refusal kept');
+  assert.deepEqual(sleeps, [30_000]);
+  const asked = chain.requests.filter((r) => r.method === 'eth_getLogs').map((r) => r.params[0].topics[3]);
+  assert.deepEqual(asked[asked.length - 1], [id(3)], 'the retry names only the pool still left');
+  assert.ok(lines.some((l) => /^launch lookup: group 1 of 1: the RPC refused \(.*\), asking again in 30 s \(try 2 of 6\)$/.test(l)), lines.join('\n'));
+});
+
+test('the waits are taken in order, and six refusals in a row throw the refusal', async () => {
+  const chain = fakeChain({ head: 350_000, logs: groupLogs(), logFault: () => nodesError() });
+  const sleeps = [];
+  await assert.rejects(LA.findLaunchesByPool(chain, { ...GROUP_ARGS, sleep: async (ms) => { sleeps.push(ms); } }), (err) => err.code === -32005 && err.data.montra === 'nodes');
+  assert.deepEqual(sleeps, WAITS);
+  let n = 0; // five refusals, then an answer: the waits so far, in order
+  const fifth = fakeChain({ head: 350_000, logs: groupLogs(), logFault: () => ((n += 1) <= 5 ? nodesError() : undefined) });
+  const taken = [];
+  const found = await LA.findLaunchesByPool(fifth, { ...GROUP_ARGS, sleep: async (ms) => { taken.push(ms); } });
+  assert.equal(found.size, 3);
+  assert.deepEqual(taken, WAITS);
+});
+
+test('a launch-lookup error that is not a wait answer throws at once', async () => {
+  const chain = fakeChain({ head: 350_000, logs: groupLogs(), logFault: () => new RpcError({ code: -32602, message: 'invalid params' }) });
+  const sleeps = [];
+  await assert.rejects(LA.findLaunchesByPool(chain, { ...GROUP_ARGS, sleep: async (ms) => { sleeps.push(ms); } }), (err) => err.code === -32602);
+  assert.deepEqual(sleeps, []);
+});
+
+test('isWaitAnswer: Montra\'s busy answer and its wait-type refusals, nothing else', () => {
+  assert.equal(LA.isWaitAnswer(busyError()), true);
+  assert.equal(LA.isWaitAnswer(nodesError()), true);
+  assert.equal(LA.isWaitAnswer(new RpcError({ code: -32602, message: 'invalid params' })), false);
+  assert.equal(LA.isWaitAnswer(new Error('boom')), false);
+});
+
 // The 48 h swap count runs in SEGMENT_BLOCKS segments, each its own scan with its own busy budget; a segment
 // whose scan throws Montra's busy answer is scanned again whole.
 const { RpcError } = require('../src/rpc/client');
@@ -254,27 +305,46 @@ test('the 48 h count in 100,000-block segments: more than 4 busy answers in all,
   assert.equal([...seen.values()].reduce((a, b) => a + b, 0) > 8, true);
 });
 
-test('a segment whose scan throws busy partway is scanned again whole, 5 s later, without counting a swap twice', async () => {
+test('a segment whose scan throws busy partway is scanned again whole, 30 s later, without counting a swap twice', async () => {
   const calm = await P.countSwapsByPool(fakeChain({ head: 350_000, logs: segmentedLogs() }), SEG_ARGS);
   let n = 0; // segment 1: its first query answers, its next five are busy (the 5th is past the scan's budget of 4)
   const chain = fakeChain({ head: 350_000, logs: segmentedLogs(), logFault: (f) => (segmentOf(f) === 1 && (n += 1) >= 2 && n <= 6 ? busyError() : undefined) });
   const sleeps = [];
   const pools = await P.countSwapsByPool(chain, { ...SEG_ARGS, sleep: async (ms) => { sleeps.push(ms); } });
-  assert.deepEqual(sleeps, [5000]);
+  assert.deepEqual(sleeps, [30_000]);
   assert.deepEqual(summary(pools), summary(calm), 'segment 1 was counted once');
   assert.equal(pools.get(id(2)).swaps, 4);
 });
 
-test('a segment still busy after 3 more tries throws the busy answer; another error throws at once', async () => {
+test('a segment still busy after 5 more tries throws the busy answer; another error throws at once', async () => {
   let n = 0;
   const chain = fakeChain({ head: 350_000, logs: segmentedLogs(), logFault: (f) => (segmentOf(f) === 2 && (n += 1) >= 2 ? busyError() : undefined) });
   const sleeps = [];
   await assert.rejects(P.countSwapsByPool(chain, { ...SEG_ARGS, sleep: async (ms) => { sleeps.push(ms); } }), (err) => err.code === -32005 && /busy/.test(err.message));
-  assert.deepEqual(sleeps, [5000, 5000, 5000]);
+  assert.deepEqual(sleeps, [30_000, 60_000, 60_000, 60_000, 60_000]);
   const other = fakeChain({ head: 350_000, logs: segmentedLogs(), logFault: (f) => (segmentOf(f) === 1 ? new RpcError({ code: -32602, message: 'invalid params' }) : undefined) });
   const slept = [];
   await assert.rejects(P.countSwapsByPool(other, { ...SEG_ARGS, sleep: async (ms) => { slept.push(ms); } }), (err) => err.code === -32602);
   assert.deepEqual(slept, []);
+});
+
+test('a segment hit by a nodes refusal is scanned again whole, 30 s later, with exact counts', async () => {
+  const calm = await P.countSwapsByPool(fakeChain({ head: 350_000, logs: segmentedLogs() }), SEG_ARGS);
+  let n = 0; // segment 1: its first query answers, its second is refused with 'nodes' (no halving: not a busy answer)
+  const chain = fakeChain({ head: 350_000, logs: segmentedLogs(), logFault: (f) => (segmentOf(f) === 1 && (n += 1) === 2 ? nodesError() : undefined) });
+  const sleeps = [];
+  const lines = [];
+  const pools = await P.countSwapsByPool(chain, { ...SEG_ARGS, sleep: async (ms) => { sleeps.push(ms); }, log: (m) => lines.push(m) });
+  assert.deepEqual(sleeps, [30_000]);
+  assert.deepEqual(summary(pools), summary(calm), 'no swap counted twice');
+  assert.ok(lines.some((l) => /^pick: segment 2\/4: the RPC refused \(.*\), asking again in 30 s \(try 2 of 6\)$/.test(l)), lines.join('\n'));
+});
+
+test('a segment refused past its tries throws the refusal, after the 30 s and four 60 s waits', async () => {
+  const chain = fakeChain({ head: 350_000, logs: segmentedLogs(), logFault: (f) => (segmentOf(f) === 2 ? nodesError() : undefined) });
+  const sleeps = [];
+  await assert.rejects(P.countSwapsByPool(chain, { ...SEG_ARGS, sleep: async (ms) => { sleeps.push(ms); } }), (err) => err.data && err.data.montra === 'nodes');
+  assert.deepEqual(sleeps, WAITS);
 });
 
 test('one progress line per segment: its number, the swaps counted so far, and the calls made', async () => {

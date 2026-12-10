@@ -16,12 +16,11 @@ const { isAddress } = require('ethers');
 const { DEFAULT_REGISTRY } = require('../../src/config');
 const { loadAddresses } = require('../../src/montra/registry');
 const { hostOnly } = require('../../src/redact');
-const { isBusyAnswer } = require('../../src/rpc/client');
 const { toNum } = require('../../src/market/price');
 const { scanLogs, MAX_BLOCKS, MAX_BLOCKS_INDEXED } = require('../../src/learn/rpc');
 const { CHAIN_ID, createChain, assertChainId, headBlock, sampleTimeline } = require('./chain');
 const { SWAP_TOPIC, decodeSwapLog } = require('./history');
-const { findLaunchesByPool, resolveLaunch, describeTokens, isHypeQuoted, targetOf, printable } = require('./launches');
+const { findLaunchesByPool, resolveLaunch, isWaitAnswer, GROUP_WAIT_MS, describeTokens, isHypeQuoted, targetOf, printable } = require('./launches');
 const { readBacktestSettings, settingsTable } = require('./settings');
 const { phtDateTime } = require('./pht');
 
@@ -29,8 +28,8 @@ const OUT_DIR = path.join(__dirname, 'out');
 const PICK_FILE = path.join(OUT_DIR, 'pick.json');
 const PICK_WINDOW_SEC = 48 * 3600; // the spec's "swaps over the last 48 h"
 const SEGMENT_BLOCKS = 100_000; // blocks a swap-count segment spans: each is its own scan, with its own busy budget
-const SEGMENT_RETRIES = 3; // times a segment busy past its scan's budget is scanned again, whole
-const SEGMENT_WAIT_MS = 5000; // the wait before each
+const SEGMENT_WAIT_MS = GROUP_WAIT_MS; // the wait before each time a segment refused past its scan's budget is scanned again, whole: 30 s, then 60 s
+const SEGMENT_RETRIES = SEGMENT_WAIT_MS.length; // such re-scans of one segment: 5 more tries, 6 in all
 const USAGE = 'usage: node scripts/backtest/pick.js [--low <token address>] [--high <token address>]';
 
 class UsageError extends Error {}
@@ -61,8 +60,8 @@ const isNewer = (a, b) => num(a.blockNumber) > num(b.blockNumber) || (num(a.bloc
 // lookup's), with PoolManager-wide Swap scans: no indexed topic, so 10,000 blocks a query. The span runs
 // in SEGMENT_BLOCKS segments, each its own scanLogs call, so a node busy in one dense stretch halves only
 // that segment's window and spends only its busy budget. A segment's counts are gathered apart and merged
-// when it completes; one that throws Montra's busy answer anyway is scanned again whole (up to
-// SEGMENT_RETRIES more times, SEGMENT_WAIT_MS apart), never counting a swap twice. Any other error throws
+// when it completes; one that throws Montra's busy answer or a wait-type refusal anyway (a short
+// outage) is scanned again whole (up to SEGMENT_RETRIES more times, SEGMENT_WAIT_MS apart), never counting a swap twice. Any other error throws
 // at once. log(line) reports each finished segment. → Map(poolId → { poolId, swaps, last: the pool's
 // newest Swap log }).
 async function countSwapsByPool(chain, { poolManager, fromBlock, toBlock, sinceSec, timeline, log = () => {}, sleep = sleepMs }) {
@@ -92,8 +91,10 @@ async function countSwapsByPool(chain, { poolManager, fromBlock, toBlock, sinceS
         });
         local = part;
       } catch (err) {
-        if (!isBusyAnswer(err) || attempt >= SEGMENT_RETRIES) throw err;
-        await sleep(SEGMENT_WAIT_MS);
+        if (!isWaitAnswer(err) || attempt >= SEGMENT_RETRIES) throw err;
+        const wait = SEGMENT_WAIT_MS[attempt];
+        log(`pick: segment ${i + 1}/${total}: the RPC refused (${hostOnly(String(err.message).split('\n')[0])}), asking again in ${wait / 1000} s (try ${attempt + 2} of ${SEGMENT_RETRIES + 1})`);
+        await sleep(wait);
       }
     }
     for (const [poolId, q] of local) {

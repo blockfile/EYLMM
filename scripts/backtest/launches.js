@@ -7,11 +7,20 @@ const { getAddress, zeroPadValue, ZeroAddress } = require('ethers');
 const { FACTORY, ERC20, TOKEN } = require('../../src/montra/abi');
 const { txFor } = require('../../src/montra/call');
 const { scanLogs, MAX_BLOCKS_INDEXED } = require('../../src/learn/rpc');
+const { isBusyAnswer, isRateLimit } = require('../../src/rpc/client');
+const { hostOnly } = require('../../src/redact');
 
 const LAUNCH_TOPIC = FACTORY.getEvent('TokenLaunched').topicHash;
 // A log filter may list 100 addresses and topics at most (Montra's RPC, -32602, measured 2026-12-10): the
 // factory, the event and up to 98 pool ids. 90 leaves room.
 const IDS_PER_QUERY = 90;
+
+// A short outage of Montra's RPC: its busy answer, or a wait-type refusal ('limit', 'busy', 'nodes',
+// 'budget') that outlasted the client's own retries. Asked again after GROUP_WAIT_MS: the first wait, then
+// one more per try (6 tries in all).
+const GROUP_WAIT_MS = [30_000, 60_000, 60_000, 60_000, 60_000];
+const isWaitAnswer = (err) => isBusyAnswer(err) || isRateLimit(err);
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const num = (hex) => Number(BigInt(hex));
 const lower = (a) => String(a).toLowerCase();
@@ -40,23 +49,35 @@ const isHypeQuoted = (launch) => launch.quote === ZeroAddress;
 // query), newest first, each group until all of its pools are found or block 0 is read. A pool no launch
 // names (not Montra's) is simply absent. `log` (optional) gets one line a group: its number, how many of
 // its pools were found, how many pool ids are left to look up, the chain's calls so far.
-async function findLaunchesByPool(chain, { factory, poolIds, toBlock, log = () => {} }) {
+async function findLaunchesByPool(chain, { factory, poolIds, toBlock, log = () => {}, sleep = sleepMs }) {
   const found = new Map();
   const ids = [...new Set(poolIds.map(lower))];
   const groups = Math.ceil(ids.length / IDS_PER_QUERY);
   for (let i = 0; i < ids.length; i += IDS_PER_QUERY) {
     const group = ids.slice(i, i + IDS_PER_QUERY);
     const left = new Set(group);
-    await scanLogs(chain, {
-      address: factory, topics: [LAUNCH_TOPIC, null, null, group], fromBlock: 0, toBlock, maxBlocks: MAX_BLOCKS_INDEXED, descending: true,
-      onRange: (logs) => {
-        for (const log of logs) {
-          const launch = decodeLaunch(log);
-          if (left.delete(launch.poolId)) found.set(launch.poolId, launch);
-        }
-        return left.size === 0;
-      },
-    });
+    // A group the RPC refuses with a wait answer is scanned again from toBlock for the pools still left
+    // (what it found stays found), after each wait in GROUP_WAIT_MS; any other error throws at once.
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await scanLogs(chain, {
+          address: factory, topics: [LAUNCH_TOPIC, null, null, [...left]], fromBlock: 0, toBlock, maxBlocks: MAX_BLOCKS_INDEXED, descending: true,
+          onRange: (logs) => {
+            for (const l of logs) {
+              const launch = decodeLaunch(l);
+              if (left.delete(launch.poolId)) found.set(launch.poolId, launch);
+            }
+            return left.size === 0;
+          },
+        });
+        break;
+      } catch (err) {
+        if (!isWaitAnswer(err) || attempt >= GROUP_WAIT_MS.length) throw err;
+        const wait = GROUP_WAIT_MS[attempt];
+        log(`launch lookup: group ${i / IDS_PER_QUERY + 1} of ${groups}: the RPC refused (${hostOnly(String(err.message).split('\n')[0])}), asking again in ${wait / 1000} s (try ${attempt + 2} of ${GROUP_WAIT_MS.length + 1})`);
+        await sleep(wait);
+      }
+    }
     log(`launch lookup: group ${i / IDS_PER_QUERY + 1} of ${groups}: ${group.length - left.size} of ${group.length} found (${found.size} in all), ${ids.length - i - group.length} pool ids left, ${chain.calls} calls so far`);
   }
   return found;
@@ -132,4 +153,4 @@ async function resolveLaunch(chain, { factory, token, toBlock }) {
   return targetOf(launch, d);
 }
 
-module.exports = { LAUNCH_TOPIC, IDS_PER_QUERY, decodeLaunch, isHypeQuoted, findLaunchesByPool, findLaunchByToken, describeTokens, printable, targetOf, resolveLaunch };
+module.exports = { LAUNCH_TOPIC, IDS_PER_QUERY, GROUP_WAIT_MS, isWaitAnswer, decodeLaunch, isHypeQuoted, findLaunchesByPool, findLaunchByToken, describeTokens, printable, targetOf, resolveLaunch };
