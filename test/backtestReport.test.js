@@ -107,7 +107,14 @@ test('the HTML: the limits, the sections in order, every bot buy and run, the ru
   assert.match(detail, /Dec 7, 2025, 8:02:00 AM to 9:47:00 AM PHT/, 'from an hour before the opening (9:02 AM) to the run\'s end');
   assert.equal((detail.match(/>outside</g) || []).length, 7, 'the six flat swaps of the hour before, and the dump');
   const hourly = html.slice(html.indexOf('<h2>6.'), html.indexOf('<h2>7.'));
-  assert.equal((hourly.match(/<tr><td class="time">/g) || []).length, 46, '48 hours less the two the run\'s detail covers');
+  assert.equal((hourly.match(/<tr><td class="time">/g) || []).length, 48, '46 whole hours, and the two the run\'s detail only partly covers keep their uncovered spans');
+  assert.match(hourly, /Dec 7, 2025, 8:00:00 AM to 8:02:00 AM/, 'the clipped span before the detail starts at 8:02');
+  const rep = report();
+  const rows = RP.hourlyRows(rep);
+  const first = rows.find((h) => h.start === WINDOW.from);
+  assert.deepEqual([first.end, first.swaps], [D - H, 1], 'the 8:00 swap is in the clipped row');
+  const inDetail = rep.swaps.filter((s) => rep.result.episodes.some((e) => s.time >= e.openedAt - RP.DETAIL_LEAD_SEC && s.time <= e.endedAt)).length;
+  assert.equal(rows.reduce((a, h) => a + h.swaps, 0) + inDetail, rep.swaps.length, 'every real swap is in the PDF exactly once');
   assert.match(html, /BT_LADDER_STOP_BELOW_PCT<\/td><td class="num">0 \(off\)/);
   assert.match(html, /all times Philippine time \(PHT\)/);
 });

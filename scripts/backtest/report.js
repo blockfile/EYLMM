@@ -145,25 +145,45 @@ function buildReport({ target, settings, window: w, result, swaps, host, head, c
   };
 }
 
-// The hours of [from, to) not covered by a ladder run's detail (from 1 h before it opened to its end):
-// [{ start, swaps, buys, sells, hypeBought, hypeSold, open, low, high, close }]. Prices carry over an
-// hour with no swap.
+// The part of [from, to) not covered by a ladder run's detail (from 1 h before it opened to its end, both
+// ends in), as rows by hour: a whole hour with no run in it, or the spans of an hour the detail only
+// partly covers, so every real swap shows once, in a run's detail or here:
+// [{ start, end, swaps, buys, sells, hypeBought, hypeSold, open, low, high, close }], [start, end) in
+// seconds, a whole hour when end - start is 3600. Prices carry over a span with no swap.
 function hourlyRows(report) {
   const { from, to } = report.window;
-  const ranges = report.result.episodes.map((e) => [e.openedAt - DETAIL_LEAD_SEC, e.endedAt]);
+  const covered = report.result.episodes.map((e) => [e.openedAt - DETAIL_LEAD_SEC, e.endedAt + 1]).sort((x, y) => x[0] - y[0]);
+  const merged = [];
+  for (const r of covered) {
+    if (merged.length && r[0] <= merged[merged.length - 1][1]) merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], r[1]);
+    else merged.push([...r]);
+  }
   const rows = [];
-  let close = report.result.startPrice;
-  for (let start = Math.floor(from / HOUR) * HOUR; start < to; start += HOUR) {
-    const end = start + HOUR;
-    const inHour = report.swaps.filter((s) => s.time >= start && s.time < end);
-    const open = close;
-    let low = open;
-    let high = open;
-    for (const s of inHour) { low = Math.min(low, s.price); high = Math.max(high, s.price); close = s.price; }
-    if (ranges.some(([a, b]) => start < b && end > a)) continue;
-    const buys = inHour.filter((s) => s.side === 'buy');
-    const sells = inHour.filter((s) => s.side === 'sell');
-    rows.push({ start, swaps: inHour.length, buys: buys.length, sells: sells.length, hypeBought: buys.reduce((a, s) => a + s.hype, 0), hypeSold: sells.reduce((a, s) => a + s.hype, 0), open, low, high, close });
+  let price = report.result.startPrice;
+  let i = 0;
+  for (let hourStart = Math.floor(from / HOUR) * HOUR; hourStart < to; hourStart += HOUR) {
+    let pieces = [[hourStart, hourStart + HOUR]];
+    for (const [ra, rb] of merged) {
+      pieces = pieces.flatMap(([lo, hi]) => (rb <= lo || ra >= hi ? [[lo, hi]] : [[lo, Math.min(hi, ra)], [Math.max(lo, rb), hi]].filter(([x, y]) => x < y)));
+    }
+    for (const [start, end] of pieces) {
+      while (i < report.swaps.length && report.swaps[i].time < start) { price = report.swaps[i].price; i += 1; }
+      const open = price;
+      let low = open;
+      let high = open;
+      const inSpan = [];
+      while (i < report.swaps.length && report.swaps[i].time < end) {
+        const s = report.swaps[i];
+        inSpan.push(s);
+        low = Math.min(low, s.price);
+        high = Math.max(high, s.price);
+        price = s.price;
+        i += 1;
+      }
+      const buys = inSpan.filter((s) => s.side === 'buy');
+      const sells = inSpan.filter((s) => s.side === 'sell');
+      rows.push({ start, end, swaps: inSpan.length, buys: buys.length, sells: sells.length, hypeBought: buys.reduce((a, s) => a + s.hype, 0), hypeSold: sells.reduce((a, s) => a + s.hype, 0), open, low, high, close: price });
+    }
   }
   return rows;
 }
@@ -185,7 +205,7 @@ function htmlOf(report) {
 ${rows.map((x) => x.html).join('\n') || '<tr><td colspan="7" class="dim">no swap</td></tr>'}
 </tbody></table>`;
   }).join('\n');
-  const hours = hourlyRows(report).map((h) => `<tr><td class="time">${esc(phtHour(h.start))}</td><td class="num">${h.swaps}</td><td class="num">${h.buys}</td><td class="num">${h.sells}</td><td class="num">${hype(h.hypeBought)}</td><td class="num">${hype(h.hypeSold)}</td><td class="num">${sig(h.open)}</td><td class="num">${sig(h.low)}</td><td class="num">${sig(h.high)}</td><td class="num">${sig(h.close)}</td></tr>`).join('\n');
+  const hours = hourlyRows(report).map((h) => `<tr><td class="time">${esc(h.end - h.start === HOUR ? phtHour(h.start) : `${phtDateTime(h.start)} to ${phtTime(h.end)}`)}</td><td class="num">${h.swaps}</td><td class="num">${h.buys}</td><td class="num">${h.sells}</td><td class="num">${hype(h.hypeBought)}</td><td class="num">${hype(h.hypeSold)}</td><td class="num">${sig(h.open)}</td><td class="num">${sig(h.low)}</td><td class="num">${sig(h.high)}</td><td class="num">${sig(h.close)}</td></tr>`).join('\n');
   const settingsRows = Object.entries(t).map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td class="num">${esc(v)}${k === 'BT_LADDER_STOP_BELOW_PCT' && v === 0 ? ' (off)' : ''}</td></tr>`).join('\n');
   const result = r.resultHype;
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Dip-buy ladder backtest: ${esc(report.symbol)} (PHT)</title>
