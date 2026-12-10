@@ -60,17 +60,20 @@ async function findLaunchesByPool(chain, { factory, poolIds, toBlock, log = () =
   for (let i = 0; i < ids.length; i += IDS_PER_QUERY) {
     const group = ids.slice(i, i + IDS_PER_QUERY);
     const left = new Set(group);
-    // A group the RPC refuses with a wait answer is scanned again from toBlock for the pools still left
-    // (what it found stays found), after each wait in GROUP_WAIT_MS; any other error throws at once.
+    // A group the RPC refuses with a wait answer carries on, after each wait in GROUP_WAIT_MS, from the
+    // newest block it has not read (scanLogs reads newest first, each range just below the last) for the
+    // pools still left: what it found stays found, and no range is read twice. Any other error throws at once.
+    let edge = toBlock;
     for (let attempt = 0; ; attempt += 1) {
       try {
         await scanLogs(chain, {
-          address: factory, topics: [LAUNCH_TOPIC, null, null, [...left]], fromBlock: 0, toBlock, maxBlocks: MAX_BLOCKS_INDEXED, descending: true,
-          onRange: (logs) => {
+          address: factory, topics: [LAUNCH_TOPIC, null, null, [...left]], fromBlock: 0, toBlock: edge, maxBlocks: MAX_BLOCKS_INDEXED, descending: true,
+          onRange: (logs, range) => {
             for (const l of logs) {
               const launch = decodeLaunch(l);
               if (left.delete(launch.poolId)) found.set(launch.poolId, launch);
             }
+            edge = range.from - 1;
             return left.size === 0;
           },
         });

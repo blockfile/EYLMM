@@ -283,6 +283,15 @@ test('a launch-lookup group refused with a nodes answer partway waits 30 s and a
   assert.ok(lines.some((l) => /^launch lookup: group 1 of 1: the RPC refused \(.*\), asking again in 30 s \(try 2 of 6\)$/.test(l)), lines.join('\n'));
 });
 
+test('a refused launch-lookup group carries on from the range refused, never reading again a range it has read', async () => {
+  let n = 0; // the group's second query (blocks 150,001 to 250,000) is refused once
+  const chain = fakeChain({ head: 350_000, logs: groupLogs(), logFault: () => ((n += 1) === 2 ? nodesError() : undefined) });
+  const found = await LA.findLaunchesByPool(chain, { ...GROUP_ARGS, sleep: async () => {} });
+  assert.equal(found.size, 3);
+  const ranges = chain.requests.filter((r) => r.method === 'eth_getLogs').map((r) => [Number(r.params[0].fromBlock), Number(r.params[0].toBlock)]);
+  assert.deepEqual(ranges, [[250_001, 350_000], [150_001, 250_000], [150_001, 250_000], [50_001, 150_000]]);
+});
+
 test('the waits are taken in order, and six refusals in a row throw the refusal', async () => {
   const chain = fakeChain({ head: 350_000, logs: groupLogs(), logFault: () => nodesError() });
   const sleeps = [];
