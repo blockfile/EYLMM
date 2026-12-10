@@ -462,4 +462,5 @@ function hypeToBuy({ sqrtPriceX96, liquidity, mid, targetMid, feePips }) {
 module.exports = {
   SETTINGS, LABELS, MINUTE, readSettings, simEnvOf, toWei, minuteCloses, rollingHigh,
   isOutsideSwap, isOutsideBuy, quietSince, outsideVolume, drawRoundTrip, newState, decide, recordFill, nextEventAt, closeRun, tokensToSell, hypeToBuy,
+  viewOf, ladderStep,
 };

@@ -6,8 +6,8 @@
 // runs `npm run check` on the server, with the real .env). The files are read as text: requiring
 // agent.js or server.js would run them. Two rules, so a computed path is caught too:
 //   - no module a file names (require, require.resolve, import, export ... from) resolves into scripts/;
-//   - no file names the fork-sim, a support sim module, or createRequire, even in a comment (src/ has
-//     no reason to name them).
+//   - no file names the fork-sim, a support sim module, the backtest (scripts/backtest, which loads
+//     supportLogic.js), or createRequire, even in a comment (src/ has no reason to name them).
 // The scan's own probe lives in a temporary directory: nothing here ever writes into src/.
 const fs = require('node:fs');
 const os = require('node:os');
@@ -17,9 +17,9 @@ const assert = require('node:assert/strict');
 
 const ROOT = path.join(__dirname, '..');
 const ENTRIES = ['agent.js', 'server.js', 'learner.js', 'ecosystem.config.js', 'scripts/check.js'];
-// The fork-sim by name (with or without its dash), a support sim module by name, and createRequire
-// (a require that a scan for require( would not see).
-const FORBIDDEN_NAMES = [/fork-?sim/i, /\bsupport(?:Logic|Scenario|Key|Run|Chain|Sim|Check|E2E)\b/, /\bcreateRequire\b/];
+// The fork-sim by name (with or without its dash), a support sim module by name, the backtest by name,
+// and createRequire (a require that a scan for require( would not see).
+const FORBIDDEN_NAMES = [/fork-?sim/i, /\bsupport(?:Logic|Scenario|Key|Run|Chain|Sim|Check|E2E)\b/, /\bbacktest\b/i, /\bcreateRequire\b/];
 
 // Every module a source text names: require('x'), require.resolve('x'), import('x'), import ... from
 // 'x', import 'x', export ... from 'x'. A template literal counts when it has no ${}, and so does a
@@ -134,4 +134,20 @@ test('the deployment never names the fork-sim: ecosystem.config.js, deploy/ and 
   for (const f of fs.readdirSync(path.join(ROOT, 'deploy'))) assert.doesNotMatch(fs.readFileSync(path.join(ROOT, 'deploy', f), 'utf8'), /fork-?sim/i, f);
   const { scripts } = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   for (const [name, cmd] of Object.entries(scripts)) if (name !== 'test') assert.doesNotMatch(cmd, /fork-?sim/i, name);
+});
+
+test('the scan covers the backtest: src/ loading scripts/backtest, literal or computed, is named, and the deployment never names it', () => {
+  assert.ok(fs.existsSync(path.join(ROOT, 'scripts', 'backtest')), 'scripts/backtest exists');
+  const file = path.join(ROOT, 'src', 'x', 'probe.js');
+  for (const t of [
+    "const r = require('../../scripts/backtest/replay');",
+    "require(path.join(__dirname, '..', '..', 'scripts', 'backtest', 'chain'));",
+    "const p = 'backtest'; require(`../../scripts/${p}/settings`);",
+    "// see the Backtest tool",
+  ]) assert.ok(findingsOf(ROOT, file, t).length > 0, t);
+  assert.deepEqual(findingsOf(ROOT, file, "const r = require('../learn/replay/impact');"), []);
+  assert.doesNotMatch(fs.readFileSync(path.join(ROOT, 'ecosystem.config.js'), 'utf8'), /backtest/i);
+  for (const f of fs.readdirSync(path.join(ROOT, 'deploy'))) assert.doesNotMatch(fs.readFileSync(path.join(ROOT, 'deploy', f), 'utf8'), /backtest/i, f);
+  const { scripts } = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  for (const [name, cmd] of Object.entries(scripts)) if (name !== 'test') assert.doesNotMatch(cmd, /backtest/i, name);
 });
