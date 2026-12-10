@@ -7,7 +7,7 @@ const { getAddress, zeroPadValue, ZeroAddress } = require('ethers');
 const { FACTORY, ERC20, TOKEN } = require('../../src/montra/abi');
 const { txFor } = require('../../src/montra/call');
 const { scanLogs, MAX_BLOCKS_INDEXED } = require('../../src/learn/rpc');
-const { isBusyAnswer, isRateLimit } = require('../../src/rpc/client');
+const { RpcError, isBusyAnswer, isRateLimit } = require('../../src/rpc/client');
 const { hostOnly } = require('../../src/redact');
 
 const LAUNCH_TOPIC = FACTORY.getEvent('TokenLaunched').topicHash;
@@ -17,9 +17,13 @@ const IDS_PER_QUERY = 90;
 
 // A short outage of Montra's RPC: its busy answer, or a wait-type refusal ('limit', 'busy', 'nodes',
 // 'budget') that outlasted the client's own retries. Asked again after GROUP_WAIT_MS: the first wait, then
-// one more per try (6 tries in all).
+// one more per try (6 tries in all). Montra also answers -32603 "Elysium's nodes cannot be reached right
+// now; try again shortly" with no data (measured on real pick runs, 2026-12-10, right after the 48 h swap
+// scan; plain reads answered again within minutes): the client does not take it for a rate limit, so it
+// is named here by its words.
 const GROUP_WAIT_MS = [30_000, 60_000, 60_000, 60_000, 60_000];
-const isWaitAnswer = (err) => isBusyAnswer(err) || isRateLimit(err);
+const NODES_UNREACHABLE = /nodes cannot be reached/i;
+const isWaitAnswer = (err) => isBusyAnswer(err) || isRateLimit(err) || (err instanceof RpcError && NODES_UNREACHABLE.test(String(err.message || '')));
 const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const num = (hex) => Number(BigInt(hex));

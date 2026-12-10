@@ -276,6 +276,9 @@ test('a launch-lookup error that is not a wait answer throws at once', async () 
 test('isWaitAnswer: Montra\'s busy answer and its wait-type refusals, nothing else', () => {
   assert.equal(LA.isWaitAnswer(busyError()), true);
   assert.equal(LA.isWaitAnswer(nodesError()), true);
+  // The live shape (real pick runs 2 and 3, 2026-12-10): -32603 with no data, right after the swap scan.
+  assert.equal(LA.isWaitAnswer(new RpcError({ code: -32603, message: 'Elysium\'s nodes cannot be reached right now; try again shortly' })), true);
+  assert.equal(LA.isWaitAnswer(new RpcError({ code: -32603, message: 'internal error' })), false, 'another internal error is not a wait answer');
   assert.equal(LA.isWaitAnswer(new RpcError({ code: -32602, message: 'invalid params' })), false);
   assert.equal(LA.isWaitAnswer(new Error('boom')), false);
 });
