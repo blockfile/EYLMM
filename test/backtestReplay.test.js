@@ -130,3 +130,53 @@ test('trimStart keeps what the view reads: the same rolling high, high swap and 
     if (keepFrom !== null) assert.equal(follower(seen.slice(lo)), follower(seen));
   }
 });
+
+test('a run that opens at the window\'s first second is labelled; one that opens later is not', () => {
+  const early = run([...flat(T0, T0 + 22 * H, 1), sw(T0 + 22 * H + 60, 0.6), ...flat(WIN.from + H, WIN.to, 0.6, H)], ladder({ BT_LADDER_MAX_BUYS: '2' }));
+  assert.deepEqual(early.episodes.map((e) => [e.openedAt, e.openedAtWindowStart]), [[WIN.from, true]]);
+  assert.ok(early.episodes[0].drawdownPctAtOpen > 35, 'the price was already past the trigger');
+  const later = run([...flat(T0, T0 + 25 * H, 1), sw(D, 0.6), ...flat(D + H, WIN.to, 0.6, H)], ladder({ BT_LADDER_MAX_BUYS: '2' }));
+  assert.deepEqual(later.episodes.map((e) => [e.openedAt, e.openedAtWindowStart]), [[D, false]]);
+});
+
+// A dump to 0.6 in a thin pool (a buy of 0.1 HYPE moves it), then hourly swaps, the last one a sell.
+const THIN = 4n * 10n ** 18n;
+const thin = (x) => ({ ...x, liquidity: THIN });
+const dumped = (tail) => [...flat(T0, T0 + 25 * H, 1), sw(D, 0.6), ...flat(D + H, WIN.to - H, 0.6, H), ...tail].map(thin);
+
+test('the exit value: the tokens sold into the pool as the last swap left it, both fees and the impact in; below the mid value', () => {
+  const lastSell = sw(WIN.to, 0.6, { feePips: 50000 });
+  const r = run(dumped([{ ...lastSell, side: 'sell' }]), ladder({ BT_LADDER_MAX_BUYS: '3' }));
+  assert.ok(r.tokensHeld > 0);
+  const tokensRaw = r.buys.reduce((a, b) => a + b.tokensRaw, 0n);
+  const q = quoteOut({ sqrtPriceX96: lastSell.sqrtPriceX96, liquidity: THIN, feePips: 50000, lpFeePips: 0, side: 'sell', amountInRaw: tokensRaw, poolMeta: META });
+  assert.equal(r.exitHype, toNum(q.amountOutRaw, 18));
+  assert.equal(r.exitImpactBps, q.impactBps);
+  assert.equal(r.exitFeePips, 50000, 'the latest real sell\'s fee');
+  assert.equal(r.exitResultHype, r.exitHype - r.spentHype);
+  assert.equal(r.exitWhy, null);
+  assert.ok(r.exitHype < r.valueAtLast, 'selling pays the fees and moves the price');
+  assert.ok(r.exitImpactBps > 100, 'a thin pool: the sell\'s impact is large');
+  assert.ok(r.exitResultHype < r.resultHype);
+  assert.equal(r.valueAtLast, r.tokensHeld * r.lastPrice, 'the mid values are unchanged');
+  assert.equal(r.resultHype, r.valueAtLast - r.spentHype);
+});
+
+test('the exit fee is the latest sell\'s, not a later buy\'s; with no sell in the span it falls back to the first fee, as a buy does', () => {
+  const lateBuy = sw(WIN.to, 0.6, { side: 'buy', feePips: 10000 });
+  const sell = sw(WIN.to - 60, 0.6, { feePips: 40000 });
+  assert.equal(run(dumped([sell, lateBuy]), ladder({ BT_LADDER_MAX_BUYS: '2' })).exitFeePips, 40000);
+  const buysOnly = [...flat(T0, T0 + 25 * H, 1), sw(D, 0.6), ...flat(D + H, WIN.to, 0.6, H)].map((x) => ({ ...thin(x), side: 'buy', feePips: 20000 }));
+  assert.equal(run(buysOnly, ladder({ BT_LADDER_MAX_BUYS: '2' })).exitFeePips, 20000);
+});
+
+test('no tokens held: the exit value is 0; a sell the pool refuses is reported, not thrown', () => {
+  const none = run(flat(T0, WIN.to, 1, H));
+  assert.deepEqual([none.tokensHeld, none.exitHype, none.exitResultHype, none.exitImpactBps, none.exitWhy], [0, 0, 0, 0, null]);
+  const dry = { ...sw(WIN.to, 0.6), liquidity: 0n };
+  const r = run([...dumped([]), dry], ladder({ BT_LADDER_MAX_BUYS: '2' }));
+  assert.ok(r.tokensHeld > 0);
+  assert.deepEqual([r.exitHype, r.exitResultHype, r.exitImpactBps], [null, null, null]);
+  assert.match(r.exitWhy, /liquidity must be above 0/);
+  assert.equal(r.valueAtLast, r.tokensHeld * r.lastPrice);
+});

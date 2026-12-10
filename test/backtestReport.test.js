@@ -117,6 +117,56 @@ test('the HTML: the limits, the sections in order, every bot buy and run, the ru
   assert.equal(rows.reduce((a, h) => a + h.swaps, 0) + inDetail, rep.swaps.length, 'every real swap is in the PDF exactly once');
   assert.match(html, /BT_LADDER_STOP_BELOW_PCT<\/td><td class="num">0 \(off\)/);
   assert.match(html, /all times Philippine time \(PHT\)/);
+  // A swap at exactly an hour-aligned window end is in the last hourly row, not in neither section.
+  const atEnd = sw(WINDOW.to, 0.6);
+  const rep2 = RP.buildReport({ target: TARGET, settings: SETTINGS, window: WINDOW, result: RESULT, swaps: [...SWAPS, atEnd], host: 'h', head: { number: 999, time: T0 + 80 * H }, calls: 1 });
+  const rows2 = RP.hourlyRows(rep2);
+  const inDetail2 = rep2.swaps.filter((s) => rep2.result.episodes.some((e) => s.time >= e.openedAt - RP.DETAIL_LEAD_SEC && s.time <= e.endedAt)).length;
+  assert.equal(rows2.reduce((a, h) => a + h.swaps, 0) + inDetail2, rep2.swaps.length, 'the swap at the window\'s end is counted too');
+  assert.equal(rows2[rows2.length - 1].swaps, 2, 'the hour before the end holds its own swap and the one at the end');
+});
+
+test('the tables carry dates: a buy and a run show the PHT day, not only the time of day', () => {
+  const html = RP.htmlOf(report());
+  const section = (a, b) => html.slice(html.indexOf(`<h2>${a}`), html.indexOf(`<h2>${b}`));
+  assert.match(section('3.', '4.'), /<tr class="bot"><td class="num">1<\/td><td class="time">Dec 7, 2025, 9:02:00 AM<\/td>/);
+  assert.match(section('4.', '5.'), /<td class="time">Dec 7, 2025, 9:02:00 AM<\/td><td class="time">Dec 7, 2025, 9:47:00 AM<\/td>/);
+  assert.match(section('5.', '6.'), /<tr class="bot"><td class="time">Dec 7, 2025, 9:02:00 AM<\/td>/);
+});
+
+// The ladder opening at the window's first second: the price already past the trigger when it began.
+const EARLY = [...flat(T0, T0 + 22 * H, 1, 600), sw(T0 + 22 * H + 60, 0.6), ...flat(WINDOW.from + H, T0 + 72 * H, 0.6, H)];
+const EARLY_RESULT = R.replay({ swaps: EARLY, window: WINDOW, settings: readBacktestSettings({ BT_LADDER_MAX_BUYS: '2' }).ladder, meta: META });
+const reportOf = (result, swaps) => RP.buildReport({ target: TARGET, settings: SETTINGS, window: WINDOW, result, swaps, host: 'https://rpc.example.com', head: { number: 999, time: T0 + 80 * H }, calls: 1 });
+
+test('a run that opened as the window began is marked in the JSON, the runs table and the summary, and a later one is not', () => {
+  const r = reportOf(EARLY_RESULT, EARLY);
+  assert.equal(r.result.episodes[0].openedAtWindowStart, true);
+  const html = RP.htmlOf(r);
+  const runs = html.slice(html.indexOf('<h2>4.'), html.indexOf('<h2>5.'));
+  assert.match(runs, /opened as the window began/);
+  const note = /opened as the window began: the price was already ([\d.]+)% below its 24 h high, often the launch dump; a bot that had run through the warm-up might not have bought here\./;
+  const summary = html.slice(html.indexOf('<h2>1.'), html.indexOf('<h2>2.'));
+  const m = note.exec(summary);
+  assert.ok(m, 'the summary says so in plain words');
+  assert.equal(m[1], EARLY_RESULT.episodes[0].drawdownPctAtOpen.toFixed(1));
+  const plain = reportOf(RESULT, SWAPS);
+  assert.equal(plain.result.episodes[0].openedAtWindowStart, false);
+  assert.doesNotMatch(RP.htmlOf(plain), /opened as the window began/);
+});
+
+test('the exit value: in the JSON and the summary next to the mid result, labelled; a refused quote says it could not be priced and why', () => {
+  const r = reportOf(RESULT, SWAPS);
+  for (const k of ['exitHype', 'exitResultHype', 'exitImpactBps', 'exitFeePips', 'exitWhy']) assert.equal(r.result[k], RESULT[k], k);
+  const html = RP.htmlOf(r);
+  const summary = html.slice(html.indexOf('<h2>1.'), html.indexOf('<h2>2.'));
+  assert.match(summary, /if sold at the window's end \(fees and price impact included\)/);
+  assert.match(html, /Result at the last price/, 'the mid result stays');
+  assert.match(summary, new RegExp(`<b>${RESULT.exitHype.toFixed(4)} HYPE</b>`));
+  const refused = reportOf({ ...RESULT, exitHype: null, exitResultHype: null, exitImpactBps: null, exitWhy: 'quoteOut: liquidity must be above 0, got 0' }, SWAPS);
+  const text = RP.htmlOf(refused);
+  assert.match(text, /could not be priced: quoteOut: liquidity must be above 0, got 0/);
+  assert.doesNotMatch(text, /NaN|null|undefined/);
 });
 
 test('the browser: CHROME_BIN when set (refused when missing), else Chrome before Edge in their usual places, else none with the reason', () => {

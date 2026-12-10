@@ -40,7 +40,8 @@ const hasFee = (s) => s.feePips !== null && s.feePips !== undefined;
 // sqrtPriceX96, liquidity, lpFeePips, feePips), any order. window: { warmFrom, from, to }. settings: the
 // ladder's (readBacktestSettings(...).ladder). meta: { quoteIsCurrency0, quoteDecimals, tokenDecimals }.
 // → { buys, episodes, events, spentHype, tokensHeld, startPrice, lastPrice, lowPrice, lowTime,
-//     valueAtLast, valueAtLow, resultHype, pushTotalPct, windowSwaps }.
+//     valueAtLast, valueAtLow, resultHype (all at the mid), exitHype, exitResultHype, exitImpactBps,
+//     exitFeePips, exitWhy (the tokens sold at the window's end), pushTotalPct, windowSwaps }.
 function replay({ swaps, window: w, settings, meta }) {
   const all = swaps.filter((s) => Number.isFinite(s.time)).sort((a, b) => a.block - b.block || a.logIndex - b.logIndex);
   const windowSec = settings.dumpWindowH * 3600;
@@ -50,10 +51,14 @@ function replay({ swaps, window: w, settings, meta }) {
   let epFrom = null;
   let last = null; // the last real swap: the pool's state
   let fee = null; // the hook's fee in pips, from the last swap that paired one
+  let sellFee = null; // the same from the last real sell: the exit's rate
   const push = (s) => {
     seen.push(viewSwap(s));
     last = s;
-    if (hasFee(s)) fee = s.feePips;
+    if (hasFee(s)) {
+      fee = s.feePips;
+      if (s.side === 'sell') sellFee = s.feePips;
+    }
   };
 
   // The warm-up: before warmFrom only the last swap counts (its close carries); then every swap to the start.
@@ -146,22 +151,40 @@ function replay({ swaps, window: w, settings, meta }) {
   const spentHype = toNum(spentWei, meta.quoteDecimals);
   const tokensHeld = toNum(tokensRaw, meta.tokenDecimals);
   const valueAtLast = tokensHeld * last.price;
+  const exit = exitValue({ tokensRaw, last, rate: sellFee !== null ? sellFee : firstFee ? firstFee.feePips : null, meta });
   return {
-    buys, episodes: episodesOf(events, meta), events,
+    buys, episodes: episodesOf(events, meta, w.from), events,
     spentHype, tokensHeld, startPrice, lastPrice: last.price, lowPrice, lowTime,
     valueAtLast, valueAtLow: tokensHeld * lowPrice, resultHype: valueAtLast - spentHype,
+    exitHype: exit.hype, exitResultHype: exit.hype === null ? null : exit.hype - spentHype, exitImpactBps: exit.impactBps, exitFeePips: exit.feePips, exitWhy: exit.why,
     pushTotalPct: buys.length ? buys[buys.length - 1].pushTotalPct : 0,
     windowSwaps: all.filter((s) => s.time >= w.from && s.time <= w.to).length,
   };
 }
 
+// What the tokens held would fetch sold at once into the pool as the window's last real swap left it, with
+// the hook's fee (the latest real sell's, else the buys' fallback) and the pool's LP fee, by quoteOut.
+// 0 tokens are worth 0. A quote the pool refuses is reported, not thrown: hype null and the reason in why.
+function exitValue({ tokensRaw, last, rate, meta }) {
+  if (tokensRaw === 0n) return { hype: 0, impactBps: 0, feePips: rate, why: null };
+  try {
+    if (rate === null) throw new Error('no swap in the replayed span carries the hook\'s fee');
+    const q = quoteOut({ sqrtPriceX96: last.sqrtPriceX96, liquidity: last.liquidity, feePips: rate, lpFeePips: last.lpFeePips, side: 'sell', amountInRaw: tokensRaw, poolMeta: meta });
+    return { hype: toNum(q.amountOutRaw, meta.quoteDecimals), impactBps: q.impactBps, feePips: rate, why: null };
+  } catch (e) {
+    return { hype: null, impactBps: null, feePips: rate, why: e.message };
+  }
+}
+
 // The ladder runs from the events: [{ id, openedAt, openPrice, h24, triggerLevel, drawdownPctAtOpen,
-// endedAt, endReason, endPrice, followerTx, buys, spentHype }].
-function episodesOf(events, meta) {
+// endedAt, endReason, endPrice, followerTx, buys, spentHype }]. openedAtWindowStart: the run opened at the
+// window's first second, where the replay starts the bot (the warm-up decides nothing): the price may
+// have been past the trigger long before, as after a launch dump.
+function episodesOf(events, meta, windowFrom = null) {
   const out = [];
   for (const e of events) {
     if (e.event === 'episode_open') {
-      out.push({ id: e.id, openedAt: e.now, openPrice: e.price, h24: e.h24, triggerLevel: e.triggerLevel, drawdownPctAtOpen: e.drawdownPct, endedAt: null, endReason: null, endPrice: null, followerTx: null, buys: 0, spentHype: 0 });
+      out.push({ id: e.id, openedAt: e.now, openedAtWindowStart: windowFrom !== null && e.now === windowFrom, openPrice: e.price, h24: e.h24, triggerLevel: e.triggerLevel, drawdownPctAtOpen: e.drawdownPct, endedAt: null, endReason: null, endPrice: null, followerTx: null, buys: 0, spentHype: 0 });
     } else if (e.event === 'episode_end') {
       const ep = out.find((x) => x.id === e.id);
       Object.assign(ep, { endedAt: e.now, endReason: e.reason, endPrice: e.price, followerTx: e.followerTx, buys: e.buys, spentHype: toNum(e.spentWei, meta.quoteDecimals) });

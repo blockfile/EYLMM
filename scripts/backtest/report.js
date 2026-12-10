@@ -134,7 +134,7 @@ function buildReport({ target, settings, window: w, result, swaps, host, head, c
     result: {
       buys: result.buys, episodes: result.episodes, spentHype: result.spentHype, tokensHeld: result.tokensHeld, startPrice: result.startPrice,
       lastPrice: result.lastPrice, lowPrice: result.lowPrice, lowTime: result.lowTime, valueAtLast: result.valueAtLast, valueAtLow: result.valueAtLow,
-      resultHype: result.resultHype, pushTotalPct: result.pushTotalPct, windowSwaps: result.windowSwaps,
+      resultHype: result.resultHype, exitHype: result.exitHype, exitResultHype: result.exitResultHype, exitImpactBps: result.exitImpactBps, exitFeePips: result.exitFeePips, exitWhy: result.exitWhy, pushTotalPct: result.pushTotalPct, windowSwaps: result.windowSwaps,
     },
     swaps: inWindow,
     chart: {
@@ -172,7 +172,8 @@ function hourlyRows(report) {
       let low = open;
       let high = open;
       const inSpan = [];
-      while (i < report.swaps.length && report.swaps[i].time < end) {
+      // A piece that reaches the window's end takes the swap at that very second too (an hour-aligned end).
+      while (i < report.swaps.length && (report.swaps[i].time < end || (end >= to && report.swaps[i].time <= to))) {
         const s = report.swaps[i];
         inSpan.push(s);
         low = Math.min(low, s.price);
@@ -192,15 +193,15 @@ function htmlOf(report) {
   const r = report.result;
   const w = report.window;
   const t = report.settings;
-  const runRows = r.episodes.map((e) => `<tr><td><b>${esc(e.id)}</b></td><td class="time">${phtTime(e.openedAt)}</td><td class="time">${phtTime(e.endedAt)}</td><td class="num">${e.buys}</td><td class="num">${hype(e.spentHype)}</td><td class="num">${pct(e.drawdownPctAtOpen)}</td><td>${esc(endText(e.endReason, t))}${e.followerTx ? ` <span class="mono">(${esc(e.followerTx.slice(0, 10))}…)</span>` : ''}</td></tr>`).join('\n');
-  const buyRows = r.buys.map((b) => `<tr class="bot"><td class="num">${b.n}</td><td class="time">${phtTime(b.time)}</td><td>${esc(b.episode)} #${b.buyN}</td><td class="num">${hype(b.hypeIn)}</td><td class="num">${tokens(b.tokensOut)}</td><td class="num">${sig(b.priceBefore)}</td><td class="num">${sig(b.priceAfter)}</td><td class="num">${b.impactBps.toFixed(1)}</td><td class="num">${b.pushPct.toFixed(3)}%</td><td class="num">${b.pushTotalPct.toFixed(3)}%</td></tr>`).join('\n');
+  const runRows = r.episodes.map((e) => `<tr><td><b>${esc(e.id)}</b></td><td class="time">${phtDateTime(e.openedAt)}${e.openedAtWindowStart ? ' <span class="dim">(opened as the window began)</span>' : ''}</td><td class="time">${phtDateTime(e.endedAt)}</td><td class="num">${e.buys}</td><td class="num">${hype(e.spentHype)}</td><td class="num">${pct(e.drawdownPctAtOpen)}</td><td>${esc(endText(e.endReason, t))}${e.followerTx ? ` <span class="mono">(${esc(e.followerTx.slice(0, 10))}…)</span>` : ''}</td></tr>`).join('\n');
+  const buyRows = r.buys.map((b) => `<tr class="bot"><td class="num">${b.n}</td><td class="time">${phtDateTime(b.time)}</td><td>${esc(b.episode)} #${b.buyN}</td><td class="num">${hype(b.hypeIn)}</td><td class="num">${tokens(b.tokensOut)}</td><td class="num">${sig(b.priceBefore)}</td><td class="num">${sig(b.priceAfter)}</td><td class="num">${b.impactBps.toFixed(1)}</td><td class="num">${b.pushPct.toFixed(3)}%</td><td class="num">${b.pushTotalPct.toFixed(3)}%</td></tr>`).join('\n');
   const detail = r.episodes.map((e) => {
     const from = e.openedAt - DETAIL_LEAD_SEC;
     const rows = [
-      ...report.swaps.filter((s) => s.time >= from && s.time <= e.endedAt).map((s) => ({ time: s.time, k: 0, html: `<tr><td class="time">${phtTime(s.time)}</td><td>outside</td><td class="side ${s.side}">${s.side.toUpperCase()}</td><td class="num">${hype(s.hype)}</td><td class="num">${tokens(s.tokens)}</td><td class="num">${sig(s.price)}</td><td class="mono">${esc(s.tx.slice(0, 12))}…</td></tr>` })),
-      ...r.buys.filter((b) => b.episode === e.id).map((b) => ({ time: b.time, k: 1, html: `<tr class="bot"><td class="time">${phtTime(b.time)}</td><td>bot (replayed) ${esc(b.episode)} #${b.buyN}</td><td class="side buy">BUY</td><td class="num">${hype(b.hypeIn)}</td><td class="num">${tokens(b.tokensOut)}</td><td class="num">${sig(b.priceAfter)}</td><td class="dim">no transaction</td></tr>` })),
+      ...report.swaps.filter((s) => s.time >= from && s.time <= e.endedAt).map((s) => ({ time: s.time, k: 0, html: `<tr><td class="time">${phtDateTime(s.time)}</td><td>outside</td><td class="side ${s.side}">${s.side.toUpperCase()}</td><td class="num">${hype(s.hype)}</td><td class="num">${tokens(s.tokens)}</td><td class="num">${sig(s.price)}</td><td class="mono">${esc(s.tx.slice(0, 12))}…</td></tr>` })),
+      ...r.buys.filter((b) => b.episode === e.id).map((b) => ({ time: b.time, k: 1, html: `<tr class="bot"><td class="time">${phtDateTime(b.time)}</td><td>bot (replayed) ${esc(b.episode)} #${b.buyN}</td><td class="side buy">BUY</td><td class="num">${hype(b.hypeIn)}</td><td class="num">${tokens(b.tokensOut)}</td><td class="num">${sig(b.priceAfter)}</td><td class="dim">no transaction</td></tr>` })),
     ].sort((a, b) => a.time - b.time || a.k - b.k);
-    return `<h3>Every real swap during run ${esc(e.id)} <span class="dim">(${phtDateTime(from)} to ${phtTime(e.endedAt)} PHT; it ended because ${esc(endText(e.endReason, t))})</span></h3>
+    return `<h3>Every real swap during run ${esc(e.id)} <span class="dim">(${phtDateTime(from)} to ${phtDate(from) === phtDate(e.endedAt) ? phtTime(e.endedAt) : phtDateTime(e.endedAt)} PHT; it ended because ${esc(endText(e.endReason, t))})</span></h3>
 <table><thead><tr><th>Time (PHT)</th><th>Who</th><th>Side</th><th class="num">HYPE</th><th class="num">Tokens</th><th class="num">Price after</th><th>Tx</th></tr></thead><tbody>
 ${rows.map((x) => x.html).join('\n') || '<tr><td colspan="7" class="dim">no swap</td></tr>'}
 </tbody></table>`;
@@ -208,6 +209,11 @@ ${rows.map((x) => x.html).join('\n') || '<tr><td colspan="7" class="dim">no swap
   const hours = hourlyRows(report).map((h) => `<tr><td class="time">${esc(h.end - h.start === HOUR ? phtHour(h.start) : `${phtDateTime(h.start)} to ${phtTime(h.end)}`)}</td><td class="num">${h.swaps}</td><td class="num">${h.buys}</td><td class="num">${h.sells}</td><td class="num">${hype(h.hypeBought)}</td><td class="num">${hype(h.hypeSold)}</td><td class="num">${sig(h.open)}</td><td class="num">${sig(h.low)}</td><td class="num">${sig(h.high)}</td><td class="num">${sig(h.close)}</td></tr>`).join('\n');
   const settingsRows = Object.entries(t).map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td class="num">${esc(v)}${k === 'BT_LADDER_STOP_BELOW_PCT' && v === 0 ? ' (off)' : ''}</td></tr>`).join('\n');
   const result = r.resultHype;
+  const early = r.episodes.find((e) => e.openedAtWindowStart);
+  const earlyNote = early ? ` <b>${esc(early.id)}</b> opened as the window began: the price was already ${pct(early.drawdownPctAtOpen)} below its ${t.BT_DUMP_WINDOW_H} h high, often the launch dump; a bot that had run through the warm-up might not have bought here.` : '';
+  const exitText = r.exitHype === null || r.exitHype === undefined
+    ? `Their value if sold at the window's end (fees and price impact included) could not be priced: ${esc(r.exitWhy)}.`
+    : `Their value if sold at the window's end (fees and price impact included): <b>${hype(r.exitHype)} HYPE</b>, a result of <b class="${r.exitResultHype >= 0 ? 'pos' : 'neg'}">${r.exitResultHype >= 0 ? '+' : '−'}${hype(Math.abs(r.exitResultHype))} HYPE</b> against ${result >= 0 ? '+' : '−'}${hype(Math.abs(result))} at the last price (selling would move the price ${(r.exitImpactBps / 100).toFixed(2)}% against it, after the hook's ${(r.exitFeePips / 10000).toFixed(2)}% fee).`;
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Dip-buy ladder backtest: ${esc(report.symbol)} (PHT)</title>
 <style>
 @page { size: A4; margin: 14mm 12mm; }
@@ -255,6 +261,7 @@ tr.bot td { background: #e6f7f2; }
 <h2>1. Summary</h2>
 <p>The window is the ${Math.round((w.to - w.from) / HOUR)} hours around ${esc(report.symbol)}'s deepest fall from its rolling ${t.BT_DUMP_WINDOW_H} h high in the history read: <b>${pct(w.deepest.drawdownPct)}</b> below ${sig(w.deepest.high)} HYPE, at ${phtDateTime(w.deepest.time)} PHT. ${w.reachedTrigger ? `The price first reached the trigger level (${t.BT_DUMP_TRIGGER_PCT}% below the high) on the way down at ${phtDateTime(w.anchor.time)} PHT, and the window starts 12 hours before that` : `The price never reached the trigger level (${t.BT_DUMP_TRIGGER_PCT}% below the high), so the window starts 12 hours before the deepest point`}${w.shift === 'none' ? '' : `, shifted ${w.shift} to stay inside the history`}. The ${t.BT_DUMP_WINDOW_H} hours before it were replayed too, unscored, so the rolling high is right from its first second.</p>
 <p>The bot spent <b>${hype(r.spentHype)} HYPE</b> on ${r.buys.length} buys and holds <b>${tokens(r.tokensHeld)}</b> tokens. At the window's last price (${sig(r.lastPrice)} HYPE) they are worth <b>${hype(r.valueAtLast)} HYPE</b>; at its lowest (${sig(r.lowPrice)} HYPE, ${phtDateTime(r.lowTime)} PHT) ${hype(r.valueAtLow)} HYPE. Its buys would have pushed the price up ${r.pushTotalPct.toFixed(3)}% in all. ${r.windowSwaps} real swaps traded in the window.</p>
+<p>${exitText}${earlyNote}</p>
 <div class="note-box"><b>Limits.</b><ul>${LIMITS.map((l) => `<li>${esc(l)}</li>`).join('')}</ul></div>
 
 <h2>2. Price</h2>
