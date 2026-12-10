@@ -4,6 +4,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const C = require('../scripts/backtest/chain');
+const { hostOnly } = require('../src/redact');
 
 // A fetch that answers JSON-RPC from `handler(request)` → { result } | { error }, and records every POST.
 function stubFetch(handler) {
@@ -98,4 +99,70 @@ test('sampleTimeline reads fromBlock, every step after it, and toBlock, in one b
   assert.equal(posts.length, 1);
   assert.equal(tl.timeAt(401), 1_700_000_200);
   assert.equal(C.TIMELINE_STEP, 1_000_000);
+});
+
+// A chain whose transport misbehaves as `script` says, one entry a POST: 'ok', 502 (an HTTP status), 'timeout',
+// 'network', or an { error } JSON-RPC answer. The recorded sleeps are the retries' (the clock jumps, so the
+// pacing never waits).
+function flakyChain(script) {
+  const sleeps = [];
+  let posts = 0;
+  let clock = 0;
+  const fetchImpl = async (url, init) => {
+    const step = script[Math.min(posts, script.length - 1)];
+    posts += 1;
+    if (step === 'timeout') throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+    if (step === 'abort') throw Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
+    if (step === 'network') throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } });
+    if (typeof step === 'number') return { ok: false, status: step, headers: { get: () => null }, json: async () => ({}) };
+    const body = JSON.parse(init.body);
+    const answer = (req) => ({ jsonrpc: '2.0', id: req.id, ...(step === 'ok' ? { result: '0x1' } : step) });
+    return { ok: true, status: 200, headers: { get: () => null }, json: async () => (Array.isArray(body) ? body.map(answer) : answer(body)) };
+  };
+  const chain = C.createChain({ url: 'https://user:secret@rpc.example.com/v1/KEY123?apikey=KEY456', fetchImpl, now: () => { clock += 10_000; return clock; }, sleep: async (ms) => { sleeps.push(ms); } });
+  return { chain, sleeps, posts: () => posts };
+}
+
+test('a transient failure of a read is retried, at most 4 tries in all, waiting 1 s, 2 s and 4 s', async () => {
+  for (const [name, first] of [['an HTTP 502', 502], ['an HTTP 500', 500], ['a timeout', 'timeout'], ['an abort', 'abort'], ['a dropped connection', 'network']]) {
+    const f = flakyChain([first, 'ok']);
+    assert.equal(await f.chain.call('eth_blockNumber', []), '0x1', name);
+    assert.deepEqual([f.posts(), f.sleeps], [2, [1000]], name);
+    assert.equal(f.chain.calls, 2, 'a retry is a call made');
+  }
+  const f = flakyChain([502, 'timeout', 'network', 'ok']);
+  assert.equal(await f.chain.call('eth_chainId', []), '0x1');
+  assert.deepEqual([f.posts(), f.sleeps], [4, [1000, 2000, 4000]]);
+  const b = flakyChain([503, 'ok']);
+  assert.deepEqual(await b.chain.batch([{ method: 'eth_chainId', params: [] }, { method: 'eth_blockNumber', params: [] }]), [{ result: '0x1' }, { result: '0x1' }]);
+  assert.deepEqual([b.posts(), b.sleeps, b.chain.calls], [2, [1000], 4]);
+});
+
+test('four failures in a row throw the last error, which still shows no more than the host', async () => {
+  const f = flakyChain([502]);
+  await assert.rejects(f.chain.call('eth_blockNumber', []), (err) => {
+    assert.match(err.message, /HTTP 502/);
+    assert.doesNotMatch(hostOnly(err.message), /KEY123|KEY456|secret/);
+    return true;
+  });
+  assert.deepEqual([f.posts(), f.sleeps], [4, [1000, 2000, 4000]]);
+  const t = flakyChain(['timeout']);
+  await assert.rejects(t.chain.batch([{ method: 'eth_chainId', params: [] }]), /timeout/);
+  assert.equal(t.posts(), 4);
+  assert.doesNotMatch(JSON.stringify(Object.keys(t.chain)), /url/i);
+});
+
+test('a JSON-RPC error answer (a revert, a bad parameter) is never retried, nor is a refused method', async () => {
+  for (const error of [{ code: 3, message: 'execution reverted' }, { code: -32602, message: 'invalid params' }, { code: -32000, message: 'header not found' }]) {
+    const f = flakyChain([{ error }, 'ok']);
+    await assert.rejects(f.chain.call('eth_call', []), (err) => err.code === error.code);
+    assert.deepEqual([f.posts(), f.sleeps], [1, []]);
+    const b = flakyChain([{ error }, 'ok']);
+    const out = await b.chain.batch([{ method: 'eth_call', params: [] }]);
+    assert.equal(out[0].error.code, error.code, 'a per-call error in a batch is returned, not retried');
+    assert.deepEqual([b.posts(), b.sleeps], [1, []]);
+  }
+  const g = flakyChain(['ok']);
+  await assert.rejects(g.chain.call('eth_sendRawTransaction', []), /refused/);
+  assert.equal(g.posts(), 0);
 });

@@ -4,9 +4,13 @@
 // off, wrapped by guardSends, its POSTs paced), with a method allowlist in front that refuses anything
 // else before a request is made. It never holds a key and never signs. The RPC is shown as scheme and
 // host only (src/redact.js): a URL may carry an API key in its path or query.
+// A read that failed on the network (timeout, dropped connection, HTTP 5xx) is asked again, 4 tries in all
+// with 1 s, 2 s and 4 s between them; a JSON-RPC error answer never is. The client's own rate-limit waits
+// (src/rpc/client.js) come first.
 const { toQuantity } = require('ethers');
 const { createLearnerRpc } = require('../../src/learn/rpc');
 const { redactUrl } = require('../../src/redact');
+const { RpcError } = require('../../src/rpc/client');
 const { DEFAULT_RPC } = require('../../src/config');
 
 const CHAIN_ID = 99901;
@@ -15,26 +19,52 @@ const PER_SEC = 10; // JSON-RPC calls a second, a batch of n counting n
 const BATCH = 50; // calls a batch: Montra refuses a bigger one whole (docs 2026-12-03 2518)
 const TIMELINE_STEP = 1_000_000; // blocks between the coarse lookup's samples (about 31 h at 8.9 blocks a second)
 
+const TRIES = 4; // tries a call gets in all, a transient failure included
+const RETRY_WAIT_MS = Object.freeze([1000, 2000, 4000]); // the waits between them
+const NETWORK_CODE = /^(E[A-Z0-9]+|UND_ERR_[A-Z_]+)$/; // ECONNRESET, ETIMEDOUT, ENOTFOUND, UND_ERR_SOCKET ...
+
+// A failure worth asking again: the network dropped or timed out (fetch's TypeError, AbortError and
+// TimeoutError, a socket code) or the server answered HTTP 5xx. A JSON-RPC error answer (a revert, a bad
+// parameter, a limit the client already waited out) is the node's reply and is never retried. Every call
+// the client lets through is a read, so asking again is safe.
+function isTransient(err) {
+  if (err instanceof RpcError) return Number.isInteger(err.code) && err.code >= 500 && err.code <= 599;
+  if (!err) return false;
+  if (err.name === 'AbortError' || err.name === 'TimeoutError' || err instanceof TypeError) return true;
+  return [err.code, err.cause && err.cause.code].some((c) => typeof c === 'string' && NETWORK_CODE.test(c));
+}
+
 function refuse(method) {
   if (!ALLOWED_METHODS.includes(method)) throw new Error(`${method} refused: the backtest reads only (${ALLOWED_METHODS.join(', ')})`);
 }
 
 // The client: { host, calls, call(method, params), batch(requests) }. `calls` counts every call made
 // (a batch of n counts n). fetchImpl, now and sleep are for tests (a stub transport, no waiting).
-function createChain({ url = DEFAULT_RPC, fetchImpl = globalThis.fetch, perSec = PER_SEC, now, sleep } = {}) {
+function createChain({ url = DEFAULT_RPC, fetchImpl = globalThis.fetch, perSec = PER_SEC, now, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
   const inner = createLearnerRpc({ readRpcUrl: url, learn: { rpcPerSec: perSec } }, { fetchImpl, now, sleep });
+  // Asks again after a transient failure (isTransient), TRIES tries in all, then throws the last error.
+  // Each try counts as a call made.
+  async function tried(count, run) {
+    for (let attempt = 0; ; attempt += 1) {
+      chain.calls += count;
+      try {
+        return await run();
+      } catch (err) {
+        if (attempt + 1 >= TRIES || !isTransient(err)) throw err;
+        await sleep(RETRY_WAIT_MS[attempt]);
+      }
+    }
+  }
   const chain = {
     host: redactUrl(url),
     calls: 0,
     async call(method, params = []) {
       refuse(method);
-      chain.calls += 1;
-      return inner.call(method, params);
+      return tried(1, () => inner.call(method, params));
     },
     async batch(requests) {
       for (const r of requests) refuse(r.method);
-      chain.calls += requests.length;
-      return inner.batch(requests);
+      return tried(requests.length, () => inner.batch(requests));
     },
   };
   return chain;
@@ -110,4 +140,4 @@ async function sampleTimeline(chain, { fromBlock = 1, toBlock, step = TIMELINE_S
   return makeTimeline(blocks.map((block) => ({ block, time: times.get(block) })));
 }
 
-module.exports = { CHAIN_ID, ALLOWED_METHODS, PER_SEC, BATCH, TIMELINE_STEP, createChain, assertChainId, headBlock, blockTimes, makeTimeline, sampleTimeline };
+module.exports = { CHAIN_ID, ALLOWED_METHODS, TRIES, RETRY_WAIT_MS, isTransient, PER_SEC, BATCH, TIMELINE_STEP, createChain, assertChainId, headBlock, blockTimes, makeTimeline, sampleTimeline };
