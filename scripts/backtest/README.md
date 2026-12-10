@@ -38,13 +38,14 @@ all with 1 s, 2 s and 4 s between them; an error the node answers (a revert, a b
 not. The one exception is Montra's busy answer to a log query ("this RPC is busy; try again in a
 second"): it is asked again twice, 2 s then 4 s apart, before its range is halved. The pick's 48 h
 swap count runs in 100,000-block segments, each its own scan; a segment that is still busy past its
-scan's budget is scanned again whole. Every other log read (the launch lookups, and `run.js`'s swap
-and fee history) carries on from a range Montra refuses (`scan.js`), in half-size ranges (50,000
-blocks, then 25,000, then 12,500) asked at once; a launch-lookup group asks only for the pool ids it
+scan's budget is scanned again whole. The launch lookups and `run.js`'s swap and fee history carry on
+from a range Montra refuses (`scan.js`), in half-size ranges (50,000 blocks, then 25,000, then
+12,500) asked at once, for the rest of that read; a launch-lookup group asks only for the pool ids it
 has not found. Both wait out a short refusal from Montra (30 s, then 60 s, up to 6 tries; a log read
 only once its range is down to 12,500 blocks, the waits starting again after a range is read) before
-giving up and failing the run. A run that still fails exits 1 with nothing written, and can simply
-be run again.
+giving up and failing the run. One read has neither: an override (`--low`, `--high`) whose pool did
+not swap in the last 48 h has its newest swap found by a plain scan, which fails on the first
+refusal. A run that still fails exits 1 with nothing written, and can simply be run again.
 
 ## Settings
 
@@ -76,7 +77,8 @@ window starts 12 h before the anchor).
 low-cap pick: a busy pool whose 48 h trades net to under this % of their token volume (its buys and
 sells cancelling out, as a volume bot's round trips do; that pick's 102 swaps netted exactly 0 tokens)
 is not picked, and the pick prints how many were left out. 0 turns it off. Each pick in `pick.json`
-carries its `netPct`.
+carries its `netPct` (null for an override whose pool did not swap in the last 48 h); overrides are
+not filtered.
 
 ## What a run does
 
