@@ -18,12 +18,16 @@ const IDS_PER_QUERY = 90;
 // A short outage of Montra's RPC: its busy answer, or a wait-type refusal ('limit', 'busy', 'nodes',
 // 'budget') that outlasted the client's own retries. Asked again after GROUP_WAIT_MS: the first wait, then
 // one more per try (6 tries in all). Montra also answers -32603 "Elysium's nodes cannot be reached right
-// now; try again shortly" with no data (measured on real pick runs, 2026-12-10, right after the 48 h swap
-// scan; plain reads answered again within minutes): the client does not take it for a rate limit, so it
-// is named here by its words.
+// now; try again shortly" with no data: the client does not take it for a rate limit, so it is named here
+// by its words. Measured 2026-12-10, it is mostly a timeout: a log query past about 12 s gets it, and
+// below about block 11.4M a 100,000-block launch query takes 8 s on average (10 of 116 refused; asked
+// again, most answered; one range refused at 100,000 blocks twice, its two halves answered).
 const GROUP_WAIT_MS = [30_000, 60_000, 60_000, 60_000, 60_000];
 const NODES_UNREACHABLE = /nodes cannot be reached/i;
 const isWaitAnswer = (err) => isBusyAnswer(err) || isRateLimit(err) || (err instanceof RpcError && NODES_UNREACHABLE.test(String(err.message || '')));
+// The launch lookup's smallest range: a refused range is asked again at once in half-size ranges, down to
+// this (three halvings of 100,000 blocks); one refused at this size is waited for (GROUP_WAIT_MS).
+const LOOKUP_MIN_BLOCKS = 12_500;
 const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const num = (hex) => Number(BigInt(hex));
@@ -60,14 +64,20 @@ async function findLaunchesByPool(chain, { factory, poolIds, toBlock, log = () =
   for (let i = 0; i < ids.length; i += IDS_PER_QUERY) {
     const group = ids.slice(i, i + IDS_PER_QUERY);
     const left = new Set(group);
-    // A group the RPC refuses with a wait answer carries on, after each wait in GROUP_WAIT_MS, from the
-    // newest block it has not read (scanLogs reads newest first, each range just below the last) for the
-    // pools still left: what it found stays found, and no range is read twice. Any other error throws at once.
+    // A group the RPC refuses with a wait answer carries on from the newest block it has not read (scanLogs
+    // reads newest first, each range just below the last) for the pools still left: what it found stays
+    // found, and no range is read twice. A refused range is asked again at once in half-size ranges, the
+    // rest of the group too, down to LOOKUP_MIN_BLOCKS; one refused at that size is asked again after each
+    // wait in GROUP_WAIT_MS, the waits starting again from the first once a range has been read since the
+    // last of them. Any other error throws at once.
     let edge = toBlock;
-    for (let attempt = 0; ; attempt += 1) {
+    let span = MAX_BLOCKS_INDEXED;
+    let waits = 0;
+    let waitedAt = null; // the edge at the last wait
+    for (;;) {
       try {
         await scanLogs(chain, {
-          address: factory, topics: [LAUNCH_TOPIC, null, null, [...left]], fromBlock: 0, toBlock: edge, maxBlocks: MAX_BLOCKS_INDEXED, descending: true,
+          address: factory, topics: [LAUNCH_TOPIC, null, null, [...left]], fromBlock: 0, toBlock: edge, maxBlocks: span, descending: true,
           onRange: (logs, range) => {
             for (const l of logs) {
               const launch = decodeLaunch(l);
@@ -79,9 +89,18 @@ async function findLaunchesByPool(chain, { factory, poolIds, toBlock, log = () =
         });
         break;
       } catch (err) {
-        if (!isWaitAnswer(err) || attempt >= GROUP_WAIT_MS.length) throw err;
-        const wait = GROUP_WAIT_MS[attempt];
-        log(`launch lookup: group ${i / IDS_PER_QUERY + 1} of ${groups}: the RPC refused (${hostOnly(String(err.message).split('\n')[0])}), asking again in ${wait / 1000} s (try ${attempt + 2} of ${GROUP_WAIT_MS.length + 1})`);
+        if (!isWaitAnswer(err)) throw err;
+        const refused = `launch lookup: group ${i / IDS_PER_QUERY + 1} of ${groups}: the RPC refused (${hostOnly(String(err.message).split('\n')[0])})`;
+        if (span > LOOKUP_MIN_BLOCKS) {
+          span = Math.max(LOOKUP_MIN_BLOCKS, Math.floor(span / 2));
+          log(`${refused}, asking for ${span} blocks at a time`);
+          continue;
+        }
+        if (waitedAt !== edge) { waits = 0; waitedAt = edge; }
+        if (waits >= GROUP_WAIT_MS.length) throw err;
+        const wait = GROUP_WAIT_MS[waits];
+        waits += 1;
+        log(`${refused}, asking again in ${wait / 1000} s (try ${waits + 1} of ${GROUP_WAIT_MS.length + 1})`);
         await sleep(wait);
       }
     }

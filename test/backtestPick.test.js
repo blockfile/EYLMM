@@ -269,40 +269,47 @@ function groupLogs() {
 }
 const GROUP_ARGS = { factory: ADDR.factory, poolIds: [id(1), id(2), id(3)], toBlock: 350_000 };
 
-test('a launch-lookup group refused with a nodes answer partway waits 30 s and asks again for only the pools it has not found', async () => {
-  assert.deepEqual(LA.GROUP_WAIT_MS, WAITS);
-  let n = 0; // the group's first query answers (pools 1 and 2), its second is refused once
+const rangesAsked = (chain) => chain.requests.filter((r) => r.method === 'eth_getLogs').map((r) => [Number(r.params[0].fromBlock), Number(r.params[0].toBlock)]);
+
+test('a launch-lookup range refused with a nodes answer is asked again at once in half-size ranges, from the range refused, for only the pools not found', async () => {
+  let n = 0; // the group's first query answers (pools 1 and 2), its second (blocks 150,001 to 250,000) is refused once
   const chain = fakeChain({ head: 350_000, logs: groupLogs(), logFault: () => ((n += 1) === 2 ? nodesError() : undefined) });
   const sleeps = [];
   const lines = [];
   const found = await LA.findLaunchesByPool(chain, { ...GROUP_ARGS, sleep: async (ms) => { sleeps.push(ms); }, log: (m) => lines.push(m) });
-  assert.deepEqual([...found.keys()].sort(), [id(1), id(2), id(3)], 'every launch found, the one before the refusal kept');
-  assert.deepEqual(sleeps, [30_000]);
+  assert.deepEqual([...found.keys()].sort(), [id(1), id(2), id(3)], 'every launch found, the ones before the refusal kept');
+  assert.deepEqual(sleeps, [], 'a range too slow for the node is cut, not waited for');
+  assert.deepEqual(rangesAsked(chain), [[250_001, 350_000], [150_001, 250_000], [200_001, 250_000], [150_001, 200_000], [100_001, 150_000], [50_001, 100_000]]);
   const asked = chain.requests.filter((r) => r.method === 'eth_getLogs').map((r) => r.params[0].topics[3]);
   assert.deepEqual(asked[asked.length - 1], [id(3)], 'the retry names only the pool still left');
-  assert.ok(lines.some((l) => /^launch lookup: group 1 of 1: the RPC refused \(.*\), asking again in 30 s \(try 2 of 6\)$/.test(l)), lines.join('\n'));
+  assert.ok(lines.some((l) => /^launch lookup: group 1 of 1: the RPC refused \(.*\), asking for 50000 blocks at a time$/.test(l)), lines.join('\n'));
 });
 
-test('a refused launch-lookup group carries on from the range refused, never reading again a range it has read', async () => {
-  let n = 0; // the group's second query (blocks 150,001 to 250,000) is refused once
-  const chain = fakeChain({ head: 350_000, logs: groupLogs(), logFault: () => ((n += 1) === 2 ? nodesError() : undefined) });
-  const found = await LA.findLaunchesByPool(chain, { ...GROUP_ARGS, sleep: async () => {} });
-  assert.equal(found.size, 3);
-  const ranges = chain.requests.filter((r) => r.method === 'eth_getLogs').map((r) => [Number(r.params[0].fromBlock), Number(r.params[0].toBlock)]);
-  assert.deepEqual(ranges, [[250_001, 350_000], [150_001, 250_000], [150_001, 250_000], [50_001, 150_000]]);
-});
-
-test('the waits are taken in order, and six refusals in a row throw the refusal', async () => {
+test('a range still refused at 12,500 blocks waits 30 s, then 60 s; six refusals there throw the refusal', async () => {
+  assert.deepEqual(LA.GROUP_WAIT_MS, WAITS);
   const chain = fakeChain({ head: 350_000, logs: groupLogs(), logFault: () => nodesError() });
   const sleeps = [];
-  await assert.rejects(LA.findLaunchesByPool(chain, { ...GROUP_ARGS, sleep: async (ms) => { sleeps.push(ms); } }), (err) => err.code === -32005 && err.data.montra === 'nodes');
+  const lines = [];
+  await assert.rejects(LA.findLaunchesByPool(chain, { ...GROUP_ARGS, sleep: async (ms) => { sleeps.push(ms); }, log: (m) => lines.push(m) }), (err) => err.code === -32005 && err.data.montra === 'nodes');
   assert.deepEqual(sleeps, WAITS);
-  let n = 0; // five refusals, then an answer: the waits so far, in order
-  const fifth = fakeChain({ head: 350_000, logs: groupLogs(), logFault: () => ((n += 1) <= 5 ? nodesError() : undefined) });
+  assert.deepEqual(rangesAsked(chain).map(([from, to]) => to - from + 1), [100_000, 50_000, 25_000, 12_500, 12_500, 12_500, 12_500, 12_500, 12_500]);
+  assert.ok(lines.some((l) => /^launch lookup: group 1 of 1: the RPC refused \(.*\), asking again in 30 s \(try 2 of 6\)$/.test(l)), lines.join('\n'));
+  let n = 0; // eight refusals, then answers: three cuts, then the five waits in order
+  const eighth = fakeChain({ head: 350_000, logs: groupLogs(), logFault: () => ((n += 1) <= 8 ? nodesError() : undefined) });
   const taken = [];
-  const found = await LA.findLaunchesByPool(fifth, { ...GROUP_ARGS, sleep: async (ms) => { taken.push(ms); } });
+  const found = await LA.findLaunchesByPool(eighth, { ...GROUP_ARGS, sleep: async (ms) => { taken.push(ms); } });
   assert.equal(found.size, 3);
   assert.deepEqual(taken, WAITS);
+});
+
+test('the waits start again from 30 s once the lookup has read a range since the last refusal', async () => {
+  const refused = new Set([2, 3, 4, 5, 7]); // cut three times, refused at 12,500 (a wait), a range read, refused again
+  let n = 0;
+  const chain = fakeChain({ head: 350_000, logs: groupLogs(), logFault: () => (refused.has((n += 1)) ? nodesError() : undefined) });
+  const sleeps = [];
+  const found = await LA.findLaunchesByPool(chain, { ...GROUP_ARGS, sleep: async (ms) => { sleeps.push(ms); } });
+  assert.equal(found.size, 3);
+  assert.deepEqual(sleeps, [30_000, 30_000]);
 });
 
 test('a launch-lookup error that is not a wait answer throws at once', async () => {

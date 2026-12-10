@@ -39,8 +39,10 @@ not. The one exception is Montra's busy answer to a log query ("this RPC is busy
 second"): it is asked again twice, 2 s then 4 s apart, before its range is halved. The pick's 48 h
 swap count runs in 100,000-block segments, each its own scan; a segment that is still busy past its
 scan's budget is scanned again whole, and a refused group of the launch lookup carries on from the
-range refused, for the pool ids it has not found. The pick and its lookups wait out a short refusal
-from Montra (30 s, then 60 s, up to 6 tries) before giving up and failing the run. A run that still
+range refused, for the pool ids it has not found, in half-size ranges (50,000 blocks, then 25,000,
+then 12,500) asked at once. The pick and its lookups wait out a short refusal from Montra (30 s, then
+60 s, up to 6 tries; a lookup range only once it is down to 12,500 blocks, the waits starting again
+after a range is read) before giving up and failing the run. A run that still
 fails exits 1 with nothing written, and can simply be run again.
 
 ## Settings
@@ -147,10 +149,12 @@ Without one, the run says so and still writes the JSON, the CSV and the HTML.
   time measured. Most pools are not busy: the pick keeps those with `BT_MIN_SWAPS` swaps in 48 h.
 - The PoolManager is shared: 34 of 90 pools that swapped in the newest 10,000 blocks were registered
   by Montra's hook. 649 pools swapped at least 100 times in 48 h.
-- Old history is slow. A 100,000-block launch query took about 1 s above block 11.4M and 4-12 s
-  below it, and one past about 12 s was answered -32603 "Elysium's nodes cannot be reached right now;
-  try again shortly". A launch lookup that walks to block 0 meets that answer however long it waits,
-  which is why the pick looks up only the pools Montra's hook registered.
+- Old history is slow. A 100,000-block launch query took about 1 s above block 11.4M and 8 s on
+  average below it, and one past about 12 s was answered -32603 "Elysium's nodes cannot be reached
+  right now; try again shortly" (10 of 116 below 11.5M). Asked again, most answered; one range was
+  refused twice at 100,000 blocks and its halves answered. So the pick looks up only the pools
+  Montra's hook registered (the others walk to block 0), and a refused range is asked again in halves
+  rather than waited for. Busy Montra pools were launched as far back as the first blocks.
 - A token's `launchBlock()` is not a block of this chain (about 53M against a head of 21.7M), so
   launches are found by their `TokenLaunched` log.
 
