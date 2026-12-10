@@ -13,7 +13,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const ROOT = path.join(__dirname, '..');
-const PURE = ['scripts/backtest/settings.js', 'scripts/backtest/window.js', 'scripts/backtest/replay.js'];
+const PURE = ['scripts/backtest/settings.js', 'scripts/backtest/window.js', 'scripts/backtest/replay.js', 'scripts/backtest/pht.js'];
 const ALLOWED_SCRIPTS = ['scripts/fork-sim/supportLogic.js'];
 // What a pure module (or what it loads) may require of Node itself: never a network-capable built-in.
 // src/learn/random.js (through supportLogic.js) needs crypto.

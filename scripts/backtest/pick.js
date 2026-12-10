@@ -1,0 +1,194 @@
+#!/usr/bin/env node
+'use strict';
+// The token pick (docs/superpowers/specs/2026-12-10-ladder-backtest-design.md, part 2 and decision 2):
+//
+//   node scripts/backtest/pick.js [--low <token address>] [--high <token address>]
+//
+// Counts every pool's swaps over the last 48 h (one PoolManager-wide Swap scan), finds the launches of
+// the pools with at least BT_MIN_SWAPS of them (the factory's TokenLaunched by pool id), keeps the
+// HYPE-quoted ones, and reads each one's market cap in HYPE: the mid from its last swap's sqrtPriceX96
+// times its total supply. The smallest cap is the low pick, the largest the high pick; --low and --high
+// replace either. Prints both and writes scripts/backtest/out/pick.json for run.js --pick. Read-only:
+// chain.js's client, Elysium only.
+const fs = require('node:fs');
+const path = require('node:path');
+const { isAddress } = require('ethers');
+const { DEFAULT_REGISTRY } = require('../../src/config');
+const { loadAddresses } = require('../../src/montra/registry');
+const { hostOnly } = require('../../src/redact');
+const { toNum } = require('../../src/market/price');
+const { scanLogs, MAX_BLOCKS, MAX_BLOCKS_INDEXED } = require('../../src/learn/rpc');
+const { CHAIN_ID, createChain, assertChainId, headBlock, sampleTimeline } = require('./chain');
+const { SWAP_TOPIC, decodeSwapLog } = require('./history');
+const { findLaunchesByPool, resolveLaunch, describeTokens, isHypeQuoted, targetOf } = require('./launches');
+const { readBacktestSettings, settingsTable } = require('./settings');
+const { phtDateTime } = require('./pht');
+
+const OUT_DIR = path.join(__dirname, 'out');
+const PICK_FILE = path.join(OUT_DIR, 'pick.json');
+const PICK_WINDOW_SEC = 48 * 3600; // the spec's "swaps over the last 48 h"
+const USAGE = 'usage: node scripts/backtest/pick.js [--low <token address>] [--high <token address>]';
+
+class UsageError extends Error {}
+
+const num = (hex) => Number(BigInt(hex));
+const lower = (a) => String(a).toLowerCase();
+
+// --low <token>, --high <token>, each at most once. → { low, high } (lowercase or null).
+function parseArgs(argv) {
+  const out = { low: null, high: null };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a !== '--low' && a !== '--high') throw new UsageError(`unknown argument "${a}"`);
+    const v = argv[i + 1];
+    if (v === undefined || !isAddress(v)) throw new UsageError(`${a} needs a token address, got ${v === undefined ? 'nothing' : `"${v}"`}`);
+    const key = a.slice(2);
+    if (out[key] !== null) throw new UsageError(`${a} given twice`);
+    out[key] = lower(v);
+    i += 1;
+  }
+  return out;
+}
+
+// Swaps per pool over [fromBlock, toBlock], counted from sinceSec on (the log's time, else the coarse
+// lookup's), with one PoolManager-wide Swap scan: no indexed topic, so 10,000 blocks a query. →
+// Map(poolId → { poolId, swaps, last: the pool's newest Swap log }).
+async function countSwapsByPool(chain, { poolManager, fromBlock, toBlock, sinceSec, timeline }) {
+  const pools = new Map();
+  await scanLogs(chain, {
+    address: poolManager, topics: [SWAP_TOPIC], fromBlock, toBlock, maxBlocks: MAX_BLOCKS,
+    onRange: (logs) => {
+      for (const log of logs) {
+        const time = log.blockTimestamp ? num(log.blockTimestamp) : timeline.timeAt(num(log.blockNumber));
+        if (time < sinceSec) continue;
+        const poolId = lower(log.topics[1]);
+        const p = pools.get(poolId) || { poolId, swaps: 0, last: null };
+        p.swaps += 1;
+        if (!p.last || num(log.blockNumber) > num(p.last.blockNumber) || (num(log.blockNumber) === num(p.last.blockNumber) && num(log.logIndex) > num(p.last.logIndex))) p.last = log;
+        pools.set(poolId, p);
+      }
+    },
+  });
+  return pools;
+}
+
+// A pool's newest Swap log at or before toBlock (by pool id, newest first), or null.
+async function lastSwapLog(chain, { poolManager, poolId, toBlock }) {
+  let last = null;
+  await scanLogs(chain, {
+    address: poolManager, topics: [SWAP_TOPIC, poolId], fromBlock: 0, toBlock, maxBlocks: MAX_BLOCKS_INDEXED, descending: true,
+    onRange: (logs) => {
+      for (const log of logs) if (!last || num(log.blockNumber) > num(last.blockNumber) || (num(log.blockNumber) === num(last.blockNumber) && num(log.logIndex) > num(last.logIndex))) last = log;
+      return last !== null;
+    },
+  });
+  return last;
+}
+
+// A pick: the target (launches.js targetOf) with its swaps in the last 48 h, its mid now (from its newest
+// swap) and its market cap in HYPE (the mid times the total supply).
+function entryOf(target, { swaps, last }) {
+  const s = decodeSwapLog(last, { quoteIsCurrency0: target.quoteIsCurrency0, quoteDecimals: 18, tokenDecimals: target.tokenDecimals });
+  return { ...target, swaps48h: swaps, price: s.price, priceBlock: s.block, capHype: s.price * toNum(target.totalSupply, target.tokenDecimals) };
+}
+
+// The pick among candidates (entryOf's shape): those with at least minSwaps swaps and a cap above 0, by
+// cap (then by token address); the smallest is low, the largest high. → { low, high, ranked }.
+function rankPicks(candidates, { minSwaps }) {
+  const ranked = candidates.filter((c) => c.swaps48h >= minSwaps && Number.isFinite(c.capHype) && c.capHype > 0)
+    .sort((a, b) => a.capHype - b.capHype || (a.token < b.token ? -1 : 1));
+  return { low: ranked[0] || null, high: ranked[ranked.length - 1] || null, ranked };
+}
+
+// The whole pick on a chain client. overrides: { low, high } token addresses (or null). log: progress.
+async function pick({ chain, settings, overrides = { low: null, high: null }, log = () => {} }) {
+  await assertChainId(chain);
+  const head = await headBlock(chain);
+  const addresses = await loadAddresses(chain, DEFAULT_REGISTRY);
+  const timeline = await sampleTimeline(chain, { toBlock: head.number });
+  const sinceSec = head.time - PICK_WINDOW_SEC;
+  const fromBlock = Math.max(0, timeline.blockAt(sinceSec - 3600));
+  log(`pick: counting each pool's swaps over the last 48 h (blocks ${fromBlock} to ${head.number})`);
+  const pools = await countSwapsByPool(chain, { poolManager: addresses.poolManager, fromBlock, toBlock: head.number, sinceSec, timeline });
+  const busy = [...pools.values()].filter((p) => p.swaps >= settings.minSwaps);
+  log(`pick: ${pools.size} pools swapped, ${busy.length} of them at least ${settings.minSwaps} times; finding their launches`);
+  const launches = await findLaunchesByPool(chain, { factory: addresses.factory, poolIds: busy.map((p) => p.poolId), toBlock: head.number });
+  const hype = busy.filter((p) => launches.has(p.poolId) && isHypeQuoted(launches.get(p.poolId)));
+  const described = hype.length ? await describeTokens(chain, { tokens: hype.map((p) => launches.get(p.poolId).token) }) : [];
+  const candidates = hype.map((p, i) => entryOf(targetOf(launches.get(p.poolId), described[i]), p));
+  const ranked = rankPicks(candidates, settings);
+  const picks = { low: ranked.low, high: ranked.high };
+  for (const side of ['low', 'high']) {
+    if (!overrides[side]) continue;
+    const target = await resolveLaunch(chain, { factory: addresses.factory, token: overrides[side], toBlock: head.number });
+    const counted = pools.get(target.poolId);
+    const last = counted ? counted.last : await lastSwapLog(chain, { poolManager: addresses.poolManager, poolId: target.poolId, toBlock: head.number });
+    if (!last) throw new Error(`${target.token}: its pool has never swapped`);
+    picks[side] = { ...entryOf(target, { swaps: counted ? counted.swaps : 0, last }), override: true };
+  }
+  return {
+    pickedAt: head.time, head, host: chain.host, settings: settingsTable(settings),
+    pools: pools.size, busy: busy.length, candidates: candidates.length, low: picks.low, high: picks.high, calls: chain.calls,
+  };
+}
+
+// JSON with bigints as decimal strings.
+const toJson = (value) => JSON.stringify(value, (k, v) => (typeof v === 'bigint' ? v.toString() : v), 2);
+
+function writePick(result, file = PICK_FILE) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${toJson(result)}\n`);
+  return file;
+}
+
+// The target pick.json holds for `side` ('low' or 'high'), as run.js replays it.
+function readPick(side, file = PICK_FILE) {
+  if (!fs.existsSync(file)) throw new Error(`${path.relative(process.cwd(), file)} does not exist: run node scripts/backtest/pick.js first`);
+  const e = JSON.parse(fs.readFileSync(file, 'utf8'))[side];
+  if (!e) throw new Error(`${path.basename(file)} has no ${side} pick`);
+  return {
+    token: e.token, symbol: e.symbol, poolId: e.poolId, hook: e.hook, tokenDecimals: e.tokenDecimals, quoteIsCurrency0: e.quoteIsCurrency0,
+    totalSupply: BigInt(e.totalSupply), launchBlock: e.launchBlock, launchTime: e.launchTime, launchTx: e.launchTx,
+  };
+}
+
+const fmtHype = (x) => (x >= 1000 ? Math.round(x).toLocaleString('en-US') : x.toPrecision(4));
+
+function describeEntry(side, e) {
+  const name = `${side} cap`;
+  if (!e) return `pick: ${name}: none (no HYPE-quoted Montra pool swapped BT_MIN_SWAPS times in 48 h)`;
+  const launched = e.launchTime === null || e.launchTime === undefined ? 'at an unknown time' : `${phtDateTime(e.launchTime)} PHT`;
+  return [
+    `pick: ${name}  ${e.symbol}  ${e.token}${e.override ? '  (your choice)' : ''}`,
+    `      pool ${e.poolId}`,
+    `      cap ${fmtHype(e.capHype)} HYPE, ${e.swaps48h} swaps in the last 48 h, launched ${launched}`,
+  ].join('\n');
+}
+
+async function main(argv = process.argv.slice(2), env = process.env) {
+  let args;
+  let settings;
+  try {
+    args = parseArgs(argv);
+    settings = readBacktestSettings(env);
+  } catch (err) {
+    console.error(`pick: ${err.message}\n${USAGE}`);
+    return 2;
+  }
+  try {
+    const chain = createChain();
+    console.log(`pick: reading ${chain.host} (read-only, chain ${CHAIN_ID})`);
+    const result = await pick({ chain, settings, overrides: args, log: (m) => console.log(m) });
+    for (const side of ['low', 'high']) console.log(describeEntry(side, result[side]));
+    const file = writePick(result);
+    console.log(`pick: wrote ${path.relative(process.cwd(), file)} (${result.candidates} candidates, ${chain.calls} calls to ${chain.host})`);
+    return 0;
+  } catch (err) {
+    console.error(`pick: ${hostOnly(err.message)}`);
+    return 1;
+  }
+}
+
+if (require.main === module) main().then((code) => { process.exitCode = code; });
+
+module.exports = { PICK_FILE, PICK_WINDOW_SEC, UsageError, parseArgs, countSwapsByPool, lastSwapLog, entryOf, rankPicks, pick, writePick, readPick, describeEntry, main };

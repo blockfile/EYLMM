@@ -1,0 +1,2 @@
+# What the backtest writes: pick.json and one folder per replay (backtest.json, swaps.csv, the HTML and the PDF).
+out/

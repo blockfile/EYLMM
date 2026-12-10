@@ -1,0 +1,156 @@
+'use strict';
+// The token pick (spec part 2): launches found by pool id or token, HYPE-quoted pools only, swaps counted
+// per pool, the market cap in HYPE, the low and high picks, pick.json, and the CLI's refusals. The chain
+// is the stub in test/helpers/backtestChain.js; the CLI child gets the network guard too. No network.
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { pathToFileURL } = require('node:url');
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { encodeBytes32String, decodeBytes32String, ZeroAddress, zeroPadValue } = require('ethers');
+const { REGISTRY, TOKEN } = require('../src/montra/abi');
+const { DEFAULT_REGISTRY } = require('../src/config');
+const { midFromSqrt } = require('../src/market/price');
+const LA = require('../scripts/backtest/launches');
+const P = require('../scripts/backtest/pick');
+const { readBacktestSettings } = require('../scripts/backtest/settings');
+const { fakeChain, swapLog, launchLog } = require('./helpers/backtestChain');
+
+const ROOT = path.join(__dirname, '..');
+const NO_NETWORK = pathToFileURL(path.join(__dirname, 'helpers', 'noNetwork.js')).href;
+const E18 = 10n ** 18n;
+const ADDR = {
+  factory: '0x00000000000000000000000000000000000000f1', lens: '0x00000000000000000000000000000000000000f2', router: '0x00000000000000000000000000000000000000f3',
+  poolManager: '0x00000000000000000000000000000000000000f4', quoteRegistry: '0x00000000000000000000000000000000000000f5', universalRouter: '0x00000000000000000000000000000000000000f6',
+  permit2: '0x00000000000000000000000000000000000000f7', quoter: '0x00000000000000000000000000000000000000f8',
+};
+const HOOK = '0x00000000000000000000000000000000000000b2';
+const USDG = '0x00000000000000000000000000000000000000c3';
+const id = (n) => `0x${n.toString(16).padStart(64, '0')}`;
+const token = (n) => `0x${n.toString(16).padStart(40, '0')}`;
+const tx = (n) => `0x${(n + 0xabc0000).toString(16).padStart(64, '0')}`;
+
+// The registry and each token answer as Montra's do.
+function contracts(tokens) {
+  const out = { [DEFAULT_REGISTRY]: { iface: REGISTRY, answers: { get: (args) => [ADDR[decodeBytes32String(args[0])]], hooks: [[HOOK]] } } };
+  for (const [addr, symbol, supply] of tokens) out[addr] = { iface: TOKEN, answers: { symbol: [symbol], decimals: [18], totalSupply: [supply], hook: [HOOK] } };
+  return out;
+}
+
+test('the pick: the smallest and largest market cap among those with enough swaps; a tie goes to the lower address', () => {
+  const c = (t, capHype, swaps48h) => ({ token: t, capHype, swaps48h });
+  const r = P.rankPicks([c('0x03', 50, 200), c('0x01', 5, 99), c('0x02', 20, 100), c('0x05', 900, 1000), c('0x04', NaN, 500), c('0x06', 0, 500), c('0x00', 20, 300)], { minSwaps: 100 });
+  assert.deepEqual(r.ranked.map((x) => x.token), ['0x00', '0x02', '0x03', '0x05']);
+  assert.equal(r.low.token, '0x00');
+  assert.equal(r.high.token, '0x05');
+  const one = P.rankPicks([c('0x07', 3, 100)], { minSwaps: 100 });
+  assert.equal(one.low, one.high);
+  assert.deepEqual(P.rankPicks([], { minSwaps: 1 }), { low: null, high: null, ranked: [] });
+});
+
+test('swaps per pool: one PoolManager-wide scan, 10,000 blocks a query, counted from the start time, with each pool\'s newest swap', async () => {
+  const s = (poolId, block, logIndex = 0) => swapLog({ poolManager: ADDR.poolManager, poolId, block, logIndex, time: 1_700_000_000 + block, tx: tx(block * 10 + logIndex), amount0: -E18, amount1: E18, sqrtPriceX96: 1000n << 96n, liquidity: 1n });
+  const chain = fakeChain({ head: 30_000, timeOf: (n) => 1_700_000_000 + n, logs: [s(id(1), 4_000), s(id(1), 6_000), s(id(1), 24_000, 2), s(id(1), 24_000, 1), s(id(2), 15_000), s(id(3), 5_999)] });
+  const pools = await P.countSwapsByPool(chain, { poolManager: ADDR.poolManager, fromBlock: 0, toBlock: 25_000, sinceSec: 1_700_005_000, timeline: null });
+  assert.deepEqual([...pools.values()].map((p) => [p.poolId, p.swaps, Number(p.last.blockNumber), Number(p.last.logIndex)]).sort(), [[id(1), 3, 24_000, 2], [id(2), 1, 15_000, 0], [id(3), 1, 5_999, 0]]);
+  const ranges = chain.requests.filter((r) => r.method === 'eth_getLogs').map((r) => [Number(r.params[0].fromBlock), Number(r.params[0].toBlock), r.params[0].topics.length]);
+  assert.deepEqual(ranges, [[0, 9_999, 1], [10_000, 19_999, 1], [20_000, 25_000, 1]]);
+});
+
+test('launches by pool id: 90 ids a query, newest first, each group stopping once all its pools are found; only HYPE-quoted pools count', async () => {
+  const ids = Array.from({ length: 95 }, (_, i) => id(i + 1));
+  const logs = ids.slice(0, 94).map((p, i) => launchLog({ factory: ADDR.factory, token: token(i + 1), poolId: p, quote: i === 93 ? USDG : ZeroAddress, block: i < 90 ? 300_000 : 100_000, time: 1_700_000_000 + i, tx: tx(i) }));
+  const chain = fakeChain({ head: 350_000, logs });
+  const found = await LA.findLaunchesByPool(chain, { factory: ADDR.factory, poolIds: ids, toBlock: 350_000 });
+  assert.equal(found.size, 94, 'the 95th pool has no launch: not Montra\'s');
+  assert.deepEqual(found.get(id(1)), { token: token(1), creator: `0x${'22'.repeat(20)}`, poolId: id(1), quote: ZeroAddress, quoteIsCurrency0: true, supply: 10n ** 27n, block: 300_000, time: 1_700_000_000, tx: tx(0) });
+  assert.equal(LA.isHypeQuoted(found.get(id(1))), true);
+  assert.equal(LA.isHypeQuoted(found.get(id(94))), false);
+  const queries = chain.requests.filter((r) => r.method === 'eth_getLogs').map((r) => [r.params[0].topics[3].length, Number(r.params[0].fromBlock), Number(r.params[0].toBlock)]);
+  assert.deepEqual(queries, [
+    [90, 250_001, 350_000], // the first 90, all found in the newest range
+    [5, 250_001, 350_000], [5, 150_001, 250_000], [5, 50_001, 150_000], [5, 0, 50_000], // the last 5: one is never found
+  ]);
+});
+
+test('one token\'s launch: found by its token topic, refused when unknown or not HYPE-quoted, described by batched reads', async () => {
+  const logs = [
+    launchLog({ factory: ADDR.factory, token: token(1), poolId: id(1), quote: ZeroAddress, block: 120_000, time: 1_700_120_000, tx: tx(1) }),
+    launchLog({ factory: ADDR.factory, token: token(2), poolId: id(2), quote: USDG, quoteIsCurrency0: false, block: 130_000, time: 1_700_130_000, tx: tx(2) }),
+  ];
+  const chain = fakeChain({ head: 200_000, logs, contracts: contracts([[token(1), 'AAA', 10n ** 27n]]) });
+  const t = await LA.resolveLaunch(chain, { factory: ADDR.factory, token: token(1).toUpperCase().replace('0X', '0x'), toBlock: 200_000 });
+  assert.deepEqual(t, { token: token(1), symbol: 'AAA', poolId: id(1), hook: HOOK, tokenDecimals: 18, quoteIsCurrency0: true, totalSupply: 10n ** 27n, launchBlock: 120_000, launchTime: 1_700_120_000, launchTx: tx(1) });
+  const topic = chain.requests.find((r) => r.method === 'eth_getLogs').params[0].topics[1];
+  assert.equal(topic, zeroPadValue(token(1), 32));
+  await assert.rejects(LA.resolveLaunch(chain, { factory: ADDR.factory, token: token(2), toBlock: 200_000 }), /quoted in 0x0+c3, not HYPE/);
+  await assert.rejects(LA.resolveLaunch(chain, { factory: ADDR.factory, token: token(9), toBlock: 200_000 }), /no TokenLaunched from Montra's factory names this token/);
+});
+
+test('pick(): busy HYPE-quoted Montra pools only, capped by their newest swap\'s mid times the supply; an override replaces a side', async () => {
+  const head = 400_000;
+  const timeOf = (n) => 1_700_000_000 + n; // one block a second
+  const sqrtA = 1000n << 96n; // mid 1e-6
+  const sqrtB = BigInt(Math.round(Math.sqrt(1e5))) << 96n; // mid about 1e-5
+  const sqrtC = 100n << 96n; // mid 1e-4
+  const logs = [];
+  const swaps = (poolId, sqrt, blocks) => blocks.forEach((b, k) => logs.push(swapLog({ poolManager: ADDR.poolManager, poolId, block: b, time: timeOf(b), tx: tx(b), amount0: -E18, amount1: E18, sqrtPriceX96: k === blocks.length - 1 ? sqrt : 7n << 96n, liquidity: 1n })));
+  swaps(id(1), sqrtA, [225_000, 240_000, 250_000, 260_000]); // A: the first is before the 48 h
+  swaps(id(2), sqrtB, [241_000, 251_000, 261_000]);
+  swaps(id(3), sqrtC, [242_000, 252_000, 262_000]); // C: quoted in USDG
+  swaps(id(4), sqrtC, [243_000, 253_000, 263_000]); // D: no Montra launch
+  swaps(id(5), sqrtC, [244_000, 254_000]); // E: too few swaps
+  logs.push(
+    launchLog({ factory: ADDR.factory, token: token(1), poolId: id(1), quote: ZeroAddress, block: 50_000, time: timeOf(50_000), tx: tx(1) }),
+    launchLog({ factory: ADDR.factory, token: token(2), poolId: id(2), quote: ZeroAddress, block: 60_000, time: timeOf(60_000), tx: tx(2) }),
+    launchLog({ factory: ADDR.factory, token: token(3), poolId: id(3), quote: USDG, quoteIsCurrency0: false, block: 70_000, time: timeOf(70_000), tx: tx(3) }),
+    launchLog({ factory: ADDR.factory, token: token(5), poolId: id(5), quote: ZeroAddress, block: 80_000, time: timeOf(80_000), tx: tx(5) }),
+  );
+  const chain = fakeChain({ head, timeOf, logs, contracts: contracts([[token(1), 'AAA', 10n ** 27n], [token(2), 'BBB', 10n ** 27n], [token(5), 'EEE', 10n ** 27n]]) });
+  const settings = readBacktestSettings({ BT_MIN_SWAPS: '3' });
+  const r = await P.pick({ chain, settings });
+  assert.deepEqual([r.pools, r.busy, r.candidates], [5, 4, 2]);
+  assert.equal(r.low.token, token(1));
+  assert.equal(r.low.swaps48h, 3);
+  assert.equal(r.low.price, midFromSqrt(sqrtA, { quoteIsCurrency0: true, quoteDecimals: 18, tokenDecimals: 18 }));
+  assert.equal(r.low.capHype, r.low.price * 1e9);
+  assert.ok(Math.abs(r.low.capHype - 1000) < 1e-6);
+  assert.deepEqual([r.high.token, r.high.symbol, r.high.hook, r.high.launchBlock, r.high.launchTime], [token(2), 'BBB', HOOK, 60_000, timeOf(60_000)]);
+  assert.equal(r.settings.BT_MIN_SWAPS, 3);
+  assert.equal(r.calls, chain.calls);
+  // An override: E has too few swaps for the pick, but the owner may still choose it.
+  const o = await P.pick({ chain, settings, overrides: { low: token(5), high: null } });
+  assert.deepEqual([o.low.token, o.low.swaps48h, o.low.override, o.high.token], [token(5), 2, true, token(2)]);
+});
+
+test('pick.json: written with bigints as strings, read back as run.js replays a side; a missing side or file is refused', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bt-pick-'));
+  try {
+    const file = path.join(tmp, 'out', 'pick.json');
+    const low = { token: token(1), symbol: 'AAA', poolId: id(1), hook: HOOK, tokenDecimals: 18, quoteIsCurrency0: true, totalSupply: 10n ** 27n, launchBlock: 5, launchTime: 1_700_000_005, launchTx: tx(1), swaps48h: 120, price: 1e-6, priceBlock: 9, capHype: 1000 };
+    P.writePick({ low, high: null }, file);
+    assert.match(fs.readFileSync(file, 'utf8'), /"totalSupply": "1000000000000000000000000000"/);
+    assert.deepEqual(P.readPick('low', file), { token: token(1), symbol: 'AAA', poolId: id(1), hook: HOOK, tokenDecimals: 18, quoteIsCurrency0: true, totalSupply: 10n ** 27n, launchBlock: 5, launchTime: 1_700_000_005, launchTx: tx(1) });
+    assert.throws(() => P.readPick('high', file), /pick\.json has no high pick/);
+    assert.throws(() => P.readPick('low', path.join(tmp, 'none.json')), /does not exist: run node scripts\/backtest\/pick\.js first/);
+    assert.match(P.describeEntry('low', low), /^pick: low cap  AAA  0x0+1\n {6}pool 0x0+1\n {6}cap 1,000 HYPE, 120 swaps in the last 48 h, launched Nov 15, 2023, 6:13:25 AM PHT$/);
+    assert.match(P.describeEntry('high', null), /none/);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('the CLI refuses bad arguments and bad settings before it reads anything', () => {
+  for (const [argv, re] of [
+    [['--bogus'], /unknown argument "--bogus"/], [['--low'], /--low needs a token address, got nothing/], [['--high', 'xyz'], /--high needs a token address, got "xyz"/],
+    [['--low', token(1), '--low', token(2)], /--low given twice/],
+  ]) assert.throws(() => P.parseArgs(argv), (err) => err instanceof P.UsageError && re.test(err.message), argv.join(' '));
+  assert.deepEqual(P.parseArgs(['--high', token(1).toUpperCase().replace('0X', '0x')]), { low: null, high: token(1) });
+  for (const [argv, env, re] of [[['--bogus'], {}, /unknown argument/], [[], { BT_MIN_SWAPS: '0' }, /BT_MIN_SWAPS: must be at least 1/]]) {
+    const r = spawnSync(process.execPath, ['--import', NO_NETWORK, path.join(ROOT, 'scripts', 'backtest', 'pick.js'), ...argv], { cwd: ROOT, encoding: 'utf8', env: { ...process.env, ...env }, timeout: 30000 });
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, re);
+    assert.match(r.stderr, /usage: node scripts\/backtest\/pick\.js/);
+    assert.equal(r.stdout, '', 'nothing was read');
+  }
+});
