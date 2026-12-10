@@ -166,3 +166,43 @@ test('a JSON-RPC error answer (a revert, a bad parameter) is never retried, nor 
   await assert.rejects(g.chain.call('eth_sendRawTransaction', []), /refused/);
   assert.equal(g.posts(), 0);
 });
+
+// Montra's busy answer: code -32005, no data.montra. scanLogs halves a range it is thrown for; the client asks
+// a log query again first, 3 tries in all, 2 s then 4 s apart.
+const BUSY = { error: { code: -32005, message: 'this RPC is busy; try again in a second' } };
+
+test('a busy log query is asked again, 3 tries in all, waiting 2 s then 4 s; a retry is a call made', async () => {
+  assert.equal(C.BUSY_TRIES, 3);
+  assert.deepEqual([...C.BUSY_WAIT_MS], [2000, 4000]);
+  const one = flakyChain([BUSY, 'ok']);
+  assert.equal(await one.chain.call('eth_getLogs', [{}]), '0x1');
+  assert.deepEqual([one.posts(), one.sleeps, one.chain.calls], [2, [2000], 2]);
+  const two = flakyChain([BUSY, BUSY, 'ok']);
+  assert.equal(await two.chain.call('eth_getLogs', [{}]), '0x1');
+  assert.deepEqual([two.posts(), two.sleeps, two.chain.calls], [3, [2000, 4000], 3]);
+});
+
+test('three busy answers throw the busy error unchanged, for scanLogs to halve', async () => {
+  const f = flakyChain([BUSY]);
+  await assert.rejects(f.chain.call('eth_getLogs', [{}]), (err) => {
+    assert.equal(err.code, -32005);
+    assert.match(err.message, /busy; try again in a second/);
+    return true;
+  });
+  assert.deepEqual([f.posts(), f.sleeps, f.chain.calls], [3, [2000, 4000], 3]);
+});
+
+test('the busy rule is for eth_getLogs only, and no other JSON-RPC error on it is asked again', async () => {
+  const other = flakyChain([BUSY, 'ok']);
+  assert.equal(await other.chain.call('eth_call', []), '0x1');
+  assert.ok(!other.sleeps.includes(2000) && !other.sleeps.includes(4000), `eth_call waits ${other.sleeps}: not this rule's`);
+  for (const error of [{ code: -32602, message: 'a log filter may list 100 addresses and topics at most' }, { code: -32000, message: 'query returned more than 10000 results' }, { code: -32005, message: 'rate limited', data: { montra: { kind: 'rate' } } }]) {
+    const f = flakyChain([{ error }, 'ok']);
+    await assert.rejects(f.chain.call('eth_getLogs', [{}]), (err) => err.code === error.code);
+    assert.ok(!f.sleeps.includes(2000), `${error.message}: not asked again by this rule`);
+    assert.ok(f.posts() <= 6);
+  }
+  const plain = flakyChain([{ error: { code: -32602, message: 'invalid params' } }, 'ok']);
+  await assert.rejects(plain.chain.call('eth_getLogs', [{}]), (err) => err.code === -32602);
+  assert.deepEqual([plain.posts(), plain.sleeps], [1, []]);
+});

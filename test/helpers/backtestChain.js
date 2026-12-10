@@ -38,9 +38,10 @@ function launchLog({ factory, token, creator = `0x${'22'.repeat(20)}`, poolId, q
 
 // logs: the chain's logs. head: the latest block. timeOf(n): block n's time. contracts: { address:
 // { iface, answers: { fn: [values] | (args) => [values] } } } for eth_call (a call to anything else
-// reverts).
-function fakeChain({ logs = [], head = 0, timeOf = (n) => 1_700_000_000 + Math.floor(n / 9), chainId = 99901, contracts = {} } = {}) {
+// reverts). logFault(filter, n): the nth eth_getLogs query (from 0) is answered with the error it returns.
+function fakeChain({ logs = [], head = 0, timeOf = (n) => 1_700_000_000 + Math.floor(n / 9), chainId = 99901, contracts = {}, logFault } = {}) {
   const requests = [];
+  let logQueries = 0;
   const byAddress = new Map(Object.entries(contracts).map(([a, c]) => [lower(a), c]));
 
   function getLogs(f) {
@@ -76,7 +77,12 @@ function fakeChain({ logs = [], head = 0, timeOf = (n) => 1_700_000_000 + Math.f
       const n = params[0] === 'latest' ? head : Number(BigInt(params[0]));
       return n > head ? null : { number: hex(n), timestamp: hex(timeOf(n)) };
     }
-    if (method === 'eth_getLogs') return getLogs(params[0]);
+    if (method === 'eth_getLogs') {
+      const fault = logFault && logFault(params[0], logQueries);
+      logQueries += 1;
+      if (fault) throw fault; // an error answer injected for a test: logFault(filter, index of this query) → error | undefined
+      return getLogs(params[0]);
+    }
     if (method === 'eth_call') return ethCall(params[0]);
     throw new Error(`fakeChain: no answer for ${method}`);
   }

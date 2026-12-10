@@ -4,7 +4,7 @@
 //
 //   node scripts/backtest/pick.js [--low <token address>] [--high <token address>]
 //
-// Counts every pool's swaps over the last 48 h (one PoolManager-wide Swap scan), finds the launches of
+// Counts every pool's swaps over the last 48 h (PoolManager-wide Swap scans, in 100,000-block segments), finds the launches of
 // the pools with at least BT_MIN_SWAPS of them (the factory's TokenLaunched by pool id), keeps the
 // HYPE-quoted ones, and reads each one's market cap in HYPE: the mid from its last swap's sqrtPriceX96
 // times its total supply. The smallest cap is the low pick, the largest the high pick; --low and --high
@@ -16,6 +16,7 @@ const { isAddress } = require('ethers');
 const { DEFAULT_REGISTRY } = require('../../src/config');
 const { loadAddresses } = require('../../src/montra/registry');
 const { hostOnly } = require('../../src/redact');
+const { isBusyAnswer } = require('../../src/rpc/client');
 const { toNum } = require('../../src/market/price');
 const { scanLogs, MAX_BLOCKS, MAX_BLOCKS_INDEXED } = require('../../src/learn/rpc');
 const { CHAIN_ID, createChain, assertChainId, headBlock, sampleTimeline } = require('./chain');
@@ -27,6 +28,9 @@ const { phtDateTime } = require('./pht');
 const OUT_DIR = path.join(__dirname, 'out');
 const PICK_FILE = path.join(OUT_DIR, 'pick.json');
 const PICK_WINDOW_SEC = 48 * 3600; // the spec's "swaps over the last 48 h"
+const SEGMENT_BLOCKS = 100_000; // blocks a swap-count segment spans: each is its own scan, with its own busy budget
+const SEGMENT_RETRIES = 3; // times a segment busy past its scan's budget is scanned again, whole
+const SEGMENT_WAIT_MS = 5000; // the wait before each
 const USAGE = 'usage: node scripts/backtest/pick.js [--low <token address>] [--high <token address>]';
 
 class UsageError extends Error {}
@@ -50,25 +54,57 @@ function parseArgs(argv) {
   return out;
 }
 
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const isNewer = (a, b) => num(a.blockNumber) > num(b.blockNumber) || (num(a.blockNumber) === num(b.blockNumber) && num(a.logIndex) > num(b.logIndex));
+
 // Swaps per pool over [fromBlock, toBlock], counted from sinceSec on (the log's time, else the coarse
-// lookup's), with one PoolManager-wide Swap scan: no indexed topic, so 10,000 blocks a query. →
-// Map(poolId → { poolId, swaps, last: the pool's newest Swap log }).
-async function countSwapsByPool(chain, { poolManager, fromBlock, toBlock, sinceSec, timeline }) {
+// lookup's), with PoolManager-wide Swap scans: no indexed topic, so 10,000 blocks a query. The span runs
+// in SEGMENT_BLOCKS segments, each its own scanLogs call, so a node busy in one dense stretch halves only
+// that segment's window and spends only its busy budget. A segment's counts are gathered apart and merged
+// when it completes; one that throws Montra's busy answer anyway is scanned again whole (up to
+// SEGMENT_RETRIES more times, SEGMENT_WAIT_MS apart), never counting a swap twice. Any other error throws
+// at once. log(line) reports each finished segment. → Map(poolId → { poolId, swaps, last: the pool's
+// newest Swap log }).
+async function countSwapsByPool(chain, { poolManager, fromBlock, toBlock, sinceSec, timeline, log = () => {}, sleep = sleepMs }) {
   const pools = new Map();
-  await scanLogs(chain, {
-    address: poolManager, topics: [SWAP_TOPIC], fromBlock, toBlock, maxBlocks: MAX_BLOCKS,
-    onRange: (logs) => {
-      for (const log of logs) {
-        const time = log.blockTimestamp ? num(log.blockTimestamp) : timeline.timeAt(num(log.blockNumber));
-        if (time < sinceSec) continue;
-        const poolId = lower(log.topics[1]);
-        const p = pools.get(poolId) || { poolId, swaps: 0, last: null };
-        p.swaps += 1;
-        if (!p.last || num(log.blockNumber) > num(p.last.blockNumber) || (num(log.blockNumber) === num(p.last.blockNumber) && num(log.logIndex) > num(p.last.logIndex))) p.last = log;
-        pools.set(poolId, p);
+  const total = Math.ceil((toBlock - fromBlock + 1) / SEGMENT_BLOCKS);
+  let counted = 0;
+  for (let i = 0; i < total; i += 1) {
+    const from = fromBlock + i * SEGMENT_BLOCKS;
+    const to = Math.min(toBlock, from + SEGMENT_BLOCKS - 1);
+    let local = null;
+    for (let attempt = 0; local === null; attempt += 1) {
+      const part = new Map();
+      try {
+        await scanLogs(chain, {
+          address: poolManager, topics: [SWAP_TOPIC], fromBlock: from, toBlock: to, maxBlocks: MAX_BLOCKS,
+          onRange: (logs) => {
+            for (const l of logs) {
+              const time = l.blockTimestamp ? num(l.blockTimestamp) : timeline.timeAt(num(l.blockNumber));
+              if (time < sinceSec) continue;
+              const poolId = lower(l.topics[1]);
+              const p = part.get(poolId) || { poolId, swaps: 0, last: null };
+              p.swaps += 1;
+              if (!p.last || isNewer(l, p.last)) p.last = l;
+              part.set(poolId, p);
+            }
+          },
+        });
+        local = part;
+      } catch (err) {
+        if (!isBusyAnswer(err) || attempt >= SEGMENT_RETRIES) throw err;
+        await sleep(SEGMENT_WAIT_MS);
       }
-    },
-  });
+    }
+    for (const [poolId, q] of local) {
+      const p = pools.get(poolId) || { poolId, swaps: 0, last: null };
+      p.swaps += q.swaps;
+      if (q.last && (!p.last || isNewer(q.last, p.last))) p.last = q.last;
+      pools.set(poolId, p);
+      counted += q.swaps;
+    }
+    log(`pick: segment ${i + 1}/${total}: ${counted} swaps so far, ${chain.calls} calls`);
+  }
   return pools;
 }
 
@@ -109,7 +145,7 @@ async function pick({ chain, settings, overrides = { low: null, high: null }, lo
   const sinceSec = head.time - PICK_WINDOW_SEC;
   const fromBlock = Math.max(0, timeline.blockAt(sinceSec - 3600));
   log(`pick: counting each pool's swaps over the last 48 h (blocks ${fromBlock} to ${head.number})`);
-  const pools = await countSwapsByPool(chain, { poolManager: addresses.poolManager, fromBlock, toBlock: head.number, sinceSec, timeline });
+  const pools = await countSwapsByPool(chain, { poolManager: addresses.poolManager, fromBlock, toBlock: head.number, sinceSec, timeline, log });
   const busy = [...pools.values()].filter((p) => p.swaps >= settings.minSwaps);
   log(`pick: ${pools.size} pools swapped, ${busy.length} of them at least ${settings.minSwaps} times; finding their launches`);
   const launches = await findLaunchesByPool(chain, { factory: addresses.factory, poolIds: busy.map((p) => p.poolId), toBlock: head.number, log: (m) => log(`pick: ${m}`) });
@@ -200,4 +236,4 @@ async function main(argv = process.argv.slice(2), env = process.env) {
 
 if (require.main === module) main().then((code) => { process.exitCode = code; });
 
-module.exports = { PICK_FILE, PICK_WINDOW_SEC, UsageError, parseArgs, countSwapsByPool, lastSwapLog, entryOf, rankPicks, pick, writePick, readPick, describeEntry, main };
+module.exports = { PICK_FILE, PICK_WINDOW_SEC, SEGMENT_BLOCKS, UsageError, parseArgs, countSwapsByPool, lastSwapLog, entryOf, rankPicks, pick, writePick, readPick, describeEntry, main };

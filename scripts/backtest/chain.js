@@ -5,12 +5,14 @@
 // else before a request is made. It never holds a key and never signs. The RPC is shown as scheme and
 // host only (src/redact.js): a URL may carry an API key in its path or query.
 // A read that failed on the network (timeout, dropped connection, HTTP 5xx) is asked again, 4 tries in all
-// with 1 s, 2 s and 4 s between them; a JSON-RPC error answer never is. The client's own rate-limit waits
+// with 1 s, 2 s and 4 s between them; a JSON-RPC error answer never is, with one exception: Montra's busy
+// answer to an eth_getLogs query (isBusyAnswer) is asked again, 3 tries in all with 2 s then 4 s between
+// them, before it reaches scanLogs, which halves the range. The client's own rate-limit waits
 // (src/rpc/client.js) come first.
 const { toQuantity } = require('ethers');
 const { createLearnerRpc } = require('../../src/learn/rpc');
 const { redactUrl } = require('../../src/redact');
-const { RpcError } = require('../../src/rpc/client');
+const { RpcError, isBusyAnswer } = require('../../src/rpc/client');
 const { DEFAULT_RPC } = require('../../src/config');
 
 const CHAIN_ID = 99901;
@@ -21,6 +23,8 @@ const TIMELINE_STEP = 1_000_000; // blocks between the coarse lookup's samples (
 
 const TRIES = 4; // tries a call gets in all, a transient failure included
 const RETRY_WAIT_MS = Object.freeze([1000, 2000, 4000]); // the waits between them
+const BUSY_TRIES = 3; // tries an eth_getLogs query gets in all against Montra's busy answer
+const BUSY_WAIT_MS = Object.freeze([2000, 4000]); // the waits between them
 const NETWORK_CODE = /^(E[A-Z0-9]+|UND_ERR_[A-Z_]+)$/; // ECONNRESET, ETIMEDOUT, ENOTFOUND, UND_ERR_SOCKET ...
 
 // A failure worth asking again: the network dropped or timed out (fetch's TypeError, AbortError and
@@ -44,12 +48,22 @@ function createChain({ url = DEFAULT_RPC, fetchImpl = globalThis.fetch, perSec =
   const inner = createLearnerRpc({ readRpcUrl: url, learn: { rpcPerSec: perSec } }, { fetchImpl, now, sleep });
   // Asks again after a transient failure (isTransient), TRIES tries in all, then throws the last error.
   // Each try counts as a call made.
-  async function tried(count, run) {
+  // `busyOk`: a busy answer is asked again too (BUSY_TRIES tries, BUSY_WAIT_MS apart), counted apart from
+  // the transient failures; after the last try the busy error is thrown unchanged.
+  async function tried(count, run, busyOk = false) {
+    let busy = 0;
     for (let attempt = 0; ; attempt += 1) {
       chain.calls += count;
       try {
         return await run();
       } catch (err) {
+        if (busyOk && isBusyAnswer(err)) {
+          if (busy + 1 >= BUSY_TRIES) throw err;
+          await sleep(BUSY_WAIT_MS[busy]);
+          busy += 1;
+          attempt -= 1; // a busy answer spends no transient try
+          continue;
+        }
         if (attempt + 1 >= TRIES || !isTransient(err)) throw err;
         await sleep(RETRY_WAIT_MS[attempt]);
       }
@@ -60,7 +74,7 @@ function createChain({ url = DEFAULT_RPC, fetchImpl = globalThis.fetch, perSec =
     calls: 0,
     async call(method, params = []) {
       refuse(method);
-      return tried(1, () => inner.call(method, params));
+      return tried(1, () => inner.call(method, params), method === 'eth_getLogs');
     },
     async batch(requests) {
       for (const r of requests) refuse(r.method);
@@ -140,4 +154,4 @@ async function sampleTimeline(chain, { fromBlock = 1, toBlock, step = TIMELINE_S
   return makeTimeline(blocks.map((block) => ({ block, time: times.get(block) })));
 }
 
-module.exports = { CHAIN_ID, ALLOWED_METHODS, TRIES, RETRY_WAIT_MS, isTransient, PER_SEC, BATCH, TIMELINE_STEP, createChain, assertChainId, headBlock, blockTimes, makeTimeline, sampleTimeline };
+module.exports = { CHAIN_ID, ALLOWED_METHODS, TRIES, RETRY_WAIT_MS, BUSY_TRIES, BUSY_WAIT_MS, isTransient, PER_SEC, BATCH, TIMELINE_STEP, createChain, assertChainId, headBlock, blockTimes, makeTimeline, sampleTimeline };

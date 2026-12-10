@@ -228,3 +228,61 @@ test('the launch lookup reports each group of pool ids: its number, how many wer
   assert.match(lines[1], /^launch lookup: group 2 of 2: 4 of 5 found \(94 in all\), 0 pool ids left, 5 calls so far$/);
   await LA.findLaunchesByPool(chain, { factory: ADDR.factory, poolIds: ids.slice(0, 3), toBlock: 350_000 });
 });
+
+// The 48 h swap count runs in SEGMENT_BLOCKS segments, each its own scan with its own busy budget; a segment
+// whose scan throws Montra's busy answer is scanned again whole.
+const { RpcError } = require('../src/rpc/client');
+const busyError = () => new RpcError({ code: -32005, message: 'this RPC is busy; try again in a second' });
+const segmentOf = (filter) => Math.floor(Number(BigInt(filter.fromBlock)) / P.SEGMENT_BLOCKS);
+const SEG_ARGS = { poolManager: ADDR.poolManager, fromBlock: 0, toBlock: 349_999, sinceSec: 0, timeline: null };
+function segmentedLogs() {
+  const s = (poolId, block, logIndex = 0) => swapLog({ poolManager: ADDR.poolManager, poolId, block, logIndex, time: 1_700_000_000 + block, tx: tx(block * 10 + logIndex), amount0: -E18, amount1: E18, sqrtPriceX96: 1000n << 96n, liquidity: 1n });
+  return [s(id(1), 100), s(id(2), 5_000), s(id(1), 15_000), s(id(1), 105_000), s(id(2), 105_000, 3), s(id(2), 105_000, 7), s(id(1), 205_000), s(id(3), 250_000), s(id(2), 305_000), s(id(1), 349_999, 4), s(id(1), 349_999, 9)];
+}
+const summary = (pools) => [...pools.values()].map((p) => [p.poolId, p.swaps, Number(p.last.blockNumber), Number(p.last.logIndex)]).sort();
+
+test('the 48 h count in 100,000-block segments: more than 4 busy answers in all, never more than 4 in one segment, the same counts as a calm node', async () => {
+  assert.equal(P.SEGMENT_BLOCKS, 100_000);
+  const calm = await P.countSwapsByPool(fakeChain({ head: 350_000, logs: segmentedLogs() }), SEG_ARGS);
+  assert.equal(calm.size, 3);
+  const seen = new Map();
+  const noisy = fakeChain({ head: 350_000, logs: segmentedLogs(), logFault: (f) => { const n = (seen.get(segmentOf(f)) || 0) + 1; seen.set(segmentOf(f), n); return n <= 2 ? busyError() : undefined; } });
+  const sleeps = [];
+  const pools = await P.countSwapsByPool(noisy, { ...SEG_ARGS, sleep: async (ms) => { sleeps.push(ms); } });
+  assert.deepEqual(summary(pools), summary(calm));
+  assert.deepEqual(sleeps, [], 'no segment needed a re-scan');
+  assert.equal([...seen.values()].reduce((a, b) => a + b, 0) > 8, true);
+});
+
+test('a segment whose scan throws busy partway is scanned again whole, 5 s later, without counting a swap twice', async () => {
+  const calm = await P.countSwapsByPool(fakeChain({ head: 350_000, logs: segmentedLogs() }), SEG_ARGS);
+  let n = 0; // segment 1: its first query answers, its next five are busy (the 5th is past the scan's budget of 4)
+  const chain = fakeChain({ head: 350_000, logs: segmentedLogs(), logFault: (f) => (segmentOf(f) === 1 && (n += 1) >= 2 && n <= 6 ? busyError() : undefined) });
+  const sleeps = [];
+  const pools = await P.countSwapsByPool(chain, { ...SEG_ARGS, sleep: async (ms) => { sleeps.push(ms); } });
+  assert.deepEqual(sleeps, [5000]);
+  assert.deepEqual(summary(pools), summary(calm), 'segment 1 was counted once');
+  assert.equal(pools.get(id(2)).swaps, 4);
+});
+
+test('a segment still busy after 3 more tries throws the busy answer; another error throws at once', async () => {
+  let n = 0;
+  const chain = fakeChain({ head: 350_000, logs: segmentedLogs(), logFault: (f) => (segmentOf(f) === 2 && (n += 1) >= 2 ? busyError() : undefined) });
+  const sleeps = [];
+  await assert.rejects(P.countSwapsByPool(chain, { ...SEG_ARGS, sleep: async (ms) => { sleeps.push(ms); } }), (err) => err.code === -32005 && /busy/.test(err.message));
+  assert.deepEqual(sleeps, [5000, 5000, 5000]);
+  const other = fakeChain({ head: 350_000, logs: segmentedLogs(), logFault: (f) => (segmentOf(f) === 1 ? new RpcError({ code: -32602, message: 'invalid params' }) : undefined) });
+  const slept = [];
+  await assert.rejects(P.countSwapsByPool(other, { ...SEG_ARGS, sleep: async (ms) => { slept.push(ms); } }), (err) => err.code === -32602);
+  assert.deepEqual(slept, []);
+});
+
+test('one progress line per segment: its number, the swaps counted so far, and the calls made', async () => {
+  const chain = fakeChain({ head: 350_000, logs: segmentedLogs() });
+  const lines = [];
+  await P.countSwapsByPool(chain, { ...SEG_ARGS, log: (m) => lines.push(m) });
+  assert.equal(lines.length, 4);
+  assert.deepEqual(lines.map((l) => l.match(/segment (\d+)\/(\d+)/).slice(1, 3).join('/')), ['1/4', '2/4', '3/4', '4/4']);
+  assert.match(lines[0], /pick: segment 1\/4: 3 swaps so far, 10 calls/);
+  assert.match(lines[3], /11 swaps so far, 35 calls/);
+});
