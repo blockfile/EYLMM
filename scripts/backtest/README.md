@@ -20,7 +20,19 @@ node scripts/backtest/run.js --token 0x…           # replay any HYPE-quoted Mo
 launch time in PHT) and writes `scripts/backtest/out/pick.json`. Show the picks to the owner before
 running `run.js`. `run.js --pick` reads `pick.json` and refuses to start without it.
 
-Both exit 2 on a bad argument or setting (before anything is read) and 1 on a failed read.
+The pick offers only tokens launched at least `BT_DUMP_WINDOW_H` + `BT_WINDOW_H` hours (72 by
+default) before now, by the launch's own time: a younger token has no room for the warm-up and the
+window, and `run.js` would refuse it. It prints how many busy pools were left out as too young.
+`--low` and `--high` are not filtered. While it looks up launches it prints a line a group of 90
+pool ids (the group, how many were found, how many ids are left, the calls so far). A token whose
+hook, decimals or total supply cannot be read is skipped and printed with its address; one whose
+symbol cannot be read (a revert, bytes that are not text) is shown by a short address. Symbols are
+printed with control and bidi characters removed.
+
+Both exit 2 on a bad argument or setting (before any chain read) and 1 on a failed read. A read that
+fails on the network (a timeout, a dropped connection, an HTTP 5xx) is asked again, up to 4 tries in
+all with 1 s, 2 s and 4 s between them; an error the node answers (a revert, a bad parameter) is
+not. A run that still fails exits 1 with nothing written, and can simply be run again.
 
 ## Settings
 
@@ -60,24 +72,38 @@ window starts 12 h before the anchor).
    shorter than the warm-up and the window together is refused.
 3. **Exact span.** Over the warm-up and the window (an hour either side), exact block times where a
    log carried none, and the hook's fee of each swap from its `FeeAccrued` log, paired as
-   `src/market/ingest.js` pairs them.
+   `src/market/ingest.js` pairs them. If a swap in the warm-up or the window still has only a coarse
+   time after this, the run stops and names its block.
 4. **Replay.** The sim's `viewOf` and `ladderStep`, unchanged, decide at the window's start, after
    each block of real swaps, and at each ladder buy's due time. Each buy is priced exactly
    (`src/learn/replay/impact.js`, Montra's two fees) on the pool as the last real swap left it. The
-   bot's buys stay out of what its view sees, so its 24 h high and trigger level come from real swaps only, and every real swap is an outside swap. At the window's end an open run closes as `run_end`.
+   bot's buys stay out of what its view sees, so its 24 h high and trigger level come from real
+   swaps only, and every real swap is an outside swap. At the window's end an open run closes as
+   `run_end`. The warm-up decides nothing, so a run can open at the window's first second when the
+   price is already past the trigger (often a launch dump): such a run is labelled
+   `openedAtWindowStart` in the JSON and marked in the runs table and the summary, because a bot
+   that had been running through the warm-up might not have bought there. Last, the tokens held are
+   priced as sold into the pool as the window's last real swap left it
+   (`src/learn/replay/impact.js`, the hook's fee from the latest real sell, the LP fee, the price
+   impact): the "value if sold at the window's end", next to the value at the last price (the mid),
+   which is unchanged. With no tokens it is 0; a quote the pool refuses is reported as "could not be
+   priced" with the reason.
 5. **Report.** Written to `scripts/backtest/out/<symbol>-<window start>/` (`out/` is git-ignored).
 
 ## Outputs
 
 - `backtest.json`: the settings, the window, the result (every buy, every ladder run, HYPE spent,
-  tokens held, their value at the last and the lowest price), and every real swap in the window.
+  tokens held, their value at the last and the lowest price and their value if sold at the window's
+  end), and every real swap in the window.
 - `swaps.csv`: every real swap in the window and the bot's buys, by time, with PHT and UTC times and
   the transaction. The bot's rows say `bot (replayed)` and have no transaction.
-- `backtest-PHT.html` and `backtest-PHT.pdf`: a summary, a price chart (1-minute closes, the trigger
-  line, the bot's buys marked), the bot's buys, each ladder run and how it ended, every real swap
-  during each run (from 1 h before it opened to its end), an hourly summary of the rest of the window (an hour a run's table only partly covers keeps the rest as a row labelled with its span),
-  and the settings. Times are PHT, 12-hour.
-
+- `backtest-PHT.html` and `backtest-PHT.pdf`: a summary (with the value at the last price and the
+  value if sold at the window's end, fees and price impact included), a price chart (1-minute
+  closes, the trigger line, the bot's buys marked), the bot's buys, each ladder run and how it
+  ended, every real swap during each run (from 1 h before it opened to its end), an hourly summary
+  of the rest of the window (an hour a run's table only partly covers keeps the rest as a row
+  labelled with its span), and the settings. Times are PHT, 12-hour, with the date in the buys and
+  runs tables.
 The PDF is printed by headless Chrome (or Edge) from the HTML. Set `CHROME_BIN` to choose the browser.
 Without one, the run says so and still writes the JSON, the CSV and the HTML.
 
@@ -119,7 +145,7 @@ Without one, the run says so and still writes the JSON, the CSV and the HTML.
   blocks of the replayed span, a batch of sampled block times, and the token's launch lookup for
   `--token`.
 
-At 10 calls a second either can take a few minutes.
+A retried call counts as a call made. At 10 calls a second either can take a few minutes.
 
 ## Tests
 
