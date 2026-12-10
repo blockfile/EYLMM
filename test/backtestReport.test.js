@@ -163,6 +163,11 @@ test('the exit value: in the JSON and the summary next to the mid result, labell
   assert.match(summary, /if sold at the window's end \(fees and price impact included\)/);
   assert.match(html, /Result at the last price/, 'the mid result stays');
   assert.match(summary, new RegExp(`<b>${RESULT.exitHype.toFixed(4)} HYPE</b>`));
+  // impactBps is the fill's shortfall against the mid (src/market/price.js), not how far the mid moves.
+  assert.match(summary, new RegExp(`the sale fills ${(RESULT.exitImpactBps / 100).toFixed(2)}% below the mid price \\(price impact\\), after the hook's ${(RESULT.exitFeePips / 10000).toFixed(2)}% fee and the pool's LP fee`));
+  assert.doesNotMatch(summary, /move the price/);
+  const empty = RP.htmlOf(reportOf({ ...RESULT, tokensHeld: 0, exitHype: 0, exitResultHype: 0, exitImpactBps: 0, exitFeePips: null }, SWAPS));
+  assert.doesNotMatch(empty, /fills|hook's (NaN|0\.00)% fee/, 'nothing to sell: no fill or fee clause');
   const refused = reportOf({ ...RESULT, exitHype: null, exitResultHype: null, exitImpactBps: null, exitWhy: 'quoteOut: liquidity must be above 0, got 0' }, SWAPS);
   const text = RP.htmlOf(refused);
   assert.match(text, /could not be priced: quoteOut: liquidity must be above 0, got 0/);

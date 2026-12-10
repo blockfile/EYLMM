@@ -104,6 +104,7 @@ window starts 12 h before the anchor).
   of the rest of the window (an hour a run's table only partly covers keeps the rest as a row
   labelled with its span), and the settings. Times are PHT, 12-hour, with the date in the buys and
   runs tables.
+
 The PDF is printed by headless Chrome (or Edge) from the HTML. Set `CHROME_BIN` to choose the browser.
 Without one, the run says so and still writes the JSON, the CSV and the HTML.
 
