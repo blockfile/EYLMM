@@ -23,7 +23,10 @@ running `run.js`. `run.js --pick` reads `pick.json` and refuses to start without
 The pick offers only tokens launched at least `BT_DUMP_WINDOW_H` + `BT_WINDOW_H` hours (72 by
 default) before now, by the launch's own time: a younger token has no room for the warm-up and the
 window, and `run.js` would refuse it. It prints how many busy pools were left out as too young.
-`--low` and `--high` are not filtered. While it looks up launches it prints a line a group of 90
+`--low` and `--high` are not filtered. It looks up launches only for busy pools that Montra's hook
+registered (the hook's `poolConfig(poolId)` says it exists), and prints how many those are: the
+PoolManager is shared, most pools on it are not Montra's, and no launch names those. A pool whose
+read fails is kept for the lookup to decide. While it looks up launches it prints a line a group of 90
 pool ids (the group, how many were found, how many ids are left, the calls so far). A token whose
 hook, decimals or total supply cannot be read is skipped and printed with its address; one whose
 symbol cannot be read (a revert, bytes that are not text) is shown by a short address. Symbols are
@@ -141,12 +144,21 @@ Without one, the run says so and still writes the JSON, the CSV and the HTML.
   pool ids at a time.
 - About 180 launches an hour and 497 swaps across 134 pools in 5,000 blocks (about 9 minutes) at the
   time measured. Most pools are not busy: the pick keeps those with `BT_MIN_SWAPS` swaps in 48 h.
+- The PoolManager is shared: 34 of 90 pools that swapped in the newest 10,000 blocks were registered
+  by Montra's hook. 649 pools swapped at least 100 times in 48 h.
+- Old history is slow. A 100,000-block launch query took about 1 s above block 11.4M and 4-12 s
+  below it, and one past about 12 s was answered -32603 "Elysium's nodes cannot be reached right now;
+  try again shortly". A launch lookup that walks to block 0 meets that answer however long it waits,
+  which is why the pick looks up only the pools Montra's hook registered.
+- A token's `launchBlock()` is not a block of this chain (about 53M against a head of 21.7M), so
+  launches are found by their `TokenLaunched` log.
 
 ## Cost
 
 - `pick.js`: one PoolManager-wide `Swap` query per 10,000 blocks of the last 48 h (about 160, each
   about 5 s, so about 15 minutes; it prints a line per 100,000-block segment with the swaps counted so
-  far and the calls made), launch lookups by pool id (up to 216 queries per 90 busy pools, newest first, stopping
+  far and the calls made), one `poolConfig` read per busy pool and known hook (50 a batch), launch
+  lookups by pool id for the registered ones (up to 216 queries per 90 of them, newest first, stopping
   once all are found), and four reads per HYPE-quoted candidate.
 - `run.js`: one `Swap` query per 100,000 blocks of the lookback, one `FeeAccrued` query per 100,000
   blocks of the replayed span, a batch of sampled block times, and the token's launch lookup for

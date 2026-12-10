@@ -4,7 +4,7 @@
 // blocks a query, newest first), only HYPE-quoted pools kept, and what the pick and the replay read of
 // each token. Reads go through the read-only client (chain.js) only.
 const { getAddress, zeroPadValue, ZeroAddress } = require('ethers');
-const { FACTORY, ERC20, TOKEN } = require('../../src/montra/abi');
+const { FACTORY, ERC20, TOKEN, HOOK } = require('../../src/montra/abi');
 const { txFor } = require('../../src/montra/call');
 const { scanLogs, MAX_BLOCKS_INDEXED } = require('../../src/learn/rpc');
 const { RpcError, isBusyAnswer, isRateLimit } = require('../../src/rpc/client');
@@ -87,6 +87,30 @@ async function findLaunchesByPool(chain, { factory, poolIds, toBlock, log = () =
   return found;
 }
 
+// The pools a known Montra hook registered: Set(poolId, lowercase), from each hook's poolConfig(poolId)
+// (its `exists`), in batched eth_calls, BATCH a batch. Every Montra launch registers its pool with its hook;
+// the PoolManager is shared, and most pools that swap on it are not Montra's (56 of 90 busy ones, measured
+// 2026-12-10). No TokenLaunched names those, so a lookup for them reads the factory's whole history, down
+// to block 0: there Montra's node takes 4-12 s a 100,000-block query (below about block 11.4M) and answers
+// -32603 "nodes cannot be reached" past about 12 s, so such a lookup fails however long it waits. A pool
+// whose read is answered with an error, or with bytes that do not decode, is kept (the lookup decides), so
+// an unreadable answer drops nothing.
+async function registeredPools(chain, { hooks, poolIds }) {
+  const ids = [...new Set(poolIds.map(lower))];
+  const reads = ids.flatMap((poolId) => hooks.map((hook) => ({ poolId, req: { method: 'eth_call', params: [txFor({ to: hook, iface: HOOK, fn: 'poolConfig', args: [poolId] }), 'latest'] } })));
+  const mayExist = (o) => {
+    if (o.error) return true;
+    try { return Boolean(HOOK.decodeFunctionResult('poolConfig', o.result)[0].exists); } catch { return true; }
+  };
+  const registered = new Set();
+  for (let i = 0; i < reads.length; i += BATCH) {
+    const part = reads.slice(i, i + BATCH);
+    const out = await chain.batch(part.map((r) => r.req));
+    out.forEach((o, k) => { if (mayExist(o)) registered.add(part[k].poolId); });
+  }
+  return registered;
+}
+
 // One token's launch (TokenLaunched by token, newest first), or null.
 async function findLaunchByToken(chain, { factory, token, toBlock }) {
   let found = null;
@@ -157,4 +181,4 @@ async function resolveLaunch(chain, { factory, token, toBlock }) {
   return targetOf(launch, d);
 }
 
-module.exports = { LAUNCH_TOPIC, IDS_PER_QUERY, GROUP_WAIT_MS, isWaitAnswer, decodeLaunch, isHypeQuoted, findLaunchesByPool, findLaunchByToken, describeTokens, printable, targetOf, resolveLaunch };
+module.exports = { LAUNCH_TOPIC, IDS_PER_QUERY, GROUP_WAIT_MS, isWaitAnswer, decodeLaunch, isHypeQuoted, registeredPools, findLaunchesByPool, findLaunchByToken, describeTokens, printable, targetOf, resolveLaunch };

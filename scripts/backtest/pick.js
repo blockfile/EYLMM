@@ -5,7 +5,7 @@
 //   node scripts/backtest/pick.js [--low <token address>] [--high <token address>]
 //
 // Counts every pool's swaps over the last 48 h (PoolManager-wide Swap scans, in 100,000-block segments), finds the launches of
-// the pools with at least BT_MIN_SWAPS of them (the factory's TokenLaunched by pool id), keeps the
+// the pools with at least BT_MIN_SWAPS of them that Montra's hook registered (the factory's TokenLaunched by pool id), keeps the
 // HYPE-quoted ones, and reads each one's market cap in HYPE: the mid from its last swap's sqrtPriceX96
 // times its total supply. The smallest cap is the low pick, the largest the high pick; --low and --high
 // replace either. Prints both and writes scripts/backtest/out/pick.json for run.js --pick. Read-only:
@@ -20,7 +20,7 @@ const { toNum } = require('../../src/market/price');
 const { scanLogs, MAX_BLOCKS, MAX_BLOCKS_INDEXED } = require('../../src/learn/rpc');
 const { CHAIN_ID, createChain, assertChainId, headBlock, sampleTimeline } = require('./chain');
 const { SWAP_TOPIC, decodeSwapLog } = require('./history');
-const { findLaunchesByPool, resolveLaunch, isWaitAnswer, GROUP_WAIT_MS, describeTokens, isHypeQuoted, targetOf, printable } = require('./launches');
+const { registeredPools, findLaunchesByPool, resolveLaunch, isWaitAnswer, GROUP_WAIT_MS, describeTokens, isHypeQuoted, targetOf, printable } = require('./launches');
 const { readBacktestSettings, settingsTable } = require('./settings');
 const { phtDateTime } = require('./pht');
 
@@ -148,8 +148,10 @@ async function pick({ chain, settings, overrides = { low: null, high: null }, lo
   log(`pick: counting each pool's swaps over the last 48 h (blocks ${fromBlock} to ${head.number})`);
   const pools = await countSwapsByPool(chain, { poolManager: addresses.poolManager, fromBlock, toBlock: head.number, sinceSec, timeline, log });
   const busy = [...pools.values()].filter((p) => p.swaps >= settings.minSwaps);
-  log(`pick: ${pools.size} pools swapped, ${busy.length} of them at least ${settings.minSwaps} times; finding their launches`);
-  const launches = await findLaunchesByPool(chain, { factory: addresses.factory, poolIds: busy.map((p) => p.poolId), toBlock: head.number, log: (m) => log(`pick: ${m}`) });
+  // Only pools a Montra hook registered are looked up: no launch names the others (launches.js registeredPools).
+  const registered = await registeredPools(chain, { hooks: addresses.hooks, poolIds: busy.map((p) => p.poolId) });
+  log(`pick: ${pools.size} pools swapped, ${busy.length} of them at least ${settings.minSwaps} times, ${registered.size} of those registered by Montra's hook; finding their launches`);
+  const launches = await findLaunchesByPool(chain, { factory: addresses.factory, poolIds: [...registered], toBlock: head.number, log: (m) => log(`pick: ${m}`) });
   const quoted = busy.filter((p) => launches.has(p.poolId) && isHypeQuoted(launches.get(p.poolId)));
   // A replay needs the warm-up and the window of history: a token launched less than that ago (by its own
   // time, else the coarse lookup's) would only be refused by run.js.
@@ -174,7 +176,7 @@ async function pick({ chain, settings, overrides = { low: null, high: null }, lo
   }
   return {
     pickedAt: head.time, head, host: chain.host, settings: settingsTable(settings),
-    pools: pools.size, busy: busy.length, tooYoung, skipped, candidates: candidates.length, low: picks.low, high: picks.high, calls: chain.calls,
+    pools: pools.size, busy: busy.length, registered: registered.size, tooYoung, skipped, candidates: candidates.length, low: picks.low, high: picks.high, calls: chain.calls,
   };
 }
 

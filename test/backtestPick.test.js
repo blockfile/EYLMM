@@ -10,7 +10,7 @@ const { pathToFileURL } = require('node:url');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { encodeBytes32String, decodeBytes32String, ZeroAddress, zeroPadValue } = require('ethers');
-const { REGISTRY, TOKEN } = require('../src/montra/abi');
+const { REGISTRY, TOKEN, HOOK: HOOK_ABI } = require('../src/montra/abi');
 const { DEFAULT_REGISTRY } = require('../src/config');
 const { midFromSqrt } = require('../src/market/price');
 const LA = require('../scripts/backtest/launches');
@@ -32,9 +32,14 @@ const id = (n) => `0x${n.toString(16).padStart(64, '0')}`;
 const token = (n) => `0x${n.toString(16).padStart(40, '0')}`;
 const tx = (n) => `0x${(n + 0xabc0000).toString(16).padStart(64, '0')}`;
 
-// The registry and each token answer as Montra's do.
-function contracts(tokens) {
-  const out = { [DEFAULT_REGISTRY]: { iface: REGISTRY, answers: { get: (args) => [ADDR[decodeBytes32String(args[0])]], hooks: [[HOOK]] } } };
+// The hook's poolConfig(poolId) for a pool it did (exists) or did not register: every other field zero.
+const poolConfig = (exists) => HOOK_ABI.getFunction('poolConfig').outputs[0].components
+  .map((c) => (c.name === 'exists' ? exists : c.baseType === 'bool' ? false : c.baseType === 'address' ? ZeroAddress : 0));
+const registeredBy = (ids) => ({ iface: HOOK_ABI, answers: { poolConfig: (args) => [poolConfig(ids.includes(String(args[0]).toLowerCase()))] } });
+
+// The registry, the hook (registering the pool ids in `registered`) and each token answer as Montra's do.
+function contracts(tokens, registered = []) {
+  const out = { [DEFAULT_REGISTRY]: { iface: REGISTRY, answers: { get: (args) => [ADDR[decodeBytes32String(args[0])]], hooks: [[HOOK]] } }, [HOOK]: registeredBy(registered) };
   for (const [addr, symbol, supply] of tokens) out[addr] = { iface: TOKEN, answers: { symbol: [symbol], decimals: [18], totalSupply: [supply], hook: [HOOK] } };
   return out;
 }
@@ -108,10 +113,14 @@ test('pick(): busy HYPE-quoted Montra pools only, capped by their newest swap\'s
     launchLog({ factory: ADDR.factory, token: token(3), poolId: id(3), quote: USDG, quoteIsCurrency0: false, block: 70_000, time: timeOf(70_000), tx: tx(3) }),
     launchLog({ factory: ADDR.factory, token: token(5), poolId: id(5), quote: ZeroAddress, block: 80_000, time: timeOf(80_000), tx: tx(5) }),
   );
-  const chain = fakeChain({ head, timeOf, logs, contracts: contracts([[token(1), 'AAA', 10n ** 27n], [token(2), 'BBB', 10n ** 27n], [token(5), 'EEE', 10n ** 27n]]) });
+  const chain = fakeChain({ head, timeOf, logs, contracts: contracts([[token(1), 'AAA', 10n ** 27n], [token(2), 'BBB', 10n ** 27n], [token(5), 'EEE', 10n ** 27n]], [id(1), id(2), id(3), id(5)]) });
   const settings = readBacktestSettings({ BT_MIN_SWAPS: '3' });
-  const r = await P.pick({ chain, settings });
-  assert.deepEqual([r.pools, r.busy, r.candidates], [5, 4, 2]);
+  const lines = [];
+  const r = await P.pick({ chain, settings, log: (m) => lines.push(m) });
+  assert.deepEqual([r.pools, r.busy, r.registered, r.candidates], [5, 4, 3, 2]);
+  const named = chain.requests.filter((q) => q.method === 'eth_getLogs' && q.params[0].address === ADDR.factory).flatMap((q) => q.params[0].topics[3]);
+  assert.ok(named.length > 0 && !named.includes(id(4)), 'D, a pool the hook never registered, is never looked up');
+  assert.ok(lines.some((l) => /^pick: 5 pools swapped, 4 of them at least 3 times, 3 of those registered by Montra's hook; finding their launches$/.test(l)), lines.join('\n'));
   assert.equal(r.low.token, token(1));
   assert.equal(r.low.swaps48h, 3);
   assert.equal(r.low.price, midFromSqrt(sqrtA, { quoteIsCurrency0: true, quoteDecimals: 18, tokenDecimals: 18 }));
@@ -200,7 +209,7 @@ test('the pick offers no token too young to replay: launched at least BT_DUMP_WI
     for (const b of [head - 30_000, head - 20_000, head - 10_000]) logs.push(swapLog({ poolManager: ADDR.poolManager, poolId: id(n), block: b, time: timeOf(b), tx: tx(b + n), amount0: -E18, amount1: E18, sqrtPriceX96: sqrt, liquidity: 1n }));
     logs.push(launchLog({ factory: ADDR.factory, token: token(n), poolId: id(n), quote: ZeroAddress, block, time: timeOf(block), tx: tx(n) }));
   });
-  const chain = fakeChain({ head, timeOf, logs, contracts: contracts(launches.map(([n, symbol]) => [token(n), symbol, 10n ** 27n])) });
+  const chain = fakeChain({ head, timeOf, logs, contracts: contracts(launches.map(([n, symbol]) => [token(n), symbol, 10n ** 27n]), launches.map(([n]) => id(n))) });
   const lines = [];
   const settings = readBacktestSettings({ BT_MIN_SWAPS: '3' });
   const r = await P.pick({ chain, settings, log: (m) => lines.push(m) });
@@ -227,6 +236,27 @@ test('the launch lookup reports each group of pool ids: its number, how many wer
   assert.match(lines[0], /^launch lookup: group 1 of 2: 90 of 90 found \(90 in all\), 5 pool ids left, 1 calls so far$/);
   assert.match(lines[1], /^launch lookup: group 2 of 2: 4 of 5 found \(94 in all\), 0 pool ids left, 5 calls so far$/);
   await LA.findLaunchesByPool(chain, { factory: ADDR.factory, poolIds: ids.slice(0, 3), toBlock: 350_000 });
+});
+
+test('registered pools: those a known hook says exist, from batched poolConfig reads; one whose read fails is kept for the lookup to decide', async () => {
+  const HOOK2 = '0x00000000000000000000000000000000000000b3';
+  const ids = Array.from({ length: 30 }, (_, i) => id(i + 1));
+  const refused = id(4);
+  const second = registeredBy([id(2)]);
+  const chain = fakeChain({
+    contracts: {
+      [HOOK]: { iface: HOOK_ABI, answers: { poolConfig: (args) => { if (String(args[0]) === refused) throw new RpcError({ code: -32603, message: 'internal error' }); return [poolConfig(String(args[0]) === id(1))]; } } },
+      [HOOK2]: second,
+    },
+  });
+  const sizes = [];
+  const batch = chain.batch;
+  chain.batch = (reqs) => { sizes.push(reqs.length); return batch(reqs); };
+  const got = await LA.registeredPools(chain, { hooks: [HOOK, HOOK2], poolIds: ids.map((x) => x.toUpperCase().replace('0X', '0x')) });
+  assert.deepEqual([...got].sort(), [id(1), id(2), refused], 'pool 1 on the first hook, pool 2 on the second, pool 4 unread; the other 27 dropped');
+  assert.deepEqual(sizes, [50, 10], 'one read a pool a hook, 50 a batch');
+  assert.equal(chain.requests.every((q) => q.method === 'eth_call'), true);
+  assert.deepEqual([...(await LA.registeredPools(chain, { hooks: [HOOK], poolIds: [] }))], []);
 });
 
 // A short outage of Montra's RPC: its 'nodes' refusal outlasts the client's own retries and reaches the code.
