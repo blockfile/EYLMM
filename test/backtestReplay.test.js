@@ -65,6 +65,14 @@ test('recovered: the price back above the trigger level with no outside buy (a d
   const r = run([...flat(T0, T0 + 25 * H, 1), sw(D, 0.6), lift, ...flat(D + H, WIN.to, 0.7, H)]);
   assert.equal(r.buys.length, 1);
   assert.deepEqual(r.episodes.map((e) => [e.endReason, e.endedAt, e.followerTx]), [['recovered', D + 120, null]]);
+  // In a thin pool one buy's push lifts the price past the high; the bot's own push is not carried, so the
+  // view's high stays the real one and the run ends the same way.
+  const thin = (x) => ({ ...x, liquidity: 4n * 10n ** 17n });
+  const t = run([...flat(T0, T0 + 25 * H, 1), sw(D, 0.6), sw(D + 120, 0.67, { side: 'buy', hype: 0.01 }), ...flat(D + H, WIN.to, 0.67, H)].map(thin));
+  assert.ok(t.buys[0].priceAfter > 1);
+  assert.equal(t.buys.length, 1);
+  assert.deepEqual(t.buys.map((x) => x.h24), [1]);
+  assert.deepEqual(t.episodes.map((e) => [e.endReason, e.endedAt]), [['recovered', D + 120]]);
 });
 
 test('max_buys: the cap ends the run on the decision right after the buy that reaches it; the bot\'s own buys never follow', () => {
@@ -97,6 +105,8 @@ test('a buy cannot be priced without the hook\'s fee, and the window needs a swa
   const noFee = (s) => ({ ...s, feePips: null });
   assert.throws(() => run([...flat(T0, T0 + 25 * H, 1), sw(D, 0.6)].map(noFee)), /no swap in the replayed span carries the hook's fee/);
   assert.throws(() => run([sw(WIN.from + H, 1)]), /no swap before the window starts/);
+  // A quote impact.js refuses (no liquidity) names the decision time, the episode and the buy.
+  assert.throws(() => run([...flat(T0, T0 + 25 * H, 1), sw(D, 0.6)].map((x) => ({ ...x, liquidity: 0n }))), (e) => e.message.includes(`at ${D}`) && e.message.includes('E1') && e.message.includes('buy 1'));
 });
 
 test('trimStart keeps what the view reads: the same rolling high, high swap and follower on the slice as on everything', () => {

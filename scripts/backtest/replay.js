@@ -8,9 +8,9 @@
 //     and at each ladder buy's due time. A block at the same second as a due time goes first.
 //   - A buy is priced exactly (src/learn/replay/impact.js quoteOut, Montra's two fees) on the pool as the
 //     last real swap left it: a buy due between swaps uses the last swap's state.
-//   - The bot's buys join the swaps its view sees (as the sim's do), under a trader id no real swap has,
-//     so every real swap is an outside swap and none of the bot's is. They are not carried into the pool
-//     state: later real swaps happen as recorded, and each buy's push is reported instead.
+//   - Every real swap is an outside swap (trader null; the bot list is [BOT]). The bot's buys are kept out
+//     of the swaps its view sees and out of the pool state: their push is not carried (it would raise the
+//     rolling high), later real swaps happen as recorded, and each buy's push is reported instead.
 //   - At the window's end an open episode closes as run_end.
 const L = require('../fork-sim/supportLogic');
 const { quoteOut } = require('../../src/learn/replay/impact');
@@ -79,7 +79,12 @@ function replay({ swaps, window: w, settings, meta }) {
   function buy(action, view, now, block) {
     const rate = fee !== null ? fee : firstFee ? firstFee.feePips : null;
     if (rate === null) throw new Error('replay: no swap in the replayed span carries the hook\'s fee, so a buy cannot be priced');
-    const q = quoteOut({ sqrtPriceX96: last.sqrtPriceX96, liquidity: last.liquidity, feePips: rate, lpFeePips: last.lpFeePips, side: 'buy', amountInRaw: action.hypeWei, poolMeta: meta });
+    let q;
+    try {
+      q = quoteOut({ sqrtPriceX96: last.sqrtPriceX96, liquidity: last.liquidity, feePips: rate, lpFeePips: last.lpFeePips, side: 'buy', amountInRaw: action.hypeWei, poolMeta: meta });
+    } catch (e) {
+      throw new Error(`replay: the pool refused the quote for episode ${action.id} buy ${action.trigger.buyN} at ${now}: ${e.message}`);
+    }
     const priceAfter = midFromSqrt(q.sqrtPriceAfterX96, meta);
     const pushPct = (priceAfter / last.price - 1) * 100;
     const tx = `backtest:${action.id}:${action.step}`;
@@ -94,7 +99,6 @@ function replay({ swaps, window: w, settings, meta }) {
     buys.push(b);
     spentWei += action.hypeWei;
     tokensRaw += q.amountOutRaw;
-    seen.push({ block, time: now, price: priceAfter, trader: BOT, side: 'buy', poolQuoteHype: toNum(action.hypeWei - q.feeRaw, meta.quoteDecimals), tx });
     state = L.recordFill(state, action, { tx, block, time: now, hypeRaw: action.hypeWei, tokensRaw: q.amountOutRaw });
   }
 
