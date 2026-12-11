@@ -63,10 +63,11 @@ async function lastOfSide({ db, mode, side, last, ourAddress }) {
 // trading against us (null where none are known), and `excluded` (config.excludedWallets, the
 // owner's, plus any other wallet the agent knows is its own: the fee wallet) are left out of the
 // pool volume and of the outside swaps opposite_side_gap needs. Live, opposite_side_gap counts
-// from the trading wallet's own last swap of the other side too (lastOfSide). → runChecks' result.
+// from the trading wallet's own last swap of the other side too (lastOfSide). `moduleB` is Module B's
+// actions for this tick (null with B_MODES off): the `state` check reads it. → runChecks' result.
 async function checkProposal({
   db, config, poolInfo, mode, versionId = null, read, readAt, now, proposal, limits, state, effective, capitalQuote, portfolio, balances, stateTable, support = null,
-  ourAddress = null, counters = null, excluded = config.excludedWallets,
+  ourAddress = null, counters = null, excluded = config.excludedWallets, moduleB = null,
 }) {
   const side = support ? { impactSide: proposal.action } : {};
   const stats = await tradeStats(db, { mode, versionId, blockTimeNow: read.blockTime, quoteDecimals: poolInfo.quoteDecimals, ...side });
@@ -86,6 +87,7 @@ async function checkProposal({
     quietBuy: Boolean(config.quiet && config.quiet.enabled) && isQuietReason(proposal.reason),
     unwindSell: Boolean(config.unwind && config.unwind.enabled) && isUnwindReason(proposal.reason),
     ...(support ? { support, sideMove60mBps: stats.sideMove60mBps } : {}),
+    ...(moduleB ? { moduleB } : {}),
   });
 }
 
@@ -114,10 +116,13 @@ function lossTrips({ pause = null, kill = null }, effects, nowMs) {
 }
 
 // A wait, block or error decision is written when it differs from the last one written, or every
-// REPEAT_MS. Its signature: the version, the outcome, the proposal and the checks that failed.
+// REPEAT_MS. Its signature: the version, the outcome, the proposal and the checks that failed, then
+// Module B's mode when the decision has one (V2.0 8.2: a new mode writes a new decision). Without
+// one it signs as before.
 function decisionSig(fields) {
   const failing = (fields.checks || []).filter((c) => !c.ok).map((c) => c.code).join(',');
-  return `${fields.versionId}:${fields.outcome}:${fields.proposal ? `${fields.proposal.action}:${fields.proposal.reason}` : ''}:${failing}:${fields.error || ''}`;
+  const mode = fields.moduleB ? `:${fields.moduleB.mode}` : '';
+  return `${fields.versionId}:${fields.outcome}:${fields.proposal ? `${fields.proposal.action}:${fields.proposal.reason}` : ''}:${failing}:${fields.error || ''}${mode}`;
 }
 
 module.exports = { REPEAT_MS, paperBalances, checkProposal, lossEffects, lossTrips, decisionSig };

@@ -38,6 +38,8 @@ const { createLimitEffects } = require('./limitEffects');
 const { createPendingTrades } = require('./pendingTrades');
 const { createMarketStep } = require('./marketStep');
 const { createSupportStep } = require('./supportStep');
+const { createModuleBStep } = require('./moduleBStep');
+const { createModuleAStep } = require('./moduleAStep');
 const { supportOffPatch, emitSupport } = require('./supportCommands');
 const { createBurnStep } = require('../burn/step');
 const { bpsOf } = require('../burn/book');
@@ -112,6 +114,13 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   });
   // Support mode (supportStep.js): its start and its end, on each tick's valuation.
   const supportStep = createSupportStep({ db, config, log });
+  // Module B's modes (moduleBStep.js; V2.0 8.2): the mode on each tick, before any decision. With
+  // B_MODES off it answers null, and every decision is today's.
+  const moduleBStep = createModuleBStep({ db, config, log, tradingAddress, excluded: excludedWallets });
+  // Module A's scores, watch-only (moduleAStep.js; V2.0 9.2-9.7): a job once per closed chain minute
+  // that the tick starts last and never waits for. It sends nothing, makes no RPC call and changes
+  // no decision; without the lease it writes nothing. With A_SCORES off it does nothing.
+  const moduleAStep = createModuleAStep({ db, config, log, now, tradingAddress, excluded: excludedWallets, canWrite: () => !lockLost });
   // The live burn (src/burn/step.js, step 12b): what live fills owe, burned from the trading wallet.
   const burnStep = createBurnStep({ db, config, log, readRpc, ctx: ctxs.trading, tradingAddress });
   // Live burns are on: LIVE_BURNS_ALLOWED with a BURN_PCT above 0 (held burn bytes need it to be
@@ -403,8 +412,10 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // swaps stop short of the read's block, one of theirs may be missing: null, and no trade
   // (swaps_behind). → { signal:
   // decideSignal's shape, counters }: the counter-traders go on to the checks, whose
-  // OUTSIDE_TRADES_BETWEEN leaves them out too.
-  async function candleSignal({ state, mode, m, strategy, depthCap }) {
+  // OUTSIDE_TRADES_BETWEEN leaves them out too. `moduleB` is Module B's actions for this tick (null
+  // with B_MODES off): with them decideCandle only takes a trade away or makes it smaller (V2.0 8.3),
+  // and neither quiet buys nor the unwind run.
+  async function candleSignal({ state, mode, m, strategy, depthCap, moduleB = null }) {
     const c = config.candle;
     const nowSec = m.read.blockTime;
     const memorySec = Math.max(c.memoryMin, c.counterLookbackMin) * 60;
@@ -421,12 +432,13 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       candles, mid: m.read.mid, nowSec, ownTrades, ownerTrades: m.tape.complete === true ? excludedTradesOf({ swaps: m.tape.swaps, excluded }) : null,
       jitter: jitterFor(Math.floor(nowSec / MINUTE), jitterSalt, { delayMaxSec: c.delayMaxSec, sizePct: c.sizeJitterPct }),
       settings: c, capitalQuote: m.val.capitalQuote, tokenValueShare: m.val.tokenValueShare, effective: m.effective, engine: config.engine,
-      limits: runtimeLimitsOf(state), strategy: strategy.view, depthCap,
+      limits: runtimeLimitsOf(state), strategy: strategy.view, depthCap, moduleB,
     });
     // Quiet-period buys (quietBuy.js) and the inventory unwind (unwind.js), at most one of them on:
     // only when the candles show no move, and nobody has traded for the drawn wait.
     const out = (s) => ({ signal: s, counters });
     if (signal.action !== 'wait' || signal.reason !== 'no_move') return out(signal);
+    if (moduleB) return out(signal); // B_MODES refuses QUIET_BUYS and UNWIND (config.js): held here too
     if (!config.quiet.enabled && !(config.unwind && config.unwind.enabled)) return out(signal);
     const lastActivitySec = lastActivityOf({ swaps: m.tape.swaps, ownTrades, fallbackSec: m.tape.points.length ? m.tape.points[0].blockTime : nowSec });
     if (config.unwind && config.unwind.enabled) {
@@ -462,22 +474,29 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   // Every decision and trade it writes carries the strategy version it ran (stage 2 spec 3.2).
   // `depthCap` is depth sizing's cap for this tick (null while SIZE_TO_DEPTH is off). A decision
   // that applied one records it as depthCapQuote (depth sizing spec 6).
+  // `moduleB` is Module B's actions for this tick (null with B_MODES off): the candle strategy and the
+  // `state` check read them, and each decision carries the mode it was made in (V2.0 8.2).
   // → true once it executed (a swap or a paper fill was tried, whatever came of it).
-  async function trade({ state, mode, nowMs, m, strategy, depthCap = null }) {
+  async function trade({ state, mode, nowMs, m, strategy, depthCap = null, moduleB = null }) {
     const { read, balances, val, effective, ref, portfolio } = m;
     let base = { mode, versionId: strategy.id, blockNumber: read.blockNumber, mid: read.mid, ref: ref ? ref.value : null, effective };
+    if (moduleB) base = { ...base, moduleB: { mode: moduleB.mode, group: moduleB.group, causes: [...moduleB.causes] } };
     // Support mode's overlay (support spec 4): null while it is off or not started, and then the
     // decision and the checks are today's. Its table goes to the `state` check as well.
     const support = candleMode ? null : supportOverlay(readSupport(state.support), config);
     const stateTable = support || candleMode ? supportTable(strategy.view.table) : strategy.view.table;
     let proposal;
+    let fullProposal = null; // a trade Module B shrank, at the size the candle strategy chose
     let counters = null; // the candle strategy's counter-traders; none are known to the band one
     try {
       let signal;
-      if (candleMode) ({ signal, counters } = await candleSignal({ state, mode, m, strategy, depthCap }));
+      if (candleMode) ({ signal, counters } = await candleSignal({ state, mode, m, strategy, depthCap, moduleB }));
       else signal = decideSignal({ mid: read.mid, ref, totalFee: read.totalFee, capitalQuote: val.capitalQuote, tokenValueShare: val.tokenValueShare, effective, engine: config.engine, limits: runtimeLimitsOf(state), strategy: strategy.view, support, depthCap });
       if (signal.depthCapQuote !== undefined) base = { ...base, depthCapQuote: signal.depthCapQuote };
       proposal = await buildProposal({ rpc: readRpc, poolInfo, poolRead: read, signal, balances, engine: config.engine });
+      if (signal.full && proposal.action !== 'wait') {
+        fullProposal = await buildProposal({ rpc: readRpc, poolInfo, poolRead: read, signal: { ...signal, ...signal.full }, balances, engine: config.engine });
+      }
     } catch (err) {
       await writeDecision({ ...base, proposal: null, outcome: 'error', error: err.message }, nowMs);
       return;
@@ -489,10 +508,27 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // Every check (spec 5.2) on this mode's whole history (every version's trades), the agent's
     // pauses, this row, and the active version's state table. Our own swaps, the excluded wallets'
     // and the counter-traders' are not the outside trades opposite_side_gap waits for.
-    const checks = await checkProposal({
-      db, config, poolInfo, mode, read, readAt: m.readAt, now, proposal, limits: runtimeLimitsOf(state), state, effective,
-      capitalQuote: val.capitalQuote, portfolio, balances, stateTable, support, ourAddress: tradingAddress, counters, excluded: excludedWallets,
-    });
+    const checkArgs = {
+      db, config, poolInfo, mode, read, readAt: m.readAt, now, limits: runtimeLimitsOf(state), state, effective,
+      capitalQuote: val.capitalQuote, portfolio, balances, stateTable, support, ourAddress: tradingAddress, counters, excluded: excludedWallets, moduleB,
+    };
+    // Module B only ever takes a trade away or shrinks it (V2.0 8.3; Module B plan, "Spec points" 24).
+    // A trade it shrank must first pass every check at its full size: the size checks refuse more as
+    // a trade grows, so a smaller one could pass a check the full one fails. A refusal at the full
+    // size is the decision, and nothing trades. Only a failing check carries an effect.
+    if (fullProposal) {
+      if (fullProposal.action === 'wait') {
+        await writeDecision({ ...base, proposal: fullProposal, outcome: 'wait' }, nowMs);
+        return;
+      }
+      const full = await checkProposal({ ...checkArgs, proposal: fullProposal });
+      if (!full.ok) {
+        await applyEffects(full.effects || [], { mode, nowMs });
+        await writeDecision({ ...base, proposal: fullProposal, checks: full.results, outcome: 'blocked' }, nowMs);
+        return;
+      }
+    }
+    const checks = await checkProposal({ ...checkArgs, proposal });
     await applyEffects(checks.effects || [], { mode, nowMs });
     if (!checks.ok) {
       await writeDecision({ ...base, proposal, checks: checks.results, outcome: 'blocked' }, nowMs);
@@ -626,6 +662,10 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // Support mode (support spec 6.2): its start, or its end (a kill, the budget spent), on this
     // tick's valuation, before funding counts on it and before any decision.
     state = await supportStep({ state, mode, nowMs, m, settled: !sendsBlocked && !settleFailed });
+    // Module B's mode (V2.0 8.2, 8.9) on every tick, a paused one and one whose read failed too: its
+    // causes and its hold run on. null with B_MODES off.
+    let moduleB = null;
+    ({ state, moduleB } = await moduleBStep({ state, nowMs, m }));
 
     // 11.
     const moved = await funding({ state, mode, nowMs, m, sendsBlocked });
@@ -648,7 +688,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // limit, and must not trade again (once its daily-loss pause ends, say) before it is rolled back.
     const paused = activePauses(state, nowMs).length > 0 || (m && m.effective.suggest.pause_minutes > 0);
     const canTrade = m && !sendsBlocked && !settleFailed && !paused && !rollbackDueOf(state) && !stopping && !(moved && mode === 'live') && (mode === 'paper' || ctxs.trading);
-    const traded = canTrade ? await trade({ state, mode, nowMs, m, strategy, depthCap }) : false;
+    const traded = canTrade ? await trade({ state, mode, nowMs, m, strategy, depthCap, moduleB }) : false;
 
     // A loss limit that step 12's checks set rolls back as well, before the shadow decides; then the
     // shadow (stage 2 spec 4.2), on paper, on this tick's read and effective state.
@@ -666,6 +706,9 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     await patchState(db, { lastTickAt: new Date(nowMs), ...shown });
     await lockOrStop();
     log.debug(`tick ${ticks} ${mode}${m ? ` mid ${m.read.mid}` : ' (no read)'}`);
+    // 14. Module A (V2.0 9.2-9.7): starts the closed minute's evaluation and returns at once; its
+    // work runs beside the next ticks. It never throws. Not once the agent is stopping.
+    if (!stopping) moduleAStep.maybeRun({ nowMs, m, state, mode, poolInfo });
   }
 
   async function run() {
@@ -682,6 +725,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
         await Promise.race([sleep(Math.max(0, config.tickMs - (now() - started))), new Promise((r) => { wake = r; })]);
       }
     } finally {
+      if (!lockLost) await moduleAStep.settled(); // the minute in flight, at most its budgets more
+      moduleAStep.close(); // nothing more starts or is written
       if (!lockLost) await releaseLock(db, owner).catch(() => {});
     }
   }
@@ -791,7 +836,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     }
   }
 
-  return { owner, start, stop, tick, strategyView };
+  return { owner, start, stop, tick, strategyView, moduleASettled: moduleAStep.settled };
 }
 
 module.exports = { createAgent, LockLostError, LEASE_MS };

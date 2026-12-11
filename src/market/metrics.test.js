@@ -135,3 +135,19 @@ test('N3: returns counts the adjacent one-minute returns in a window; a gap betw
   assert.equal(computeMetrics({ snapshots: [at(140), at(80), at(20)], nowSec: now }).w15m.returns, 2);
   assert.equal(computeMetrics({ snapshots: [at(260), at(140), at(80), at(20)], nowSec: now }).w15m.returns, 2);
 });
+
+test('organicFilter: a known trader who is neither us nor an excluded wallet; a bad list is unknown (Module B plan, Task 2)', () => {
+  const { organicFilter } = require('./metrics');
+  const OWNER = '0x00000000000000000000000000000000000000Dd';
+  const organic = organicFilter({ ourAddress: US, excluded: [OWNER] });
+  assert.equal(organic(swap(10, 'buy', 1, A)), true);
+  assert.equal(organic(swap(10, 'sell', 1, `0x${B.slice(2).toUpperCase()}`)), true, 'in any case');
+  assert.equal(organic(swap(10, 'buy', 1, US)), false, 'our address');
+  assert.equal(organic(swap(10, 'buy', 1, B, { ours: true })), false, 'a swap marked ours');
+  assert.equal(organic(swap(10, 'buy', 1, OWNER.toLowerCase())), false, 'an excluded wallet');
+  assert.equal(organic(swap(10, 'buy', 1, null)), false, 'no trader');
+  assert.equal(organic(swap(10, 'buy', 1, 7)), false, 'a trader that is not an address');
+  assert.equal(organicFilter({ ourAddress: US, excluded: 'not a list' }), null);
+  assert.equal(organicFilter({ excluded: [''] }), null);
+  assert.equal(organicFilter()(swap(10, 'buy', 1, US)), true, 'no address of ours given: only `ours` marks a swap');
+});

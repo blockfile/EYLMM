@@ -9,6 +9,9 @@ const { intelView } = require('../db/intel');
 const { strategyStateOf, BASELINE_ID } = require('../strategy/versions');
 const { readSupport, floorQuote, budgetLeftQuote } = require('../engine/support');
 const { outstandingRaw, BurnInvariantError } = require('../burn/math');
+const { MODES, CAUSES, RISK_GROUPS } = require('../engine/moduleB');
+const MA = require('../engine/moduleA');
+const MAS = require('../engine/moduleAScores');
 
 // What the API shows (spec 8): amounts as decimal strings in token units plus `*Raw` integer
 // strings, times as ISO 8601 UTC, traders as short hashes, never a key, signed bytes or a full
@@ -122,6 +125,123 @@ function depthSizingView(config, stored) {
   return { on: true, targetBps: num(s.targetBps), probeQuote: num(s.probeQuote), buyCapQuote: num(s.buyCapQuote), sellCapQuote: num(s.sellCapQuote) };
 }
 
+// Module B's modes (Module B plan; V2.0 8.2), in GET /api/status, the status event and each decision.
+// Always there in the status. `on` is this deployment's B_MODES (this server's .env, which must be
+// the agent's); while it is off every other field is null, whatever a run with it on left in the
+// state. While it is on, what the agent stored at its last change (state.moduleB). A value this view
+// does not know shows as null, and a cause it does not know is left out: only enum values and
+// numbers are shown.
+const MODULE_B_OFF = Object.freeze({ on: false, mode: null, group: null, causes: null, since: null, tradeFrom: null, baseline: null, inputs: null });
+const plainObject = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
+// A time as ISO 8601, or null when it is not one (iso() throws on an invalid date).
+function isoOf(d) {
+  if (d === null || d === undefined) return null;
+  const t = new Date(d).getTime();
+  return Number.isFinite(t) ? new Date(t).toISOString() : null;
+}
+const secIso = (sec) => (typeof sec === 'number' && Number.isFinite(sec) ? isoOf(sec * 1000) : null);
+const causesView = (c) => (Array.isArray(c) ? CAUSES.filter((x) => c.includes(x)) : []);
+// The mode, and in RISK its group; the causes in CAUSES' order.
+function modeView(b) {
+  const mode = MODES.includes(b.mode) ? b.mode : null;
+  return { mode, group: mode === 'risk' && RISK_GROUPS.includes(b.group) ? b.group : null, causes: causesView(b.causes) };
+}
+function moduleBView(config, stored) {
+  if (!(config && config.moduleB && config.moduleB.on === true)) return { ...MODULE_B_OFF };
+  const s = plainObject(stored) ? stored : {};
+  const b = plainObject(s.baseline) ? s.baseline : null;
+  const i = plainObject(s.inputs) ? s.inputs : null;
+  return {
+    on: true,
+    ...modeView(s),
+    since: isoOf(s.since),
+    tradeFrom: secIso(s.tradeFromSec),
+    baseline: b ? { ready: b.ready === true, samples: num(b.samples), median: num(b.median), mad: num(b.mad), base: num(b.base) } : null,
+    inputs: i ? {
+      at: secIso(i.at), v30: num(i.v30), ns30: num(i.ns30), i30: num(i.i30), n30: num(i.n30), sellers30: num(i.sellers30), runs30: num(i.runs30), hi30: num(i.hi30), p: num(i.p),
+    } : null,
+  };
+}
+// A decision's mode, or null on one made with B_MODES off (it has no such field).
+const decisionModuleB = (b) => (plainObject(b) ? modeView(b) : null);
+
+// Module A's scores (Module A plan, Task 10; V2.0 9.2-9.7), watch-only. In GET /api/status and the
+// status event it is always there; with A_SCORES off every field but `on` is null, whatever the
+// state holds. With it on, the last minute the agent recorded (state.moduleA.last) and the open
+// episode. One evaluation (a module_scores row) is one GET /api/module-a/evaluations item and one
+// module_a event. Only enum values this view knows, finite numbers and times are shown: anything
+// else is null, and a list entry it does not know is left out. A chain minute j shows as the end of
+// that minute, when its close is taken.
+const MODULE_A_OFF = Object.freeze({ on: false, id: null, minute: null, outcome: null, reason: null, verdict: null, health: null, timeframe: null, mark: null, young: null, episode: null });
+const bool = (x) => (typeof x === 'boolean' ? x : null);
+const intOf = (x) => (Number.isInteger(x) ? x : null);
+const oneOf = (list, x) => (list.includes(x) ? x : null);
+const someOf = (list, xs) => (Array.isArray(xs) ? list.filter((x) => xs.includes(x)) : []);
+const minuteEnd = (j) => (Number.isInteger(j) ? secIso((j + 1) * 60) : null);
+function episodeView(e) {
+  if (!(plainObject(e) && Number.isInteger(e.id) && e.id >= 1)) return null;
+  return {
+    id: e.id, state: oneOf(MA.STATES, e.state), triggerAt: secIso(e.triggerSec), high: num(e.high), highAt: minuteEnd(e.highMinute), low: num(e.low), d: num(e.d),
+    dmax: num(e.dmax), severe: bool(e.severe), severeAt: secIso(e.severeSec), eligibleAt: secIso(e.eligibleSec), endedAt: secIso(e.endedSec),
+    endReason: oneOf(MA.END_REASONS, e.endReason),
+  };
+}
+function moduleAView(config, stored) {
+  if (!(config && config.moduleA && config.moduleA.on === true)) return { ...MODULE_A_OFF };
+  const s = plainObject(stored) ? stored : {};
+  const l = plainObject(s.last) ? s.last : {};
+  return {
+    on: true, id: intOf(l.id), minute: secIso(l.t), outcome: oneOf(MA.OUTCOMES, l.outcome), reason: oneOf(MA.REASONS, l.reason), verdict: oneOf(MA.VERDICTS, l.verdict),
+    health: num(l.health), timeframe: num(l.timeframe), mark: num(l.mark), young: bool(l.young), episode: episodeView(s.episode),
+  };
+}
+const triggerView = (t) => (plainObject(t) ? {
+  high: num(t.high), highAt: minuteEnd(t.highMinute), close: num(t.close), d: num(t.d), dmax: num(t.dmax), opened: bool(t.opened), reasons: someOf(MA.TRIGGER_REASONS, t.reasons),
+} : null);
+const changeView = (c) => (plainObject(c) ? { from: oneOf(MA.STATES, c.from), to: oneOf(MA.STATES, c.to), reason: oneOf(MA.END_REASONS, c.reason) } : null);
+// Health: the eleven metrics of the score table, each { value, points, reason }; h8 adds silentMin.
+function healthView(h) {
+  if (!plainObject(h)) return null;
+  const m = plainObject(h.metrics) ? h.metrics : {};
+  const metric = (k) => {
+    const x = plainObject(m[k]) ? m[k] : {};
+    const out = { value: num(x.value), points: num(x.points), reason: oneOf(MAS.WHY, x.reason) };
+    if (k === 'h8') out.silentMin = num(x.silentMin);
+    return out;
+  };
+  return { total: num(h.total), metrics: Object.fromEntries(Object.keys(MAS.HEALTH).map((k) => [k, metric(k)])) };
+}
+// Timeframe: the six segments s1 to s6.
+function timeframeView(t) {
+  if (!plainObject(t)) return null;
+  const segs = plainObject(t.segments) ? t.segments : {};
+  const seg = (k) => {
+    const x = plainObject(segs[k]) ? segs[k] : {};
+    return {
+      points: num(x.points), weight: num(x.weight), reason: oneOf(MAS.WHY, x.reason), short: bool(x.short), dropped: bool(x.dropped), held: bool(x.held),
+      low: num(x.low), ref: num(x.ref), value: num(x.value),
+    };
+  };
+  return { total: num(t.total), young: bool(t.young), s5Held: bool(t.s5Held), s6Held: bool(t.s6Held), segments: Object.fromEntries(MAS.SEGMENTS.map((s) => [s.key, seg(s.key)])) };
+}
+const costView = (c) => (plainObject(c) ? {
+  f: num(c.f), block: intOf(c.block), qPlan: num(c.qPlan), iBuy: num(c.iBuy), iBuySource: oneOf(['probe', 'cap'], c.iBuySource), rtc: num(c.rtc), k: num(c.k), floor: num(c.floor),
+} : null);
+const sizingView = (z) => (plainObject(z) ? {
+  capitalQuote: num(z.capitalQuote), ceiling: num(z.ceiling), position: num(z.position), n1: num(z.n1), n2: num(z.n2), W: num(z.W), qPlan: num(z.qPlan),
+} : null);
+function moduleAEvaluationView(row) {
+  const r = plainObject(row) ? row : {};
+  return {
+    id: intOf(r.id), at: isoOf(r.at), minute: secIso(r.t), mode: oneOf(['paper', 'live'], r.mode),
+    scoreVersion: typeof r.scoreVersion === 'string' && /^a\d+\.\d+$/.test(r.scoreVersion) ? r.scoreVersion : null,
+    outcome: oneOf(MA.OUTCOMES, r.outcome), reason: oneOf(MA.REASONS, r.reason), ageH: num(r.ageSec) === null ? null : r.ageSec / 3600, young: bool(r.young), mark: num(r.mark),
+    trigger: triggerView(r.trigger), episode: episodeView(r.episode), change: changeView(r.change), health: healthView(r.health), timeframe: timeframeView(r.timeframe),
+    cost: costView(r.cost), sizing: sizingView(r.sizing), ownShare: num(r.ownShare), blocks: someOf(MA.BLOCKS, r.blocks), vetoes: someOf(MA.VETOES, r.vetoes),
+    verdict: oneOf(MA.VERDICTS, r.verdict), unchecked: someOf(MA.UNCHECKED, r.unchecked),
+  };
+}
+
 function statusView({ config, state, effectiveState = null, nowMs }) {
   const s = state || {};
   const info = s.info || {};
@@ -156,6 +276,8 @@ function statusView({ config, state, effectiveState = null, nowMs }) {
     kill: s.kill ? { reason: safeError(s.kill.reason), at: iso(s.kill.at), by: s.kill.by === 'agent' ? 'agent' : 'operator' } : null,
     support: supportView(s.support),
     depthSizing: depthSizingView(config, s.depthSizing),
+    moduleB: moduleBView(config, s.moduleB),
+    moduleA: moduleAView(config, s.moduleA),
     token: config.token,
     pool: pool ? {
       poolId: pool.poolId, hook: pool.hook, quote: pool.quote, quoteIsNative: pool.quoteIsNative,
@@ -276,6 +398,7 @@ function decisionView(d, pool) {
     error: safeError(d.error ?? null),
     tradeId: d.tradeId ?? null,
     effective: d.effective ? { state: d.effective.state, source: d.effective.source, reasons: reasonsView(d.effective.reasons) } : null,
+    moduleB: decisionModuleB(d.moduleB),
     proposal: d.proposal ? proposalView(d.proposal, pool) : null,
     checks: (d.checks || []).map((c) => ({ ok: Boolean(c.ok), code: c.code, detail: safeDeep(toJson(c.detail ?? null)) })),
   };
@@ -685,6 +808,7 @@ function eventView(ev, { config, pool, nowMs }) {
     case 'burn_sent':
     case 'burn_confirmed':
     case 'burn_failed': data = burnView(d, pool); break;
+    case 'module_a': data = moduleAEvaluationView(d); break;
     case 'status':
       data = { ...statusView({ config, state: d.state, effectiveState: d.effectiveState ?? null, nowMs }), command: safeDeep(toJson(d.command ?? null)), reason: safeError(d.reason ?? null) };
       break;
@@ -697,5 +821,5 @@ function eventView(ev, { config, pool, nowMs }) {
 module.exports = {
   toJson, scrub, safeError, safeDeep, reasonsView, statusView, marketView, historyPoint, swapView, anomalyView, decisionView, tradeView, pnlView, dailyView,
   fundingView, commandView, limitsView, eventView, intelJson, versionView, strategyView, cycleView, performanceView, trackRecordView, learningEventView,
-  supportView, burnView, burnsView, PAPER_BIAS, ALIVE_MS,
+  supportView, burnView, burnsView, moduleAView, moduleAEvaluationView, PAPER_BIAS, ALIVE_MS,
 };

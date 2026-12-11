@@ -225,7 +225,106 @@ Every risk check still runs on every trade. Only the opposite-side gap is shorte
 
 The learner and the shadow tune the band strategy, so they are idle in candle mode. Support mode's band settings do not apply either. The settings are the `CANDLE_*` variables in `.env.example`; the design and its limits are in `docs/superpowers/specs/2026-12-06-elymm-candle-strategy-design.md`.
 
-A decision's `reason` says why it waited: `no_move`, `no_outside_selling`, `no_outside_buying`, `flow_too_small`, `own_move`, `owner_move`, `swaps_behind`, `counter_traders_only`, `above_last_sell`, `below_last_buy`, `recovered`, `reversing`, `inventory_full`, `traded_this_candle`, `jitter_delay`.
+A decision's `reason` says why it waited: `no_move`, `no_outside_selling`, `no_outside_buying`, `flow_too_small`, `own_move`, `owner_move`, `swaps_behind`, `counter_traders_only`, `above_last_sell`, `below_last_buy`, `recovered`, `reversing`, `inventory_full`, `traded_this_candle`, `jitter_delay`, `buys_off` and `sells_off` (the state table's row or Claude's `allow_buys`/`allow_sells`). With `B_MODES=true` there is one more, `missed_candles`, and `buys_off` and `sells_off` can then also come from the mode: the decision's `moduleB` shows the mode, and `effective` the state and Claude's suggestion (see "Module B modes").
+
+## Module B modes
+
+Off by default. With `B_MODES=true` (candle strategy only), the agent reads the last 30 minutes of organic flow each minute and puts the token in one of seven modes (design V2.0, section 8: `docs/superpowers/specs/2026-12-08-module-a-b-design.md`). A mode only takes away or shrinks a trade the candle strategy would make. It never adds a trade, makes one larger or skips a check: a trade it shrinks is first checked at its full size, and a check that refuses that size refuses the trade. The agent refuses `B_MODES=true` with `STRATEGY_MODE=band`, `QUIET_BUYS=true`, `UNWIND=true` or `SUPPORT_MODE_ALLOWED=true` (Module B replaces the support overlay). It also refuses it unless `CANDLE_MIN_FLOW_QUOTE` is above 0: that is design V2.0's `B_MIN_FLOW_HYPE` (0.5, the launch template's value), the least organic flow every trade answers, so none is made in a quiet pool.
+
+| Mode | When | Buys | Sells |
+| --- | --- | --- | --- |
+| EMERGENCY | the agent is killed | no | no |
+| RISK | a RISK cause (below); it ends `B_MODE_HOLD_MIN` (5) minutes after the last one cleared | no | no |
+| SELL-OFF | S1 or S2 (below); it ends when neither holds and the episode's lowest close is `B_SELLOFF_EXIT_MIN` (30) minutes old | no | no |
+| WARMUP | under `B_WARMUP_AGE_H` (6) hours since the agent's first read with `B_MODES=true`, or the baseline not ready | at `B_WARMUP_SCALE_PCT` (50%) of their size, never more than HIGH or LOW (below) | at `B_WARMUP_SCALE_PCT` (50%) of their size, never more than HIGH or LOW (below) |
+| HIGH | volume at least `B_HIGH_VOLUME_X` (2) times the baseline, with the imbalance within `B_HIGH_MAX_IMBALANCE` (0.2) | no | only with `B_HIGH_SELLS=true` |
+| LOW | volume under `B_LOW_VOLUME_X` (0.8) times the baseline at every minute for `B_LOW_HOLD_MIN` (30) minutes, or fewer than `B_LOW_MIN_SWAPS` (3) transactions | at `B_LOW_SHARE_SCALE_PCT` (0: none) of their size | only while the token is at least `CANDLE_HEAVY_TOKEN_PCT` of the wallet |
+| NORMAL | none of the above | yes | yes |
+
+When several match, the one highest in the table wins. S1 is broad selling: net selling at least `B_SELLOFF_NET_SELL_X` (3) times the baseline, by at least `B_SELLOFF_MIN_SELLERS` (4) net sellers, in at least `B_SELLOFF_MIN_RED_RUNS` (3) red runs. S2 is a deep fall on selling: the last close `B_SELLOFF_DROP_PCT` (20%) or more under the 30-minute high, with the imbalance at or below `B_SELLOFF_IMBALANCE` (-0.5).
+
+- **Organic flow.** Every swap except the trading wallet's, those of `EXCLUDED_WALLETS`, `OWNER_ADDRESS` and the fee wallet. Volumes, net selling and the imbalance count every organic swap. The counts (transactions and net sellers) count only swaps of at least `OUTSIDE_SWAP_MIN_QUOTE`. The imbalance needs `METRIC_MIN_SWAPS` (3) such transactions. With fewer it is unknown, and an unknown input never meets a test, so one large trade never makes HIGH.
+- **WARMUP under HIGH or LOW.** WARMUP outranks HIGH and LOW but never trades more than they would. While the market under it reads HIGH or LOW (an unknown L1 reads LOW), each side trades at the smaller of `B_WARMUP_SCALE_PCT` and that mode's size. With the owner's defaults WARMUP then buys nothing, and while it reads HIGH it sells nothing either. A young pool with few swaps reads LOW.
+- **The baseline.** The median organic volume of the closed 30-minute buckets (from :00 and :30 UTC) of the last `BASELINE_LOOKBACK_H` (72) hours. Only buckets the stored swaps fully cover count, from `BASELINE_SKIP_H` (6) hours after the agent's first read with `B_MODES=true`. It is ready at `BASELINE_MIN_SAMPLES` (24) buckets. The base the modes compare with is never under `BASELINE_FLOOR_QUOTE` (1), and is that floor until the baseline is ready. So WARMUP lasts about 18 hours after the modes are first turned on, however old the token, or about 12 with `BASELINE_SKIP_H=0`.
+- **The hold.** A mode is held `B_MODE_HOLD_MIN` (5) minutes before a lower one in the table replaces it. A higher one replaces it at once. EMERGENCY's end goes through RISK's hold too: a confirmed `resume` that clears the kill and a pause together leaves the agent in RISK for `B_MODE_HOLD_MIN` minutes.
+- **RISK's causes.** A restart, until the stored swaps are whole again and cover the last 30 minutes (the first time the modes run, about 31 minutes). Reads or stored swaps more than `STALE_RISK_SEC` (300) seconds behind. Inputs that cannot be read. The anti-snipe fee. Any pause, the daily loss's included. Claude's pause. A `manipulated` or `unknown` market state.
+- **Fresh candles only.** After EMERGENCY, RISK or SELL-OFF ends, a trade needs candles that began at or after the next minute. A run that began earlier waits `missed_candles`: a missed candle is never traded late. A side the mode does not trade waits `buys_off` or `sells_off`, as when the state table or Claude turns it off; the decision's `moduleB` shows the mode. A trade a mode shrinks ends its reason with ` (<mode>: <n>% size)`, such as ` (warmup: 50% size)`. If a check refuses it at its full size, the decision is that block, at the full size, and nothing trades.
+- **The candles the modes read.** Each minute closes at its last price, from the agent's reads or the stored swaps, and a minute with neither closes at the close before it. So after a restart the swaps refilled for the downtime show its red candles and its high, though the agent made no read then.
+- **The owner's two choices.** Design V2.0 buys in LOW at half size and sells into HIGH. The defaults here do neither: `B_LOW_SHARE_SCALE_PCT=0` and `B_HIGH_SELLS=false`, in WARMUP too while the market under it reads LOW or HIGH. Set `50` and `true` for V2.0. SELL-OFF trades nothing either way.
+- **What you see.** `GET /api/status` → `moduleB` (the mode, its causes, since when, the trade-from time, the baseline and the last inputs). A `status` event with `reason` `"module_b"` on each change. Each decision's `moduleB`. A log line on each change, such as `module B: risk -> warmup`.
+- **Not in this build.** Module A's buying (its scores are watch-only: "Module A scores", below). The ledger and Module B's own capital, band and caps: the global limits and `AI_MAX_CAPITAL_QUOTE` stand in. Alerts. The launch time from the registries: the agent's first read with `B_MODES=true` stands in. That makes WARMUP longer, and WARMUP never trades more than HIGH or LOW would.
+
+## Module A scores
+
+Off by default, and watch-only. With `A_SCORES=true` the agent scores each closed chain minute as design V2.0, section 9, says (`docs/superpowers/specs/2026-12-08-module-a-b-design.md`), and records the result. Module A sends nothing, makes no paper or live trade, and changes no candle or Module B decision. `A_SCORES=true` needs `A_CEILING_MAX_QUOTE` (design V2.0's `A_CEILING_MAX_HYPE`; the pilot value is 10).
+
+- **When it runs.**
+  - Once per closed chain minute, on its own. The tick starts it last and never waits for it.
+  - It makes no RPC call. It reads the stored swaps, the pool read the tick already made, and how far the learner's backfill of the token's older swaps has got.
+  - The work is five short passes, and the job hands the event loop back once the swaps are read and merged and after each pass, so a tick waits at most one pass (about 30 ms on 200,000 swaps). A minute over its time budget runs no further pass.
+  - One minute runs at a time, with at most 20 seconds to compute and 20 to record. A minute that closes while one is still in flight, its record included, is skipped, with one log line.
+  - A minute that fails, runs out of time or has more than 300,000 stored swaps to read is recorded as `unknown`, with the reason `error`, `timeout` or `too_many_swaps` and a log line. The tick goes on as before.
+  - The minute is the one before the pool read's block while that block is at most 30 seconds behind the clock. Once the newest such block is more than 30 seconds old (no read since, or a node stuck on an old head or more than 30 seconds behind), each minute of the clock is still recorded, as `no_score` (`stale_read`), so an episode's clocks keep running. The 30 seconds count from that block's own time, not from when it was read, and an older block read since (another node behind the same RPC URL) does not move them back: a head that stops at 12:00:55 has the minute ending at 12:01 recorded by the first tick after 12:01:25, as when the node stops answering then. With no such read since the agent started, the 30 seconds count from the first tick that reaches Module A. Each minute is recorded once and in order, so one recorded this way is not scored later when a fresher read comes.
+  - Stopping the agent waits at most 45 seconds for the minute in flight. An agent that has lost its lease writes nothing more.
+- **Its inputs.**
+  - The stored swaps of the last 7 days, rebuilt into 1-minute closes.
+  - Organic flow is Module B's: every swap except those of the trading wallet, `EXCLUDED_WALLETS`, `OWNER_ADDRESS` and the fee wallet.
+  - The prices the Timeframe Score reads leave out the lift from the trading wallet's buys.
+  - The history starts at the oldest stored swap. A Health window that reaches back before that is short: its metric scores 0, with the reason `short`. A Timeframe segment is scored on the minutes it has, and marked short.
+  - The learner backfills the token's older swaps, from its launch, once its launch scan has found the launch: that can be after the agent's first minutes. Module A reads how far the backfill has got on each minute that passes the early gate (a fresh read and whole stored swaps, checked before anything is read; a minute that fails it reads nothing). While no backfill runs, such a minute then reads the stored swaps, and the late gate after those reads can still record it as `stale_read`, if the pool read or its block is by then more than 30 seconds old. By the backfill's state:
+    - Before the backfill starts, or with no learner, the history starts at the oldest swap the agent stored, and minutes are scored on that. Until a backfill starts, a token can read younger than it is.
+    - While it runs, where the history starts, and so the token's age, is not known. The start the agent had stands in (with none yet, the second after the block of that minute's pool read), kept across restarts. No minute is scored on it: each is recorded as `no_score` (`backfill_running`), or as `unknown` when reading the backfill's progress fails or takes over 20 seconds, and an episode's clocks keep running.
+    - Once it is done, where the history starts and the last 7 days of swaps are read again from the database, and scoring resumes. The same holds when the backfill started and finished between two minutes, or while the agent was stopped.
+    - A start stored by a build from before the stand-in mark is treated like a stand-in: while the own backfill runs, it is kept and no minute is scored on it; otherwise (the backfill is done, there is none, or it is another token's), it is read again from the stored swaps and the minute is scored on that.
+- **Waiting on the learner's backfill.** While the own backfill is unfinished, Module A fails closed, and only the learner moves it:
+  - It moves only in learner cycles: one every `LEARN_EVERY_HOURS` (24), one an hour after the start of a cycle that failed, or at the learner's next pass if that cycle ran longer (see "Learning"), or one when you ask for it (`POST /api/operator/learning/run`). Each cycle makes at most about 20,000 RPC calls for it (soft, as the learner's other call budgets: see "Learning"). A cycle that meets a transaction the node does not return stops the backfill at that block (`ownStuck`), and the next cycle starts again from the same block.
+  - Until it is done, no minute is scored, for days on a long history, and for good while no learner runs or while that transaction stays missing. Each is `no_score`, with `backfill_running` (or `stale_read` or `swaps_behind` when the early gate fails), or `unknown`, with `error` or `timeout`, when reading the backfill's progress fails or takes over 20 seconds. The episode clocks still run, and nothing is bought (this build buys nothing anyway). The reason is the same whether the backfill is moving, stuck or not running at all.
+  - With `STRATEGY_MODE=candle` the learner is idle (it tunes the band strategy only), so it starts no backfill and moves none: a backfill an earlier learner left unfinished keeps every minute unscored, and a `POST /api/operator/learning/run` stays pending.
+  - For a new token it is short. It spans the token's launch block to the block before the first swap the agent stored (or the agent's ingest cursor, with none stored), so an agent that has stored the swaps from the launch on has a few blocks or none to wait for.
+  - Its progress is the job document `own_backfill` in `corpus_launches` (`db.corpus_launches.findOne({ _id: 'own_backfill' })`): `token` (the token it is for, lowercase), `from` (the launch block), `until` (its last block) and `cursor` (the last block read). Module A counts it as its own when `token` is `TOKEN`, and as done when `cursor` is at least `until`; `until` − `cursor` blocks are left. `GET /api/learning` shows each cycle's `steps.collect.result`: `ownSwaps` (the swaps it added), `ownStuck` (`{ fromBlock }`, the block it stopped at, else `null`) and `gaps` (an entry with `part` `own_backfill` when its reads failed). `GET /api/status` → `moduleA` shows only the last minute's `reason`.
+  - When it is stuck, the learner tries the same block again each cycle, and `POST /api/operator/learning/run` asks for a cycle now. A block that stays stuck cycle after cycle needs a node that returns the transaction: the learner reads through `READ_RPC_URL`, which the agent's market reads share. Do not move `cursor` by hand: the swaps it skips would be missing from the history Module A scores on.
+- **The trigger** (V2.0 9.2). A candidate opens when all of these hold:
+  - the last close is `A_TRIGGER_MIN_PCT` (30%) or more under the 24-hour high;
+  - the token is at least `A_MIN_AGE_H` (24) hours old;
+  - our own sells since the high are at most `A_OWN_SELL_MAX_PCT` (10%) of all sells. Our own are the trading wallet, `EXCLUDED_WALLETS` (which always holds `OWNER_ADDRESS`) and the fee wallet;
+  - no pause is on (Claude's aside);
+  - the last episode is far enough behind: a close `A_REENTRY_NEW_LOW_PCT` (10%) under its low, or `A_REENTRY_COOLDOWN_H` (6) hours since it ended.
+
+  The candidate is severe when the deepest fall since the high is above `A_SEVERE_PCT` (50%).
+- **The episode.** Each minute after the trigger, the episode becomes one of these:
+  - REJECTED on a manipulation veto, or on a floor miss: Health under `A_HEALTH_WAIT_MIN` (60), or Timeframe under `A_TIMEFRAME_WAIT_MIN` (65). With `A_FLOOR_MISS_WAIT=true` a floor miss waits instead.
+  - SEVERE until the owner approves it, which this build cannot do. So a severe episode is rejected `A_SEVERE_APPROVAL_MIN` (120) minutes after it is flagged.
+  - ELIGIBLE when both scores reach the pass mark, S5 and S6 hold, the price is still a dip, and nothing blocks it. The pass mark is `A_SCORE_PASS` (80), or `A_YOUNG_PASS` (85) while the token is young.
+  - WAIT otherwise.
+  - EXPIRED `A_CANDIDATE_MAX_H` (6) hours after the trigger.
+
+  A pause (except Claude's) holds the state, and the clocks keep running. ELIGIBLE buys nothing here: the record lists the checks a buy would also need (`unchecked`).
+- **The scores.**
+  - Health (V2.0 9.3) has 11 metrics and 100 points. Its bands are constants in code (score version `a1.0`), not settings.
+  - A missing, stale or too-thin input scores 0. A share needs at least `METRIC_MIN_SWAPS` (3) swaps in its window.
+  - H1's exit time assumes selling into `A_EXIT_SLICE_FLOW_PCT` (50%) of outside buying. With no outside buying on rising minutes, or nothing planned to exit (no capital, or `A_CEILING_PCT` or `A_POSITION_CEILING_PCT` at 0), H1 scores 0.
+  - H9, H10 and H11 need Montra-wide data this build does not read, so they always score 0. The best Health here is 91.
+  - Timeframe (V2.0 9.4) has six segments over 7 days, with version 1.0's weights.
+  - A bounce counts only above the cost floor (V2.0 9.5): `A_COST_FLOOR_K` (1) times the round-trip cost. That cost is two pool fees plus a buy's impact. The impact is the depth probe's, and never above `MAX_IMPACT_BPS`, the most a buy may cost (V2.0 9.8).
+  - Under `A_FULL_AGE_DAYS` (7) days the token is young. S1 drops out, and the other five segments' 90 points scale to 100. A segment with no data scores 0.
+- **The planned sizes.** H1 and the cost floor read the sizes a buy would have:
+  - the ceiling, `A_CEILING_PCT` (25%) of capital and at most `A_CEILING_MAX_QUOTE`;
+  - the position, `A_POSITION_CEILING_PCT` (100%) of the ceiling;
+  - the tranches, `A_TRANCHE1_PCT` and `A_TRANCHE2_PCT` (25% each).
+
+  Nothing is bought at these sizes.
+- **Volume is never a goal.** Flow is something Module A reads, never something it aims for.
+- **What you see.**
+  - `GET /api/status` → `moduleA`: the last minute and the open episode.
+  - `GET /api/module-a/evaluations`: one row per minute, newest first, about 1,440 a day, kept.
+  - A `module_a` event per row.
+  - A log line on each episode change, such as `module A: episode 3 candidate -> wait`.
+
+  docs/API.md has every field.
+- **Not in this build.**
+  - Buying, on paper or live: tranches, exits, Module B's gate on Module A, lots, the ledger and reservations, and the owner's approval of a severe episode.
+  - Montra-wide data (H9 to H11), and alerts.
+  - The launch time from the registries: the coverage start stands in.
 
 ## Support mode
 

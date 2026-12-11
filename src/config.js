@@ -446,6 +446,62 @@ function loadConfig(env = {}) {
       sliceMinPct: r.num('UNWIND_SLICE_MIN_PCT', 2, PCT),
       sliceMaxPct: r.num('UNWIND_SLICE_MAX_PCT', 5, PCT),
     },
+    // Module B's modes (Module B plan; V2.0 8.2, 7.4, 7.5, 15), candle mode only: off unless
+    // B_MODES=true. Each mode only takes away or shrinks a trade the candle strategy would make.
+    // B_LOW_SHARE_SCALE_PCT and B_HIGH_SELLS are the owner's choice: 0 and false (no LOW buys, no
+    // HIGH trades, design V1.0) by default; 50 and true are design V2.0.
+    moduleB: {
+      on: r.bool('B_MODES', false),
+      warmupAgeH: r.num('B_WARMUP_AGE_H', 6, { min: 6 }),
+      warmupScalePct: r.num('B_WARMUP_SCALE_PCT', 50, { min: 0, max: 100 }),
+      holdMin: r.num('B_MODE_HOLD_MIN', 5, INT(1, 30)),
+      selloffNetSellX: r.num('B_SELLOFF_NET_SELL_X', 3, { gt: 1 }),
+      selloffMinSellers: r.num('B_SELLOFF_MIN_SELLERS', 4, INT(2)),
+      selloffMinRedRuns: r.num('B_SELLOFF_MIN_RED_RUNS', 3, INT(1)),
+      selloffDropPct: r.num('B_SELLOFF_DROP_PCT', 20, PCT),
+      selloffImbalance: r.num('B_SELLOFF_IMBALANCE', -0.5, { min: -1, max: 0 }),
+      selloffExitMin: r.num('B_SELLOFF_EXIT_MIN', 30, INT(5)),
+      highVolumeX: r.num('B_HIGH_VOLUME_X', 2, { gt: 1 }),
+      highMaxImbalance: r.num('B_HIGH_MAX_IMBALANCE', 0.2, { min: 0, max: 1 }),
+      highSells: r.bool('B_HIGH_SELLS', false),
+      lowVolumeX: r.num('B_LOW_VOLUME_X', 0.8, { min: 0, max: 1 }),
+      lowHoldMin: r.num('B_LOW_HOLD_MIN', 30, INT(5)),
+      lowMinSwaps: r.num('B_LOW_MIN_SWAPS', 3, INT(1)),
+      lowShareScalePct: r.num('B_LOW_SHARE_SCALE_PCT', 0, { min: 0, max: 100 }),
+      metricMinSwaps: r.num('METRIC_MIN_SWAPS', 3, INT(1)),
+      baselineLookbackH: r.num('BASELINE_LOOKBACK_H', 72, INT(24, 168)),
+      baselineSkipH: r.num('BASELINE_SKIP_H', 6, { min: 0 }),
+      baselineMinSamples: r.num('BASELINE_MIN_SAMPLES', 24, INT(12)),
+      baselineFloorQuote: r.num('BASELINE_FLOOR_QUOTE', 1, { gt: 0 }),
+      staleRiskSec: r.num('STALE_RISK_SEC', 300, INT(60, 300)),
+    },
+    // Module A's scores, watch-only (Module A plan; V2.0 9.2-9.7). Off by default: with A_SCORES off
+    // nothing is read, computed, stored or sent. The design's HYPE names read _QUOTE here. Bands are
+    // code (src/engine/moduleAScores.js), never settings (V2.0 9.3).
+    moduleA: {
+      on: r.bool('A_SCORES', false),
+      minAgeH: r.num('A_MIN_AGE_H', 24, INT(0)),
+      fullAgeDays: r.num('A_FULL_AGE_DAYS', 7, INT(1, 7)),
+      triggerMinPct: r.num('A_TRIGGER_MIN_PCT', 30, PCT),
+      severePct: r.num('A_SEVERE_PCT', 50, PCT),
+      severeApprovalMin: r.num('A_SEVERE_APPROVAL_MIN', 120, INT(1, 120)),
+      candidateMaxH: r.num('A_CANDIDATE_MAX_H', 6, { gt: 0, max: 6 }),
+      reentryNewLowPct: r.num('A_REENTRY_NEW_LOW_PCT', 10, PCT),
+      reentryCooldownH: r.num('A_REENTRY_COOLDOWN_H', 6, { min: 1 }),
+      scorePass: r.num('A_SCORE_PASS', 80, { min: 80, max: 100 }),
+      youngPass: r.num('A_YOUNG_PASS', 85, { min: 85, max: 100 }),
+      healthWaitMin: r.num('A_HEALTH_WAIT_MIN', 60, { min: 0, max: 100 }),
+      timeframeWaitMin: r.num('A_TIMEFRAME_WAIT_MIN', 65, { min: 0, max: 100 }),
+      floorMissWait: r.bool('A_FLOOR_MISS_WAIT', false),
+      costFloorK: r.num('A_COST_FLOOR_K', 1, { min: 1 }),
+      ownSellMaxPct: r.num('A_OWN_SELL_MAX_PCT', 10, { min: 0, max: 25 }),
+      exitSliceFlowPct: r.num('A_EXIT_SLICE_FLOW_PCT', 50, { gt: 0, max: 50 }),
+      ceilingPct: r.num('A_CEILING_PCT', 25, { min: 0, max: 40 }),
+      ceilingMaxQuote: r.num('A_CEILING_MAX_QUOTE', null, { gt: 0 }),
+      positionCeilingPct: r.num('A_POSITION_CEILING_PCT', 100, { min: 0, max: 100 }),
+      tranche1Pct: r.num('A_TRANCHE1_PCT', 25, { gt: 0, max: 25 }),
+      tranche2Pct: r.num('A_TRANCHE2_PCT', 25, { min: 0, max: 25 }),
+    },
     intel: {
       model: r.str('INTEL_MODEL', 'claude-opus-5-5'),
       everyMin: r.num('INTEL_EVERY_MIN', 10, { gt: 0 }),
@@ -510,6 +566,33 @@ function loadConfig(env = {}) {
   // The agent must not buy and sell in the same pool nobody else trades: quiet buys and the unwind
   // are both made while the pool is quiet, so at most one of them may be on.
   if (config.quiet.enabled && config.unwind.enabled) fail('UNWIND', 'cannot be true together with QUIET_BUYS=true: switch one of them off');
+  // Module B acts on the candle strategy's trades only, never beside a trade made in a quiet pool
+  // or the support overlay it replaces (V2.0 8.1), and every trade answers organic flow of at
+  // least CANDLE_MIN_FLOW_QUOTE (V2.0's B_MIN_FLOW_HYPE, above 0). Its baseline must be able to get
+  // ready inside its lookback, and LOW's 30 minutes of history must be covered by the time WARMUP ends.
+  const mb = config.moduleB;
+  if (mb.on && config.strategyMode !== 'candle') fail('B_MODES', 'needs STRATEGY_MODE=candle: the modes act on the candle strategy\'s trades');
+  if (mb.on && config.quiet.enabled) fail('B_MODES', 'cannot be true together with QUIET_BUYS=true: no trade in a quiet pool');
+  if (mb.on && config.unwind.enabled) fail('B_MODES', 'cannot be true together with UNWIND=true: no trade in a quiet pool');
+  if (mb.on && config.support.allowed) fail('B_MODES', 'cannot be true together with SUPPORT_MODE_ALLOWED=true: Module B replaces the support overlay');
+  if (mb.on && !(config.candle.minFlowQuote > 0)) fail('B_MODES', 'needs CANDLE_MIN_FLOW_QUOTE above 0 (design B_MIN_FLOW_HYPE, 0.5): no trade in a quiet pool');
+  if (mb.baselineMinSamples > 2 * mb.baselineLookbackH) {
+    fail('BASELINE_MIN_SAMPLES', `must be at most 2 x BASELINE_LOOKBACK_H (${2 * mb.baselineLookbackH}): a lookback holds 2 samples an hour, got ${mb.baselineMinSamples}`);
+  }
+  if (mb.lowHoldMin > mb.warmupAgeH * 60 - 30) {
+    fail('B_LOW_HOLD_MIN', `must be at most B_WARMUP_AGE_H x 60 - 30 (${mb.warmupAgeH * 60 - 30}): LOW's history must be covered when WARMUP ends, got ${mb.lowHoldMin}`);
+  }
+  // Module A (Module A plan, Task 1; V2.0 9.2, 9.6, 9.7): a severe fall is deeper than a trigger,
+  // the wait floors sit under the pass mark, and A_MIN_AGE_H falls inside the young period. With the
+  // scores on, A_CEILING_MAX_QUOTE caps the planned sizes H1 and the cost floor read (V2.0 9.8).
+  const ma = config.moduleA;
+  if (!(ma.severePct > ma.triggerMinPct)) fail('A_SEVERE_PCT', `must be above A_TRIGGER_MIN_PCT (${ma.triggerMinPct}), got ${ma.severePct}`);
+  if (!(ma.healthWaitMin < ma.scorePass)) fail('A_HEALTH_WAIT_MIN', `must be under A_SCORE_PASS (${ma.scorePass}), got ${ma.healthWaitMin}`);
+  if (!(ma.timeframeWaitMin < ma.scorePass)) fail('A_TIMEFRAME_WAIT_MIN', `must be under A_SCORE_PASS (${ma.scorePass}), got ${ma.timeframeWaitMin}`);
+  if (ma.minAgeH > ma.fullAgeDays * 24) fail('A_MIN_AGE_H', `must be at most A_FULL_AGE_DAYS x 24 (${ma.fullAgeDays * 24}), got ${ma.minAgeH}`);
+  if (ma.on && ma.ceilingMaxQuote === null) {
+    fail('A_CEILING_MAX_QUOTE', 'required when A_SCORES=true (design A_CEILING_MAX_HYPE, pilot 10): it caps the planned sizes the scores read');
+  }
   // Keys never show in JSON.stringify, Object.keys or a spread of the config.
   Object.defineProperty(config, 'keys', { value: keys, enumerable: false });
   return deepFreeze(config);

@@ -8,13 +8,14 @@ const { tradesPage } = require('../db/trades');
 const { getPortfolio, dailyPage } = require('../db/portfolio');
 const { fundingPage } = require('../db/funding');
 const { burnTotals, blockingBurn, burnsPage } = require('../db/burns');
+const { scoresPage } = require('../db/moduleA');
 const { rateLimit } = require('./ratelimit');
 const { sseHandler } = require('./sse');
 const { mountLearning } = require('./learning');
 const { modeOf } = require('../agent/commands');
 const {
   statusView, marketView, historyPoint, swapView, anomalyView, decisionView, tradeView, pnlView, dailyView, fundingView, limitsView, intelJson, reasonsView, ALIVE_MS,
-  burnView, burnsView,
+  burnView, burnsView, moduleAEvaluationView,
 } = require('./serialize');
 
 // The public read routes (spec 8). The server only reads here; `state` is read directly, never
@@ -215,6 +216,14 @@ function publicRouter({ db, config, now = Date.now, log = null }) {
       burnTotals(db, mode), mode === 'live' ? blockingBurn(db) : null, burnsPage(db, { mode, limit, before }),
     ]);
     res.json({ ...burnsView({ mode, config, totals, waiting, pool }), ...page(rows.map((b) => burnView(b, pool)), limit, (b) => b.id) });
+  }));
+
+  // Module A's evaluations (Module A plan, Task 10): one row a closed chain minute, newest first.
+  // Watch-only. Rows written while A_SCORES was on stay readable after it is turned off.
+  get('/module-a/evaluations', wrap(async (req, res) => {
+    const { limit, before } = pageArgs(req.query);
+    const rows = await scoresPage(db, { limit, before });
+    res.json(page(rows.map(moduleAEvaluationView), limit, (r) => r.id));
   }));
 
   // Stage 2: /strategy, /strategy/versions, /learning, /performance, /intel/track-record (src/api/learning.js).

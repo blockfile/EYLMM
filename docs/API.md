@@ -105,7 +105,7 @@ The cursor depends on the route:
 | `/api/swaps` | `"<blockNumber>:<logIndex>"`, two whole numbers joined by a colon: the swap's `cursor` field |
 | `/api/strategy/versions`, `/api/learning` | the item's `seq`, a whole number from 1 |
 | `/api/anomalies` | the anomaly's `id`, exactly 24 hex characters |
-| `/api/intel`, `/api/decisions`, `/api/trades`, `/api/funding`, `/api/operator/commands` | the item's `id`, a whole number from 1 |
+| `/api/intel`, `/api/decisions`, `/api/trades`, `/api/funding`, `/api/module-a/evaluations`, `/api/operator/commands` | the item's `id`, a whole number from 1 |
 | `/api/pnl/daily` | the row's `day`, a real date `"YYYY-MM-DD"` |
 
 ## Limits on callers
@@ -152,6 +152,8 @@ What the agent is doing and why.
   "kill": null,
   "support": {"on": true, "since": "2026-12-01T09:00:00.000Z", "budgetPct": 10, "startQuote": 1000, "floorQuote": 875, "budgetLeftQuote": 75, "feesInQuote": 40, "offAt": null, "offReason": null},
   "depthSizing": {"on": true, "targetBps": 70, "probeQuote": 7, "buyCapQuote": 7, "sellCapQuote": 6.5},
+  "moduleB": {"on": true, "mode": "warmup", "group": null, "causes": [], "since": "2026-12-01T11:36:00.000Z", "tradeFrom": "2026-12-01T11:36:00.000Z", "baseline": {"ready": false, "samples": 0, "median": null, "mad": null, "base": 1}, "inputs": {"at": "2026-12-01T11:59:00.000Z", "v30": 3.2, "ns30": 0.4, "i30": -0.125, "n30": 7, "sellers30": 2, "runs30": 1, "hi30": 0.00101, "p": 0.000985}},
+  "moduleA": {"on": true, "id": 1442, "minute": "2026-12-01T12:00:00.000Z", "outcome": "scored", "reason": null, "verdict": "wait", "health": 91, "timeframe": 80, "mark": 80, "young": false, "episode": {"id": 3, "state": "wait", "triggerAt": "2026-12-01T12:00:00.000Z", "high": 0.0012, "highAt": "2026-12-01T07:00:00.000Z", "low": 0.00072, "d": 0.4, "dmax": 0.4, "severe": false, "severeAt": null, "eligibleAt": null, "endedAt": null, "endReason": null}},
   "token": "0x7e57000000000000000000000000000000007e57",
   "pool": {
     "poolId": "0x6f1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091",
@@ -210,6 +212,33 @@ What the agent is doing and why.
   - `targetBps`: the target impact: `DEPTH_TARGET_PCT` percent of the smaller of the effective `maxImpactBps` limit and the active version's `thinImpactBps`.
   - `probeQuote`: the 1x amount, in quote units, of the depth probe the caps come from. Once the probes are fitted it is about the smaller cap, never under `MIN_TRADE_QUOTE`.
   - `buyCapQuote` and `sellCapQuote`: the largest buy and sell, in quote units, that the probe says the pool takes at `targetBps`. A trade is never larger; the capital's own limits (`maxTradePct`, `maxTradeQuote`) can make it smaller. `null` when the probe is missing, older than three probe intervals (at least 5 minutes), or could not read that side: a trade on that side then waits `no_depth`.
+- `moduleB`: Module B's modes (`B_MODES`, candle strategy only; README, "Module B modes"). It is always there. With the setting off, `on` is `false` and every other field is `null`. With it on, the values are the agent's at its last change, and each is `null` until the agent has one:
+  - `mode`: one of `"emergency"`, `"risk"`, `"sell_off"`, `"warmup"`, `"high"`, `"low"`, `"normal"`. The README says what each one trades.
+  - `since`: when this mode began.
+  - `group`: in `"risk"` only, `"stop"` (no trade) or `"reduce_only"` (sells only); else `null`.
+  - `causes`: the RISK causes at the agent's last change, in this order: `"restart"`, `"stale_data"`, `"swaps_behind"`, `"window_incomplete"`, `"anti_snipe"`, `"paused"`, `"daily_loss"`, `"claude_pause"`, `"state_manipulated"`, `"state_unknown"`. While RISK holds for `B_MODE_HOLD_MIN` after the last cause cleared, it is `[]`.
+  - `tradeFrom`: after EMERGENCY, RISK or SELL-OFF ends, a trade needs candles that began at or after this time. `null` until one of them has ended.
+  - `baseline`: the organic volume of a usual 30 minutes: whether it is `ready`, its valid `samples`, their `median` and `mad`, and the `base` the modes compare with (`BASELINE_FLOOR_QUOTE` until it is ready).
+  - `inputs`: the last minute read, in quote units, from organic swaps only: `at` (the minute's end), `v30` (volume over the last 30 minutes), `ns30` (net selling), `i30` (imbalance, `null` under `METRIC_MIN_SWAPS` transactions), `n30` (transactions of at least `OUTSIDE_SWAP_MIN_QUOTE`), `sellers30` (net sellers), `runs30` (red runs), `hi30` (the highest 1-minute close) and `p` (the last close).
+- `moduleA`: Module A's scores (`A_SCORES`; README, "Module A scores"). They are watch-only: Module A buys nothing and changes no decision. The field is always there. With the setting off, `on` is `false` and every other field is `null`. With it on, it shows the last minute the agent scored, and each field is `null` until the agent has one:
+  - `id`: that minute's item in [`GET /api/module-a/evaluations`](#get-apimodule-aevaluationslimitbefore), which has every input.
+  - `minute`: the end of the closed chain minute it scored (design V2.0's `t`): the minute before the pool read's block, while that block is at most 30 s behind the clock. Once the newest such block is over 30 s old (no read since, or a node stuck on an old head or over 30 s behind), it is the minute before the clock's, and it is not scored (`"no_score"`, `"stale_read"`). The 30 s count from that block's own time, not from when it was read, and an older block read since (another node behind the same RPC URL) does not move them back: a head that stops at 12:00:55 has the minute ending at 12:01 recorded by the first tick after 12:01:25, as when the node stops answering then. With no such read since the agent started, the 30 s count from the first tick that reaches Module A. Each minute is recorded once and in order, so one recorded this way is not scored later when a fresher read comes.
+  - `outcome`:
+    - `"scored"`;
+    - `"no_score"`: a data gate failed. `reason` is `"stale_read"` (no pool read for over 30 s, or the read or its block is more than 30 s old), `"swaps_behind"` (the stored swaps are not whole) or `"backfill_running"` (the agent's own backfill of the token's older swaps is still running, so where the history starts, and so the token's age, is not known yet). That backfill is the learner's, and moves only in its cycles: one every `LEARN_EVERY_HOURS` (24), one an hour after the start of a cycle that failed (at the learner's next pass if that cycle ran longer), or one on [`POST /api/operator/learning/run`](#post-apioperatorlearningrun), each making at most about 20,000 RPC calls for it, and a cycle stuck on a transaction the node does not return is followed by one that starts again from the same block. So no minute is scored, for days on a long history, and for good while no learner runs (with `STRATEGY_MODE=candle` it is idle) or a transaction stays missing. Each is `"backfill_running"`, unless the early gate fails (`"stale_read"` or `"swaps_behind"`) or reading the backfill's progress fails or takes over 20 s (`"unknown"`, with `"error"` or `"timeout"`), and the reason is the same whether the backfill moves or not. The clocks still run and nothing is bought. For a new token it is short. Its progress: [`GET /api/learning`](#get-apilearninglimitbefore) → each cycle's `steps.collect.result.ownSwaps` and `ownStuck` (`{ fromBlock }` where it stopped), and the job document (README, "Module A scores", "Waiting on the learner's backfill");
+    - `"unknown"`: the computation failed, took over 20 s, or had more than 300,000 stored swaps to read. `reason` is `"error"`, `"timeout"` or `"too_many_swaps"`.
+    The episode's clocks run whatever the outcome.
+  - `verdict`: `"none"` with no episode. Otherwise the episode's state that minute: `"candidate"`, `"wait"`, `"severe"`, `"eligible"`, `"rejected"` or `"expired"`. `"eligible"` means both scores reached `mark` and nothing blocked it. Nothing is bought.
+  - `health` and `timeframe`: the two scores, 0 to 100. On a `young` pool the timeframe score is out of the 90 points S2 to S6 carry, scaled to 100.
+  - `mark`: the pass mark. It is `A_SCORE_PASS` (80), or `A_YOUNG_PASS` (85) while `young`. `young` means the pool has less than `A_FULL_AGE_DAYS` (7) days of history.
+  - `episode`: the open episode, or `null`. Its fields:
+    - `id`, `state` and `triggerAt`;
+    - `high` and `highAt`: the 24-hour high, frozen at the trigger;
+    - `low`: the episode's lowest close;
+    - `d` and `dmax`: the fall at the trigger and the deepest fall since the high, as fractions (`0.4` is 40%);
+    - `severe` and `severeAt`;
+    - `eligibleAt`: when it last became eligible;
+    - `endedAt` and `endReason`: always `null` here. An ended episode shows in its evaluation.
 - `token`, `pool`, `quoteSymbol`: the token and its Montra pool. `pool` is `null` until the agent has run once.
 - `tradingWallet`: ELYMM's own trading wallet. It is `null` when no trading key is loaded (paper only).
 - `effectiveState`: the market state the agent is acting on. See [Market states](#market-states).
@@ -557,6 +586,7 @@ What the agent decided, newest first, paged by `id`. `mode` (`paper`, `live` or 
       "error": null,
       "tradeId": 1,
       "effective": {"state": "calm", "source": "rules", "reasons": ["no rule fired"]},
+      "moduleB": null,
       "proposal": {
         "action": "buy",
         "reason": "d -1.49% beyond t 0.90%, skew -0.50",
@@ -606,6 +636,7 @@ What the agent decided, newest first, paged by `id`. `mode` (`paper`, `live` or 
       "error": null,
       "tradeId": null,
       "effective": {"state": "calm", "source": "rules", "reasons": ["no rule fired"]},
+      "moduleB": null,
       "proposal": {
         "action": "wait",
         "reason": "inside_band",
@@ -646,11 +677,12 @@ What the agent decided, newest first, paged by `id`. `mode` (`paper`, `live` or 
   - `minOut` is the least the trade may receive: below it, the trade reverts;
   - `impactBps` is the price impact beyond the fee;
   - `d` and `t` are the deviation and the threshold it crossed;
-  - `reason`: for a buy or a sell, a sentence such as `"d -1.49% beyond t 0.90%, skew -0.50"`. In support mode a buy or a sell carries the suffix `, support mode`. For a wait, one of `inside_band`, `no_price`, `no_capital`, `buys_off`, `sells_off`, `below_min_trade`, `no_tokens`, `state_manipulated`, `state_unknown`, `pool_too_thin` or `no_depth`. The last two come only with `SIZE_TO_DEPTH=true`: `pool_too_thin` when the pool's depth cap for the trade's side is itself under `MIN_TRADE_QUOTE` (a capital or `MAX_TRADE_QUOTE` that puts the trade under the minimum is `below_min_trade`, as with the setting off), and `no_depth` when there is no usable depth cap for the trade's side (see [`GET /api/status`](#get-apistatus), `depthSizing`).
+  - `reason`: for a buy or a sell, a sentence such as `"d -1.49% beyond t 0.90%, skew -0.50"`. In support mode a buy or a sell carries the suffix `, support mode`. With `B_MODES=true` (the candle strategy, whose own waits the README lists), a buy or a sell that Module B's mode makes smaller carries the suffix ` (<mode>: <n>% size)`, such as ` (warmup: 50% size)`. Such a trade is first checked at its full size: a check that refuses that size is the decision, `blocked` at the full size and without the suffix, and nothing trades. A side the mode does not trade waits `buys_off` or `sells_off`, the waits the state table or Claude's `allow_buys`/`allow_sells` also give: the decision's `moduleB` shows the mode, and `effective` the state and Claude's suggestion. A trade whose candles began before EMERGENCY, RISK or SELL-OFF last ended waits `missed_candles`. For a wait, one of `inside_band`, `no_price`, `no_capital`, `buys_off`, `sells_off`, `below_min_trade`, `no_tokens`, `state_manipulated`, `state_unknown`, `pool_too_thin` or `no_depth`. The last two come only with `SIZE_TO_DEPTH=true`: `pool_too_thin` when the pool's depth cap for the trade's side is itself under `MIN_TRADE_QUOTE` (a capital or `MAX_TRADE_QUOTE` that puts the trade under the minimum is `below_min_trade`, as with the setting off), and `no_depth` when there is no usable depth cap for the trade's side (see [`GET /api/status`](#get-apistatus), `depthSizing`).
 - `checks`: every risk check, in order, with `ok` and a `detail`. See [Risk checks](#risk-checks).
 - `tradeId`: the trade this decision made, if any.
 - `depthCapQuote`: with `SIZE_TO_DEPTH=true`, every decision sized under a depth cap, the agent's or the shadow's, keeps the cap it used for its side in its stored document, in quote units: a buy, a sell, a block, and a wait at or after the sizing (`pool_too_thin` included). A wait decided before the size (`inside_band`, `state_unknown`, `no_depth` and the like) has none. This answer does not show it, so a decision's shape is the same with the setting on or off; read it from the database's `decisions` collection, and the current caps from `GET /api/status` → `depthSizing`.
 - `versionId`: the strategy version that made the decision (for a shadow decision, the version on trial). `null` on a decision from before versions existed.
+- `moduleB`: with `B_MODES=true`, the Module B mode the decision was made in, such as `{"mode": "warmup", "group": null, "causes": []}`: the fields of [`GET /api/status`](#get-apistatus) → `moduleB` that have the same names. `null` on a decision made with it off.
 
 A wait or a block that repeats unchanged is written again at most every 5 minutes.
 
@@ -978,6 +1010,100 @@ The burn: `BURN_PCT` of the tokens of every filled trade goes to the token's `bu
   - `"refused"`: refused before it ran (by the node, the send allowlist or a bar), or never signed: nothing burned. A refused burn whose signed bytes the send ledger still holds stays `"sent"` until the ledger settles them;
   - `"dropped"`: it can never land: nothing burned.
 - `error` says why a burn failed, was refused or dropped. It is cleaned as the other free text is (see [Conventions](#conventions)).
+
+### `GET /api/module-a/evaluations?limit=&before=`
+
+Module A's evaluations (`A_SCORES`; README, "Module A scores"), newest first and paged by `id`: one for each closed chain minute the agent scored. They are watch-only. Nothing in them buys, sells or changes a decision. With the setting off the agent writes none, and rows an earlier run wrote stay. Each item is also the `data` of a `module_a` event. The example is the minute an episode opened.
+
+```json
+{
+  "items": [
+    {
+      "id": 1442,
+      "at": "2026-12-01T12:00:00.400Z",
+      "minute": "2026-12-01T12:00:00.000Z",
+      "mode": "paper",
+      "scoreVersion": "a1.0",
+      "outcome": "scored",
+      "reason": null,
+      "ageH": 216,
+      "young": false,
+      "mark": 80,
+      "trigger": {"high": 0.0012, "highAt": "2026-12-01T07:00:00.000Z", "close": 0.00072, "d": 0.4, "dmax": 0.4, "opened": true, "reasons": []},
+      "episode": {"id": 3, "state": "wait", "triggerAt": "2026-12-01T12:00:00.000Z", "high": 0.0012, "highAt": "2026-12-01T07:00:00.000Z", "low": 0.00072, "d": 0.4, "dmax": 0.4, "severe": false, "severeAt": null, "eligibleAt": null, "endedAt": null, "endReason": null},
+      "change": {"from": "candidate", "to": "wait", "reason": null},
+      "health": {
+        "total": 91,
+        "metrics": {
+          "h1": {"value": 5.5, "points": 20, "reason": null},
+          "h2": {"value": 0.2, "points": 10, "reason": null},
+          "h3": {"value": 1.2, "points": 10, "reason": null},
+          "h4": {"value": 16, "points": 10, "reason": null},
+          "h5": {"value": 0.1, "points": 10, "reason": null},
+          "h6": {"value": 0.4, "points": 10, "reason": null},
+          "h7": {"value": 0.012, "points": 15, "reason": null},
+          "h8": {"value": 0.25, "points": 6, "reason": null, "silentMin": 75},
+          "h9": {"value": null, "points": 0, "reason": "missing"},
+          "h10": {"value": null, "points": 0, "reason": "missing"},
+          "h11": {"value": null, "points": 0, "reason": "missing"}
+        }
+      },
+      "timeframe": {
+        "total": 80,
+        "young": false,
+        "s5Held": true,
+        "s6Held": false,
+        "segments": {
+          "s1": {"points": 10, "weight": 10, "reason": null, "short": false, "dropped": false, "held": null, "low": 0.00094, "ref": 0.00101, "value": -0.0495},
+          "s2": {"points": 20, "weight": 20, "reason": null, "short": false, "dropped": false, "held": null, "low": 0.00097, "ref": 0.00094, "value": 0.00097},
+          "s3": {"points": 10, "weight": 20, "reason": null, "short": false, "dropped": false, "held": null, "low": 0.0008, "ref": null, "value": 0.00085},
+          "s4": {"points": 25, "weight": 25, "reason": null, "short": false, "dropped": false, "held": null, "low": 0.00082, "ref": 0.0008, "value": 0.00082},
+          "s5": {"points": 15, "weight": 15, "reason": null, "short": false, "dropped": false, "held": true, "low": 0.00081, "ref": 0.0008, "value": 0.00081},
+          "s6": {"points": 0, "weight": 10, "reason": "band", "short": false, "dropped": false, "held": false, "low": 0.00072, "ref": 0.0008, "value": 0.00072}
+        }
+      },
+      "cost": {"f": 0.003, "block": 4100000, "qPlan": 2.5, "iBuy": 0.004, "iBuySource": "probe", "rtc": 0.01, "k": 1, "floor": 0.01},
+      "sizing": {"capitalQuote": 100, "ceiling": 10, "position": 10, "n1": 2.5, "n2": 2.5, "W": 5, "qPlan": 2.5},
+      "ownShare": 0.04,
+      "blocks": ["s6_failed"],
+      "vetoes": [],
+      "verdict": "wait",
+      "unchecked": []
+    }
+  ],
+  "next": null
+}
+```
+
+- `at`: when the agent computed it. `minute`: the end of the chain minute it scored (`t`). `mode`: the agent's mode then, `"paper"` or `"live"`.
+- `scoreVersion`: the version of the score tables (`"a1.0"`). The bands are constants in code, not settings: changing one makes a new version.
+- `outcome`, `reason`, `verdict`, `young` and `mark`: as in [`GET /api/status`](#get-apistatus) → `moduleA`. `ageH`: the hours since the coverage start, the oldest stored swap. The learner backfills the token's older swaps once its launch scan has found the launch, which can be after the agent's first minutes, and the agent reads how far that backfill has got on each minute that passes the early gate (a fresh read and whole stored swaps, checked before anything is read; a minute that fails it reads nothing). While no backfill runs, such a minute then reads the stored swaps, and the late gate after those reads can still record it as `"stale_read"`, if the read or its block is by then over 30 s old. Before the backfill starts (or with no learner) the start is the oldest swap the agent stored, so the token can read younger than it is. While it runs, the start is a stand-in: the start the agent had, or with none yet the second after the block of that minute's pool read, kept across restarts. No minute is scored on it: each that passes the early gate is `"no_score"` with `"backfill_running"` (or `"unknown"` when reading the backfill's progress fails or takes over 20 s), for as long as the backfill is unfinished (see that reason in [`GET /api/status`](#get-apistatus) → `moduleA`: it can be days, or for good). Once the backfill is done (also when it started and finished between two minutes, or while the agent was stopped), the start and the last 7 days of swaps are read again from the database, and scoring resumes. A `"no_score"` or `"unknown"` minute has `null` scores, cost and sizes.
+- `trigger`: the trigger check (V2.0 9.2). It is `null` when an episode was already open. It has:
+  - `high` at `highAt`: the 24-hour high;
+  - `close`: the last close;
+  - `d` and `dmax`: the fall, and the deepest fall since the high;
+  - `opened`: whether it opened an episode;
+  - `reasons`: every condition that failed, in this order: `"paused"`, `"no_high"`, `"drawdown_under_trigger"` (under `A_TRIGGER_MIN_PCT`), `"too_young"` (under `A_MIN_AGE_H`), `"reentry_blocked"` and `"own_sells"` (above `A_OWN_SELL_MAX_PCT`).
+- `episode`: the episode this minute, including one that ended this minute. `endReason` is `"window_over"` (`A_CANDIDATE_MAX_H`), `"severe_timeout"` (no approval within `A_SEVERE_APPROVAL_MIN`), `"manipulated"` or `"floor_miss"`.
+- `change`: `{ from, to, reason }` when the episode's state changed this minute, else `null`. An episode's first minute shows `from` `"candidate"`.
+- `health`: the Health Score's `total` and its eleven `metrics`, `h1` to `h11`, each `{ value, points, reason }`.
+  - `reason` is `null` when the metric earned points. Otherwise it is `"band"` (the value is outside the bands), `"missing"`, `"sample"` (too few swaps: a share such as `h8` needs at least `METRIC_MIN_SWAPS`, 3, in its window) or `"short"` (the window starts before the coverage start).
+  - `h1` is the hours an exit of `sizing.W` would take. With no outside buying on rising minutes, or a `W` of 0 (no capital, or `A_CEILING_PCT` or `A_POSITION_CEILING_PCT` at 0), it has no value and scores 0 with `"band"`.
+  - `h8` also has `silentMin`: the minutes since its largest seller last sold.
+  - `h9`, `h10` and `h11` need Montra-wide data this build does not read. They are always `"missing"` and score 0, so the best total here is 91.
+- `timeframe`: `total`, `young`, `s5Held`, `s6Held`, and the six `segments` `s1` to `s6`. Each segment is `{ points, weight, reason, short, dropped, held, low, ref, value }`. A segment partly before the coverage start is scored on the minutes it has and marked `short`. On a young pool `s1` is `dropped`, a segment with no covered minute scores 0 with `reason` `"short"`, a young `s2` with no `s1` close takes the first known close as `ref` and is marked `short`, and the total is the other five segments' points × 100 / 90 (V2.0 9.7), not rounded.
+- `cost`: the cost floor (V2.0 9.5). `f` is the pool fee, read at `block`. `iBuy` is the buy's impact, never above `MAX_IMPACT_BPS` (V2.0 9.8 sizes every buy down to that cap). It is the depth probe's impact for a buy of `qPlan` when that is under the cap (`iBuySource` `"probe"`); otherwise, and without a fresh probe at least `qPlan` in size, it is the cap itself (`"cap"`). `rtc` = 2 × `f` + `iBuy`. `k` is `A_COST_FLOOR_K`, and `floor` = `k` × `rtc`. `rtc` is `null` only without a fee or a cap, and then no bounce counts.
+- `sizing`: the planned sizes the scores read, in quote units:
+  - `capitalQuote`;
+  - `ceiling`: `A_CEILING_PCT` of capital, at most `A_CEILING_MAX_QUOTE`;
+  - `position`;
+  - `n1` and `n2`: the first two tranches;
+  - `W`: what an exit would sell (`n1` alone when the episode is severe, from the minute it turns severe, its trigger's included);
+  - `qPlan`.
+  Nothing is bought at these sizes.
+- `ownShare`: our own wallets' share of all sells since the high, or `null` when there have been no sells. Our own are the trading wallet, `EXCLUDED_WALLETS` (which always holds `OWNER_ADDRESS`) and the fee wallet. A sell with no trader counts in the total only.
+- `blocks`: what kept the episode out of `"eligible"` this minute: `"paused"`, `"not_a_dip"`, `"own_sells"`, `"anti_snipe"`, `"s5_failed"` or `"s6_failed"`. `vetoes`: `"manipulated"`.
+- `unchecked`: on an `"eligible"` verdict, the checks a buy would also need that this build does not run: `"mode"`, `"risk_checks"`, `"tranche"`, `"sell_route"` and `"verification"`. Otherwise it is `[]`.
 
 ### `GET /api/strategy`
 
@@ -1588,6 +1714,7 @@ es.addEventListener('learning', () => reloadStrategy()); // then GET /api/strate
 | `burn_sent` | a live burn is sent | one `GET /api/burns` item |
 | `burn_confirmed` | a live burn is confirmed from its receipt, or a paper burn is taken at its fill | one `GET /api/burns` item |
 | `burn_failed` | a live burn fails, is refused or is dropped (`status` says which) | one `GET /api/burns` item |
+| `module_a` | with `A_SCORES=true`, each closed chain minute the agent scored, or failed to score (`outcome` says which) | one `GET /api/module-a/evaluations` item |
 
 In a `tick` event, `depth` is that tick's probe, or `null` on a tick that did not probe. `GET /api/market` always shows the latest probe.
 
@@ -1603,6 +1730,7 @@ In a `status` event:
   - `"limits_corrupt"`: at start, a stored limit was not a valid number. It is left as it is, and the agent pauses trading (`pauses` → `"limits_corrupt"`) until a `PUT /api/operator/limits` sets it;
   - `"recipient_is_trading"`: the pool's fee recipient became the trading wallet, and the agent killed itself;
   - `"support"`: support mode's start was fixed at a valuation, or it turned itself off (`support.offReason` says why). The agent sends the `support` event just before this status. An operator's `on: false` or `kill` shows as the command instead, with no `reason`;
+  - `"module_b"`: Module B's mode or its RISK group changed, the agent's first one after a start included (`moduleB` shows the new one);
   - `"trade_stuck"`: a pending live trade's fill could not be read after 10 tries (the matching `trade` event has `stuck: true`);
   - `"send_stuck"`: a send the node returns in a block, 10 times, but never with its receipt, that the agent cannot settle by itself (a funding send, or a swap whose `Swap` log is not there either). Nothing new is sent until it settles; it settles by its receipt once the read RPC (`READ_RPC_URL`, or `MONTRA_RPC_URL` when that is blank: the agent's log names it) points at a node that returns it. Sent once per send.
 
@@ -1636,6 +1764,8 @@ Examples of `data`, one per type:
   "killed": false,
   "kill": null,
   "depthSizing": {"on": false, "targetBps": null, "probeQuote": null, "buyCapQuote": null, "sellCapQuote": null},
+  "moduleB": {"on": false, "mode": null, "group": null, "causes": null, "since": null, "tradeFrom": null, "baseline": null, "inputs": null},
+  "moduleA": {"on": false, "id": null, "minute": null, "outcome": null, "reason": null, "verdict": null, "health": null, "timeframe": null, "mark": null, "young": null, "episode": null},
   "token": "0x7e57000000000000000000000000000000007e57",
   "pool": {
     "poolId": "0x6f1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091",
@@ -1754,6 +1884,7 @@ Examples of `data`, one per type:
   "error": null,
   "tradeId": 1,
   "effective": {"state": "calm", "source": "rules", "reasons": ["no rule fired"]},
+  "moduleB": null,
   "proposal": {
     "action": "buy",
     "reason": "d -1.49% beyond t 0.90%, skew -0.50",
@@ -1939,6 +2070,37 @@ Examples of `data`, one per type:
 ```
 
 `burn_sent` and `burn_failed` have the same shape: a sent burn has `burned` `null`, a failed one its `error`.
+
+`module_a`
+
+```json
+{
+  "id": 1443,
+  "at": "2026-12-01T12:01:00.400Z",
+  "minute": "2026-12-01T12:01:00.000Z",
+  "mode": "paper",
+  "scoreVersion": "a1.0",
+  "outcome": "no_score",
+  "reason": "swaps_behind",
+  "ageH": 216.02,
+  "young": false,
+  "mark": 80,
+  "trigger": null,
+  "episode": {"id": 3, "state": "wait", "triggerAt": "2026-12-01T12:00:00.000Z", "high": 0.0012, "highAt": "2026-12-01T07:00:00.000Z", "low": 0.00072, "d": 0.4, "dmax": 0.4, "severe": false, "severeAt": null, "eligibleAt": null, "endedAt": null, "endReason": null},
+  "change": null,
+  "health": null,
+  "timeframe": null,
+  "cost": null,
+  "sizing": null,
+  "ownShare": null,
+  "blocks": [],
+  "vetoes": [],
+  "verdict": "wait",
+  "unchecked": []
+}
+```
+
+This minute was not scored: its stored swaps were behind. The open episode keeps its state, and its clocks run. A scored minute has the shape of the [`GET /api/module-a/evaluations`](#get-apimodule-aevaluationslimitbefore) example.
 
 ---
 

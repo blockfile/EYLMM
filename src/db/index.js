@@ -83,6 +83,9 @@ async function ensureIndexes(db) {
     c('corpus_swaps').createIndex({ poolId: 1, txHash: 1, logIndex: 1 }, { unique: true }),
     c('corpus_swaps').createIndex({ poolId: 1, blockTime: 1 }),
     c('corpus_swaps').createIndex({ blockTime: 1 }),
+    // Module A's evaluations (Module A plan, Task 7): numbered, and one a minute.
+    c('module_scores').createIndex({ id: 1 }, { unique: true }),
+    c('module_scores').createIndex({ minute: 1 }, { unique: true }),
   ]);
   // Only once its replacement exists: { mode, status } is a strict prefix of { mode, status, blockTime, id }.
   await dropIndex(c('trades'), 'mode_1_status_1');

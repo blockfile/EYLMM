@@ -109,3 +109,45 @@ test('the README says how to run the learner and names the learning routes', () 
     '/api/operator/strategy/rollback', '/api/operator/learning/run',
   ]) assert.ok(readme.includes(route), `${route} is missing from the README`);
 });
+
+// Module B (Module B plan, Task 1): the 23 settings it reads. Task 10 checks the README names each.
+const MODULE_B_NAMES = [
+  'B_MODES', 'B_WARMUP_AGE_H', 'B_WARMUP_SCALE_PCT', 'B_MODE_HOLD_MIN', 'B_SELLOFF_NET_SELL_X', 'B_SELLOFF_MIN_SELLERS',
+  'B_SELLOFF_MIN_RED_RUNS', 'B_SELLOFF_DROP_PCT', 'B_SELLOFF_IMBALANCE', 'B_SELLOFF_EXIT_MIN', 'B_HIGH_VOLUME_X',
+  'B_HIGH_MAX_IMBALANCE', 'B_HIGH_SELLS', 'B_LOW_VOLUME_X', 'B_LOW_HOLD_MIN', 'B_LOW_MIN_SWAPS', 'B_LOW_SHARE_SCALE_PCT',
+  'METRIC_MIN_SWAPS', 'BASELINE_LOOKBACK_H', 'BASELINE_SKIP_H', 'BASELINE_MIN_SAMPLES', 'BASELINE_FLOOR_QUOTE', 'STALE_RISK_SEC',
+];
+
+test('.env.example lists the Module B settings, the modes off and the owner\'s two defaults, with a comment on each', () => {
+  assert.equal(example.B_MODES, 'false');
+  assert.equal(example.B_LOW_SHARE_SCALE_PCT, '0');
+  assert.equal(example.B_HIGH_SELLS, 'false');
+  const text = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
+  for (const name of MODULE_B_NAMES) assert.match(text, new RegExp(`^# .*\\n${name}=`, 'm'), `${name} has a comment line above it`);
+});
+
+test('the README names every Module B setting and the waits a mode gives (Module B plan, Task 10)', () => {
+  for (const name of MODULE_B_NAMES) assert.ok(mentioned(readme, name), `${name} is missing from the README`);
+  for (const wait of ['buys_off', 'sells_off', 'missed_candles']) assert.ok(readme.includes(`\`${wait}\``), `the wait ${wait} is missing from the README`);
+});
+
+const MODULE_A_NAMES = [
+  'A_SCORES', 'A_MIN_AGE_H', 'A_FULL_AGE_DAYS', 'A_TRIGGER_MIN_PCT', 'A_SEVERE_PCT', 'A_SEVERE_APPROVAL_MIN', 'A_CANDIDATE_MAX_H',
+  'A_REENTRY_NEW_LOW_PCT', 'A_REENTRY_COOLDOWN_H', 'A_SCORE_PASS', 'A_YOUNG_PASS', 'A_HEALTH_WAIT_MIN', 'A_TIMEFRAME_WAIT_MIN',
+  'A_FLOOR_MISS_WAIT', 'A_COST_FLOOR_K', 'A_OWN_SELL_MAX_PCT', 'A_EXIT_SLICE_FLOW_PCT', 'A_CEILING_PCT', 'A_CEILING_MAX_QUOTE',
+  'A_POSITION_CEILING_PCT', 'A_TRANCHE1_PCT', 'A_TRANCHE2_PCT',
+];
+
+test('.env.example lists the Module A settings, the scores off and the ceiling blank, with a comment on each (Module A plan, Task 1)', () => {
+  assert.equal(MODULE_A_NAMES.length, 22);
+  assert.equal(example.A_SCORES, 'false');
+  assert.equal(example.A_CEILING_MAX_QUOTE, '');
+  const text = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
+  for (const name of MODULE_A_NAMES) assert.match(text, new RegExp(`^# .*\\n${name}=`, 'm'), `${name} has a comment line above it`);
+});
+
+test('the README names every Module A setting, its route and its event, and says the scores are watch-only (Module A plan, Task 11)', () => {
+  for (const name of MODULE_A_NAMES) assert.ok(mentioned(readme, name), `${name} is missing from the README`);
+  for (const s of ['## Module A scores', 'watch-only', '/api/module-a/evaluations', '`module_a`']) assert.ok(readme.includes(s), `the README says ${s}`);
+  assert.ok(!readme.includes('**Not in this build.** Module A. '), 'Module B\'s section no longer says Module A is missing');
+});
