@@ -129,7 +129,10 @@ test('managed quiet swaps alternate, stop for an outside buy and resume with the
   assert.equal(second.tokenRaw, first.tokenRaw);
   const sold = (await getPortfolio(db, 'paper')).managed;
   assert.equal(sold.quiet.tokenRaw, '0');
-  assert.equal(sold.availableQuoteRaw, held.availableQuoteRaw);
+  // The sale returns its proceeds to the budget, never more than the lot cost.
+  const back = BigInt(second.quoteRaw) < BigInt(first.quoteRaw) ? BigInt(second.quoteRaw) : BigInt(first.quoteRaw);
+  assert.ok(back > 0n);
+  assert.equal(sold.availableQuoteRaw, String(BigInt(held.availableQuoteRaw) + back));
   for (let minute = 0; minute < 4; minute += 1) await nextMinute();
   assert.equal((await orders()).length, 2);
   for (let minute = 0; minute < 2 && (await orders()).length === 2; minute += 1) await nextMinute();

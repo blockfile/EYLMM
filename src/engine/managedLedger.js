@@ -39,7 +39,13 @@ function bookManagedFill(ledger, trade, metadata) {
     const next = trade.side === 'buy'
       ? { tokenRaw: (big(quiet.tokenRaw) + filledTokens).toString(), costQuoteRaw: (big(quiet.costQuoteRaw) + big(trade.quoteRaw)).toString() }
       : removeManagedTokens(quiet, filledTokens);
-    const funds = trade.side === 'buy' ? bookManagedFunding(ledger, -big(trade.quoteRaw)) : ledger;
+    // A quiet buy spends the budget; its sale gives back what it brought, never more than the lot
+    // cost (owner's ruling, 2026-12-13): a round trip costs the budget its fees and its loss, so quiet
+    // swaps go on at a steady size instead of using the budget up a quarter at a time. A gain is not
+    // budget: like a profit sale's proceeds, it stays out.
+    const released = big(quiet.costQuoteRaw) - big(next.costQuoteRaw);
+    const proceeds = big(trade.quoteRaw);
+    const funds = bookManagedFunding(ledger, trade.side === 'buy' ? -proceeds : (proceeds < released ? proceeds : released));
     return { ...funds, quiet: { ...next, lastFillSec: trade.blockTime, lastFillSide: trade.side } };
   }
 
