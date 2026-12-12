@@ -1,5 +1,6 @@
 'use strict';
 const { newPortfolio, applyFill, utcDay, bookTradeOnce } = require('../exec/portfolio');
+const { bookManagedFill } = require('../engine/managedLedger');
 const { resolvePendingTrades, settleStuckTrade, pendingFields, STUCK_AFTER } = require('../exec/live');
 const { toNum } = require('../market/price');
 const { emitEvent } = require('../db/events');
@@ -84,8 +85,12 @@ function createPendingTrades({ db, config, log, now, ctxs }) {
   // One finished trade onto its row (`mode`), once: the row keeps the ids it booked (bookedTradeIds)
   // in the same write as the booking, so a trade booked before a crash is never booked twice. A live
   // fill books its self-rebate too (bookLive); a paper one pays no real fee to the pool.
-  function bookOnce(mode, p, trade) {
-    return bookTradeOnce(p, trade, (row) => (mode === 'live' ? bookLive(row, trade) : applyFill(row, trade, { poolInfo })));
+  function bookOnce(mode, p, trade, managedMetadata) {
+    return bookTradeOnce(p, trade, (row) => {
+      const out = mode === 'live' ? bookLive(row, trade) : applyFill(row, trade, { poolInfo });
+      if (row.managed) out.managed = bookManagedFill(row.managed, trade, managedMetadata);
+      return out;
+    });
   }
 
   // Finished trades of `mode` ({ trade, outcome, note, recovered }: resolvePendingTrades', the
@@ -109,7 +114,7 @@ function createPendingTrades({ db, config, log, now, ctxs }) {
       // paper fill's burn comes off the row in the same save as the fill (never on a row that
       // already holds the trade).
       const trade = await burnBook.owe(mode, settled);
-      let booked = bookOnce(mode, p, trade);
+      let booked = bookOnce(mode, p, trade, decision?.proposal?.managed);
       const paperBurn = booked !== p ? await burnBook.paperBurn(mode, trade, booked, poolInfo.tokenDecimals) : null;
       if (paperBurn) booked = paperBurn.portfolio;
       // Its event goes with the trade's, whenever they go: on the booking that takes the burn off
@@ -170,7 +175,7 @@ function createPendingTrades({ db, config, log, now, ctxs }) {
   // unbooked for good. A pending live fill is stored as it is: step 2 books it once it settles. One
   // trade per decision (insertTradeOnce): a decision whose trade is already stored books nothing.
   // With no fill (`error`), only the decision's outcome is written. → the trade as stored, or null.
-  async function recordStep12({ mode, decision, fill, outcome, error, versionId }) {
+  async function recordStep12({ mode, decision, fill, outcome, error, versionId, wait }) {
     let trade = null;
     if (fill) {
       const settled = fill.status !== 'pending';
@@ -181,7 +186,7 @@ function createPendingTrades({ db, config, log, now, ctxs }) {
         return trade;
       }
     }
-    const saved = strip(await updateDecision(db, decision.id, { outcome, tradeId: trade ? trade.id : null, error }));
+    const saved = strip(await updateDecision(db, decision.id, { outcome, tradeId: trade ? trade.id : null, error, ...(wait ? { proposal: wait } : {}) }));
     await emitEvent(db, 'decision', saved);
     if (trade) await emitEvent(db, 'trade', trade);
     return trade;

@@ -27,6 +27,7 @@ const SYSTEM_PROMPT = [
   "- metrics for 5 min, 15 min, 1 h and 24 h windows: price change in percent, realised volatility (the standard deviation of 1-minute log returns), trade count, buy and sell volume and their imbalance, unique traders, the top trader's share of volume, and ELYMM's own share;",
   "- the latest pool read: mid price, ELYMM's reference price (an EMA of mid) and the deviation d from it, the fees, and depth probes giving the price impact in basis points, beyond the fee, of a buy and a sell at 0.25x, 1x and 4x the probe's amount, which is ELYMM's largest allowed trade or, when depth sizing is on, the amount fitted to what the pool takes (usually smaller);",
   '- live anomaly flags (round_trip, sandwich, price_jump, concentration, liquidity_change, stale_data), each with a severity and evidence;',
+  '- when provided, the managed strategy’s previous decision context, including drawdown from the rolling high, recovery, and creator-fee capacity;',
   '- the last swaps in the pool, with traders as short hashes and "ours" marking ELYMM\'s own;',
   "- ELYMM's inventory and P&L, its last decisions with the risk checks that blocked any of them, and its engine settings and limits.",
   "Amounts are in the pool's quote asset. Fees are in pips, where 1,000,000 is 100%. A buy fee above the total fee means the pool's anti-snipe window is open.",

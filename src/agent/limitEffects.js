@@ -65,6 +65,7 @@ function createLimitEffects({ db, config, log, now }) {
   // that builds while it waits still pauses or kills (and so stops funding too). Stored limits
   // that are not an object read as none (runtimeLimitsOf): each loss check then fails closed.
   async function lossLimits({ state, mode, portfolio, val, nowMs }) {
+    if (config.managed?.mode !== 'off' && config.managed?.portfolioLossStops === false) return;
     await applyEffects(lossEffects({ capitalQuote: val.capitalQuote, portfolio, limits: runtimeLimitsOf(state), nowMs }), { mode, nowMs });
   }
 

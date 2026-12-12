@@ -12,6 +12,7 @@ const { createSendContext } = require('./src/send/context');
 const { deferredAllowlist } = require('./src/send/allowlist');
 const { createSendsRepo } = require('./src/db/sends');
 const { createAgent } = require('./src/agent/tick');
+const { lazyHypeQuote } = require('./src/market/hypeQuote');
 
 async function main() {
   const config = loadConfig(process.env);
@@ -34,6 +35,8 @@ async function main() {
     const agent = createAgent({
       config, db, readRpc, sendCtxs: { trading: ctx(wallets.trading), fee: ctx(wallets.fee) }, wallets,
       anthropicClient: config.anthropicApiKey ? new Anthropic({ apiKey: config.anthropicApiKey }) : null, log,
+      // Quiet swaps on a quote that is not HYPE: their 0.05 HYPE cap is read in quote units each tick.
+      paperHypeQuote: config.managed.quietSwapQuote > 0 ? lazyHypeQuote(readRpc, { config }) : null,
     });
     let stopping = false;
     const shutdown = (signal) => {

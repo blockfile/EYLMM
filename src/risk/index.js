@@ -7,7 +7,9 @@ function runChecks(ctx) {
   const action = ctx && ctx.proposal && ctx.proposal.action;
   if (action !== 'buy' && action !== 'sell') throw new Error(`runChecks: only buy and sell proposals are checked, got ${action}`);
   // Support mode's overlay (ctx.support) adds frontrun_guard; without it, today's 16 checks.
-  const results = (ctx.support ? SUPPORT_ORDER : ORDER).map((code) => {
+  const order = ctx.support ? SUPPORT_ORDER : ORDER;
+  const checks = ctx.portfolioLossStops === false ? order.filter((code) => code !== 'daily_loss' && code !== 'drawdown') : order;
+  const results = checks.map((code) => {
     try {
       const r = CHECKS[code](ctx);
       return r && r.code === code && typeof r.ok === 'boolean' ? r : { ok: false, code, detail: 'check returned no result' };

@@ -122,6 +122,29 @@ test('an ERC-20 quote buy approves the quote; with APPROVE_UNLIMITED a later buy
   assert.equal(world.sent.length, 3, 'the second buy sent only its swap');
 });
 
+test('managed sales use an approval-only tick and a swap deadline tied to the qualifying market read', async () => {
+  const { clock, world, config, poolInfo, ctx } = setup();
+  world.setBalance(W.token, trading.address, 5000n * E18);
+  const args = { ctx, db, poolInfo, config };
+  const managed = { kind: 'profit' };
+  const initial = { ...proposal(world, 'sell', 1000n * E18), managed };
+  const id = (nextDecision += 1);
+  assert.deepEqual(await liveSwap({ ...args, proposal: initial, decisionId: id }), { approvalOnly: true });
+  assert.equal(await ctx.repo.findSend(swapKey(id)), null);
+  assert.equal(world.sent.length, 1);
+
+  clock.advance((config.engine.deadlineSec + 1) * 1000);
+  await assert.rejects(liveSwap({ ...args, proposal: initial, decisionId: (nextDecision += 1) }), /expired before signing/);
+  assert.equal(world.sent.length, 1);
+
+  const fresh = { ...proposal(world, 'sell', 1000n * E18), managed };
+  clock.advance(2000);
+  const fill = await liveSwap({ ...args, proposal: fresh, decisionId: (nextDecision += 1) });
+  assert.equal(fill.status, 'filled');
+  const [call] = ROUTER.decodeFunctionData('swapExactIn', world.sent.at(-1).tx.data);
+  assert.equal(call.deadline, BigInt(fresh.blockTime + config.engine.deadlineSec));
+});
+
 test('item 11: the MONTRA pairing (quote is currency1): a sell\'s fill reads the quote from amount1 and the token from amount0', async () => {
   const { world, config, poolInfo, ctx } = setup({ quote: 'erc20' });
   assert.equal(poolInfo.quoteIsCurrency0, false);

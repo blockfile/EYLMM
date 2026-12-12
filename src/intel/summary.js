@@ -60,7 +60,7 @@ function trackRecordView(tr) {
   return { windowHours: Number.isFinite(hours) && hours > 0 ? hours : null, byState };
 }
 
-function buildSummary({ poolInfo, snapshot, metrics, anomalies = [], recentSwaps = [], portfolioView = null, decisions = [], limits = null, engine = null, trackRecord = null }) {
+function buildSummary({ poolInfo, snapshot, metrics, anomalies = [], recentSwaps = [], portfolioView = null, decisions = [], limits = null, engine = null, trackRecord = null, managed }) {
   const s = snapshot || null;
   return sanitize({
     pool: { tokenSymbol: poolInfo.tokenSymbol, quoteSymbol: poolInfo.quoteSymbol, quoteIsNative: poolInfo.quoteIsNative },
@@ -104,6 +104,7 @@ function buildSummary({ poolInfo, snapshot, metrics, anomalies = [], recentSwaps
     })),
     limits,
     engine,
+    managed,
     trackRecord: trackRecordView(trackRecord) || undefined,
   });
 }

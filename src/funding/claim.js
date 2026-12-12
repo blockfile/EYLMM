@@ -11,6 +11,7 @@ const { readBalances, quoteExactInAt } = require('../market/pool');
 const { toNum, toRaw } = require('../market/price');
 const { getPortfolio, savePortfolio } = require('../db/portfolio');
 const { newPortfolio } = require('../exec/portfolio');
+const { bookManagedFunding } = require('../engine/managedLedger');
 const { STATE_ID } = require('../db/state');
 const { fundingPeakDeltaQuote, readSupport, supportStarted } = require('../engine/support');
 const { emitEvent } = require('../db/events');
@@ -268,7 +269,7 @@ async function countSupportFunding(db, amount, key) {
   return supportStarted(read) ? read : null;
 }
 
-async function bookFunding(db, poolInfo, signedRaw, nowMs, key) {
+async function bookFunding(db, poolInfo, signedRaw, nowMs, key, cycleStartedAtMs = nowMs, managedRaw = signedRaw) {
   if (typeof key !== 'string' || !key) throw new Error('bookFunding needs the step\'s key, "<fundingId>:<step>"');
   const day = new Date(nowMs).toISOString().slice(0, 10);
   const found = await getPortfolio(db, 'live');
@@ -282,6 +283,9 @@ async function bookFunding(db, poolInfo, signedRaw, nowMs, key) {
   const out = {
     ...p, fundingQuote: (Number(p.fundingQuote) || 0) + amount, fundingBooked: [...booked, key].slice(-FUNDING_BOOKED_KEEP), updatedAt: new Date(nowMs),
   };
+  // Recovery can finish an older cycle after deployment. The first managed cycle starts after
+  // recovery and activation, so older cycles only affect the general portfolio.
+  if (p.managed && cycleStartedAtMs >= p.managed.activatedAtMs) out.managed = bookManagedFunding(p.managed, managedRaw);
   // A withdrawal larger than the day start or the peak leaves 0 there, never a negative: 0 is "unset",
   // and the next valuation re-baselines it to the capital then (the more careful baseline: a later
   // loss counts from there).
@@ -293,23 +297,43 @@ async function bookFunding(db, poolInfo, signedRaw, nowMs, key) {
   await savePortfolio(db, 'live', out);
 }
 
-// What each funding step moves into (+) or out of (-) the trading wallet, from what the cycle
-// recorded before that step was sent.
+// What each funding step moves into (+) or out of (-) the trading wallet, in cycle order. A
+// splitter sweep follows its collect because a withdrawal can exhaust the managed budget.
 const BOOKED_STEPS = {
   recipient: { 'to-trading': (doc) => doc.toTradingRaw },
-  splitter: { collect: (doc) => doc.collectRaw, 'to-owner': (doc) => (doc.toOwnerRaw === null ? null : `-${doc.toOwnerRaw}`) },
+  splitter: { collect: (doc) => doc.toTradingRaw ?? doc.collectRaw, 'to-owner': (doc) => (doc.toOwnerRaw === null ? null : `-${doc.toOwnerRaw}`) },
 };
 
 // A cycle recovery is about to abandon (all its sends settled), or one runFunding is about to mark
 // failed: each step of it that was mined but not booked (a send held, then landed; a booking that
 // failed) is booked now, once (bookFunding's key).
-async function bookLandedFunding({ db, poolInfo, doc, repo, nowMs }) {
+async function recoveredCollectRaw({ doc, row, read, splitter }) {
+  if (typeof doc.toTradingRaw === 'string' && /^\d+$/.test(doc.toTradingRaw)) return BigInt(doc.toTradingRaw);
+  if (!read || !splitter || !row.hash || !row.from) return 0n;
+  const receipt = await read.call('eth_getTransactionReceipt', [row.hash]);
+  if (!receipt || BigInt(receipt.status ?? 0) !== 1n) return 0n;
+  try {
+    return collectedAmount(receipt, { splitter, me: row.from });
+  } catch {
+    // The legacy portfolio recovery uses the recorded request when evidence is missing. The
+    // managed budget can spend only the amount proven to have reached this wallet.
+    return 0n;
+  }
+}
+
+async function bookLandedFunding({ db, poolInfo, doc, repo, nowMs, read = null, splitter = null }) {
   const steps = BOOKED_STEPS[doc.mode] || {};
-  for (const row of await repo.getSends({ cycleId: `funding:${doc.id}`, leg: 'funding' })) {
-    const amountOf = steps[row.step];
-    const raw = row.status === 'mined' && amountOf ? amountOf(doc) : null;
+  const rows = await repo.getSends({ cycleId: `funding:${doc.id}`, leg: 'funding' });
+  const mined = new Map(rows.filter((row) => row.status === 'mined').map((row) => [row.step, row]));
+  const managed = mined.has('collect') && Boolean((await getPortfolio(db, 'live'))?.managed);
+  const startedAtMs = new Date(doc.at).getTime();
+  for (const [step, amountOf] of Object.entries(steps)) {
+    const row = mined.get(step);
+    if (!row) continue;
+    const raw = amountOf(doc);
     if (raw === null || raw === undefined || !/^-?\d+$/.test(String(raw))) continue;
-    await bookFunding(db, poolInfo, BigInt(raw), nowMs, `${doc.id}:${row.step}`);
+    const managedRaw = managed && step === 'collect' ? await recoveredCollectRaw({ doc, row, read, splitter }) : BigInt(raw);
+    await bookFunding(db, poolInfo, BigInt(raw), nowMs, `${doc.id}:${step}`, startedAtMs, managedRaw);
   }
 }
 
@@ -403,7 +427,7 @@ async function runFunding({ ctxTrading, ctxFee = null, db, poolInfo, config, fun
     // Should that throw too, the cycle is left running, and recovery books it.
     // Its record then says what each step moved (landedPatch), as recovery's does for a cycle it abandons.
     const repo = createSendsRepo(db);
-    if (!maybeSent) await bookLandedFunding({ db, poolInfo, doc, repo, nowMs });
+    if (!maybeSent) await bookLandedFunding({ db, poolInfo, doc, repo, nowMs, read: ctxTrading.read, splitter: config.funding.splitter });
     await record(maybeSent
       ? { error: `${err.message} (a send may still land; it is settled on a later tick)`, steps }
       : { status: 'failed', error: reverted ? `${err.message} (it was mined and reverted: it moved nothing but its gas)` : err.message, ...(await landedRecord({ doc: { ...doc, steps }, repo })) });

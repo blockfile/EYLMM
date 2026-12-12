@@ -58,6 +58,8 @@ test('readPool reads the latest block, then poolView pinned to that block number
   const w = poolWorld({
     latest: BLOCK0 + 5, sqrtPriceX96: 2n * 2n ** 96n, tick: -1200, activeLiquidity: 123n, totalFee: 20_000, creatorFee: 15_000, buyFee: 40_000, earlyBuyFeeUntil: 1_800_000_300,
     seedLiquidity: 77n, seedTickLower: -1800, seedTickUpper: 600,
+    lpFeePips: 5_000, lpStage: 4, lpLineTick: -1000, liquiditySealed: false, liquidityPolicy: ZeroAddress,
+    coreProtocolFeeZeroForOne: 10, coreProtocolFeeOneForZero: 15,
   });
   const pool = await resolvePool(w.rpc, { registry: A.registry, token: TOKEN_ADDR });
   w.rpc.calls.length = 0;
@@ -65,6 +67,7 @@ test('readPool reads the latest block, then poolView pinned to that block number
   assert.deepEqual(r, {
     blockNumber: BLOCK0 + 5,
     blockTime: timeOf(BLOCK0 + 5),
+    baseFeePerGas: 500_000_000n,
     sqrtPriceX96: 2n * 2n ** 96n,
     tick: -1200,
     activeLiquidity: 123n,
@@ -72,6 +75,13 @@ test('readPool reads the latest block, then poolView pinned to that block number
     creatorFee: 15_000,
     buyFee: 40_000,
     earlyBuyFeeUntil: 1_800_000_300,
+    lpFeePips: 5_000,
+    lpStage: 4,
+    lpLineTick: -1000,
+    liquiditySealed: false,
+    liquidityPolicy: ZeroAddress,
+    coreProtocolFeeZeroForOne: 10,
+    coreProtocolFeeOneForZero: 15,
     seedLiquidity: 77n,
     seedTickLower: -1800,
     seedTickUpper: 600,

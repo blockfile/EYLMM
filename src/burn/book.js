@@ -2,6 +2,7 @@
 const { big, toNum } = require('../market/price');
 const { owedRaw, outstandingRaw, burnAmountRaw } = require('./math');
 const { stampOwed, paperBurnOnce, burnTotals } = require('../db/burns');
+const { removeManagedTokens } = require('../engine/managedLedger');
 
 // The burn's half of the booking (src/agent/pendingTrades.js bookFinished), for paper and live
 // alike: every filled trade carries what it owes, stamped when it is booked; a paper fill also burns
@@ -19,7 +20,8 @@ function withBurnCost(p, burnedRaw, tokenDecimals) {
   if (!Number.isInteger(tokenDecimals)) throw new Error(`withBurnCost: the token's decimals must be a whole number, got ${String(tokenDecimals)}`);
   const cost = toNum(big(burnedRaw), tokenDecimals) * (Number(p.avgCost) || 0);
   const today = p.today || {};
-  return { ...p, realizedQuote: (Number(p.realizedQuote) || 0) - cost, today: { ...today, realizedQuote: (Number(today.realizedQuote) || 0) - cost } };
+  const managed = p.managed ? { managed: removeManagedTokens(p.managed, big(burnedRaw)) } : {};
+  return { ...p, ...managed, realizedQuote: (Number(p.realizedQuote) || 0) - cost, today: { ...today, realizedQuote: (Number(today.realizedQuote) || 0) - cost } };
 }
 
 function createBurnBook({ db, config }) {

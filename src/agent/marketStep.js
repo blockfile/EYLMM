@@ -26,12 +26,14 @@ const { createSendsRepo } = require('../db/sends');
 const { runtimeLimitsOf } = require('../risk/limits');
 const { emitStatus } = require('./commands');
 const { paperBalances } = require('./checkContext');
+const { managedLiquidityHoldings } = require('./managedLiquidityStep');
 
 // Steps 3-10 of the tick, for tick.js: the pool read and balances, the swaps since the cursor,
 // depth, metrics and anomalies, the reference price, Claude's read and the merge, the valuation
 // with the loss limits, and the snapshot. What one tick leaves for the next is kept here.
 
 const DAY_MS = 86_400_000;
+const MANAGED_ANCHOR_SEC = 300;
 
 const { strip } = require('./strip');
 // The engine settings Claude is shown: config.engine with the active version's knobs in place of
@@ -55,10 +57,13 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
   // decisions read only this run's own probes, as they always have. Dropped at this run's first probe.
   let storedProbe = null;
   const sizeToDepth = Boolean(config.depthSizing && config.depthSizing.on === true);
+  const managedOn = Boolean(config.managed && config.managed.mode !== 'off');
+  const historySec = 86400 + (managedOn ? MANAGED_ANCHOR_SEC : 0);
   let points = []; // { at, blockTime, mid } of the last 24 h (and the one before), for computeMetrics
   let prevSnapshot = null;
   let lastCapital = null;
   let lastView = null; // inventory and P&L of the last valuation, for Claude's input (numbers only)
+  let paperLiquidityRead = null;
 
   function setPool(info) {
     poolInfo = info;
@@ -69,8 +74,9 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
   // then still counts the gap (final review M5), rather than read as a fresh start.
   async function seedHistory() {
     prevSnapshot = await latestSnapshot(db);
-    points = await snapshotsSince(db, new Date(now() - DAY_MS), { projection: { _id: 0, at: 1, blockTime: 1, mid: 1 } });
-    if (!points.length && prevSnapshot) points = [{ at: prevSnapshot.at, blockTime: prevSnapshot.blockTime, mid: prevSnapshot.mid }];
+    const extraMs = managedOn ? MANAGED_ANCHOR_SEC * 1000 : 0;
+    points = await snapshotsSince(db, new Date(now() - DAY_MS - extraMs), { projection: { _id: 0, at: 1, blockNumber: 1, blockTime: 1, mid: 1 } });
+    if (!points.length && prevSnapshot) points = [{ at: prevSnapshot.at, blockNumber: prevSnapshot.blockNumber, blockTime: prevSnapshot.blockTime, mid: prevSnapshot.mid }];
     if (sizeToDepth) {
       const p = await latestProbe(db);
       storedProbe = p ? { depth: p.depth, at: p.at instanceof Date ? p.at.getTime() : NaN, probeQuote: p.probeQuote ?? null } : null;
@@ -128,6 +134,7 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
   // Steps 3-10. Returns null when the read failed (no snapshot this tick). `strategy` is
   // loadStrategy's { id, view }: its half-life drives the reference price and its thresholds the rules.
   async function market({ state, mode, nowMs, strategy, ticks }) {
+    paperLiquidityRead = null;
     const limits = runtimeLimitsOf(state);
     let read;
     let readAt; // when the pool read succeeded (now()): what stale_data measures at check time
@@ -154,7 +161,7 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     // ingest fail, or the tick end early, the next tick still reads from here, and skips no block.
     if (cursor === null || cursor === undefined) {
       cursor = read.blockNumber - 1;
-      await patchState(db, { ingestCursor: cursor });
+      await patchState(db, { ingestCursor: cursor, ...(managedOn || state.managedCoverage ? { managedCoverage: null } : {}) });
     }
     const fromBlock = cursor + 1;
     // Whether every swap up to the read's block is stored (`complete`): the candle strategy reads the
@@ -249,7 +256,11 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
 
     // 6. Metrics and anomalies.
     const nowSec = read.blockTime;
-    const swaps = await swapsSince(db, nowSec - 86400);
+    const swaps = await swapsSince(db, nowSec - historySec);
+    const storedCoverage = state.managedCoverage;
+    const managedCoverage = managedOn && Number.isSafeInteger(state.ingestCursor) && storedCoverage?.poolId === poolInfo.poolId
+      ? storedCoverage
+      : complete && managedOn ? { poolId: poolInfo.poolId, fromSec: nowSec } : null;
     const current = { at: new Date(nowMs), blockNumber: read.blockNumber, blockTime: read.blockTime, mid: read.mid, tick: read.tick, activeLiquidity: String(read.activeLiquidity) };
     const metrics = computeMetrics({ swaps, snapshots: [...points, current], nowSec, ourAddress: tradingAddress });
     const inserted = await recordAnomalies(detectAnomalies({
@@ -287,6 +298,7 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
         metrics, anomalies, recentSwaps: swaps.slice(-20),
         portfolioView: lastView, decisions: await decisionsPage(db, { limit: 5 }),
         limits, engine: engineFor(config.engine, strategy.view), trackRecord,
+        managed: managedOn ? state.managedTrading?.summary : undefined,
       });
       const pending = intel.maybeRead({ trigger, summaryInput, rulesState: rules.state, nowMs });
       if (pending) Promise.resolve(pending).catch((err) => log.warn(`intel read failed: ${err.message}`));
@@ -294,8 +306,11 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     }
     const latest = await latestIntel(db);
     const effective = mergeStates({ rules, intel: latest, nowMs, intelConfig: config.intel });
+    // Closing a paper position needs a pinned pool read and swap path even if a full liquidation
+    // quote is unavailable. This input never allows a new placement or a swap on its own.
+    paperLiquidityRead = { read, tape: { swaps, complete }, effective };
     const pauseMin = effective.suggest.pause_minutes;
-    if (pauseMin > 0 && latest) {
+    if (!managedOn && pauseMin > 0 && latest) {
       const at = new Date(latest.at);
       const cur = state.pauses && state.pauses.claude;
       if (!cur || new Date(cur.at).getTime() !== at.getTime()) {
@@ -307,7 +322,18 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     // 9. Valuation at liquidation value (never at mid), and the UTC day.
     const found = await portfolioFor(mode, balances, nowMs);
     let portfolio = found.portfolio;
-    const tokenRaw = BigInt(portfolio.tokenRaw);
+    let marked = portfolio;
+    const position = mode === 'paper' ? portfolio.managedLiquidity?.position : null;
+    if (position) {
+      const holdings = managedLiquidityHoldings(position, read.sqrtPriceX96);
+      if (!holdings) return null;
+      marked = {
+        ...portfolio,
+        quoteRaw: (BigInt(portfolio.quoteRaw) + holdings.quoteRaw).toString(),
+        tokenRaw: (BigInt(portfolio.tokenRaw) + holdings.tokenRaw).toString(),
+      };
+    }
+    const tokenRaw = BigInt(marked.tokenRaw);
     let liquidationQuoteRaw;
     try {
       liquidationQuoteRaw = tokenRaw > 0n ? await quoteExactInAt(readRpc, poolInfo, { side: 'sell', amountInRaw: tokenRaw, blockTag: read.blockNumber }) : 0n;
@@ -315,7 +341,7 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
       log.warn(`valuation quote failed: ${err.message}`);
       return null;
     }
-    const val = valuation(portfolio, { liquidationQuoteRaw, poolInfo });
+    const val = valuation(marked, { liquidationQuoteRaw, poolInfo });
     // A funding send step 2 left unsettled may have landed before step 3 read the wallet: the
     // capital can then hold money funding has not booked yet (a collect, a to-trading) or lack money
     // that has left (a to-owner). Until a later tick's recovery books it, the live row's day, day
@@ -368,20 +394,22 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
     await insertSnapshot(db, snapshot);
     await emitEvent(db, 'tick', snapshot);
     prevSnapshot = snapshot;
-    points = keepSince(points, nowSec - 86400);
-    points.push({ at: snapshot.at, blockTime: snapshot.blockTime, mid: snapshot.mid });
-    await patchState(db, { ref, ingestCursor: cursor, lastGoodReadAt: new Date(readAt) });
+    points = keepSince(points, nowSec - historySec);
+    points.push({ at: snapshot.at, blockNumber: snapshot.blockNumber, blockTime: snapshot.blockTime, mid: snapshot.mid });
+    const coveragePatch = managedOn && managedCoverage !== storedCoverage ? { managedCoverage } : {};
+    await patchState(db, { ref, ingestCursor: cursor, lastGoodReadAt: new Date(readAt), ...coveragePatch });
     // `probe`: the depth the rules read this tick, the amount it was taken at and whether it is
     // stale, for depth sizing's cap (tick.js, depth sizing spec 5.3).
     // `tape`: the day's price points and swaps, for the candle strategy's candles (tick.js), and
     // whether the swaps are all stored up to the read's block (`complete`).
     return {
       read, readAt, balances, portfolio, val, effective, ref, snapshot, probe: { depth, probeQuote: depthProbeQuote, stale: depthStale },
-      tape: { points: points.slice(), swaps, complete },
+      tape: { points: points.slice(), swaps, complete, ...(managedOn ? { coveredFromSec: managedCoverage?.fromSec ?? null } : {}) },
+      anomalies,
     };
   }
 
-  return { setPool, seedHistory, market };
+  return { setPool, seedHistory, market, paperLiquidityRead: () => paperLiquidityRead };
 }
 
 module.exports = { createMarketStep };

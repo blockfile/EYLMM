@@ -52,6 +52,10 @@ function poolViewOf(s) {
   cfg[ci('seedLiquidity')] = BigInt(s.seedLiquidity ?? 0);
   cfg[ci('seedTickLower')] = BigInt(s.seedTickLower ?? 0);
   cfg[ci('seedTickUpper')] = BigInt(s.seedTickUpper ?? 0);
+  cfg[ci('stage')] = BigInt(s.lpStage ?? 0);
+  cfg[ci('lpLineTick')] = BigInt(s.lpLineTick ?? 0);
+  cfg[ci('liquiditySealed')] = s.liquiditySealed ?? false;
+  cfg[ci('liquidityPolicy')] = s.liquidityPolicy ?? ZeroAddress;
   v[at('config')] = cfg;
   v[at('sqrtPriceX96')] = s.sqrtPriceX96;
   v[at('tick')] = BigInt(s.tick);
@@ -59,6 +63,9 @@ function poolViewOf(s) {
   v[at('totalFee')] = BigInt(s.totalFee);
   v[at('creatorFee')] = BigInt(s.creatorFee);
   v[at('buyFee')] = BigInt(s.buyFee);
+  v[at('poolLpFee')] = BigInt(s.lpFeePips ?? 0);
+  v[at('coreProtocolFeeZeroForOne')] = BigInt(s.coreProtocolFeeZeroForOne ?? 0);
+  v[at('coreProtocolFeeOneForZero')] = BigInt(s.coreProtocolFeeOneForZero ?? 0);
   return [v];
 }
 
@@ -81,6 +88,13 @@ function poolWorld(opts = {}) {
     creatorFee: opts.creatorFee ?? 7_000,
     buyFee: opts.buyFee ?? opts.totalFee ?? 10_000,
     earlyBuyFeeUntil: opts.earlyBuyFeeUntil ?? 0,
+    lpFeePips: opts.lpFeePips,
+    lpStage: opts.lpStage,
+    lpLineTick: opts.lpLineTick,
+    liquiditySealed: opts.liquiditySealed,
+    liquidityPolicy: opts.liquidityPolicy,
+    coreProtocolFeeZeroForOne: opts.coreProtocolFeeZeroForOne,
+    coreProtocolFeeOneForZero: opts.coreProtocolFeeOneForZero,
     seedLiquidity: opts.seedLiquidity ?? 0n,
     seedTickLower: opts.seedTickLower ?? 0,
     seedTickUpper: opts.seedTickUpper ?? 0,

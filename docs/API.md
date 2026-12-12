@@ -134,6 +134,10 @@ Whether the server and the agent are up.
 
 ### `GET /api/status`
 
+Managed trading adds a `managed` object to the status and to each managed decision. It reports the profile, evaluated block, rolling high and drawdown, recovery checks, available fee quote, average entry, candidate or wait reason, Claude review ID, and passive liquidity status. Watch-only decisions use `proposal.reason = "managed_observe"` and put the evaluated outcome in `managed.candidate` and `managed.candidateReason`.
+
+Timed quiet swaps are identified by `proposal.reason` values `managed_quiet_buy` and `managed_quiet_sell`. They use the usual decision and settlement records.
+
 What the agent is doing and why.
 
 ```json

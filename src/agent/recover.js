@@ -74,7 +74,7 @@ async function recover({ db, ctxs = {}, log, mayResend = () => false, poolInfo =
   const abandoned = [];
   for (const f of await runningFunding(db)) {
     if (left.some((r) => r.cycle_id === `funding:${f.id}`)) continue;
-    if (poolInfo) await bookLandedFunding({ db, poolInfo, doc: f, repo, nowMs: now() });
+    if (poolInfo) await bookLandedFunding({ db, poolInfo, doc: f, repo, nowMs: now(), read: ctxs.trading?.read ?? read, splitter: config?.funding?.splitter });
     else log.warn(`funding cycle ${f.id}: the pool is not known here, so a step of it that landed late is not booked`);
     const doc = await updateFunding(db, f.id, { status: 'failed', error: f.error ? `${f.error}; ${ABANDONED}` : ABANDONED, ...(await landedRecord({ doc: f, repo })) });
     await emitEvent(db, 'funding', doc);

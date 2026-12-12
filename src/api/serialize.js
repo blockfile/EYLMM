@@ -242,6 +242,27 @@ function moduleAEvaluationView(row) {
   };
 }
 
+function managedView(s) {
+  if (!s) return null;
+  return {
+    profile: s.profile === 'trade' ? 'trade' : 'observe',
+    asOfBlock: num(s.asOfBlock),
+    buyEligible: Boolean(s.buyEligible), buyPaused: Boolean(s.buyPaused), sellPaused: Boolean(s.sellPaused),
+    buyReason: safeError(s.buyReason ?? null), sellReason: safeError(s.sellReason ?? null),
+    high24h: num(s.high24h), drawdownPct: num(s.drawdownPct),
+    recovery: s.recovery ? {
+      higherLow: Boolean(s.recovery.higherLow), sustainedLift: Boolean(s.recovery.sustainedLift),
+      pressureEased: Boolean(s.recovery.pressureEased), severeDay: Boolean(s.recovery.severeDay),
+      recovered: Boolean(s.recovery.recovered),
+    } : null,
+    fundingAvailable: Boolean(s.fundingAvailable), eligibleFeeQuote: num(s.eligibleFeeQuote), averageEntry: num(s.averageEntry),
+    candidate: ['buy', 'sell', 'wait'].includes(s.candidate) ? s.candidate : null,
+    candidateReason: safeError(s.candidateReason ?? null),
+    claudeIntelId: num(s.claudeIntelId),
+    liquidity: s.liquidity ? { action: safeError(s.liquidity.action), reason: safeError(s.liquidity.reason), open: Boolean(s.liquidity.open) } : null,
+  };
+}
+
 function statusView({ config, state, effectiveState = null, nowMs }) {
   const s = state || {};
   const info = s.info || {};
@@ -278,6 +299,7 @@ function statusView({ config, state, effectiveState = null, nowMs }) {
     depthSizing: depthSizingView(config, s.depthSizing),
     moduleB: moduleBView(config, s.moduleB),
     moduleA: moduleAView(config, s.moduleA),
+    ...(config.managed && config.managed.mode !== 'off' ? { managed: managedView(s.managedTrading?.summary) } : {}),
     token: config.token,
     pool: pool ? {
       poolId: pool.poolId, hook: pool.hook, quote: pool.quote, quoteIsNative: pool.quoteIsNative,
@@ -399,6 +421,7 @@ function decisionView(d, pool) {
     tradeId: d.tradeId ?? null,
     effective: d.effective ? { state: d.effective.state, source: d.effective.source, reasons: reasonsView(d.effective.reasons) } : null,
     moduleB: decisionModuleB(d.moduleB),
+    ...(d.managed ? { managed: managedView(d.managed) } : {}),
     proposal: d.proposal ? proposalView(d.proposal, pool) : null,
     checks: (d.checks || []).map((c) => ({ ok: Boolean(c.ok), code: c.code, detail: safeDeep(toJson(c.detail ?? null)) })),
   };

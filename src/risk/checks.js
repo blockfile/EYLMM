@@ -107,9 +107,9 @@ function gapCheck(code, ctx, last, minSec, what) {
 
 // Past the time gap, OUTSIDE_TRADES_BETWEEN: before a buy, that many outside trades (transactions
 // whose swaps are not ours, not the owner's, not a counter-trader's, not dust: src/market/outside.js)
-// must have landed since our last sell, before a sell since our last buy. So the agent never trades both sides with nobody
-// else in between. ctx.outsideTradesBetween is the setting (a whole number of at least 1) and
-// ctx.outsideSwapsSinceOpposite the count; either unknown blocks. No opposite trade yet: time only.
+// must have landed since our last sell, before a sell since our last buy. An attested managed quiet swap
+// uses its configured gap alone. ctx.outsideTradesBetween is the setting (at least 1) and
+// ctx.outsideSwapsSinceOpposite the count. For ordinary swaps either unknown blocks.
 function opposite_side_gap(ctx) {
   const code = 'opposite_side_gap';
   const limit = num(ctx.limits.oppositeSideGapSec);
@@ -119,6 +119,7 @@ function opposite_side_gap(ctx) {
   const what = isBuy ? 'last sell' : 'last buy';
   const gap = gapCheck(code, ctx, last, minSec, what);
   if (!gap.ok || last === null) return gap;
+  if (ctx.proposal.managed?.kind === 'quiet' && ctx.managedQuietQuote > 0) return gap;
   const need = ctx.outsideTradesBetween;
   const seen = ctx.outsideSwapsSinceOpposite;
   if (!(Number.isInteger(need) && need >= 1)) return fail(code, 'OUTSIDE_TRADES_BETWEEN unknown');
@@ -202,6 +203,13 @@ function frontrun_guard(ctx) {
 
 function volume_share(ctx) {
   const code = 'volume_share';
+  if (ctx.proposal.managed?.kind === 'quiet') {
+    const cap = ctx.managedQuietQuote;
+    const size = num(ctx.proposal.amountInQuote);
+    return Number.isFinite(cap) && cap > 0 && size > 0 && size <= cap * (1 + 1e-9)
+      ? pass(code, 'managed quiet swap within its dedicated quote cap')
+      : fail(code, 'quiet period, funds, order side or quote cap unverified');
+  }
   // A quiet-period buy (src/engine/quietBuy.js) is made because nobody else trades: its own daily
   // budget is its cap, not a share of a volume that is ours alone.
   if (ctx.quietBuy === true && ctx.proposal.action === 'buy') return pass(code, 'a quiet-period buy: capped by its daily budget');

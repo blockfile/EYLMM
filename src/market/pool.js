@@ -53,6 +53,7 @@ async function readPool(rpc, poolInfo, { blockTag = 'latest' } = {}) {
   return {
     blockNumber,
     blockTime: Number(BigInt(block.timestamp)),
+    baseFeePerGas: block.baseFeePerGas == null ? null : BigInt(block.baseFeePerGas),
     sqrtPriceX96,
     tick: Number(v.tick),
     activeLiquidity: BigInt(v.activeLiquidity),
@@ -60,6 +61,14 @@ async function readPool(rpc, poolInfo, { blockTag = 'latest' } = {}) {
     creatorFee: Number(v.creatorFee),
     buyFee: Number(v.buyFee),
     earlyBuyFeeUntil: Number(v.config.earlyBuyFeeUntil),
+    // The active pool fee comes from slot0, not the LP fee set for this launch row.
+    lpFeePips: Number(v.poolLpFee),
+    lpStage: Number(v.config.stage),
+    lpLineTick: Number(v.config.lpLineTick),
+    liquiditySealed: v.config.liquiditySealed,
+    liquidityPolicy: v.config.liquidityPolicy,
+    coreProtocolFeeZeroForOne: Number(v.coreProtocolFeeZeroForOne),
+    coreProtocolFeeOneForZero: Number(v.coreProtocolFeeOneForZero),
     // The seed position's liquidity and range, as poolView returns them at this block: Module A's
     // H2 (V2.0 9.3) reads the share of active liquidity outside providers can pull from them.
     seedLiquidity: BigInt(v.config.seedLiquidity),

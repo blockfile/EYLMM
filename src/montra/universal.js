@@ -39,9 +39,9 @@ function buildExecute({ universalRouter, swapInput, deadline }) {
 }
 
 // The quoter is not a view; eth_call it (docs 705).
-async function quoteRoute(rpc, quoter, { currencyIn, path, amountIn }) {
+async function quoteRoute(rpc, quoter, { currencyIn, path, amountIn, blockTag = 'latest' }) {
   const data = QUOTER.encodeFunctionData('quoteExactInput', [[currencyIn, pathTuple(path), amountIn]]);
-  const out = await rpc.call('eth_call', [{ to: quoter, data }, 'latest']);
+  const out = await rpc.call('eth_call', [{ to: quoter, data }, blockTag]);
   return BigInt(QUOTER.decodeFunctionResult('quoteExactInput', out)[0]);
 }
 

@@ -172,12 +172,13 @@ async function liveSwap({ ctx, db, poolInfo, proposal, decisionId, config }) {
   const input = side === 'buy' ? (poolInfo.quoteIsNative ? null : poolInfo.quote) : poolInfo.token;
   if (input) {
     try {
-      await runStep(ctx, {
+      const approval = await runStep(ctx, {
         ...keyOf(decisionId, 'approve'), kind: 'approval', cap: GAS.approve,
         build: async () => ((await allowanceOf(ctx, input, me, router)) >= amountIn
           ? null
           : buildApprove({ token: input, spender: router, amount: config.approveUnlimited ? MaxUint256 : amountIn })),
       });
+      if (approval && proposal.managed) return { approvalOnly: true };
     } catch (err) {
       throw refusal(err);
     }
@@ -187,10 +188,13 @@ async function liveSwap({ ctx, db, poolInfo, proposal, decisionId, config }) {
   try {
     r = await runStep(ctx, {
       ...keyOf(decisionId, 'swap'), kind: 'trade', cap: GAS.swapCap,
-      // The deadline counts from the latest block, read when the swap is built (after any approval).
+      // A managed approval gets its own tick. Managed swap bytes also expire from the market read
+      // that authorized them, even if signing or simulation takes longer.
       build: async () => {
         const { timestamp } = await latestBlock(ctx.read);
-        const common = { router, key: poolInfo.key, quoteIsCurrency0: poolInfo.quoteIsCurrency0, amountIn, minOut, recipient: me, deadline: BigInt(timestamp + config.engine.deadlineSec) };
+        const deadline = (proposal.managed ? proposal.blockTime : timestamp) + config.engine.deadlineSec;
+        if (!Number.isSafeInteger(deadline) || deadline <= timestamp) throw new LegError('the proposal expired before signing');
+        const common = { router, key: poolInfo.key, quoteIsCurrency0: poolInfo.quoteIsCurrency0, amountIn, minOut, recipient: me, deadline: BigInt(deadline) };
         return side === 'buy' ? buildBuy({ ...common, quote: poolInfo.quote }) : buildSell(common);
       },
     });

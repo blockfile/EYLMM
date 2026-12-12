@@ -22,11 +22,13 @@ function orderSize({ signal, mid, tokenRaw, poolInfo, engine }) {
   let amountInQuote;
   if (signal.action === 'buy') {
     amountInRaw = rawOf(signal.sizeQuote, poolInfo.quoteDecimals);
+    if (signal.maxInputRaw !== undefined && signal.maxInputRaw < amountInRaw) amountInRaw = signal.maxInputRaw;
     amountInQuote = toNum(amountInRaw, poolInfo.quoteDecimals);
   } else {
-    const wanted = rawOf(signal.sizeQuote / mid, poolInfo.tokenDecimals);
+    const wanted = signal.sellAllRaw ?? rawOf(signal.sizeQuote / mid, poolInfo.tokenDecimals);
     const have = BigInt(tokenRaw ?? 0);
     amountInRaw = wanted < have ? wanted : have;
+    if (signal.maxInputRaw !== undefined && signal.maxInputRaw < amountInRaw) amountInRaw = signal.maxInputRaw;
     amountInQuote = toNum(amountInRaw, poolInfo.tokenDecimals) * mid;
   }
   if (amountInRaw <= 0n) return { wait: signal.action === 'sell' ? 'no_tokens' : 'below_min_trade' };

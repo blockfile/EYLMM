@@ -6,6 +6,8 @@ const { poolVolumeSince, swapsBetween, lastSwapTimeOf } = require('../db/swaps')
 const { outsideSwapsSince } = require('../market/outside');
 const { isQuietReason } = require('../engine/quietBuy');
 const { isUnwindReason } = require('../engine/unwind');
+const { managedBalances } = require('../engine/managedSignal');
+const { approvedQuietQuote, QUIET_SWAP_INTERVAL_SEC } = require('../engine/managedQuiet');
 
 // The risk side of step 12, written once for the active version's trade (tick.js) and the
 // shadow's (shadow.js), so the shadow runs every check on the same kind of inputs (stage 2 spec
@@ -67,7 +69,7 @@ async function lastOfSide({ db, mode, side, last, ourAddress }) {
 // actions for this tick (null with B_MODES off): the `state` check reads it. → runChecks' result.
 async function checkProposal({
   db, config, poolInfo, mode, versionId = null, read, readAt, now, proposal, limits, state, effective, capitalQuote, portfolio, balances, stateTable, support = null,
-  ourAddress = null, counters = null, excluded = config.excludedWallets, moduleB = null,
+  ourAddress = null, counters = null, excluded = config.excludedWallets, moduleB = null, tape = null, managedMarket = null, paperQuoteCapRaw = null,
 }) {
   const side = support ? { impactSide: proposal.action } : {};
   const stats = await tradeStats(db, { mode, versionId, blockTimeNow: read.blockTime, quoteDecimals: poolInfo.quoteDecimals, ...side });
@@ -75,6 +77,15 @@ async function checkProposal({
   const isBuy = proposal.action === 'buy';
   const opposite = await lastOfSide({ db, mode, side: isBuy ? 'sell' : 'buy', last: isBuy ? stats.lastSellAt : stats.lastBuyAt, ourAddress });
   const outsideSince = await outsideSinceOpposite({ db, config, read, opposite, ourAddress, counters, excluded });
+  const managedQuiet = proposal.managed?.kind === 'quiet';
+  const managedQuietQuote = managedQuiet && config.managed?.mode === 'trade' && managedMarket && portfolio.managed
+    ? approvedQuietQuote({
+      proposal, maxQuote: config.managed.quietSwapQuote, market: managedMarket, ledger: portfolio.managed,
+      funds: managedBalances({ ledger: portfolio.managed, balances, poolInfo, config }),
+      read, tape, ourAddress, effective, engine: config.engine, limits, stateTable, poolInfo,
+      paperQuoteCapRaw,
+    }) : null;
+  const minOppositeGapSec = managedQuiet ? Math.max(config.minOppositeGapSec ?? 0, QUIET_SWAP_INTERVAL_SEC) : config.minOppositeGapSec;
   // Every read is done before now(): a slow one counts in the snapshot's age (stale_data).
   return runChecks({
     now: now(), poolRead: read, snapshotAt: new Date(readAt), proposal, limits, state, effective,
@@ -83,9 +94,11 @@ async function checkProposal({
     outsideSwapsSinceOpposite: outsideSince,
     poolVol60mQuote: vol.poolVolQuote, ourVol60mQuote: stats.ourVol60mQuote, ourImpact60mBps: stats.ourImpact60mBps, netBuy24hQuote: stats.netBuy24hQuote,
     capitalQuote, peakCapitalQuote: portfolio.peakCapitalQuote, dayStartCapitalQuote: portfolio.dayStartCapitalQuote,
-    balances, gasReserveHype: config.gas.reserveHype, quoteIsNative: poolInfo.quoteIsNative, bandInRange: false, stateTable, minOppositeGapSec: config.minOppositeGapSec,
+    balances, gasReserveHype: config.gas.reserveHype, quoteIsNative: poolInfo.quoteIsNative, bandInRange: false, stateTable, minOppositeGapSec,
     quietBuy: Boolean(config.quiet && config.quiet.enabled) && isQuietReason(proposal.reason),
     unwindSell: Boolean(config.unwind && config.unwind.enabled) && isUnwindReason(proposal.reason),
+    managedQuietQuote,
+    portfolioLossStops: config.managed?.mode === 'off' || config.managed?.portfolioLossStops !== false,
     ...(support ? { support, sideMove60mBps: stats.sideMove60mBps } : {}),
     ...(moduleB ? { moduleB } : {}),
   });

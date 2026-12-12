@@ -307,6 +307,13 @@ function loadConfig(env = {}) {
   }
 
   const strategyMode = r.oneOf('STRATEGY_MODE', 'candle', STRATEGY_MODES);
+  const managed = {
+    mode: r.oneOf('MANAGED_TRADING_MODE', 'off', ['off', 'observe', 'trade']),
+    paperFeeQuote: r.decimal('MANAGED_PAPER_FEE_QUOTE', '0'),
+    lpMaxQuote: r.decimal('MANAGED_LP_MAX_QUOTE', '0'),
+    quietSwapQuote: r.num('MANAGED_QUIET_SWAP_QUOTE', 0, { min: 0 }),
+    portfolioLossStops: r.bool('MANAGED_PORTFOLIO_LOSS_STOPS', true),
+  };
   const minOppositeGapSec = MIN_OPPOSITE_GAP_SEC[strategyMode];
   const limits = {
     maxTradePct: r.num('MAX_TRADE_PCT', 5, PCT),
@@ -386,6 +393,7 @@ function loadConfig(env = {}) {
     // The base strategy and the floor it puts under the opposite-side gap (the risk check and the
     // runtime limit both read it from here).
     strategyMode,
+    managed,
     minOppositeGapSec,
     // The agent answers outside trading only. EXCLUDED_WALLETS are the owner's own wallets (dev,
     // cold, team): their swaps still move the price, but never count as outside flow, a
@@ -393,7 +401,7 @@ function loadConfig(env = {}) {
     // or not, so the two settings drifting apart never makes the owner outside flow. Before a buy,
     // OUTSIDE_TRADES_BETWEEN outside trades (transactions: one that swaps twice is one) with swaps of
     // OUTSIDE_SWAP_MIN_QUOTE or more must have landed since our last sell (before a sell, since our
-    // last buy): at least 1, so the agent never trades both sides with nobody in between.
+    // last buy): at least 1 for ordinary swaps. Managed quiet swaps verify their own zero-volume window.
     excludedWallets: [...new Set([...r.addresses('EXCLUDED_WALLETS'), ...(ownerAddress ? [ownerAddress] : [])])],
     outsideTradesBetween: r.num('OUTSIDE_TRADES_BETWEEN', 1, INT(1)),
     outsideSwapMinQuote: r.num('OUTSIDE_SWAP_MIN_QUOTE', 0.015, { min: 0 }),
@@ -451,7 +459,7 @@ function loadConfig(env = {}) {
     // B_LOW_SHARE_SCALE_PCT and B_HIGH_SELLS are the owner's choice: 0 and false (no LOW buys, no
     // HIGH trades, design V1.0) by default; 50 and true are design V2.0.
     moduleB: {
-      on: r.bool('B_MODES', false),
+      on: r.bool('B_MODES', false) || managed.mode !== 'off',
       warmupAgeH: r.num('B_WARMUP_AGE_H', 6, { min: 6 }),
       warmupScalePct: r.num('B_WARMUP_SCALE_PCT', 50, { min: 0, max: 100 }),
       holdMin: r.num('B_MODE_HOLD_MIN', 5, INT(1, 30)),
@@ -571,11 +579,13 @@ function loadConfig(env = {}) {
   // least CANDLE_MIN_FLOW_QUOTE (V2.0's B_MIN_FLOW_HYPE, above 0). Its baseline must be able to get
   // ready inside its lookback, and LOW's 30 minutes of history must be covered by the time WARMUP ends.
   const mb = config.moduleB;
+  if (managed.mode !== 'off' && config.strategyMode !== 'candle') fail('MANAGED_TRADING_MODE', 'needs STRATEGY_MODE=candle');
+  if (managed.mode === 'trade' && config.burn.bps > 0) fail('BURN_PCT', 'must be 0 with MANAGED_TRADING_MODE=trade to preserve purchased inventory');
   if (mb.on && config.strategyMode !== 'candle') fail('B_MODES', 'needs STRATEGY_MODE=candle: the modes act on the candle strategy\'s trades');
   if (mb.on && config.quiet.enabled) fail('B_MODES', 'cannot be true together with QUIET_BUYS=true: no trade in a quiet pool');
   if (mb.on && config.unwind.enabled) fail('B_MODES', 'cannot be true together with UNWIND=true: no trade in a quiet pool');
   if (mb.on && config.support.allowed) fail('B_MODES', 'cannot be true together with SUPPORT_MODE_ALLOWED=true: Module B replaces the support overlay');
-  if (mb.on && !(config.candle.minFlowQuote > 0)) fail('B_MODES', 'needs CANDLE_MIN_FLOW_QUOTE above 0 (design B_MIN_FLOW_HYPE, 0.5): no trade in a quiet pool');
+  if (mb.on && managed.mode === 'off' && !(config.candle.minFlowQuote > 0)) fail('B_MODES', 'needs CANDLE_MIN_FLOW_QUOTE above 0 (design B_MIN_FLOW_HYPE, 0.5): no trade in a quiet pool');
   if (mb.baselineMinSamples > 2 * mb.baselineLookbackH) {
     fail('BASELINE_MIN_SAMPLES', `must be at most 2 x BASELINE_LOOKBACK_H (${2 * mb.baselineLookbackH}): a lookback holds 2 samples an hour, got ${mb.baselineMinSamples}`);
   }

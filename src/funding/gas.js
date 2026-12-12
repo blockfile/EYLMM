@@ -37,7 +37,7 @@ async function gasRouteFor({ rpc, poolInfo, config }) {
 
 // Returns null when nothing was needed, else the swap's step: { name, cycleId, hash, amountInRaw,
 // expectedOutRaw, minOutRaw }. Each send is a runStep with cycle_id `gas:<n>`.
-async function topUpGas({ ctxTrading: ctx, poolInfo, config, db, balances }) {
+async function topUpGas({ ctxTrading: ctx, poolInfo, config, db, balances, reservedQuoteRaw = 0n }) {
   if (poolInfo.quoteIsNative) return null; // fees are already gas
   if (BigInt(balances.hypeRaw) >= config.gas.reserveHype) return null;
   const nowMs = ctx.now();
@@ -58,6 +58,7 @@ async function topUpGas({ ctxTrading: ctx, poolInfo, config, db, balances }) {
   if (perUnit === 0n) throw new LegError(ZERO_QUOTE);
   const amountIn = (config.gas.topupHype * unit * 102n) / (perUnit * 100n);
   if (BigInt(balances.quoteRaw) < amountIn) throw new LegError(`a gas top-up needs ${amountIn} raw quote and the wallet holds ${balances.quoteRaw}`);
+  if (amountIn + reservedQuoteRaw > BigInt(balances.quoteRaw)) throw new LegError('a gas top-up would spend reserved creator-fee revenue');
   // A ceiling on what one top-up may spend: GAS_TOPUP_MAX_QUOTE, else 1% of the wallet's quote. A thin or
   // skewed route must not drain the wallet unattended. lastGasTopupAt is already patched: no retry this hour.
   const ceiling = config.gas.topupMaxQuote ? toRaw(config.gas.topupMaxQuote.toFixed(poolInfo.quoteDecimals), poolInfo.quoteDecimals) : BigInt(balances.quoteRaw) / 100n;
