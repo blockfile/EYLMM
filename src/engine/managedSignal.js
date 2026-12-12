@@ -6,6 +6,10 @@ const { toNum, toRaw } = require('../market/price');
 const minimum = (a, b) => a < b ? a : b;
 const subtract = (a, b) => a > b ? a - b : 0n;
 const EXIT_INTERVAL_SEC = 30 * 60;
+// The most a trade may be under MAX_TRADE_PCT, a hair inside it: a trade sized at the limit itself is
+// refused by the trade_size check whenever the arithmetic rounds up (66.73271027157165 against 15%
+// of 444.88473514381093, live on 2026-12-12), and a quiet swap is sized at exactly that limit.
+const pctCapQuote = (capitalQuote, pct) => (capitalQuote * pct / 100) * (1 - 1e-9);
 
 function managedBalances({ ledger, balances, poolInfo, config }) {
   const minTradeRaw = toRaw(config.engine.minTradeQuote, poolInfo.quoteDecimals);
@@ -45,7 +49,7 @@ function managedSignal({ ledger, funds, market, effective, engine, limits, strat
   const action = sell ? 'sell' : 'buy';
   const depth = depthCap?.[action];
   if (depthCap && !(Number.isFinite(depth) && depth >= 0)) return wait('no_depth');
-  const maxTrade = Math.min(capitalQuote * limits.maxTradePct / 100, limits.maxTradeQuote ?? Infinity, depth ?? Infinity);
+  const maxTrade = Math.min(pctCapQuote(capitalQuote, limits.maxTradePct), limits.maxTradeQuote ?? Infinity, depth ?? Infinity);
   const scale = Math.min(1, Math.max(0, strategy.sizeScale)) * row.sizeMult * suggest.size_mult;
 
   let maxInputRaw;
@@ -88,4 +92,4 @@ function profitFloorRaw(ledger, inputRaw) {
   return (2n * BigInt(ledger.costQuoteRaw) * inputRaw + tokens - 1n) / tokens;
 }
 
-module.exports = { managedBalances, managedBuyBudget, managedSignal, profitFloorRaw };
+module.exports = { managedBalances, managedBuyBudget, managedSignal, profitFloorRaw, pctCapQuote };

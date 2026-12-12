@@ -2,7 +2,7 @@
 
 const { QUIET_SEC } = require('./managedLiquidity');
 const { raw } = require('./managedLiquidityMath');
-const { managedBuyBudget } = require('./managedSignal');
+const { managedBuyBudget, pctCapQuote } = require('./managedSignal');
 const { rowFor } = require('./states');
 const { clampSuggest } = require('../intel/merge');
 const { toNum, toRaw } = require('../market/price');
@@ -97,7 +97,7 @@ function managedQuietSignal(inputs) {
   if (!sell && !(tokenValueShare < maxTokenPct / 100)) return wait('inventory_full');
   const depth = depthCap?.[action];
   if (depthCap && !(Number.isFinite(depth) && depth >= 0)) return wait('no_depth');
-  const cap = Math.min(quietCap, limits.maxTradeQuote ?? Infinity, capitalQuote * limits.maxTradePct / 100, depth ?? Infinity);
+  const cap = Math.min(quietCap, limits.maxTradeQuote ?? Infinity, pctCapQuote(capitalQuote, limits.maxTradePct), depth ?? Infinity);
   const scale = Math.min(1, Math.max(0, strategy.sizeScale)) * sizeScale;
   // When the entire lot already fits, a full unwind closes the cycle without leaving dust.
   const permittedQuote = cap * scale;

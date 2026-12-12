@@ -17,6 +17,7 @@ const { patchState } = require('../db/state');
 const { emitEvent } = require('../db/events');
 const { insertSnapshot, latestSnapshot, latestProbe, snapshotsSince, insertAnomalies, liveAnomalies } = require('../db/market');
 const { swapsSince, lastSwapUpTo } = require('../db/swaps');
+const { createAnchorSeeder } = require('../market/anchor');
 const { latestIntel } = require('../db/intel');
 const { latestTrackRecord } = require('../learn/trackRecord');
 const { hasPendingTrade, hasUnbookedTrade } = require('../db/trades');
@@ -58,6 +59,10 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
   let storedProbe = null;
   const sizeToDepth = Boolean(config.depthSizing && config.depthSizing.on === true);
   const managedOn = Boolean(config.managed && config.managed.mode !== 'off');
+  // Managed trading on a fresh database: finds and stores the pool's newest swap, the price anchor
+  // the completeness check below needs (src/market/anchor.js). Without it a pool nobody trades
+  // would keep the swaps incomplete, and Module B in RISK, until an outside swap came.
+  const anchorSeeder = managedOn ? createAnchorSeeder({ rpc: readRpc, db, ourAddress: tradingAddress }) : null;
   const historySec = 86400 + (managedOn ? MANAGED_ANCHOR_SEC : 0);
   let points = []; // { at, blockTime, mid } of the last 24 h (and the one before), for computeMetrics
   let prevSnapshot = null;
@@ -214,6 +219,15 @@ function createMarketStep({ config, db, readRpc, anthropicClient, now, log, trad
           else short = `its price moved, and no swap that moved it is stored yet: the swaps from block ${fromBlock} on are read again`;
         }
         unchecked = short === null;
+        if (anchorSeeder && !anchorSeeder.done) {
+          try {
+            const anchor = await anchorSeeder.step(poolInfo, read);
+            if (anchor && anchor.seeded) log.info(`price anchor: the pool's newest swap (block ${anchor.block}) is stored`);
+            else if (anchor && anchor.gaveUp) log.warn(`price anchor: no swap of the pool found back to block ${anchor.lowest}: the swaps stay incomplete until one is made`);
+          } catch (err) {
+            log.warn(`price anchor: ${err.message}; tried again next tick`);
+          }
+        }
       } else if (last.sqrtPriceX96 !== String(read.sqrtPriceX96)) {
         complete = false;
         cursor = Math.min(cursor, last.blockNumber);

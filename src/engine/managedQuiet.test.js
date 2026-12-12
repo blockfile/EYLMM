@@ -78,3 +78,24 @@ test('quiet swaps can restart during a regular recovery hold once the active haz
   afterBuy.ledger.quiet.lastFillSide = 'sell';
   assert.equal(managedQuietSignal(afterBuy).action, 'buy');
 });
+
+test('a quiet buy sized by MAX_TRADE_PCT passes the trade_size check (live 2026-12-12: 15% of 444.88473514381093)', () => {
+  const { trade_size: tradeSize } = require('../risk/checks');
+  const { toRaw, toNum } = require('../market/price');
+  const e18 = 10n ** 18n;
+  for (const [capitalQuote, maxTradePct] of [[444.88473514381093, 15], [446.2166919693394, 20], [379.28418817393849, 15], [1000 / 3, 7]]) {
+    const limits = { maxTradeQuote: 210, maxTradePct, oppositeSideGapSec: 300 };
+    const signal = managedQuietSignal({
+      maxQuote: 0.05, paperQuoteCapRaw: 209n * e18, read, tape, ourAddress,
+      ledger: {}, funds: { fundingAvailable: true, inventoryKnown: true, feeRaw: 400n * e18, minTradeRaw: 20n * e18 },
+      market: { buyReason: null }, effective: { state: 'calm' }, engine: { minTradeQuote: '20' }, limits,
+      strategy: { sizeScale: 1 }, capitalQuote, tokenValueShare: 0, maxTokenPct: 80,
+      poolInfo: { quoteDecimals: 18, tokenDecimals: 18, quoteIsNative: false },
+    });
+    assert.equal(signal.action, 'buy');
+    // The proposal's amount, as buildProposal makes it: the size in raw units, truncated, and back.
+    const amountInQuote = toNum(toRaw(signal.sizeQuote, 18), 18);
+    assert.equal(tradeSize({ capitalQuote, limits, proposal: { amountInQuote } }).ok, true, `${amountInQuote} of ${maxTradePct}% of ${capitalQuote}`);
+    assert.ok(amountInQuote > capitalQuote * maxTradePct / 100 * (1 - 1e-8), 'and it is the limit to within a hundred-millionth');
+  }
+});
