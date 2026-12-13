@@ -18,6 +18,8 @@ const FUNDING_MODES = ['off', 'splitter', 'recipient'];
 const STRATEGY_MODES = ['candle', 'band'];
 const MIN_OPPOSITE_GAP_SEC = { candle: 180, band: 600 };
 const DEFAULT_OPPOSITE_GAP_SEC = { candle: 300, band: 600 };
+const QUIET_INTERVAL_MIN_SEC = 60;
+const QUIET_INTERVAL_MAX_SEC = 120;
 const TRUE = ['1', 'true', 'yes', 'on'];
 const FALSE = ['0', 'false', 'no', 'off'];
 const NUMBER = /^-?\d+(\.\d+)?$/;
@@ -307,6 +309,7 @@ function loadConfig(env = {}) {
   }
 
   const strategyMode = r.oneOf('STRATEGY_MODE', 'candle', STRATEGY_MODES);
+  const quietIntervalMinSec = r.num('MANAGED_QUIET_INTERVAL_MIN_SEC', QUIET_INTERVAL_MIN_SEC, INT(QUIET_INTERVAL_MIN_SEC, QUIET_INTERVAL_MAX_SEC));
   const managed = {
     mode: r.oneOf('MANAGED_TRADING_MODE', 'off', ['off', 'observe', 'trade']),
     paperFeeQuote: r.decimal('MANAGED_PAPER_FEE_QUOTE', '0'),
@@ -314,7 +317,8 @@ function loadConfig(env = {}) {
     quietSwapQuote: r.num('MANAGED_QUIET_SWAP_QUOTE', 0, { min: 0 }),
     quietSizeJitterPct: r.num('MANAGED_QUIET_SIZE_JITTER_PCT', 0, { min: 0, max: 90 }),
     quietLadder: r.bool('MANAGED_QUIET_LADDER', false),
-    quietIntervalJitterSec: r.num('MANAGED_QUIET_INTERVAL_JITTER_SEC', 0, INT(0, 3600)),
+    quietIntervalMinSec,
+    quietIntervalMaxSec: r.num('MANAGED_QUIET_INTERVAL_MAX_SEC', QUIET_INTERVAL_MAX_SEC, INT(quietIntervalMinSec, QUIET_INTERVAL_MAX_SEC)),
     portfolioLossStops: r.bool('MANAGED_PORTFOLIO_LOSS_STOPS', true),
   };
   const minOppositeGapSec = MIN_OPPOSITE_GAP_SEC[strategyMode];

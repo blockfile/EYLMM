@@ -73,15 +73,58 @@ test('quiet swaps can restart during a regular recovery hold once the active haz
 
   const afterBuy = {
     ...inputs, limits: { ...inputs.limits, oppositeSideGapSec: 180 },
-    ledger: { quiet: { tokenRaw: String(maximum), lastFillSide: 'buy', lastFillSec: sec - 299 } },
+    ledger: { quiet: { tokenRaw: String(maximum), lastFillSide: 'buy', lastFillSec: sec - 60 } },
+    rolls: { intervalSec: 60, side: 0.9 },
   };
-  assert.equal(managedQuietSignal(afterBuy).reason, 'managed_quiet_interval');
-  afterBuy.ledger.quiet.lastFillSec -= 1;
-  assert.equal(managedQuietSignal(afterBuy).action, 'sell');
+  const sell = { action: 'sell', amountInRaw: maximum, expectedOutRaw: maximum };
+  for (const intervalSec of [60, 90, 120]) {
+    const candidate = {
+      ...afterBuy, rolls: { intervalSec },
+      ledger: { quiet: { ...afterBuy.ledger.quiet, lastFillSec: sec - intervalSec + 1 } },
+    };
+    assert.equal(managedQuietSignal(candidate).reason, 'managed_quiet_interval');
+    assert.equal(approvedQuietQuote({ ...candidate, proposal: sell }), null);
+    candidate.ledger.quiet.lastFillSec -= 1;
+    assert.equal(managedQuietSignal(candidate).action, 'sell');
+    assert.equal(approvedQuietQuote({ ...candidate, proposal: sell }), 0.05);
+  }
   assert.equal(managedQuietSignal({
     ...afterBuy, ledger: { quiet: { ...afterBuy.ledger.quiet, tokenRaw: '1' } },
   }).reason, 'below_min_trade');
   afterBuy.ledger.quiet.lastFillSide = 'sell';
+  assert.equal(managedQuietSignal(afterBuy).action, 'sell');
+  afterBuy.ledger.quiet.lastFillSide = 'buy';
+  afterBuy.ledger.quiet.buys = 1;
+  for (const [buys, side, action] of [
+    [1, 0.2, 'sell'], [1, 0.4, 'buy'],
+    [2, 0.4, 'sell'], [2, 0.6, 'buy'],
+    [3, 0.9, 'sell'],
+  ]) {
+    const candidate = {
+      ...afterBuy, rolls: { ...afterBuy.rolls, side },
+      ledger: { quiet: { ...afterBuy.ledger.quiet, buys } },
+    };
+    assert.equal(managedQuietSignal(candidate).action, action);
+    assert.equal(approvedQuietQuote({ ...candidate, proposal: buy }), action === 'buy' ? 0.05 : null);
+    assert.equal(approvedQuietQuote({ ...candidate, proposal: sell }), action === 'sell' ? 0.05 : null);
+  }
+  // A random early sale can wait for another eligible buy if the lot is still too small.
+  assert.equal(managedQuietSignal({
+    ...afterBuy, rolls: { ...afterBuy.rolls, side: 0 },
+    ledger: { quiet: { ...afterBuy.ledger.quiet, tokenRaw: '1' } },
+  }).action, 'buy');
+  // Stop accumulating if the fee allowance or wallet inventory limit prevents another buy.
+  for (const guarded of [
+    { ...afterBuy, funds: { ...inputs.funds, feeRaw: 3n * inputs.funds.minTradeRaw } },
+    { ...afterBuy, tokenValueShare: 0.5 },
+  ]) {
+    assert.equal(managedQuietSignal(guarded).action, 'sell');
+    assert.equal(approvedQuietQuote({ ...guarded, proposal: sell }), 0.05);
+    assert.equal(approvedQuietQuote({ ...guarded, proposal: buy }), null);
+  }
+  afterBuy.ledger.quiet.buys = 3;
+  assert.equal(managedQuietSignal(afterBuy).action, 'sell');
+  afterBuy.ledger.quiet.tokenRaw = '0';
   assert.equal(managedQuietSignal(afterBuy).action, 'buy');
 });
 
@@ -125,13 +168,13 @@ test('a quiet buy can be drawn smaller, never under the minimum trade and never 
   for (const bad of [0, -1, 1.5, NaN, null, 'x']) assert.equal(sizeAt(bad), 80);
   // The sale sells the whole lot, whatever the factor.
   const lot = { quiet: { tokenRaw: String(30n * e18), costQuoteRaw: String(30n * e18), lastFillSec: sec - 400, lastFillSide: 'buy' } };
-  const sale = managedQuietSignal({ ...inputs, ledger: lot, sizeFactor: 0.5 });
+  const sale = managedQuietSignal({ ...inputs, ledger: lot, sizeFactor: 0.5, rolls: { intervalSec: 120 } });
   assert.equal(sale.action, 'sell');
   assert.equal(sale.sizeQuote, 30);
   assert.equal(sale.sellAllRaw, 30n * e18);
 });
 
-test('the quiet ladder sells a lot in steps with a buy between, then all of it; the wait can be drawn longer', () => {
+test('the quiet ladder sizes consecutive sales of the accumulated lot', () => {
   const e18 = 10n ** 18n;
   const { bookManagedFill } = require('./managedLedger');
   const base = {
@@ -146,7 +189,9 @@ test('the quiet ladder sells a lot in steps with a buy between, then all of it; 
     tokenRaw: String(BigInt(Math.round(quote / read.mid * 1e6)) * 10n ** 12n), costQuoteRaw: String(BigInt(quote) * e18),
     sells, lastFillSec: sec - 400, lastFillSide: side,
   } });
-  const at = (ledger, extra = {}) => managedQuietSignal({ ...base, ledger, ...extra });
+  const at = (ledger, { rolls, ...extra } = {}) => managedQuietSignal({
+    ...base, ledger, ...extra, rolls: { intervalSec: 120, ...rolls },
+  });
   const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-6, `${actual} is not ${expected}`);
 
   // First sale: 25% to 40% of the lot, by the draw; not the whole lot.
@@ -156,11 +201,9 @@ test('the quiet ladder sells a lot in steps with a buy between, then all of it; 
   assert.equal(low.sellAllRaw, undefined);
   near(at(held(100, 0, 'buy'), { rolls: { size: 1 } }).sizeQuote, 40);
   near(at(held(100, 0, 'buy')).sizeQuote, 25); // no draw: the least
-  // The buy between sales fills the lot again, up to a first buy's size.
-  const refill = at(held(70, 1, 'sell'));
-  assert.equal(refill.action, 'buy');
-  near(refill.sizeQuote, 30);
-  near(at(held(95, 1, 'sell')).sizeQuote, 20); // never under the minimum trade
+  const secondSale = at(held(70, 1, 'sell'));
+  assert.equal(secondSale.action, 'sell');
+  near(secondSale.sizeQuote, 38.5);
   // Second sale: 55% to 65%. Third: all of it.
   near(at(held(100, 1, 'buy'), { rolls: { size: 0.5 } }).sizeQuote, 60);
   const last = at(held(100, 2, 'buy'), { rolls: { size: 0.5 } });
@@ -172,11 +215,6 @@ test('the quiet ladder sells a lot in steps with a buy between, then all of it; 
   assert.ok(small.sellAllRaw > 0n);
   // Without the ladder a sale sells the lot at once.
   assert.ok(at(held(100, 0, 'buy'), { ladder: false }).sellAllRaw > 0n);
-
-  // The extra wait: 400 s have passed; a 300 s interval plus up to 200 s more.
-  assert.equal(at(held(100, 0, 'buy'), { intervalJitterSec: 200, rolls: { interval: 1 } }).reason, 'managed_quiet_interval');
-  assert.equal(at(held(100, 0, 'buy'), { intervalJitterSec: 200, rolls: { interval: 0.4 } }).action, 'sell');
-  assert.equal(at(held(100, 0, 'buy'), { intervalJitterSec: 200 }).action, 'sell');
 
   // The ledger counts the sales of a lot and starts again when it is empty.
   const trade = (side, token, quote, blockTime) => ({ status: 'filled', side, tokenRaw: String(token), quoteRaw: String(quote), blockTime });

@@ -8,11 +8,11 @@ const { clampSuggest } = require('../intel/merge');
 const { toNum, toRaw } = require('../market/price');
 
 const MAX_QUIET_MOVE = 0.02;
+const MAX_CONSECUTIVE_QUIET_BUYS = 3;
 // The paper runner's order size, in HYPE (scripts/live-paper.js). It was a hard ceiling on every quiet
 // swap until 2026-12-13 (owner's ruling): the cap is now MANAGED_QUIET_SWAP_QUOTE alone, under the
 // trade limits and the quarter of the fee credit a buy may spend.
 const QUIET_SWAP_DEFAULT_QUOTE = 0.05;
-const QUIET_SWAP_INTERVAL_SEC = 5 * 60;
 // The ladder (MANAGED_QUIET_LADDER): the share of the lot each sale sells, by the sales made since the lot
 // was empty, as [least, most]; the sale after the last step sells all of it.
 const LADDER_SELL_SHARES = [[0.25, 0.40], [0.55, 0.65]];
@@ -58,7 +58,9 @@ function quietMarket({ read, tape, ourAddress }) {
   return high / low >= 1 + MAX_QUIET_MOVE ? 'managed_quiet_price_move' : null;
 }
 
-function quietOrderIntent({ tape, ourAddress, ledger, funds, market, effective, engine, limits, stateTable, read, poolInfo }) {
+function quietOrderIntent({
+  tape, ourAddress, ledger, funds, market, effective, engine, stateTable, read, poolInfo, rolls, tokenValueShare, maxTokenPct,
+}) {
   const wait = (reason) => ({ reason });
   const marketReason = quietMarket({ read, tape, ourAddress });
   if (marketReason) return wait(marketReason);
@@ -74,24 +76,32 @@ function quietOrderIntent({ tape, ourAddress, ledger, funds, market, effective, 
   if (!funds.fundingAvailable) return wait('managed_fee_funds_low');
   if (!funds.inventoryKnown) return wait('managed_inventory_mismatch');
   const quiet = ledger.quiet;
-  const interval = Math.max(QUIET_SWAP_INTERVAL_SEC, limits.oppositeSideGapSec ?? 0);
-  if (quiet?.lastFillSec != null && read.blockTime - quiet.lastFillSec < interval) {
+  if (quiet?.lastFillSec != null && !(read.blockTime - quiet.lastFillSec >= rolls?.intervalSec)) {
     return wait('managed_quiet_interval');
   }
 
   const tokens = BigInt(quiet?.tokenRaw ?? 0);
   const inventoryQuote = toNum(tokens, poolInfo.tokenDecimals) * read.mid;
-  // Older ledgers have inventory and a fill time but no side. Start from that inventory.
-  const sell = tokens > 0n && (quiet?.lastFillSide == null
-    ? inventoryQuote >= Number(engine.minTradeQuote) * (1 - 1e-9)
-    : quiet.lastFillSide === 'buy');
+  const buyBudget = managedBuyBudget(funds);
+  const inventoryFull = !Number.isFinite(tokenValueShare) || !(tokenValueShare < maxTokenPct / 100);
+  const canSell = inventoryQuote >= Number(engine.minTradeQuote) * (1 - 1e-9);
+  const buysLeft = MAX_CONSECUTIVE_QUIET_BUYS - (quiet?.buys ?? MAX_CONSECUTIVE_QUIET_BUYS);
+  // Each remaining buy count is equally likely when both sides are eligible.
+  const finishBuying = quiet?.lastFillSide === 'buy' && (
+    buysLeft <= 0 || (canSell && unit(rolls?.side) < 1 / (buysLeft + 1))
+  );
+  // Finish a sell run before building a new lot. Older ledgers sell their existing lot first.
+  const sell = tokens > 0n && (finishBuying || (canSell && (
+    quiet?.lastFillSide !== 'buy' || inventoryFull || buyBudget < funds.minTradeRaw
+  )));
+  if (!sell && inventoryFull) return wait('inventory_full');
   const action = sell ? 'sell' : 'buy';
-  return { action, inventoryQuote, maxInputRaw: sell ? tokens : managedBuyBudget(funds), sizeScale: row.sizeMult * suggest.size_mult };
+  return { action, inventoryQuote, maxInputRaw: sell ? tokens : buyBudget, sizeScale: row.sizeMult * suggest.size_mult };
 }
 
 function managedQuietSignal(inputs) {
-  const { maxQuote, market, effective, engine, limits, strategy, depthCap, capitalQuote, tokenValueShare, maxTokenPct,
-    poolInfo, paperQuoteCapRaw, sizeFactor = 1, ladder = false, intervalJitterSec = 0, rolls } = inputs;
+  const { maxQuote, market, effective, engine, limits, strategy, depthCap, capitalQuote,
+    poolInfo, paperQuoteCapRaw, sizeFactor = 1, ladder = false, rolls } = inputs;
   const capRaw = quietQuoteCapRaw(maxQuote, poolInfo, paperQuoteCapRaw);
   if (capRaw === 0n) return null;
   const quietCap = toNum(capRaw, poolInfo.quoteDecimals);
@@ -102,13 +112,6 @@ function managedQuietSignal(inputs) {
   const { action, inventoryQuote, maxInputRaw, sizeScale } = intent;
   const sell = action === 'sell';
   const minTrade = Number(engine.minTradeQuote);
-  // A random wait on top of the interval (MANAGED_QUIET_INTERVAL_JITTER_SEC), drawn once for each fill.
-  const lastFill = inputs.ledger.quiet?.lastFillSec;
-  if (intervalJitterSec > 0 && lastFill != null) {
-    const gap = Math.max(QUIET_SWAP_INTERVAL_SEC, limits.oppositeSideGapSec ?? 0) + Math.round(intervalJitterSec * unit(rolls?.interval));
-    if (inputs.read.blockTime - lastFill < gap) return wait('managed_quiet_interval');
-  }
-  if (!sell && !(tokenValueShare < maxTokenPct / 100)) return wait('inventory_full');
   const depth = depthCap?.[action];
   if (depthCap && !(Number.isFinite(depth) && depth >= 0)) return wait('no_depth');
   const cap = Math.min(quietCap, limits.maxTradeQuote ?? Infinity, pctCapQuote(capitalQuote, limits.maxTradePct), depth ?? Infinity);
@@ -122,20 +125,14 @@ function managedQuietSignal(inputs) {
   const factor = Number.isFinite(sizeFactor) && sizeFactor > 0 && sizeFactor < 1 ? sizeFactor : 1;
   let sizeQuote = sell ? Math.min(permittedQuote, inventoryQuote) : Math.min(fullBuy, Math.max(fullBuy * factor, minTrade));
   let wholeLot = sell;
-  if (ladder === true) {
-    if (sell) {
-      // A step sells its share of the lot, never under the minimum trade; a sale that would leave less
-      // than a minimum trade behind sells all of it.
-      const step = LADDER_SELL_SHARES[inputs.ledger.quiet?.sells ?? 0];
-      const part = step ? Math.max(inventoryQuote * (step[0] + (step[1] - step[0]) * unit(rolls?.size)), minTrade) : inventoryQuote;
-      if (inventoryQuote - part >= minTrade) {
-        sizeQuote = Math.min(permittedQuote, part);
-        wholeLot = false;
-      }
-    } else if (inventoryQuote > 0) {
-      // A buy between sales fills the lot again: up to the size a first buy may be, so the last sale
-      // still fits in one swap.
-      sizeQuote = Math.min(fullBuy, Math.max((permittedQuote - inventoryQuote) * factor, minTrade));
+  if (sell && ladder === true) {
+    // A step sells its share of the lot, never under the minimum trade. Use the full lot when
+    // the step would leave less than a minimum trade behind, subject to the per-order cap.
+    const step = LADDER_SELL_SHARES[inputs.ledger.quiet?.sells ?? 0];
+    const part = step ? Math.max(inventoryQuote * (step[0] + (step[1] - step[0]) * unit(rolls?.size)), minTrade) : inventoryQuote;
+    if (inventoryQuote - part >= minTrade) {
+      sizeQuote = Math.min(permittedQuote, part);
+      wholeLot = false;
     }
   }
   if (!(sizeQuote >= minTrade * (1 - 1e-9))) return wait('below_min_trade');
@@ -157,4 +154,4 @@ function approvedQuietQuote({ proposal, maxQuote, ...inputs }) {
     quoteRaw <= capRaw ? toNum(capRaw, inputs.poolInfo.quoteDecimals) : null;
 }
 
-module.exports = { QUIET_SWAP_INTERVAL_SEC, QUIET_SWAP_DEFAULT_QUOTE, quietMarket, managedQuietSignal, approvedQuietQuote };
+module.exports = { QUIET_SWAP_DEFAULT_QUOTE, quietMarket, managedQuietSignal, approvedQuietQuote };

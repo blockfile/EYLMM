@@ -95,10 +95,11 @@ test('managed paper starts without fee funds unless a simulated allocation is co
   assert.equal(await db.collection('trades').countDocuments(), 0);
 });
 
-test('managed quiet swaps alternate, stop for an outside buy and resume with their own inventory', async () => {
+test('managed quiet swaps vary the buy run, with an outside buy pausing the cycle', async () => {
   const a = await agentFor({ env: {
     ...env, MANAGED_QUIET_SWAP_QUOTE: '0.05', MIN_TRADE_QUOTE: '0.01',
-    OPPOSITE_SIDE_GAP_SEC: '180', MANAGED_PORTFOLIO_LOSS_STOPS: 'false',
+    OPPOSITE_SIDE_GAP_SEC: '300', MANAGED_QUIET_INTERVAL_MIN_SEC: '60', MANAGED_QUIET_INTERVAL_MAX_SEC: '60',
+    MANAGED_PORTFOLIO_LOSS_STOPS: 'false',
   } });
   await seedPaper({ dayStartCapitalQuote: 2000, peakCapitalQuote: 2000 });
   const orders = () => db.collection('trades').find().sort({ id: 1 }).toArray();
@@ -116,6 +117,7 @@ test('managed quiet swaps alternate, stop for an outside buy and resume with the
   assert.ok(BigInt(first.quoteRaw) <= E18 / 20n);
   const held = (await getPortfolio(db, 'paper')).managed;
   assert.equal(held.quiet.tokenRaw, first.tokenRaw);
+  assert.equal(held.quiet.buys, 1);
   assert.equal(held.tokenRaw, '0');
 
   a.clock.advance(60_000);
@@ -125,20 +127,23 @@ test('managed quiet swaps alternate, stop for an outside buy and resume with the
   assert.equal((await orders()).length, 1);
   for (let attempt = 0; attempt < 8 && (await orders()).length === 1; attempt += 1) await nextMinute();
   const [, second] = await orders();
-  assert.equal(second?.side, 'sell', JSON.stringify((await decisions()).slice(-3)));
-  assert.equal(second.tokenRaw, first.tokenRaw);
-  const sold = (await getPortfolio(db, 'paper')).managed;
-  assert.equal(sold.quiet.tokenRaw, '0');
-  // The sale returns its proceeds to the budget, never more than the lot cost.
-  const back = BigInt(second.quoteRaw) < BigInt(first.quoteRaw) ? BigInt(second.quoteRaw) : BigInt(first.quoteRaw);
-  assert.ok(back > 0n);
-  assert.equal(sold.availableQuoteRaw, String(BigInt(held.availableQuoteRaw) + back));
-  for (let minute = 0; minute < 4; minute += 1) await nextMinute();
+  assert.ok(second, JSON.stringify((await decisions()).slice(-3)));
+  a.clock.advance(30_000);
+  await tick(a);
   assert.equal((await orders()).length, 2);
-  for (let minute = 0; minute < 2 && (await orders()).length === 2; minute += 1) await nextMinute();
-  const resumed = await orders();
-  assert.deepEqual(resumed.map((x) => x.side), ['buy', 'sell', 'buy']);
-  assert.ok(resumed[2].blockTime - second.blockTime >= 300);
+  await nextMinute();
+  const [, , third] = await orders();
+  assert.ok(third, JSON.stringify((await decisions()).slice(-3)));
+  const gapSec = third.blockTime - second.blockTime;
+  assert.ok(gapSec >= 60 && gapSec < 180, `quiet fill gap was ${gapSec} seconds`);
+  for (let attempt = 0; attempt < 8 && (await orders()).length < 7; attempt += 1) await nextMinute();
+  const trades = await orders();
+  const firstSell = trades.findIndex((trade) => trade.side === 'sell');
+  assert.ok(firstSell >= 1 && firstSell <= 3, JSON.stringify(trades.map((trade) => trade.side)));
+  const nextBuy = trades.findIndex((trade, index) => index > firstSell && trade.side === 'buy');
+  assert.ok(nextBuy > firstSell);
+  const tokenSum = (list) => list.reduce((sum, trade) => sum + BigInt(trade.tokenRaw), 0n);
+  assert.equal(tokenSum(trades.slice(firstSell, nextBuy)), tokenSum(trades.slice(0, firstSell)));
   const fills = (await decisions()).filter((x) => x.outcome === 'paper_filled');
   for (const row of fills) {
     assert.equal(row.proposal.managed.kind, 'quiet');

@@ -108,18 +108,18 @@ function gapCheck(code, ctx, last, minSec, what) {
 // Past the time gap, OUTSIDE_TRADES_BETWEEN: before a buy, that many outside trades (transactions
 // whose swaps are not ours, not the owner's, not a counter-trader's, not dust: src/market/outside.js)
 // must have landed since our last sell, before a sell since our last buy. An attested managed quiet swap
-// uses its configured gap alone. ctx.outsideTradesBetween is the setting (at least 1) and
+// uses its drawn interval. ctx.outsideTradesBetween is the setting (at least 1) and
 // ctx.outsideSwapsSinceOpposite the count. For ordinary swaps either unknown blocks.
 function opposite_side_gap(ctx) {
   const code = 'opposite_side_gap';
+  const managedQuiet = ctx.proposal.managed?.kind === 'quiet' && ctx.managedQuietQuote > 0;
   const limit = num(ctx.limits.oppositeSideGapSec);
-  const minSec = Math.max(gapFloor(ctx), Number.isFinite(limit) ? limit : 0);
+  const minSec = managedQuiet ? ctx.managedQuietIntervalSec : Math.max(gapFloor(ctx), Number.isFinite(limit) ? limit : 0);
   const isBuy = ctx.proposal.action === 'buy';
   const last = isBuy ? ctx.lastSellAt : ctx.lastBuyAt;
   const what = isBuy ? 'last sell' : 'last buy';
   const gap = gapCheck(code, ctx, last, minSec, what);
-  if (!gap.ok || last === null) return gap;
-  if (ctx.proposal.managed?.kind === 'quiet' && ctx.managedQuietQuote > 0) return gap;
+  if (!gap.ok || last === null || managedQuiet) return gap;
   const need = ctx.outsideTradesBetween;
   const seen = ctx.outsideSwapsSinceOpposite;
   if (!(Number.isInteger(need) && need >= 1)) return fail(code, 'OUTSIDE_TRADES_BETWEEN unknown');

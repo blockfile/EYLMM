@@ -64,6 +64,18 @@ test('MONGODB_URI, TOKEN, PAPER_START_QUOTE and MIN_TRADE_QUOTE are required', (
   }
 });
 
+test('managed quiet intervals default to 60–120 seconds and can be narrowed within that range', () => {
+  const defaults = load().managed;
+  assert.equal(defaults.quietIntervalMinSec, 60);
+  assert.equal(defaults.quietIntervalMaxSec, 120);
+  const fixed = load({ MANAGED_QUIET_INTERVAL_MIN_SEC: '120', MANAGED_QUIET_INTERVAL_MAX_SEC: '120' }).managed;
+  assert.equal(fixed.quietIntervalMinSec, 120);
+  assert.equal(fixed.quietIntervalMaxSec, 120);
+  throwsFor({ MANAGED_QUIET_INTERVAL_MIN_SEC: '59' }, /MANAGED_QUIET_INTERVAL_MIN_SEC/);
+  throwsFor({ MANAGED_QUIET_INTERVAL_MAX_SEC: '121' }, /MANAGED_QUIET_INTERVAL_MAX_SEC/);
+  throwsFor({ MANAGED_QUIET_INTERVAL_MIN_SEC: '90', MANAGED_QUIET_INTERVAL_MAX_SEC: '60' }, /MANAGED_QUIET_INTERVAL_MAX_SEC/);
+});
+
 test('each env name sets its leaf', () => {
   const c = load({
     MONGODB_DB: 'elymm_x', MONTRA_RPC_URL: 'https://rpc.example/', READ_RPC_URL: 'https://read.example', REGISTRY: SPLITTER,

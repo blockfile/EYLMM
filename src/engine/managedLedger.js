@@ -36,8 +36,9 @@ function bookManagedFill(ledger, trade, metadata) {
 
   if (metadata?.kind === 'quiet') {
     const quiet = ledger.quiet ?? { tokenRaw: '0', costQuoteRaw: '0' };
+    const quietTokens = big(quiet.tokenRaw);
     const next = trade.side === 'buy'
-      ? { tokenRaw: (big(quiet.tokenRaw) + filledTokens).toString(), costQuoteRaw: (big(quiet.costQuoteRaw) + big(trade.quoteRaw)).toString() }
+      ? { tokenRaw: (quietTokens + filledTokens).toString(), costQuoteRaw: (big(quiet.costQuoteRaw) + big(trade.quoteRaw)).toString() }
       : removeManagedTokens(quiet, filledTokens);
     // A quiet buy spends the budget; its sale gives back what it brought, never more than the lot
     // cost (owner's ruling, 2026-12-13): a round trip costs the budget its fees and its loss, so quiet
@@ -48,7 +49,9 @@ function bookManagedFill(ledger, trade, metadata) {
     const funds = bookManagedFunding(ledger, trade.side === 'buy' ? -proceeds : (proceeds < released ? proceeds : released));
     // The sales made since the lot was last empty: the ladder's step (MANAGED_QUIET_LADDER).
     const sells = big(next.tokenRaw) === 0n ? 0 : (quiet.sells ?? 0) + (trade.side === 'sell' ? 1 : 0);
-    return { ...funds, quiet: { ...next, sells, lastFillSec: trade.blockTime, lastFillSide: trade.side } };
+    const previousBuys = quietTokens > 0n ? quiet.buys ?? 0 : 0;
+    const buys = trade.side === 'buy' ? previousBuys + 1 : 0;
+    return { ...funds, quiet: { ...next, buys, sells, lastFillSec: trade.blockTime, lastFillSide: trade.side } };
   }
 
   if (trade.side === 'buy') {

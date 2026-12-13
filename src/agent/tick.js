@@ -108,11 +108,13 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   const candleMode = config.strategyMode === 'candle';
   const managedOn = Boolean(config.managed && config.managed.mode !== 'off');
   const jitterSalt = crypto.randomBytes(32);
-  // The quiet ladder's draws, in [0, 1]: fixed from one quiet fill to the next, so a swap that waits a
-  // tick is still the swap that was drawn.
+  // Keep the quiet interval, side, and sell size draws fixed while retrying after the same fill.
   const quietRolls = (lastFillSec) => {
     const h = crypto.createHmac('sha256', jitterSalt).update(`managed-quiet:${lastFillSec ?? 0}`).digest();
-    return { interval: h.readUInt32BE(0) / 0xffffffff, size: h.readUInt32BE(4) / 0xffffffff };
+    const { quietIntervalMinSec, quietIntervalMaxSec } = config.managed;
+    const span = quietIntervalMaxSec - quietIntervalMinSec;
+    const intervalSec = quietIntervalMinSec + Math.round(span * (h.readUInt32BE(0) / 0xffffffff));
+    return { intervalSec, size: h.readUInt32BE(4) / 0xffffffff, side: h.readUInt32BE(8) / 0x100000000 };
   };
 
   // The parts of the agent kept in their own files: the strategy versions (strategyRuntime.js),
@@ -506,6 +508,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
     // decision and the checks are today's. Its table goes to the `state` check as well.
     const support = candleMode ? null : supportOverlay(readSupport(state.support), config);
     const stateTable = support || candleMode ? supportTable(strategy.view.table) : strategy.view.table;
+    const rolls = managed ? quietRolls(managed.ledger?.quiet?.lastFillSec) : null;
     let proposal;
     let paperQuoteCapRaw = null;
     let limits = runtimeLimitsOf(state);
@@ -533,7 +536,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
         const ordinary = managedSignal(inputs);
         const sizeFactor = jitterFor(Math.floor(read.blockTime / MINUTE), jitterSalt, { delayMaxSec: 0, sizePct: config.managed.quietSizeJitterPct }).size;
         const quiet = managedQuietSignal({ ...inputs, maxQuote: config.managed.quietSwapQuote, paperQuoteCapRaw, tape: m.tape, ourAddress: tradingAddress, sizeFactor,
-          ladder: config.managed.quietLadder, intervalJitterSec: config.managed.quietIntervalJitterSec, rolls: quietRolls(managed.ledger?.quiet?.lastFillSec) });
+          ladder: config.managed.quietLadder, rolls });
         const candidate = ordinary.action !== 'wait' || !quiet || quiet.reason === 'managed_quiet_activity' ||
           quiet.reason === 'managed_quiet_history' ? ordinary : quiet;
         const waitReason = config.managed.mode === 'observe' ? 'managed_observe' : managed.liquidityOpen ? 'managed_liquidity_open' : null;
@@ -575,6 +578,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
       db, config, poolInfo, mode, read, readAt: m.readAt, now, limits, state, effective,
       capitalQuote: val.capitalQuote, portfolio, balances, stateTable, support, ourAddress: tradingAddress, counters, excluded: excludedWallets,
       moduleB: managed ? null : moduleB, tape: m.tape, managedMarket: managed?.market ?? null, paperQuoteCapRaw,
+      quietRolls: rolls, tokenValueShare: val.tokenValueShare,
     };
     // Module B only ever takes a trade away or shrinks it (V2.0 8.3; Module B plan, "Spec points" 24).
     // A trade it shrank must first pass every check at its full size: the size checks refuse more as

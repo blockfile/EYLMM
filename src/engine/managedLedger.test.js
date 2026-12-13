@@ -48,11 +48,11 @@ test('a quiet buy spends the budget and its sale returns the proceeds, never mor
   const quiet = { kind: 'quiet' };
   const ledger = newManagedLedger(NOW_MS, 400n);
   const bought = bookManagedFill(ledger, { ...buy, quoteRaw: '100', tokenRaw: '50' }, quiet);
-  assert.deepEqual(bought, { ...ledger, availableQuoteRaw: '300', quiet: { tokenRaw: '50', costQuoteRaw: '100', sells: 0, lastFillSec: NOW_SEC, lastFillSide: 'buy' } });
+  assert.deepEqual(bought, { ...ledger, availableQuoteRaw: '300', quiet: { tokenRaw: '50', costQuoteRaw: '100', buys: 1, sells: 0, lastFillSec: NOW_SEC, lastFillSide: 'buy' } });
   const sale = { side: 'sell', status: 'filled', tokenRaw: '50', quoteRaw: '98', blockTime: NOW_SEC + 300 };
   // The whole lot sold at a loss: the budget is short by the loss alone.
   const sold = bookManagedFill(bought, sale, quiet);
-  assert.deepEqual(sold, { ...ledger, availableQuoteRaw: '398', quiet: { tokenRaw: '0', costQuoteRaw: '0', sells: 0, lastFillSec: NOW_SEC + 300, lastFillSide: 'sell' } });
+  assert.deepEqual(sold, { ...ledger, availableQuoteRaw: '398', quiet: { tokenRaw: '0', costQuoteRaw: '0', buys: 0, sells: 0, lastFillSec: NOW_SEC + 300, lastFillSide: 'sell' } });
   // Sold at a gain: only the cost comes back.
   assert.equal(bookManagedFill(bought, { ...sale, quoteRaw: '130' }, quiet).availableQuoteRaw, '400');
   // Part of the lot: that part's cost is the most that comes back.
