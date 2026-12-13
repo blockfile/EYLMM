@@ -46,7 +46,9 @@ function bookManagedFill(ledger, trade, metadata) {
     const released = big(quiet.costQuoteRaw) - big(next.costQuoteRaw);
     const proceeds = big(trade.quoteRaw);
     const funds = bookManagedFunding(ledger, trade.side === 'buy' ? -proceeds : (proceeds < released ? proceeds : released));
-    return { ...funds, quiet: { ...next, lastFillSec: trade.blockTime, lastFillSide: trade.side } };
+    // The sales made since the lot was last empty: the ladder's step (MANAGED_QUIET_LADDER).
+    const sells = big(next.tokenRaw) === 0n ? 0 : (quiet.sells ?? 0) + (trade.side === 'sell' ? 1 : 0);
+    return { ...funds, quiet: { ...next, sells, lastFillSec: trade.blockTime, lastFillSide: trade.side } };
   }
 
   if (trade.side === 'buy') {

@@ -313,6 +313,8 @@ function loadConfig(env = {}) {
     lpMaxQuote: r.decimal('MANAGED_LP_MAX_QUOTE', '0'),
     quietSwapQuote: r.num('MANAGED_QUIET_SWAP_QUOTE', 0, { min: 0 }),
     quietSizeJitterPct: r.num('MANAGED_QUIET_SIZE_JITTER_PCT', 0, { min: 0, max: 90 }),
+    quietLadder: r.bool('MANAGED_QUIET_LADDER', false),
+    quietIntervalJitterSec: r.num('MANAGED_QUIET_INTERVAL_JITTER_SEC', 0, INT(0, 3600)),
     portfolioLossStops: r.bool('MANAGED_PORTFOLIO_LOSS_STOPS', true),
   };
   const minOppositeGapSec = MIN_OPPOSITE_GAP_SEC[strategyMode];

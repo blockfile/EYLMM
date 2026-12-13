@@ -108,6 +108,12 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
   const candleMode = config.strategyMode === 'candle';
   const managedOn = Boolean(config.managed && config.managed.mode !== 'off');
   const jitterSalt = crypto.randomBytes(32);
+  // The quiet ladder's draws, in [0, 1]: fixed from one quiet fill to the next, so a swap that waits a
+  // tick is still the swap that was drawn.
+  const quietRolls = (lastFillSec) => {
+    const h = crypto.createHmac('sha256', jitterSalt).update(`managed-quiet:${lastFillSec ?? 0}`).digest();
+    return { interval: h.readUInt32BE(0) / 0xffffffff, size: h.readUInt32BE(4) / 0xffffffff };
+  };
 
   // The parts of the agent kept in their own files: the strategy versions (strategyRuntime.js),
   // the writes its runtime limits make (limitEffects.js), the live trades it books
@@ -526,7 +532,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
         };
         const ordinary = managedSignal(inputs);
         const sizeFactor = jitterFor(Math.floor(read.blockTime / MINUTE), jitterSalt, { delayMaxSec: 0, sizePct: config.managed.quietSizeJitterPct }).size;
-        const quiet = managedQuietSignal({ ...inputs, maxQuote: config.managed.quietSwapQuote, paperQuoteCapRaw, tape: m.tape, ourAddress: tradingAddress, sizeFactor });
+        const quiet = managedQuietSignal({ ...inputs, maxQuote: config.managed.quietSwapQuote, paperQuoteCapRaw, tape: m.tape, ourAddress: tradingAddress, sizeFactor,
+          ladder: config.managed.quietLadder, intervalJitterSec: config.managed.quietIntervalJitterSec, rolls: quietRolls(managed.ledger?.quiet?.lastFillSec) });
         const candidate = ordinary.action !== 'wait' || !quiet || quiet.reason === 'managed_quiet_activity' ||
           quiet.reason === 'managed_quiet_history' ? ordinary : quiet;
         const waitReason = config.managed.mode === 'observe' ? 'managed_observe' : managed.liquidityOpen ? 'managed_liquidity_open' : null;

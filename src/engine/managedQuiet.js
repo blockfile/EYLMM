@@ -13,6 +13,10 @@ const MAX_QUIET_MOVE = 0.02;
 // trade limits and the quarter of the fee credit a buy may spend.
 const QUIET_SWAP_DEFAULT_QUOTE = 0.05;
 const QUIET_SWAP_INTERVAL_SEC = 5 * 60;
+// The ladder (MANAGED_QUIET_LADDER): the share of the lot each sale sells, by the sales made since the lot
+// was empty, as [least, most]; the sale after the last step sells all of it.
+const LADDER_SELL_SHARES = [[0.25, 0.40], [0.55, 0.65]];
+const unit = (value) => (Number.isFinite(value) && value >= 0 && value <= 1 ? value : 0);
 const knownPrice = (value) => Number.isFinite(value) && value > 0;
 
 function quietQuoteCapRaw(configured, poolInfo, paperQuoteCapRaw) {
@@ -87,7 +91,7 @@ function quietOrderIntent({ tape, ourAddress, ledger, funds, market, effective, 
 
 function managedQuietSignal(inputs) {
   const { maxQuote, market, effective, engine, limits, strategy, depthCap, capitalQuote, tokenValueShare, maxTokenPct,
-    poolInfo, paperQuoteCapRaw, sizeFactor = 1 } = inputs;
+    poolInfo, paperQuoteCapRaw, sizeFactor = 1, ladder = false, intervalJitterSec = 0, rolls } = inputs;
   const capRaw = quietQuoteCapRaw(maxQuote, poolInfo, paperQuoteCapRaw);
   if (capRaw === 0n) return null;
   const quietCap = toNum(capRaw, poolInfo.quoteDecimals);
@@ -97,6 +101,13 @@ function managedQuietSignal(inputs) {
   if (intent.reason) return wait(intent.reason);
   const { action, inventoryQuote, maxInputRaw, sizeScale } = intent;
   const sell = action === 'sell';
+  const minTrade = Number(engine.minTradeQuote);
+  // A random wait on top of the interval (MANAGED_QUIET_INTERVAL_JITTER_SEC), drawn once for each fill.
+  const lastFill = inputs.ledger.quiet?.lastFillSec;
+  if (intervalJitterSec > 0 && lastFill != null) {
+    const gap = Math.max(QUIET_SWAP_INTERVAL_SEC, limits.oppositeSideGapSec ?? 0) + Math.round(intervalJitterSec * unit(rolls?.interval));
+    if (inputs.read.blockTime - lastFill < gap) return wait('managed_quiet_interval');
+  }
   if (!sell && !(tokenValueShare < maxTokenPct / 100)) return wait('inventory_full');
   const depth = depthCap?.[action];
   if (depthCap && !(Number.isFinite(depth) && depth >= 0)) return wait('no_depth');
@@ -109,10 +120,27 @@ function managedQuietSignal(inputs) {
   // The sale sells the lot the buy made, so it varies with it.
   const fullBuy = Math.min(permittedQuote, toNum(maxInputRaw, poolInfo.quoteDecimals));
   const factor = Number.isFinite(sizeFactor) && sizeFactor > 0 && sizeFactor < 1 ? sizeFactor : 1;
-  const sizeQuote = sell ? Math.min(permittedQuote, inventoryQuote) : Math.min(fullBuy, Math.max(fullBuy * factor, Number(engine.minTradeQuote)));
-  if (!(sizeQuote >= Number(engine.minTradeQuote) * (1 - 1e-9))) return wait('below_min_trade');
+  let sizeQuote = sell ? Math.min(permittedQuote, inventoryQuote) : Math.min(fullBuy, Math.max(fullBuy * factor, minTrade));
+  let wholeLot = sell;
+  if (ladder === true) {
+    if (sell) {
+      // A step sells its share of the lot, never under the minimum trade; a sale that would leave less
+      // than a minimum trade behind sells all of it.
+      const step = LADDER_SELL_SHARES[inputs.ledger.quiet?.sells ?? 0];
+      const part = step ? Math.max(inventoryQuote * (step[0] + (step[1] - step[0]) * unit(rolls?.size)), minTrade) : inventoryQuote;
+      if (inventoryQuote - part >= minTrade) {
+        sizeQuote = Math.min(permittedQuote, part);
+        wholeLot = false;
+      }
+    } else if (inventoryQuote > 0) {
+      // A buy between sales fills the lot again: up to the size a first buy may be, so the last sale
+      // still fits in one swap.
+      sizeQuote = Math.min(fullBuy, Math.max((permittedQuote - inventoryQuote) * factor, minTrade));
+    }
+  }
+  if (!(sizeQuote >= minTrade * (1 - 1e-9))) return wait('below_min_trade');
   return {
-    ...base, action, sizeQuote, maxInputRaw, ...(sell && inventoryQuote <= permittedQuote ? { sellAllRaw: maxInputRaw } : {}),
+    ...base, action, sizeQuote, maxInputRaw, ...(wholeLot && inventoryQuote <= permittedQuote ? { sellAllRaw: maxInputRaw } : {}),
     managed: { kind: 'quiet' }, reason: sell ? 'managed_quiet_sell' : 'managed_quiet_buy',
     ...(depthCap ? { depthCapQuote: depth } : {}),
   };
