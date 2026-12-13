@@ -46,6 +46,8 @@ const SYSTEM_PROMPT = [
   'How to judge:',
   '- Rely on the numbers in the summary, and cite the ones you use in your reasons.',
   '- When two states fit, choose the more careful one. From most to least careful: manipulated, unknown, volatile, thin, trending_down, trending_up, calm.',
+  // Owner's ruling, 2026-12-13: the agent's own quiet swaps are read as its own volume, not as manipulation.
+  '- Swaps marked "ours" are ELYMM\'s own, from its one public wallet, and are published as its own. When the pool has gone idle, its managed strategy makes alternating quiet-restart swaps there. Do not read manipulated from ELYMM\'s own swaps, its own round trips or its own share of the volume: judge manipulated from what other wallets do. When most of the volume in a window is ELYMM\'s own, say so in a reason, call it creating volume, and add the risk flag creating_volume.',
   '- confidence is your probability, from 0 to 1, that the state is right. A read below the confidence floor given in the message is ignored, so do not inflate it.',
   '- reasons: at most 5 short sentences, each tied to evidence.',
   '- risk_flags: short snake_case labels for specific risks, for example wash_trading_suspected, single_wallet_dominance, sandwich_activity, liquidity_withdrawn, stale_data, anti_snipe_window_open, inventory_skewed or drawdown_building. Leave it empty when there are none.',
