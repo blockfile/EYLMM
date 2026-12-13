@@ -8,13 +8,16 @@ const { clampSuggest } = require('../intel/merge');
 const { toNum, toRaw } = require('../market/price');
 
 const MAX_QUIET_MOVE = 0.02;
-const QUIET_SWAP_MAX_QUOTE = 0.05;
+// The paper runner's order size, in HYPE (scripts/live-paper.js). It was a hard ceiling on every quiet
+// swap until 2026-12-13 (owner's ruling): the cap is now MANAGED_QUIET_SWAP_QUOTE alone, under the
+// trade limits and the quarter of the fee credit a buy may spend.
+const QUIET_SWAP_DEFAULT_QUOTE = 0.05;
 const QUIET_SWAP_INTERVAL_SEC = 5 * 60;
 const knownPrice = (value) => Number.isFinite(value) && value > 0;
 
 function quietQuoteCapRaw(configured, poolInfo, paperQuoteCapRaw) {
   if (!Number.isFinite(configured) || configured <= 0) return 0n;
-  if (poolInfo.quoteIsNative === true) return toRaw(Math.min(configured, QUIET_SWAP_MAX_QUOTE), poolInfo.quoteDecimals);
+  if (poolInfo.quoteIsNative === true) return toRaw(configured, poolInfo.quoteDecimals);
   return raw(paperQuoteCapRaw) ?? 0n;
 }
 
@@ -84,7 +87,7 @@ function quietOrderIntent({ tape, ourAddress, ledger, funds, market, effective, 
 
 function managedQuietSignal(inputs) {
   const { maxQuote, market, effective, engine, limits, strategy, depthCap, capitalQuote, tokenValueShare, maxTokenPct,
-    poolInfo, paperQuoteCapRaw } = inputs;
+    poolInfo, paperQuoteCapRaw, sizeFactor = 1 } = inputs;
   const capRaw = quietQuoteCapRaw(maxQuote, poolInfo, paperQuoteCapRaw);
   if (capRaw === 0n) return null;
   const quietCap = toNum(capRaw, poolInfo.quoteDecimals);
@@ -101,7 +104,12 @@ function managedQuietSignal(inputs) {
   const scale = Math.min(1, Math.max(0, strategy.sizeScale)) * sizeScale;
   // When the entire lot already fits, a full unwind closes the cycle without leaving dust.
   const permittedQuote = cap * scale;
-  const sizeQuote = sell ? Math.min(permittedQuote, inventoryQuote) : Math.min(permittedQuote, toNum(maxInputRaw, poolInfo.quoteDecimals));
+  // A buy may be drawn smaller (MANAGED_QUIET_SIZE_JITTER_PCT: `sizeFactor`, this minute's, in (0, 1]), so
+  // the swaps are not all one size; never under the minimum trade, and never over the size without it.
+  // The sale sells the lot the buy made, so it varies with it.
+  const fullBuy = Math.min(permittedQuote, toNum(maxInputRaw, poolInfo.quoteDecimals));
+  const factor = Number.isFinite(sizeFactor) && sizeFactor > 0 && sizeFactor < 1 ? sizeFactor : 1;
+  const sizeQuote = sell ? Math.min(permittedQuote, inventoryQuote) : Math.min(fullBuy, Math.max(fullBuy * factor, Number(engine.minTradeQuote)));
   if (!(sizeQuote >= Number(engine.minTradeQuote) * (1 - 1e-9))) return wait('below_min_trade');
   return {
     ...base, action, sizeQuote, maxInputRaw, ...(sell && inventoryQuote <= permittedQuote ? { sellAllRaw: maxInputRaw } : {}),
@@ -121,4 +129,4 @@ function approvedQuietQuote({ proposal, maxQuote, ...inputs }) {
     quoteRaw <= capRaw ? toNum(capRaw, inputs.poolInfo.quoteDecimals) : null;
 }
 
-module.exports = { QUIET_SWAP_INTERVAL_SEC, QUIET_SWAP_MAX_QUOTE, quietMarket, managedQuietSignal, approvedQuietQuote };
+module.exports = { QUIET_SWAP_INTERVAL_SEC, QUIET_SWAP_DEFAULT_QUOTE, quietMarket, managedQuietSignal, approvedQuietQuote };

@@ -13,12 +13,12 @@ const { readPool, resolvePool } = require('../src/market/pool');
 const { ingestSwaps } = require('../src/market/ingest');
 const { gasRouteFor } = require('../src/funding/gas');
 const { quoteRoute } = require('../src/montra/universal');
-const { QUIET_SWAP_MAX_QUOTE } = require('../src/engine/managedQuiet');
+const { QUIET_SWAP_DEFAULT_QUOTE } = require('../src/engine/managedQuiet');
 
 const RPC = 'https://montralaunch.com/api/rpc';
 const BUDGET = parseEther('2');
 const MIN_ORDER = parseEther('0.01');
-const MAX_ORDER = parseEther(String(QUIET_SWAP_MAX_QUOTE));
+const MAX_ORDER = parseEther(String(QUIET_SWAP_DEFAULT_QUOTE));
 const READ_ONLY = new Set([
   'eth_chainId', 'eth_blockNumber', 'eth_getBlockByNumber', 'eth_getBlockByHash',
   'eth_getTransactionByHash', 'eth_getTransactionReceipt', 'eth_getLogs', 'eth_getCode', 'eth_getBalance', 'eth_call',
@@ -185,7 +185,7 @@ async function main() {
       MONTRA_RPC_URL: RPC, STRATEGY_MODE: 'candle', TICK_MS: '10000',
       LIVE_SWAPS_ALLOWED: 'false', LIVE_FUNDING_ALLOWED: 'false', FUNDING_MODE: 'off', BURN_PCT: '0',
       MANAGED_TRADING_MODE: 'trade', MANAGED_PAPER_FEE_QUOTE: newQuote(budget), PAPER_START_QUOTE: newQuote(budget),
-      MANAGED_PORTFOLIO_LOSS_STOPS: 'false', MANAGED_QUIET_SWAP_QUOTE: String(QUIET_SWAP_MAX_QUOTE),
+      MANAGED_PORTFOLIO_LOSS_STOPS: 'false', MANAGED_QUIET_SWAP_QUOTE: String(QUIET_SWAP_DEFAULT_QUOTE),
       OPPOSITE_SIDE_GAP_SEC: '300', MIN_TRADE_QUOTE: newQuote(minOrder), MAX_TRADE_QUOTE: newQuote(maxOrder),
       SIZE_TO_DEPTH: 'true',
     });
@@ -200,7 +200,7 @@ async function main() {
       mode: 'live-data paper', token, symbol: pool.tokenSymbol, quoteAsset: pool.quoteSymbol, pool: pool.poolId,
       pid: process.pid, startedMs, startedAt: new Date(startedMs).toISOString(),
       scheduledEnd: new Date(startedMs + durationMs).toISOString(), initialBlock: initial.blockNumber,
-      virtualBudgetHype: 2, virtualStartingQuote: newQuote(budget), perOrderCapHype: QUIET_SWAP_MAX_QUOTE, minimumQuote: newQuote(minOrder),
+      virtualBudgetHype: 2, virtualStartingQuote: newQuote(budget), perOrderCapHype: QUIET_SWAP_DEFAULT_QUOTE, minimumQuote: newQuote(minOrder),
     };
     const agent = createAgent({ config, db, readRpc, paperHypeQuote, log });
     const stop = () => { void agent.stop(); };

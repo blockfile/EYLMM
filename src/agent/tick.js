@@ -45,7 +45,7 @@ const { createModuleBStep } = require('./moduleBStep');
 const { createModuleAStep } = require('./moduleAStep');
 const { prepareManagedTrading } = require('./managedTrading');
 const { runManagedLiquidity } = require('./paperLiquidityRuntime');
-const { managedQuietSignal, QUIET_SWAP_MAX_QUOTE } = require('../engine/managedQuiet');
+const { managedQuietSignal } = require('../engine/managedQuiet');
 const { supportOffPatch, emitSupport } = require('./supportCommands');
 const { createBurnStep } = require('../burn/step');
 const { bpsOf } = require('../burn/book');
@@ -512,7 +512,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
         // The quiet swap's HYPE cap in quote units, on a quote that is not HYPE: on paper and live alike,
         // wherever the agent was given a reader. A read that fails makes no trade this tick.
         if (paperHypeQuote && !poolInfo.quoteIsNative && config.managed.quietSwapQuote > 0) {
-          const hype = Math.min(QUIET_SWAP_MAX_QUOTE, config.managed.quietSwapQuote);
+          const hype = config.managed.quietSwapQuote;
           paperQuoteCapRaw = await paperHypeQuote({ poolInfo, blockNumber: read.blockNumber, hypeRaw: toRaw(hype, 18) });
           if (!(typeof paperQuoteCapRaw === 'bigint' && paperQuoteCapRaw > 0n)) throw new Error('paper HYPE quote cap unavailable');
           const cap = toNum(paperQuoteCapRaw, poolInfo.quoteDecimals);
@@ -525,7 +525,8 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
           tokenValueShare: val.tokenValueShare, maxTokenPct: config.candle.maxTokenPct, read, poolInfo,
         };
         const ordinary = managedSignal(inputs);
-        const quiet = managedQuietSignal({ ...inputs, maxQuote: config.managed.quietSwapQuote, paperQuoteCapRaw, tape: m.tape, ourAddress: tradingAddress });
+        const sizeFactor = jitterFor(Math.floor(read.blockTime / MINUTE), jitterSalt, { delayMaxSec: 0, sizePct: config.managed.quietSizeJitterPct }).size;
+        const quiet = managedQuietSignal({ ...inputs, maxQuote: config.managed.quietSwapQuote, paperQuoteCapRaw, tape: m.tape, ourAddress: tradingAddress, sizeFactor });
         const candidate = ordinary.action !== 'wait' || !quiet || quiet.reason === 'managed_quiet_activity' ||
           quiet.reason === 'managed_quiet_history' ? ordinary : quiet;
         const waitReason = config.managed.mode === 'observe' ? 'managed_observe' : managed.liquidityOpen ? 'managed_liquidity_open' : null;

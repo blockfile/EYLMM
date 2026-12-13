@@ -47,7 +47,13 @@ test('quiet swaps can restart during a regular recovery hold once the active haz
   assert.equal(noFees.reason, 'managed_fee_funds_low');
 
   const maximum = e18 / 20n;
-  const larger = { ...inputs, maxQuote: 0.5 };
+  // The configured cap is the cap: nothing is hard-wired under it (0.05 HYPE was, until 2026-12-13).
+  const wide = { ...inputs, maxQuote: 0.5 };
+  assert.equal(managedQuietSignal(wide).sizeQuote, 0.25); // a quarter of the fee credit, under the 0.5 cap
+  assert.equal(approvedQuietQuote({ ...wide, proposal: { action: 'buy', amountInRaw: e18 / 4n } }), 0.5);
+  assert.equal(approvedQuietQuote({ ...wide, proposal: { action: 'buy', amountInRaw: e18 / 4n + 1n } }), null);
+  assert.equal(managedQuietSignal({ ...wide, maxQuote: 0.1 }).sizeQuote, 0.1);
+  const larger = inputs; // capped at the configured 0.05
   assert.equal(managedQuietSignal(larger).sizeQuote, 0.05);
   const buy = { action: 'buy', amountInRaw: maximum };
   assert.equal(approvedQuietQuote({ ...larger, proposal: buy }), 0.05);
@@ -98,4 +104,29 @@ test('a quiet buy sized by MAX_TRADE_PCT passes the trade_size check (live 2026-
     assert.equal(tradeSize({ capitalQuote, limits, proposal: { amountInQuote } }).ok, true, `${amountInQuote} of ${maxTradePct}% of ${capitalQuote}`);
     assert.ok(amountInQuote > capitalQuote * maxTradePct / 100 * (1 - 1e-8), 'and it is the limit to within a hundred-millionth');
   }
+});
+
+test('a quiet buy can be drawn smaller, never under the minimum trade and never over its full size', () => {
+  const e18 = 10n ** 18n;
+  const inputs = {
+    maxQuote: 1, read, tape, ourAddress,
+    ledger: {}, funds: { fundingAvailable: true, inventoryKnown: true, feeRaw: 400n * e18, minTradeRaw: 20n * e18 },
+    market: { buyReason: null }, effective: { state: 'calm' }, engine: { minTradeQuote: '20' },
+    limits: { maxTradeQuote: 80, maxTradePct: 50, oppositeSideGapSec: 300 },
+    strategy: { sizeScale: 1 }, capitalQuote: 1000, tokenValueShare: 0, maxTokenPct: 80,
+    poolInfo: { quoteDecimals: 18, tokenDecimals: 18, quoteIsNative: false }, paperQuoteCapRaw: 500n * e18,
+  };
+  const sizeAt = (sizeFactor) => managedQuietSignal({ ...inputs, sizeFactor }).sizeQuote;
+  assert.equal(managedQuietSignal(inputs).sizeQuote, 80); // no factor: the full size
+  assert.equal(sizeAt(1), 80);
+  assert.equal(sizeAt(0.5), 40);
+  assert.equal(sizeAt(0.75), 60);
+  assert.equal(sizeAt(0.1), 20); // not under MIN_TRADE_QUOTE
+  for (const bad of [0, -1, 1.5, NaN, null, 'x']) assert.equal(sizeAt(bad), 80);
+  // The sale sells the whole lot, whatever the factor.
+  const lot = { quiet: { tokenRaw: String(30n * e18), costQuoteRaw: String(30n * e18), lastFillSec: sec - 400, lastFillSide: 'buy' } };
+  const sale = managedQuietSignal({ ...inputs, ledger: lot, sizeFactor: 0.5 });
+  assert.equal(sale.action, 'sell');
+  assert.equal(sale.sizeQuote, 30);
+  assert.equal(sale.sellAllRaw, 30n * e18);
 });

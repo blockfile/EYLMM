@@ -97,7 +97,7 @@ test('managed paper starts without fee funds unless a simulated allocation is co
 
 test('managed quiet swaps alternate, stop for an outside buy and resume with their own inventory', async () => {
   const a = await agentFor({ env: {
-    ...env, MANAGED_QUIET_SWAP_QUOTE: '0.5', MIN_TRADE_QUOTE: '0.01',
+    ...env, MANAGED_QUIET_SWAP_QUOTE: '0.05', MIN_TRADE_QUOTE: '0.01',
     OPPOSITE_SIDE_GAP_SEC: '180', MANAGED_PORTFOLIO_LOSS_STOPS: 'false',
   } });
   await seedPaper({ dayStartCapitalQuote: 2000, peakCapitalQuote: 2000 });

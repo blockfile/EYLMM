@@ -312,6 +312,7 @@ function loadConfig(env = {}) {
     paperFeeQuote: r.decimal('MANAGED_PAPER_FEE_QUOTE', '0'),
     lpMaxQuote: r.decimal('MANAGED_LP_MAX_QUOTE', '0'),
     quietSwapQuote: r.num('MANAGED_QUIET_SWAP_QUOTE', 0, { min: 0 }),
+    quietSizeJitterPct: r.num('MANAGED_QUIET_SIZE_JITTER_PCT', 0, { min: 0, max: 90 }),
     portfolioLossStops: r.bool('MANAGED_PORTFOLIO_LOSS_STOPS', true),
   };
   const minOppositeGapSec = MIN_OPPOSITE_GAP_SEC[strategyMode];
