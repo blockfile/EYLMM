@@ -174,6 +174,43 @@ test('a quiet buy can be drawn smaller, never under the minimum trade and never 
   assert.equal(sale.sellAllRaw, 30n * e18);
 });
 
+test('quiet percentage sizing enforces exact input bounds and the creator fee cap', () => {
+  const e18 = 10n ** 18n;
+  const inputs = {
+    maxQuote: 20, read, tape, ourAddress, sizeRange: { minPct: 20, maxPct: 40 },
+    ledger: {}, funds: { fundingAvailable: true, inventoryKnown: true, feeRaw: 10n * e18, minTradeRaw: e18 },
+    market: { buyReason: null }, effective: { state: 'calm' }, engine: { minTradeQuote: '1' },
+    limits: { maxTradePct: 20 }, strategy: { sizeScale: 1 }, capitalQuote: 200, tokenValueShare: 0, maxTokenPct: 80,
+    poolInfo: { quoteDecimals: 18, tokenDecimals: 18, quoteIsNative: true },
+  };
+  const sellInputs = { ...inputs, ledger: { quiet: { tokenRaw: String(10n * e18) } } };
+  const requested = { sizeRange: { minPct: 30, maxPct: 50 }, feeCapPct: 40 };
+  for (const [data, action, min, max] of [
+    [inputs, 'buy', 18n * e18 / 10n, 25n * e18 / 10n],
+    [{ ...inputs, feeCapPct: 40 }, 'buy', 18n * e18 / 10n, 36n * e18 / 10n],
+    [{ ...inputs, ...requested }, 'buy', 27n * e18 / 10n, 4n * e18],
+    [sellInputs, 'sell', 2n * e18, 4n * e18],
+    [{ ...sellInputs, ...requested }, 'sell', 3n * e18, 5n * e18],
+  ]) {
+    const proposal = (amountInRaw) => ({ action, amountInRaw, expectedOutRaw: amountInRaw });
+    for (const [size, expected] of [[0, min], [0.5, (min + max) / 2n], [1, max]]) {
+      const signal = managedQuietSignal({ ...data, rolls: { size } });
+      assert.equal(signal.action, action);
+      assert.equal(signal.amountInRaw, expected);
+      assert.equal(approvedQuietQuote({ ...data, proposal: proposal(expected) }), 20);
+    }
+    assert.equal(approvedQuietQuote({ ...data, proposal: proposal(min - 1n) }), null);
+    assert.equal(approvedQuietQuote({ ...data, proposal: proposal(max + 1n) }), null);
+    assert.equal(managedQuietSignal({ ...data, maxQuote: 1.5 }).reason, 'managed_quiet_size_range');
+  }
+  const fixed = { ...inputs, sizeRange: { minPct: 40, maxPct: 40 }, funds: { ...inputs.funds, feeRaw: 10n * e18 + 1n } };
+  assert.equal(managedQuietSignal(fixed).reason, 'managed_quiet_size_range');
+  const signal = managedQuietSignal({ ...fixed, feeCapPct: 40 });
+  assert.equal(signal.action, 'buy');
+  assert.equal(signal.amountInRaw, 36n * e18 / 10n);
+  assert.equal(approvedQuietQuote({ ...fixed, feeCapPct: 40, proposal: signal }), 20);
+});
+
 test('the quiet ladder sizes consecutive sales of the accumulated lot', () => {
   const e18 = 10n ** 18n;
   const { bookManagedFill } = require('./managedLedger');

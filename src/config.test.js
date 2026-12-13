@@ -76,6 +76,22 @@ test('managed quiet intervals default to 60–120 seconds and can be narrowed wi
   throwsFor({ MANAGED_QUIET_INTERVAL_MIN_SEC: '90', MANAGED_QUIET_INTERVAL_MAX_SEC: '60' }, /MANAGED_QUIET_INTERVAL_MAX_SEC/);
 });
 
+test('managed quiet percentage sizing requires an ordered pair of positive whole percentages', () => {
+  const defaults = load().managed;
+  assert.equal(defaults.quietSizeRange, null);
+  assert.equal(defaults.quietFeeCapPct, 25);
+  const sizing = { MANAGED_QUIET_SIZE_MIN_PCT: '20', MANAGED_QUIET_SIZE_MAX_PCT: '40' };
+  assert.deepEqual(load(sizing).managed.quietSizeRange, { minPct: 20, maxPct: 40 });
+  assert.equal(load({ ...sizing, MANAGED_QUIET_FEE_CAP_PCT: '40' }).managed.quietFeeCapPct, 40);
+  throwsFor({ MANAGED_QUIET_FEE_CAP_PCT: '0' }, /MANAGED_QUIET_FEE_CAP_PCT/);
+  throwsFor({ MANAGED_QUIET_FEE_CAP_PCT: '101' }, /MANAGED_QUIET_FEE_CAP_PCT/);
+  throwsFor({ MANAGED_QUIET_SIZE_MAX_PCT: '40' }, /MANAGED_QUIET_SIZE_MIN_PCT/);
+  throwsFor({ MANAGED_QUIET_SIZE_MIN_PCT: '20' }, /MANAGED_QUIET_SIZE_MAX_PCT/);
+  throwsFor({ ...sizing, MANAGED_QUIET_SIZE_MAX_PCT: '19' }, /MANAGED_QUIET_SIZE_MAX_PCT/);
+  throwsFor({ ...sizing, MANAGED_QUIET_SIZE_MAX_PCT: '101' }, /MANAGED_QUIET_SIZE_MAX_PCT/);
+  throwsFor({ ...sizing, MANAGED_QUIET_SIZE_MIN_PCT: '20.5' }, /MANAGED_QUIET_SIZE_MIN_PCT/);
+});
+
 test('each env name sets its leaf', () => {
   const c = load({
     MONGODB_DB: 'elymm_x', MONTRA_RPC_URL: 'https://rpc.example/', READ_RPC_URL: 'https://read.example', REGISTRY: SPLITTER,

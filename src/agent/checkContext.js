@@ -84,7 +84,8 @@ async function checkProposal({
       proposal, maxQuote: config.managed.quietSwapQuote, market: managedMarket, ledger: portfolio.managed,
       funds: managedBalances({ ledger: portfolio.managed, balances, poolInfo, config }),
       read, tape, ourAddress, effective, engine: config.engine, limits, stateTable, poolInfo,
-      paperQuoteCapRaw, rolls: quietRolls, tokenValueShare, maxTokenPct: config.candle.maxTokenPct,
+      paperQuoteCapRaw, sizeRange: config.managed.quietSizeRange, feeCapPct: config.managed.quietFeeCapPct,
+      rolls: quietRolls, tokenValueShare, maxTokenPct: config.candle.maxTokenPct,
     }) : null;
   // Every read is done before now(): a slow one counts in the snapshot's age (stale_data).
   return runChecks({

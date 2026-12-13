@@ -152,3 +152,33 @@ test('managed quiet swaps vary the buy run, with an outside buy pausing the cycl
   }
   assert.deepEqual(sendCalls(a.world), []);
 });
+
+test('managed quiet sizing can use a fixed 40% with a matching fee cap', async () => {
+  const a = await agentFor({ env: {
+    ...env, MANAGED_PAPER_FEE_QUOTE: '0.2', MANAGED_QUIET_SWAP_QUOTE: '0.1', MIN_TRADE_QUOTE: '0.01',
+    MANAGED_QUIET_SIZE_MIN_PCT: '40', MANAGED_QUIET_SIZE_MAX_PCT: '40', MANAGED_QUIET_FEE_CAP_PCT: '40',
+    MANAGED_QUIET_INTERVAL_MIN_SEC: '60', MANAGED_QUIET_INTERVAL_MAX_SEC: '60',
+  } });
+  const orders = () => db.collection('trades').find().sort({ id: 1 }).toArray();
+  outside(a, traderA, 'buy', 0.001);
+  await tick(a);
+  let batch = await orders();
+  for (let minute = 0; minute < 45 && !batch.some((t) => t.side === 'sell'); minute += 1) {
+    a.clock.advance(60_000);
+    await tick(a);
+    batch = await orders();
+  }
+  const firstSell = batch.findIndex((trade) => trade.side === 'sell');
+  assert.ok(firstSell >= 1 && firstSell <= 3, JSON.stringify((await decisions()).slice(-2)));
+  let credit = E18 / 5n;
+  let inventory = 0n;
+  for (const buy of batch.slice(0, firstSell)) {
+    const quote = BigInt(buy.quoteRaw);
+    assert.equal(quote, (credit - E18 / 100n) * 2n / 5n);
+    credit -= quote;
+    inventory += BigInt(buy.tokenRaw);
+  }
+  const sold = BigInt(batch[firstSell].tokenRaw);
+  assert.equal(sold, inventory * 2n / 5n);
+  assert.deepEqual(sendCalls(a.world), []);
+});

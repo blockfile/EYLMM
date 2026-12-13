@@ -310,11 +310,18 @@ function loadConfig(env = {}) {
 
   const strategyMode = r.oneOf('STRATEGY_MODE', 'candle', STRATEGY_MODES);
   const quietIntervalMinSec = r.num('MANAGED_QUIET_INTERVAL_MIN_SEC', QUIET_INTERVAL_MIN_SEC, INT(QUIET_INTERVAL_MIN_SEC, QUIET_INTERVAL_MAX_SEC));
+  const quietSizeMinPct = r.num('MANAGED_QUIET_SIZE_MIN_PCT', 0, INT(0, 100));
+  const quietSizeMaxPct = r.num('MANAGED_QUIET_SIZE_MAX_PCT', 0, INT(quietSizeMinPct, 100));
+  if ((quietSizeMinPct === 0) !== (quietSizeMaxPct === 0)) {
+    fail('MANAGED_QUIET_SIZE_MIN_PCT / MANAGED_QUIET_SIZE_MAX_PCT', 'set both percentages or leave both at 0');
+  }
   const managed = {
     mode: r.oneOf('MANAGED_TRADING_MODE', 'off', ['off', 'observe', 'trade']),
     paperFeeQuote: r.decimal('MANAGED_PAPER_FEE_QUOTE', '0'),
     lpMaxQuote: r.decimal('MANAGED_LP_MAX_QUOTE', '0'),
     quietSwapQuote: r.num('MANAGED_QUIET_SWAP_QUOTE', 0, { min: 0 }),
+    quietFeeCapPct: r.num('MANAGED_QUIET_FEE_CAP_PCT', 25, INT(1, 100)),
+    quietSizeRange: quietSizeMinPct > 0 ? { minPct: quietSizeMinPct, maxPct: quietSizeMaxPct } : null,
     quietSizeJitterPct: r.num('MANAGED_QUIET_SIZE_JITTER_PCT', 0, { min: 0, max: 90 }),
     quietLadder: r.bool('MANAGED_QUIET_LADDER', false),
     quietIntervalMinSec,

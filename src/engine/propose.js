@@ -21,11 +21,11 @@ function orderSize({ signal, mid, tokenRaw, poolInfo, engine }) {
   let amountInRaw;
   let amountInQuote;
   if (signal.action === 'buy') {
-    amountInRaw = rawOf(signal.sizeQuote, poolInfo.quoteDecimals);
+    amountInRaw = signal.amountInRaw ?? rawOf(signal.sizeQuote, poolInfo.quoteDecimals);
     if (signal.maxInputRaw !== undefined && signal.maxInputRaw < amountInRaw) amountInRaw = signal.maxInputRaw;
     amountInQuote = toNum(amountInRaw, poolInfo.quoteDecimals);
   } else {
-    const wanted = signal.sellAllRaw ?? rawOf(signal.sizeQuote / mid, poolInfo.tokenDecimals);
+    const wanted = signal.amountInRaw ?? signal.sellAllRaw ?? rawOf(signal.sizeQuote / mid, poolInfo.tokenDecimals);
     const have = BigInt(tokenRaw ?? 0);
     amountInRaw = wanted < have ? wanted : have;
     if (signal.maxInputRaw !== undefined && signal.maxInputRaw < amountInRaw) amountInRaw = signal.maxInputRaw;

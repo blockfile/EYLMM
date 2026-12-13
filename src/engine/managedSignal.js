@@ -25,8 +25,9 @@ function managedBalances({ ledger, balances, poolInfo, config }) {
   };
 }
 
-function managedBuyBudget(funds) {
-  return minimum(funds.feeRaw / 4n, subtract(funds.feeRaw, funds.minTradeRaw));
+function managedBuyBudget(funds, feeCapPct = 25) {
+  const feeCap = funds.feeRaw * BigInt(feeCapPct) / 100n;
+  return minimum(feeCap, subtract(funds.feeRaw, funds.minTradeRaw));
 }
 
 function managedSignal({ ledger, funds, market, effective, engine, limits, strategy, stateTable, depthCap, capitalQuote, tokenValueShare, maxTokenPct, read, poolInfo }) {

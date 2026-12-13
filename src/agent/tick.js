@@ -536,7 +536,7 @@ function createAgent({ config, db, readRpc, sendCtxs = {}, wallets = {}, anthrop
         const ordinary = managedSignal(inputs);
         const sizeFactor = jitterFor(Math.floor(read.blockTime / MINUTE), jitterSalt, { delayMaxSec: 0, sizePct: config.managed.quietSizeJitterPct }).size;
         const quiet = managedQuietSignal({ ...inputs, maxQuote: config.managed.quietSwapQuote, paperQuoteCapRaw, tape: m.tape, ourAddress: tradingAddress, sizeFactor,
-          ladder: config.managed.quietLadder, rolls });
+          sizeRange: config.managed.quietSizeRange, feeCapPct: config.managed.quietFeeCapPct, ladder: config.managed.quietLadder, rolls });
         const candidate = ordinary.action !== 'wait' || !quiet || quiet.reason === 'managed_quiet_activity' ||
           quiet.reason === 'managed_quiet_history' ? ordinary : quiet;
         const waitReason = config.managed.mode === 'observe' ? 'managed_observe' : managed.liquidityOpen ? 'managed_liquidity_open' : null;
